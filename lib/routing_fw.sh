@@ -7,6 +7,21 @@ readonly _GCM_ROUTING_FW_LOADED=1
 readonly GCM_NFT_TABLE="inet gcm"
 readonly -a GCM_RULE_PREFS=(50 100 101 200 300 301 500 501 600)
 
+_run_ip() {
+    log_debug "ip $*"
+    ip "$@"
+}
+
+_run_nft() {
+    log_debug "nft $*"
+    nft "$@"
+}
+
+_run_resolvectl() {
+    log_debug "resolvectl $*"
+    resolvectl "$@"
+}
+
 _api_host_and_port() {
     local url
     url="$(_ws_api_base)"
@@ -35,8 +50,7 @@ fw_resolve_api_ips() {
     local resolved
     resolved="$(
         getent ahostsv4 "${host}" 2>/dev/null |
-            awk '{print $1}' |
-            sort --unique || true
+            awk '!seen[$1]++ {print $1}' || true
     )"
     if [[ -n "${resolved}" ]]; then
         printf '%s\n' "${resolved}"
@@ -55,10 +69,7 @@ _split_custom_dns() {
     [[ "${DNS_MODE}" == "custom" && -n "${DNS_CUSTOM_IPS}" ]] || return 0
     local normalized="${DNS_CUSTOM_IPS//,/ }"
     local -a tokens=()
-    local old_ifs="${IFS}"
-    IFS=' '
-    read -r -a tokens <<<"${normalized}"
-    IFS="${old_ifs}"
+    IFS=' ' read -r -a tokens <<<"${normalized}"
     local ip
     for ip in "${tokens[@]}"; do
         [[ -n "${ip}" ]] || continue
@@ -71,7 +82,12 @@ _split_custom_dns() {
 }
 
 _join_nft_elements() {
+    # shellcheck disable=SC2034
+    local -n out_str="$1"
+    shift
     local -a elems=("$@")
+    # shellcheck disable=SC2034
+    out_str=""
     ((${#elems[@]} > 0)) || return 0
     local out="" e
     for e in "${elems[@]}"; do
@@ -81,7 +97,8 @@ _join_nft_elements() {
             out="${e}"
         fi
     done
-    printf '{ %s }' "${out}"
+    # shellcheck disable=SC2034
+    out_str="{ ${out} }"
 }
 
 _nft_add_chain() {
@@ -114,25 +131,26 @@ fw_render_ruleset() {
     _split_custom_dns dns4 dns6
 
     local ex4_str ex6_str api_str d4_str d6_str
-    ex4_str="$(_join_nft_elements "${GCM_EXCLUDES_V4[@]}")"
-    ex6_str="$(_join_nft_elements "${GCM_EXCLUDES_V6[@]}")"
-    api_str="$(_join_nft_elements "${api_ips[@]}")"
-    d4_str="$(_join_nft_elements "${dns4[@]}")"
-    d6_str="$(_join_nft_elements "${dns6[@]}")"
+    _join_nft_elements ex4_str "${GCM_EXCLUDES_V4[@]}"
+    _join_nft_elements ex6_str "${GCM_EXCLUDES_V6[@]}"
+    _join_nft_elements api_str "${api_ips[@]}"
+    _join_nft_elements d4_str "${dns4[@]}"
+    _join_nft_elements d6_str "${dns6[@]}"
 
-    cat <<EOF
-add table ${GCM_NFT_TABLE}
-add set ${GCM_NFT_TABLE} excludes_v4 { type ipv4_addr; flags interval; }
-flush set ${GCM_NFT_TABLE} excludes_v4
-add set ${GCM_NFT_TABLE} excludes_v6 { type ipv6_addr; flags interval; }
-flush set ${GCM_NFT_TABLE} excludes_v6
-add set ${GCM_NFT_TABLE} dns_custom_v4 { type ipv4_addr; }
-flush set ${GCM_NFT_TABLE} dns_custom_v4
-add set ${GCM_NFT_TABLE} dns_custom_v6 { type ipv6_addr; }
-flush set ${GCM_NFT_TABLE} dns_custom_v6
-add set ${GCM_NFT_TABLE} api_ips { type ipv4_addr; }
-flush set ${GCM_NFT_TABLE} api_ips
-EOF
+    local s_ex4="add set ${GCM_NFT_TABLE} excludes_v4"
+    local s_ex6="add set ${GCM_NFT_TABLE} excludes_v6"
+    printf '%s\n' \
+        "add table ${GCM_NFT_TABLE}" \
+        "${s_ex4} { type ipv4_addr; flags interval; }" \
+        "flush set ${GCM_NFT_TABLE} excludes_v4" \
+        "${s_ex6} { type ipv6_addr; flags interval; }" \
+        "flush set ${GCM_NFT_TABLE} excludes_v6" \
+        "add set ${GCM_NFT_TABLE} dns_custom_v4 { type ipv4_addr; }" \
+        "flush set ${GCM_NFT_TABLE} dns_custom_v4" \
+        "add set ${GCM_NFT_TABLE} dns_custom_v6 { type ipv6_addr; }" \
+        "flush set ${GCM_NFT_TABLE} dns_custom_v6" \
+        "add set ${GCM_NFT_TABLE} api_ips { type ipv4_addr; }" \
+        "flush set ${GCM_NFT_TABLE} api_ips"
     [[ -n "${ex4_str}" ]] &&
         printf 'add element %s excludes_v4 %s\n' "${GCM_NFT_TABLE}" "${ex4_str}"
     [[ -n "${ex6_str}" ]] &&
@@ -264,35 +282,35 @@ fw_apply_ruleset() {
     fi
 
     fw_render_ruleset "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}" \
-        "${api_port}" "${api_ips[@]}" | nft -f -
+        "${api_port}" "${api_ips[@]}" | _run_nft -f -
 }
 
 fw_flush_api_ips() {
     ((GCM_DRY_RUN == 1)) && return 0
-    nft flush set "${GCM_NFT_TABLE}" api_ips 2>/dev/null || true
+    _run_nft flush set "${GCM_NFT_TABLE}" api_ips 2>/dev/null || true
 }
 
 fw_teardown() {
     ((GCM_DRY_RUN == 1)) && return 0
-    if nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1; then
-        nft delete table "${GCM_NFT_TABLE}"
+    if _run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1; then
+        _run_nft delete table "${GCM_NFT_TABLE}"
     fi
 }
 
 _clear_gcm_rules() {
     local pref
     for pref in "${GCM_RULE_PREFS[@]}"; do
-        while ip -4 rule del pref "${pref}" 2>/dev/null; do :; done
-        while ip -6 rule del pref "${pref}" 2>/dev/null; do :; done
+        while _run_ip -4 rule del pref "${pref}" 2>/dev/null; do :; done
+        while _run_ip -6 rule del pref "${pref}" 2>/dev/null; do :; done
     done
 }
 
 rules_suspend_catchall() {
     ((GCM_DRY_RUN == 1)) && return 0
-    while ip -4 rule del pref 50 2>/dev/null; do :; done
-    while ip -6 rule del pref 50 2>/dev/null; do :; done
-    while ip -4 rule del pref 600 2>/dev/null; do :; done
-    while ip -6 rule del pref 600 2>/dev/null; do :; done
+    while _run_ip -4 rule del pref 50 2>/dev/null; do :; done
+    while _run_ip -6 rule del pref 50 2>/dev/null; do :; done
+    while _run_ip -4 rule del pref 600 2>/dev/null; do :; done
+    while _run_ip -6 rule del pref 600 2>/dev/null; do :; done
 }
 
 rules_install() {
@@ -307,51 +325,56 @@ rules_install() {
 
     _clear_gcm_rules
 
-    ip -4 route replace default dev ws-inet table "${TABLE_INET}"
-    ip -4 route replace blackhole default metric 10000 table "${TABLE_INET}"
+    _run_ip -4 route replace default dev ws-inet table "${TABLE_INET}"
+    _run_ip -4 route replace blackhole default metric 10000 \
+        table "${TABLE_INET}"
     if ((has_v6 == 1)); then
-        ip -6 route replace default dev ws-inet table "${TABLE_INET}"
+        _run_ip -6 route replace default dev ws-inet table "${TABLE_INET}"
     fi
-    ip -6 route replace blackhole default metric 10000 table "${TABLE_INET}"
+    _run_ip -6 route replace blackhole default metric 10000 \
+        table "${TABLE_INET}"
 
     if ((has_wg_p2p == 1)); then
-        ip -4 route replace "${P2P_SUBNET}" dev wg-p2p table "${TABLE_P2P}"
+        _run_ip -4 route replace "${P2P_SUBNET}" dev wg-p2p \
+            table "${TABLE_P2P}"
     else
-        ip -4 route flush table "${TABLE_P2P}" 2>/dev/null || true
+        _run_ip -4 route flush table "${TABLE_P2P}" 2>/dev/null || true
     fi
 
-    ip -4 rule add to 10.255.255.0/24 lookup "${TABLE_INET}" pref 50
-    ip -4 rule add to "${P2P_SUBNET}" lookup "${TABLE_P2P}" pref 100
-    ip -4 rule add to "${P2P_SUBNET}" blackhole pref 101
-    ip -4 rule add suppress_prefixlength 0 lookup main pref 200
-    ip -6 rule add suppress_prefixlength 0 lookup main pref 200
+    _run_ip -4 rule add to 10.255.255.0/24 lookup "${TABLE_INET}" pref 50
+    _run_ip -4 rule add to "${P2P_SUBNET}" lookup "${TABLE_P2P}" pref 100
+    _run_ip -4 rule add to "${P2P_SUBNET}" blackhole pref 101
+    _run_ip -4 rule add suppress_prefixlength 0 lookup main pref 200
+    _run_ip -6 rule add suppress_prefixlength 0 lookup main pref 200
 
     local cidr
     for cidr in "${GCM_EXCLUDES_V4[@]}"; do
-        ip -4 rule add to "${cidr}" lookup main pref 300
-        ip -4 rule add to "${cidr}" blackhole pref 301
+        _run_ip -4 rule add to "${cidr}" lookup main pref 300
+        _run_ip -4 rule add to "${cidr}" blackhole pref 301
     done
     for cidr in "${GCM_EXCLUDES_V6[@]}"; do
-        ip -6 rule add to "${cidr}" lookup main pref 300
-        ip -6 rule add to "${cidr}" blackhole pref 301
+        _run_ip -6 rule add to "${cidr}" lookup main pref 300
+        _run_ip -6 rule add to "${cidr}" blackhole pref 301
     done
 
     if ((has_ws_p2p == 1)); then
-        ip -4 rule add fwmark "${MARK_P2P}" lookup main pref 500
+        _run_ip -4 rule add fwmark "${MARK_P2P}" lookup main pref 500
     fi
-    ip -4 rule add fwmark "${MARK_INET}" lookup main pref 501
-    ip -4 rule add not fwmark "${MARK_INET}" lookup "${TABLE_INET}" pref 600
+    _run_ip -4 rule add fwmark "${MARK_INET}" lookup main pref 501
+    _run_ip -4 rule add not fwmark "${MARK_INET}" lookup "${TABLE_INET}" \
+        pref 600
     if ((has_v6 == 1)); then
-        ip -6 rule add not fwmark "${MARK_INET}" lookup "${TABLE_INET}" pref 600
+        _run_ip -6 rule add not fwmark "${MARK_INET}" lookup "${TABLE_INET}" \
+            pref 600
     fi
 }
 
 rules_teardown() {
     ((GCM_DRY_RUN == 1)) && return 0
     _clear_gcm_rules
-    ip -4 route flush table "${TABLE_INET}" 2>/dev/null || true
-    ip -6 route flush table "${TABLE_INET}" 2>/dev/null || true
-    ip -4 route flush table "${TABLE_P2P}" 2>/dev/null || true
+    _run_ip -4 route flush table "${TABLE_INET}" 2>/dev/null || true
+    _run_ip -6 route flush table "${TABLE_INET}" 2>/dev/null || true
+    _run_ip -4 route flush table "${TABLE_P2P}" 2>/dev/null || true
 }
 
 dns_apply() {
@@ -371,15 +394,15 @@ dns_apply() {
         local -a d4=() d6=()
         _split_custom_dns d4 d6
         dns_servers=("${d4[@]}" "${d6[@]}")
-        resolvectl dns "${iface}" "${dns_servers[@]}"
-        resolvectl domain "${iface}" "~."
-        resolvectl dnssec "${iface}" "${DNS_DNSSEC}"
-        resolvectl dnsovertls "${iface}" "${DNS_DOT}"
+        _run_resolvectl dns "${iface}" "${dns_servers[@]}"
+        _run_resolvectl domain "${iface}" "~."
+        _run_resolvectl dnssec "${iface}" "${DNS_DNSSEC}"
+        _run_resolvectl dnsovertls "${iface}" "${DNS_DOT}"
     else
-        resolvectl dns "${iface}" "${robert_dns}"
-        resolvectl domain "${iface}" "~."
-        resolvectl dnssec "${iface}" no
-        resolvectl dnsovertls "${iface}" no
+        _run_resolvectl dns "${iface}" "${robert_dns}"
+        _run_resolvectl domain "${iface}" "~."
+        _run_resolvectl dnssec "${iface}" no
+        _run_resolvectl dnsovertls "${iface}" no
     fi
 }
 
@@ -387,5 +410,5 @@ dns_revert() {
     local iface="${1:?missing iface}"
     ((GCM_DRY_RUN == 1)) && return 0
     ((${GCM_SKIP_RESOLVECTL:-0} == 1)) && return 0
-    resolvectl revert "${iface}" 2>/dev/null || true
+    _run_resolvectl revert "${iface}" 2>/dev/null || true
 }

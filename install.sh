@@ -2,20 +2,20 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-REPO_ROOT="$(realpath "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
+_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
+REPO_ROOT="${_gcm_self%/*}"
+REPO_ROOT="${REPO_ROOT:-/}"
+unset _gcm_self
 # shellcheck source=lib/common.sh
 source "${REPO_ROOT}/lib/common.sh"
 
-_install_usage() {
-    cat <<'EOF'
-Usage: install.sh [--client] [--server] [--with-netns]
-
-Options:
-  --client      Install gcm CLI, libraries, client systemd units, and configs
-  --help        Show this help message
-  --server      Build/install gcm-control daemon and gcm-control.service
-  --with-netns  Install netns.conf drop-ins (needed when WS_P2P_ENABLED=1)
-EOF
+_install_cfg_has_p2p() {
+    local cfg_file="$1" line=""
+    [[ -r "${cfg_file}" ]] || return 1
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        [[ "${line}" == WS_P2P_ENABLED=1* ]] && return 0
+    done <"${cfg_file}"
+    return 1
 }
 
 _install_client() {
@@ -23,55 +23,51 @@ _install_client() {
     require_commands base64 curl flock ip jq nft nsenter od openssl \
         resolvectl systemctl wg
 
-    install --directory --mode=0755 /usr/local/bin /usr/local/lib/gcm
-    install --mode=0755 "${REPO_ROOT}/bin/gcm" /usr/local/bin/gcm
+    install_directory 0755 /usr/local/bin /usr/local/lib/gcm
+    install_file 0755 "${REPO_ROOT}/bin/gcm" /usr/local/bin/gcm
 
     local lib_f
     for lib_f in "${REPO_ROOT}/lib/"*.sh; do
-        install --mode=0644 "${lib_f}" \
-            "/usr/local/lib/gcm/$(basename "${lib_f}")"
+        install_file 0644 "${lib_f}" "/usr/local/lib/gcm/${lib_f##*/}"
     done
 
     local unit_dir="/etc/systemd/system"
-    install --directory --mode=0755 "${unit_dir}"
+    install_directory 0755 "${unit_dir}"
     local unit
     for unit in gcm-tunnel.service gcm-reconcile.service \
         gcm-reconcile.path gcm-reconcile-watchdog.timer gcm-sync.service; do
-        install --mode=0644 "${REPO_ROOT}/systemd/${unit}" \
+        install_file 0644 "${REPO_ROOT}/systemd/${unit}" \
             "${unit_dir}/${unit}"
     done
 
     local cfg_file="/etc/gcm/config.env"
-    if ((with_netns == 1)) || {
-        [[ -r "${cfg_file}" ]] &&
-            grep --quiet --regexp='^WS_P2P_ENABLED=1' "${cfg_file}"
-    }; then
-        install --directory --mode=0755 \
+    if ((with_netns == 1)) || _install_cfg_has_p2p "${cfg_file}"; then
+        install_directory 0755 \
             "${unit_dir}/gcm-tunnel.service.d" \
             "${unit_dir}/gcm-reconcile.service.d"
-        install --mode=0644 \
+        install_file 0644 \
             "${REPO_ROOT}/systemd/gcm-tunnel.service.d/netns.conf" \
             "${unit_dir}/gcm-tunnel.service.d/netns.conf"
-        install --mode=0644 \
+        install_file 0644 \
             "${REPO_ROOT}/systemd/gcm-reconcile.service.d/netns.conf" \
             "${unit_dir}/gcm-reconcile.service.d/netns.conf"
     fi
 
-    install --directory --mode=0755 /etc/sysctl.d /etc/NetworkManager/conf.d
-    install --mode=0644 "${REPO_ROOT}/systemd/90-gcm.conf" \
+    install_directory 0755 /etc/sysctl.d /etc/NetworkManager/conf.d
+    install_file 0644 "${REPO_ROOT}/systemd/90-gcm.conf" \
         /etc/sysctl.d/90-gcm.conf
-    install --mode=0644 \
+    install_file 0644 \
         "${REPO_ROOT}/systemd/90-glowing-computing-machine.conf" \
         /etc/NetworkManager/conf.d/90-glowing-computing-machine.conf
 
-    install --directory --mode=0750 /etc/gcm
-    install --directory --mode=0700 /var/lib/gcm
+    install_directory 0750 /etc/gcm
+    install_directory 0700 /var/lib/gcm
     if [[ ! -e /etc/gcm/config.env ]]; then
-        install --mode=0640 "${REPO_ROOT}/examples/config.env.example" \
+        install_file 0640 "${REPO_ROOT}/examples/config.env.example" \
             /etc/gcm/config.env
     fi
     if [[ ! -e /etc/gcm/excludes.cidr ]]; then
-        install --mode=0640 "${REPO_ROOT}/examples/excludes.cidr.example" \
+        install_file 0640 "${REPO_ROOT}/examples/excludes.cidr.example" \
             /etc/gcm/excludes.cidr
     fi
 
@@ -106,17 +102,19 @@ _install_server() {
             "gcm-control.service if NGINX runs as another group."
     fi
 
-    install --directory --mode=0755 /usr/local/bin /etc/systemd/system
-    install --mode=0755 "${bin_src}" /usr/local/bin/gcm-control
-    install --mode=0644 "${REPO_ROOT}/systemd/gcm-control.service" \
+    install_directory 0755 /usr/local/bin /etc/systemd/system
+    install_file 0755 "${bin_src}" /usr/local/bin/gcm-control
+    install_file 0644 "${REPO_ROOT}/systemd/gcm-control.service" \
         /etc/systemd/system/gcm-control.service
 
-    install --directory --mode=0750 /etc/gcm-control
+    install_directory 0750 /etc/gcm-control
     local sec_f
     for sec_f in edge.secret bootstrap.secret; do
         local dest="/etc/gcm-control/${sec_f}"
         if [[ ! -e "${dest}" ]]; then
-            openssl rand -hex 32 | write_file_atomic "${dest}" "0600"
+            local sec_hex
+            sec_hex="$(openssl rand -hex 32)"
+            write_secret_file "${dest}" "0600" "${sec_hex}"$'\n'
             log_info "Generated ${dest} (0600)"
         fi
     done
@@ -127,30 +125,18 @@ _install_server() {
 
 main() {
     local do_client=0 do_server=0 with_netns=0
-    while (($# > 0)); do
-        case "$1" in
-        --client)
-            do_client=1
-            shift
-            ;;
-        --help)
-            _install_usage
-            return 0
-            ;;
-        --server)
-            do_server=1
-            shift
-            ;;
-        --with-netns)
-            with_netns=1
-            shift
-            ;;
-        *) die "Unknown install option: $1" ;;
-        esac
-    done
+    cli_reset
+    cli_set_help "Usage: install.sh [options]"
+    cli_define_flag "do_client" "-c|--client" \
+        "Install gcm CLI, libraries, client systemd units, and configs" 0
+    cli_define_flag "do_server" "-s|--server" \
+        "Build/install gcm-control daemon and gcm-control.service" 0
+    cli_define_flag "with_netns" "-n|--with-netns" \
+        "Install netns.conf drop-ins (needed when WS_P2P_ENABLED=1)" 0
+    cli_parse "$@"
 
     if ((do_client == 0 && do_server == 0)); then
-        _install_usage >&2
+        cli_show_help >&2
         return 2
     fi
 

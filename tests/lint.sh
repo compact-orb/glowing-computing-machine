@@ -2,7 +2,9 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-REPO_ROOT="$(realpath "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/..")"
+_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
+REPO_ROOT="${_gcm_self%/*/*}"
+unset _gcm_self
 REQUIRE_TOOLS=0
 if [[ "${1:-}" == "--require-tools" ]]; then
     REQUIRE_TOOLS=1
@@ -79,30 +81,35 @@ for raw_path in sys.argv[1:]:
         # Strip inline quoted strings superficially.
         cleaned = re.sub(r"'[^']*'", " '' ", stmt)
         cleaned = re.sub(r'"[^"]*"', ' "" ', cleaned)
-        tokens = cleaned.split()
-        if not tokens:
-            continue
-        cmd = pathlib.Path(tokens[0]).name
-        if cmd in {"local", "readonly", "export"} or cmd.startswith("_"):
-            continue
-        if cmd in EXCLUDED_CMDS:
-            continue
-        # Only inspect simple top-level GNU command invocations.
-        if "=" in tokens[0] or any(
-            c in stmt for c in ("<(", "$(", ";", "|", "&&")
-        ):
-            continue
-        long_flags = []
-        for tok in tokens[1:]:
-            if tok == "--":
-                break
-            if re.match(r"^--[a-z0-9][a-z0-9-]*(=.*)?$", tok):
-                long_flags.append(tok.split("=", 1)[0])
-        if len(long_flags) >= 2 and long_flags != sorted(long_flags):
-            errors.append(
-                f"{p}:{lineno}: unsorted GNU flags for '{cmd}': "
-                f"{long_flags} (expected {sorted(long_flags)})"
-            )
+        for seg in re.split(r"[|;&()]|\bthen\b|\bdo\b", cleaned):
+            tokens = seg.split()
+            while tokens and (
+                tokens[0]
+                in {"if", "elif", "!", "while", "local", "readonly", "export"}
+                or "=" in tokens[0]
+            ):
+                tokens.pop(0)
+            if not tokens:
+                continue
+            cmd = pathlib.Path(tokens[0]).name.strip("\"'")
+            if (
+                not cmd
+                or cmd.startswith("_")
+                or cmd in EXCLUDED_CMDS
+                or cmd == "gcm"
+            ):
+                continue
+            long_flags = []
+            for tok in tokens[1:]:
+                if tok == "--":
+                    break
+                if re.match(r"^--[a-z0-9][a-z0-9-]*(=.*)?$", tok):
+                    long_flags.append(tok.split("=", 1)[0])
+            if len(long_flags) >= 2 and long_flags != sorted(long_flags):
+                errors.append(
+                    f"{p}:{lineno}: unsorted GNU flags for '{cmd}': "
+                    f"{long_flags} (expected {sorted(long_flags)})"
+                )
 
 if errors:
     for err in errors:

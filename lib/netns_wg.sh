@@ -5,7 +5,9 @@
 readonly _GCM_NETNS_WG_LOADED=1
 
 if [[ -z "${GCM_LIB_DIR:-}" ]]; then
-    GCM_LIB_DIR="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
+    _gcm_self="$(realpath "${BASH_SOURCE[0]}")"
+    GCM_LIB_DIR="${_gcm_self%/*}"
+    unset _gcm_self
 fi
 # shellcheck source=../lib/routing_fw.sh
 source "${GCM_LIB_DIR}/routing_fw.sh"
@@ -23,8 +25,8 @@ _ipv4_cidrs_overlap() {
     local ip1="${c1%/*}" p1="${c1#*/}"
     local ip2="${c2%/*}" p2="${c2#*/}"
     local i1 i2
-    i1="$(ipv4_to_int "${ip1}")" || return 1
-    i2="$(ipv4_to_int "${ip2}")" || return 1
+    ipv4_to_int "${ip1}" i1 || return 1
+    ipv4_to_int "${ip2}" i2 || return 1
     local min_p=$((10#${p1} < 10#${p2} ? 10#${p1} : 10#${p2}))
     if ((min_p == 0)); then
         return 0
@@ -60,32 +62,37 @@ wg_check_p2p_collision() {
             log_error "P2P_SUBNET ${p2p_subnet} overlaps main route ${dst}"
             return 1
         fi
-    done < <(ip -4 route show table main 2>/dev/null || true)
+    done < <(_run_ip -4 route show table main 2>/dev/null || true)
     return 0
 }
 
 wg_compute_outer_mtu() {
     local endpoint_ip="${1:?missing endpoint ip}"
     local mark="${2:-${MARK_INET:-0x51801}}"
-    local route_line wan_mtu=1500
-    route_line="$(
-        ip route get "${endpoint_ip}" mark "${mark}" 2>/dev/null |
-            head --lines=1
-    )"
+    local route_line="" wan_mtu=1500
+    IFS= read -r route_line < <(
+        _run_ip route get "${endpoint_ip}" mark "${mark}" 2>/dev/null || true
+    ) || true
     if [[ -z "${route_line}" ]]; then
-        route_line="$(
-            ip route get "${endpoint_ip}" 2>/dev/null | head --lines=1
-        )"
+        IFS= read -r route_line < <(
+            _run_ip route get "${endpoint_ip}" 2>/dev/null || true
+        ) || true
     fi
     local dev_re='[[:space:]]dev[[:space:]]+([^[:space:]]+)'
     if [[ "${route_line}" =~ (^|[[:space:]])mtu[[:space:]]+([0-9]+) ]]; then
         wan_mtu="${BASH_REMATCH[2]}"
     elif [[ "${route_line}" =~ ${dev_re} ]]; then
         local wan_dev="${BASH_REMATCH[1]}"
-        local link_info
-        link_info="$(ip link show dev "${wan_dev}" 2>/dev/null || true)"
-        if [[ "${link_info}" =~ [[:space:]]mtu[[:space:]]+([0-9]+) ]]; then
-            wan_mtu="${BASH_REMATCH[1]}"
+        if [[ -r "/sys/class/net/${wan_dev}/mtu" ]]; then
+            wan_mtu="$(<"/sys/class/net/${wan_dev}/mtu")"
+        else
+            local link_info
+            link_info="$(
+                _run_ip link show dev "${wan_dev}" 2>/dev/null || true
+            )"
+            if [[ "${link_info}" =~ [[:space:]]mtu[[:space:]]+([0-9]+) ]]; then
+                wan_mtu="${BASH_REMATCH[1]}"
+            fi
         fi
     fi
     local mtu=$((wan_mtu - 80))
@@ -96,20 +103,37 @@ wg_compute_outer_mtu() {
 _ns_ip() {
     local ns="${1:?missing netns}"
     shift
+    log_debug "netns(${ns}): ip $*"
     nsenter --net="/run/netns/${ns}" -- ip "$@"
+}
+
+_ns_wg() {
+    local ns="${1:?missing netns}"
+    shift
+    log_debug "netns(${ns}): wg $*"
+    nsenter --net="/run/netns/${ns}" -- wg "$@"
+}
+
+_run_wg() {
+    log_debug "wg $*"
+    wg "$@"
 }
 
 wg_compute_inner_mtu() {
     local outer_iface="${1:?missing outer iface}"
     local netns_name="${2:-}"
-    local link_info outer_mtu=1420
+    local link_info="" outer_mtu=1420
     if [[ -n "${netns_name}" ]]; then
         link_info="$(
             _ns_ip "${netns_name}" link show dev "${outer_iface}" \
                 2>/dev/null || true
         )"
+    elif [[ -r "/sys/class/net/${outer_iface}/mtu" ]]; then
+        outer_mtu="$(<"/sys/class/net/${outer_iface}/mtu")"
     else
-        link_info="$(ip link show dev "${outer_iface}" 2>/dev/null || true)"
+        link_info="$(
+            _run_ip link show dev "${outer_iface}" 2>/dev/null || true
+        )"
     fi
     if [[ "${link_info}" =~ [[:space:]]mtu[[:space:]]+([0-9]+) ]]; then
         outer_mtu="${BASH_REMATCH[1]}"
@@ -126,8 +150,8 @@ wg_apply_peers() {
     local peers_json_file="${4:-}"
 
     local own_pub cur_peers_raw cur_count=0
-    own_pub="$(wg pubkey <"${priv_key_file}")"
-    cur_peers_raw="$(wg show "${iface}" peers 2>/dev/null || true)"
+    own_pub="$(_run_wg pubkey <"${priv_key_file}")"
+    cur_peers_raw="$(_run_wg show "${iface}" peers 2>/dev/null || true)"
     if [[ -n "${cur_peers_raw}" ]]; then
         local _p
         while IFS= read -r _p; do
@@ -135,12 +159,14 @@ wg_apply_peers() {
         done <<<"${cur_peers_raw}"
     fi
 
-    local tmp_dir cfg_file
+    local tmp_dir cfg_file priv_key
     tmp_dir="$(gcm_mktemp_dir)"
     cfg_file="${tmp_dir}/${iface}.conf"
+    priv_key="$(<"${priv_key_file}")"
+    priv_key="${priv_key//[$'\n\r ']/}"
     {
         printf '[Interface]\n'
-        printf 'PrivateKey = %s\n' "$(tr --delete '\n\r ' <"${priv_key_file}")"
+        printf 'PrivateKey = %s\n' "${priv_key}"
         if is_valid_port "${listen_port}"; then
             printf 'ListenPort = %s\n' "${listen_port}"
         fi
@@ -186,9 +212,9 @@ wg_apply_peers() {
     fi
 
     if ((cur_count == 0 || target_count == 0)); then
-        wg setconf "${iface}" "${cfg_file}"
+        _run_wg setconf "${iface}" "${cfg_file}"
     else
-        wg syncconf "${iface}" "${cfg_file}"
+        _run_wg syncconf "${iface}" "${cfg_file}"
     fi
 }
 
@@ -196,10 +222,10 @@ _wg_latest_handshakes() {
     local iface="$1"
     local netns_name="${2:-}"
     if [[ -n "${netns_name}" ]]; then
-        nsenter --net="/run/netns/${netns_name}" -- \
-            wg show "${iface}" latest-handshakes 2>/dev/null || true
+        _ns_wg "${netns_name}" show "${iface}" latest-handshakes \
+            2>/dev/null || true
     else
-        wg show "${iface}" latest-handshakes 2>/dev/null || true
+        _run_wg show "${iface}" latest-handshakes 2>/dev/null || true
     fi
 }
 
@@ -208,7 +234,7 @@ wg_has_stale_handshake() {
     local iface="${2:?missing iface}"
     local netns_name="${3:-}"
     local now
-    now="$(date '+%s')"
+    printf -v now '%(%s)T' -1
     local pub ts
     while IFS=$'\t' read -r pub ts; do
         [[ -n "${pub}" && -n "${ts}" ]] || continue
@@ -226,7 +252,9 @@ wg_has_stale_handshake() {
 wg_wait_handshake() {
     local iface="${1:?missing iface}"
     local wait_sec="${2:-15}"
-    local deadline=$(($(date '+%s') + wait_sec))
+    local now_sec
+    printf -v now_sec '%(%s)T' -1
+    local deadline=$((now_sec + wait_sec))
     while true; do
         local pub ts
         while IFS=$'\t' read -r pub ts; do
@@ -235,7 +263,8 @@ wg_wait_handshake() {
                 return 0
             fi
         done < <(_wg_latest_handshakes "${iface}")
-        if (($(date '+%s') >= deadline)); then
+        printf -v now_sec '%(%s)T' -1
+        if ((now_sec >= deadline)); then
             return 1
         fi
         sleep 0.2
@@ -247,7 +276,7 @@ _configure_ws_inet_dev() {
     local node_json="$2"
     local init_json="$3"
 
-    local ep_ip ep_port peer_key srv_v6 robert_dns
+    local ep_ip ep_port peer_key srv_v6 robert_dns psk_inet
     ep_ip="$(jq -r '.endpoint_ip' "${node_json}")"
     ep_port="$(jq -r '.port' "${node_json}")"
     peer_key="$(jq -r '.wg_pubkey' "${node_json}")"
@@ -257,11 +286,11 @@ _configure_ws_inet_dev() {
     [[ -n "${robert_dns}" ]] || robert_dns="10.255.255.1"
 
     local psk_file="${cfg_dir}/wg_inet.psk"
-    jq -r '.data.config.PresharedKey' "${init_json}" |
-        write_file_atomic "${psk_file}" "0600"
+    psk_inet="$(jq -r '.data.config.PresharedKey' "${init_json}")"
+    write_file_atomic "${psk_file}" "0600" "${psk_inet}"$'\n'
 
     local pub_inet cidr_v4 cidr_v6="" ip_v4 ip_v6=""
-    pub_inet="$(cat "${cfg_dir}/wg_inet.pub")"
+    pub_inet="$(<"${cfg_dir}/wg_inet.pub")"
     cidr_v4="$(jq -r '.data.config.HashedCIDR[0]' "${init_json}")"
     ip_v4="$(derive_hashed_ip "${pub_inet}" "${cidr_v4}")"
 
@@ -278,10 +307,10 @@ _configure_ws_inet_dev() {
     local outer_mtu
     outer_mtu="$(wg_compute_outer_mtu "${ep_ip}" "${MARK_INET}")"
 
-    if ! ip link show dev "${GCM_IF_INET}" >/dev/null 2>&1; then
-        ip link add "${GCM_IF_INET}" type wireguard
+    if ! _run_ip link show dev "${GCM_IF_INET}" >/dev/null 2>&1; then
+        _run_ip link add "${GCM_IF_INET}" type wireguard
     fi
-    wg set "${GCM_IF_INET}" \
+    _run_wg set "${GCM_IF_INET}" \
         fwmark "${MARK_INET}" \
         private-key "${cfg_dir}/wg_inet.key" \
         peer "${peer_key}" \
@@ -290,13 +319,14 @@ _configure_ws_inet_dev() {
         allowed-ips "${allowed_ips}" \
         persistent-keepalive 25
 
-    ip -4 addr flush dev "${GCM_IF_INET}" 2>/dev/null || true
-    ip -6 addr flush dev "${GCM_IF_INET}" scope global 2>/dev/null || true
-    ip -4 addr add "${ip_v4}" dev "${GCM_IF_INET}"
+    _run_ip -4 addr flush dev "${GCM_IF_INET}" 2>/dev/null || true
+    _run_ip -6 addr flush dev "${GCM_IF_INET}" scope global \
+        2>/dev/null || true
+    _run_ip -4 addr add "${ip_v4}" dev "${GCM_IF_INET}"
     if [[ -n "${ip_v6}" ]]; then
-        ip -6 addr add "${ip_v6}" dev "${GCM_IF_INET}"
+        _run_ip -6 addr add "${ip_v6}" dev "${GCM_IF_INET}"
     fi
-    ip link set "${GCM_IF_INET}" mtu "${outer_mtu}" up
+    _run_ip link set "${GCM_IF_INET}" mtu "${outer_mtu}" up
 
     printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
         "${ep_ip}" "${ep_port}" "${peer_key}" "${srv_v6}" \
@@ -308,32 +338,32 @@ _configure_ws_p2p_dev() {
     local node_json="$2"
     local init_json="$3"
 
-    local ep_ip ep_port peer_key
+    local ep_ip ep_port peer_key psk_p2p
     ep_ip="$(jq -r '.endpoint_ip' "${node_json}")"
     ep_port="$(jq -r '.port' "${node_json}")"
     peer_key="$(jq -r '.wg_pubkey' "${node_json}")"
 
     local psk_file="${cfg_dir}/wg_p2p_transport.psk"
-    jq -r '.data.config.PresharedKey' "${init_json}" |
-        write_file_atomic "${psk_file}" "0600"
+    psk_p2p="$(jq -r '.data.config.PresharedKey' "${init_json}")"
+    write_file_atomic "${psk_file}" "0600" "${psk_p2p}"$'\n'
 
     local pub_p2p cidr_v4 ip_v4 outer_mtu
-    pub_p2p="$(cat "${cfg_dir}/wg_p2p_transport.pub")"
+    pub_p2p="$(<"${cfg_dir}/wg_p2p_transport.pub")"
     cidr_v4="$(jq -r '.data.config.HashedCIDR[0]' "${init_json}")"
     ip_v4="$(derive_hashed_ip "${pub_p2p}" "${cidr_v4}")"
     outer_mtu="$(wg_compute_outer_mtu "${ep_ip}" "${MARK_P2P}")"
 
-    mkdir --parents /run/netns
+    create_directory /run/netns
     if ! nsenter --net="/run/netns/${GCM_P2P_NS}" -- true 2>/dev/null; then
-        rm --force "/run/netns/${GCM_P2P_NS}"
-        ip netns add "${GCM_P2P_NS}"
+        force_remove "/run/netns/${GCM_P2P_NS}"
+        _run_ip netns add "${GCM_P2P_NS}"
     fi
     _ns_ip "${GCM_P2P_NS}" link set lo up
 
     _ns_ip "${GCM_P2P_NS}" link del "${GCM_IF_WSP2P}" 2>/dev/null || true
-    ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
-    ip link add "${GCM_IF_WSP2P}" type wireguard
-    wg set "${GCM_IF_WSP2P}" \
+    _run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
+    _run_ip link add "${GCM_IF_WSP2P}" type wireguard
+    _run_wg set "${GCM_IF_WSP2P}" \
         fwmark "${MARK_P2P}" \
         private-key "${cfg_dir}/wg_p2p_transport.key" \
         peer "${peer_key}" \
@@ -341,9 +371,10 @@ _configure_ws_p2p_dev() {
         endpoint "${ep_ip}:${ep_port}" \
         allowed-ips "0.0.0.0/0" \
         persistent-keepalive 25
-    ip link set "${GCM_IF_WSP2P}" netns "${GCM_P2P_NS}"
+    _run_ip link set "${GCM_IF_WSP2P}" netns "${GCM_P2P_NS}"
     _ns_ip "${GCM_P2P_NS}" addr add "${ip_v4}" dev "${GCM_IF_WSP2P}"
-    _ns_ip "${GCM_P2P_NS}" link set "${GCM_IF_WSP2P}" mtu "${outer_mtu}" up
+    _ns_ip "${GCM_P2P_NS}" link set "${GCM_IF_WSP2P}" \
+        mtu "${outer_mtu}" up
     _ns_ip "${GCM_P2P_NS}" route replace default dev "${GCM_IF_WSP2P}"
 
     printf '%s|%s|%s|%s|%s|%s\n' \
@@ -362,20 +393,20 @@ _setup_wg_p2p_overlay() {
     local inner_mtu
     if ((WS_P2P_ENABLED == 1)); then
         inner_mtu="$(wg_compute_inner_mtu "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
-        ip link del "${GCM_IF_P2P}" 2>/dev/null || true
+        _run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
         _ns_ip "${GCM_P2P_NS}" link del "${GCM_IF_P2P}" 2>/dev/null || true
         _ns_ip "${GCM_P2P_NS}" link add "${GCM_IF_P2P}" type wireguard
         _ns_ip "${GCM_P2P_NS}" link set "${GCM_IF_P2P}" netns "$$"
     else
         inner_mtu="$(wg_compute_inner_mtu "${GCM_IF_INET}")"
-        if ! ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
-            ip link add "${GCM_IF_P2P}" type wireguard
+        if ! _run_ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
+            _run_ip link add "${GCM_IF_P2P}" type wireguard
         fi
     fi
 
-    ip -4 addr flush dev "${GCM_IF_P2P}" 2>/dev/null || true
-    ip -4 addr add "${P2P_ASSIGNED_IP}/32" dev "${GCM_IF_P2P}"
-    ip link set "${GCM_IF_P2P}" mtu "${inner_mtu}" up
+    _run_ip -4 addr flush dev "${GCM_IF_P2P}" 2>/dev/null || true
+    _run_ip -4 addr add "${P2P_ASSIGNED_IP}/32" dev "${GCM_IF_P2P}"
+    _run_ip link set "${GCM_IF_P2P}" mtu "${inner_mtu}" up
 
     wg_apply_peers "${GCM_IF_P2P}" "${cfg_dir}/wg_p2p.key" \
         "${P2P_LISTEN_PORT:-0}" "${p2p_json}"
@@ -451,7 +482,7 @@ _reconcile_init_impl() {
     ws_select_node "${SESSION_AUTH_HASH}" "${WS_LOCATION}" \
         "${WS_SERVER_OVERRIDE}" 0 "${WS_IS_PREMIUM:-0}" "${WS_PORT}" \
         "${node_inet}"
-    ws_wg_init "${SESSION_AUTH_HASH}" "$(cat "${cfg_dir}/wg_inet.pub")" \
+    ws_wg_init "${SESSION_AUTH_HASH}" "$(<"${cfg_dir}/wg_inet.pub")" \
         "${DEVICE_ID_INET}" 0 "${init_inet}"
 
     local i_ep i_port i_key i_sv6 i_dns i_v4 i_v6 i_c4 i_mtu inet_line
@@ -469,7 +500,7 @@ _reconcile_init_impl() {
         ws_select_node "${SESSION_AUTH_HASH}" "${WS_P2P_LOCATION}" "" 1 \
             "${WS_IS_PREMIUM:-0}" "${WS_PORT}" "${node_p2p}"
         ws_wg_init "${SESSION_AUTH_HASH}" \
-            "$(cat "${cfg_dir}/wg_p2p_transport.pub")" "${DEVICE_ID_P2P}" 0 \
+            "$(<"${cfg_dir}/wg_p2p_transport.pub")" "${DEVICE_ID_P2P}" 0 \
             "${init_p2p}"
         local p2p_line
         p2p_line="$(_configure_ws_p2p_dev "${cfg_dir}" "${node_p2p}" \
@@ -490,7 +521,7 @@ _reconcile_init_impl() {
             has_wg_p2p=1
         else
             log_warn "Failing closed wg-p2p due to subnet collision."
-            ip link del "${GCM_IF_P2P}" 2>/dev/null || true
+            _run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
         fi
     fi
 
@@ -509,8 +540,11 @@ _reconcile_init_impl() {
 
     local api_json="[]"
     if ((${#api_ips[@]} > 0)); then
-        api_json="$(printf '%s\n' "${api_ips[@]}" |
-            jq --raw-input . | jq --slurp .)"
+        api_json="$(
+            printf '%s\n' "${api_ips[@]}" |
+                jq --raw-input --slurp \
+                    'split("\n") | map(select(length > 0))'
+        )"
     fi
     local meta_json
     meta_json="$(
@@ -591,7 +625,7 @@ _reconcile_inet_only_impl() {
     ws_select_node "${SESSION_AUTH_HASH}" "${WS_LOCATION}" \
         "${WS_SERVER_OVERRIDE}" 0 "${WS_IS_PREMIUM:-0}" "${WS_PORT}" \
         "${node_inet}"
-    ws_wg_init "${SESSION_AUTH_HASH}" "$(cat "${cfg_dir}/wg_inet.pub")" \
+    ws_wg_init "${SESSION_AUTH_HASH}" "$(<"${cfg_dir}/wg_inet.pub")" \
         "${DEVICE_ID_INET}" 0 "${init_inet}"
 
     local i_ep i_port i_key i_sv6 i_dns i_v4 i_v6 i_c4 i_mtu inet_line
@@ -607,7 +641,7 @@ _reconcile_inet_only_impl() {
             has_ws_p2p=1
         fi
     fi
-    if ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
+    if _run_ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
         has_wg_p2p=1
     fi
     [[ -n "${i_v6}" ]] && has_v6=1
@@ -626,9 +660,14 @@ _reconcile_inet_only_impl() {
     if [[ -n "${prev_json}" ]]; then
         existing_p2p="$(jq -c '.ws_p2p // null' <<<"${prev_json}")"
     fi
-    local api_json
-    api_json="$(printf '%s\n' "${api_ips[@]}" |
-        jq --raw-input . | jq --slurp .)"
+    local api_json="[]"
+    if ((${#api_ips[@]} > 0)); then
+        api_json="$(
+            printf '%s\n' "${api_ips[@]}" |
+                jq --raw-input --slurp \
+                    'split("\n") | map(select(length > 0))'
+        )"
+    fi
     local meta_json
     meta_json="$(
         jq --null-input \
@@ -668,7 +707,7 @@ _reconcile_delta_impl() {
         return 0
     fi
 
-    if ! ip link show dev "${GCM_IF_INET}" >/dev/null 2>&1; then
+    if ! _run_ip link show dev "${GCM_IF_INET}" >/dev/null 2>&1; then
         _reconcile_init_impl
         return 0
     fi
@@ -701,11 +740,13 @@ _reconcile_delta_impl() {
         ep_inet="$(jq -r '.ws_inet.endpoint_ip // empty' <<<"${prev_json}")"
         if [[ -n "${ep_inet}" ]]; then
             wan_mtu_inet="$(wg_compute_outer_mtu "${ep_inet}")"
-            cur_mtu_inet="$(ip link show dev "${GCM_IF_INET}" |
-                awk '/mtu/{for(i=1;i<=NF;i++)if($i=="mtu")print $(i+1)}')"
+            cur_mtu_inet=""
+            if [[ -r "/sys/class/net/${GCM_IF_INET}/mtu" ]]; then
+                cur_mtu_inet="$(<"/sys/class/net/${GCM_IF_INET}/mtu")"
+            fi
             if [[ -n "${cur_mtu_inet}" &&
                 "${cur_mtu_inet}" != "${wan_mtu_inet}" ]]; then
-                ip link set "${GCM_IF_INET}" mtu "${wan_mtu_inet}"
+                _run_ip link set "${GCM_IF_INET}" mtu "${wan_mtu_inet}"
             fi
         fi
     fi
@@ -713,7 +754,7 @@ _reconcile_delta_impl() {
     config_load_p2p "${cfg_dir}"
     if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
         is_valid_ipv4 "${P2P_ASSIGNED_IP}" &&
-        ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
+        _run_ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
         local peers_f inner_mtu cur_p2p_mtu
         peers_f="$(_find_peers_json || true)"
         wg_apply_peers "${GCM_IF_P2P}" "${cfg_dir}/wg_p2p.key" \
@@ -724,10 +765,12 @@ _reconcile_delta_impl() {
         else
             inner_mtu="$(wg_compute_inner_mtu "${GCM_IF_INET}")"
         fi
-        cur_p2p_mtu="$(ip link show dev "${GCM_IF_P2P}" |
-            awk '/mtu/{for(i=1;i<=NF;i++)if($i=="mtu")print $(i+1)}')"
+        cur_p2p_mtu=""
+        if [[ -r "/sys/class/net/${GCM_IF_P2P}/mtu" ]]; then
+            cur_p2p_mtu="$(<"/sys/class/net/${GCM_IF_P2P}/mtu")"
+        fi
         if [[ -n "${cur_p2p_mtu}" && "${cur_p2p_mtu}" != "${inner_mtu}" ]]; then
-            ip link set "${GCM_IF_P2P}" mtu "${inner_mtu}"
+            _run_ip link set "${GCM_IF_P2P}" mtu "${inner_mtu}"
         fi
     fi
 }
@@ -742,37 +785,31 @@ _teardown_system_impl() {
     dns_revert "${GCM_IF_INET}"
     rules_teardown
     fw_teardown
-    ip link del "${GCM_IF_INET}" 2>/dev/null || true
-    ip link del "${GCM_IF_P2P}" 2>/dev/null || true
+    _run_ip link del "${GCM_IF_INET}" 2>/dev/null || true
+    _run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
     _ns_ip "${GCM_P2P_NS}" link del "${GCM_IF_WSP2P}" 2>/dev/null || true
-    ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
-    ip netns del "${GCM_P2P_NS}" 2>/dev/null || true
+    _run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
+    _run_ip netns del "${GCM_P2P_NS}" 2>/dev/null || true
     log_info "Tunnel, namespace, policy rules, firewall, and DNS removed."
 }
 
 gcm_cmd_reconcile() {
+    local mode_delta=0 mode_init=0 mode_inet_only=0
+    cli_reset
+    cli_set_help "Usage: gcm reconcile [options]"
+    cli_define_flag "mode_delta" "-d|--delta" \
+        "Run incremental handshake/MTU/peer reconciliation (default)" 0
+    cli_define_flag "mode_inet_only" "-I|--inet-only" \
+        "Reconcile ws-inet only while preserving ws-p2p/wg-p2p" 0
+    cli_define_flag "mode_init" "-i|--init" \
+        "Initialize tunnels, namespace, rules, firewall, and DNS" 0
+    cli_parse "$@"
+    if ((mode_delta + mode_init + mode_inet_only > 1)); then
+        die "Specify at most one of --delta, --inet-only, or --init"
+    fi
     local mode="delta"
-    while (($# > 0)); do
-        case "$1" in
-        --delta)
-            mode="delta"
-            shift
-            ;;
-        --init)
-            mode="init"
-            shift
-            ;;
-        --inet-only)
-            mode="inet_only"
-            shift
-            ;;
-        --help)
-            printf 'Usage: gcm reconcile [--delta|--inet-only|--init]\n'
-            return 0
-            ;;
-        *) die "Unknown reconcile option: $1" ;;
-        esac
-    done
+    ((mode_init == 1)) && mode="init"
+    ((mode_inet_only == 1)) && mode="inet_only"
     ((GCM_DRY_RUN == 1)) || require_root
     require_commands curl jq openssl base64 wg ip nft nsenter flock awk
     case "${mode}" in
@@ -786,26 +823,13 @@ gcm_cmd_reconcile() {
 
 gcm_cmd_switch() {
     local loc="" srv=""
-    while (($# > 0)); do
-        case "$1" in
-        --location)
-            (($# >= 2)) || die "--location requires an argument"
-            loc="$2"
-            shift 2
-            ;;
-        --server)
-            (($# >= 2)) || die "--server requires an argument"
-            srv="$2"
-            shift 2
-            ;;
-        --help)
-            printf 'Usage: gcm switch [--location <loc>] '
-            printf '[--server <host>]\n'
-            return 0
-            ;;
-        *) die "Unknown switch option: $1" ;;
-        esac
-    done
+    cli_reset
+    cli_set_help "Usage: gcm switch [options]"
+    cli_define_option "loc" "-l|--location" \
+        "Target Windscribe location filter" 0 ""
+    cli_define_option "srv" "-s|--server" \
+        "Explicit Windscribe server hostname" 0 ""
+    cli_parse "$@"
     ((GCM_DRY_RUN == 1)) || require_root
     [[ -n "${loc}" || -n "${srv}" ]] ||
         die "Specify --location or --server"
@@ -815,19 +839,11 @@ gcm_cmd_switch() {
 
 gcm_cmd_connect() {
     local fg=0
-    while (($# > 0)); do
-        case "$1" in
-        --foreground)
-            fg=1
-            shift
-            ;;
-        --help)
-            printf 'Usage: gcm connect [--foreground]\n'
-            return 0
-            ;;
-        *) die "Unknown connect option: $1" ;;
-        esac
-    done
+    cli_reset
+    cli_set_help "Usage: gcm connect [options]"
+    cli_define_flag "fg" "-f|--foreground" \
+        "Run tunnel reconciler in foreground instead of systemd" 0
+    cli_parse "$@"
     ((GCM_DRY_RUN == 1)) || require_root
     if ((fg == 1)); then
         gcm_push_trap "gcm_cmd_disconnect --system"
@@ -851,19 +867,11 @@ gcm_cmd_connect() {
 
 gcm_cmd_disconnect() {
     local sys_mode=0
-    while (($# > 0)); do
-        case "$1" in
-        --system)
-            sys_mode=1
-            shift
-            ;;
-        --help)
-            printf 'Usage: gcm disconnect [--system]\n'
-            return 0
-            ;;
-        *) die "Unknown disconnect option: $1" ;;
-        esac
-    done
+    cli_reset
+    cli_set_help "Usage: gcm disconnect [options]"
+    cli_define_flag "sys_mode" "-s|--system" \
+        "Tear down interfaces, netns, rules, nftables, and DNS" 0
+    cli_parse "$@"
     ((GCM_DRY_RUN == 1)) || require_root
     if ((sys_mode == 1)); then
         require_commands ip nft wg

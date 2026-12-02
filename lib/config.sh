@@ -45,25 +45,27 @@ config_set_defaults() {
 }
 
 _trim_ws() {
-    local s="$1"
-    s="${s#"${s%%[![:space:]]*}"}"
-    s="${s%"${s##*[![:space:]]}"}"
-    printf '%s' "${s}"
+    local _tw_s="$1"
+    local _tw_out="${2:?missing outvar}"
+    _tw_s="${_tw_s#"${_tw_s%%[![:space:]]*}"}"
+    _tw_s="${_tw_s%"${_tw_s##*[![:space:]]}"}"
+    printf -v "${_tw_out}" '%s' "${_tw_s}"
 }
 
 _strip_matching_quotes() {
-    local val="$1"
-    local len="${#val}"
-    if ((len >= 2)); then
-        local first="${val:0:1}"
-        local last="${val:$((len - 1)):1}"
-        if [[ "${first}" == '"' && "${last}" == '"' ]] ||
-            [[ "${first}" == "'" && "${last}" == "'" ]]; then
-            printf '%s' "${val:1:$((len - 2))}"
+    local _sq_val="$1"
+    local _sq_out="${2:?missing outvar}"
+    local _sq_len="${#_sq_val}"
+    if ((_sq_len >= 2)); then
+        local _sq_first="${_sq_val:0:1}"
+        local _sq_last="${_sq_val:$((_sq_len - 1)):1}"
+        if [[ "${_sq_first}" == '"' && "${_sq_last}" == '"' ]] ||
+            [[ "${_sq_first}" == "'" && "${_sq_last}" == "'" ]]; then
+            printf -v "${_sq_out}" '%s' "${_sq_val:1:$((_sq_len - 2))}"
             return 0
         fi
     fi
-    printf '%s' "${val}"
+    printf -v "${_sq_out}" '%s' "${_sq_val}"
 }
 
 parse_env_allowlist() {
@@ -79,7 +81,7 @@ parse_env_allowlist() {
         lineno=$((lineno + 1))
         line="${line%$'\r'}"
         local trimmed
-        trimmed="$(_trim_ws "${line}")"
+        _trim_ws "${line}" trimmed
         if [[ -z "${trimmed}" || "${trimmed}" == \#* ]]; then
             continue
         fi
@@ -88,25 +90,26 @@ parse_env_allowlist() {
         fi
         local key="${trimmed%%=*}"
         local raw_val="${trimmed#*=}"
-        key="$(_trim_ws "${key}")"
+        _trim_ws "${key}" key
         if [[ ! "${key}" =~ ${allowed_re} ]]; then
             die "${file_path}:${lineno}: disallowed key '${key}'"
         fi
-        raw_val="$(_trim_ws "${raw_val}")"
+        _trim_ws "${raw_val}" raw_val
         local val
-        val="$(_strip_matching_quotes "${raw_val}")"
+        _strip_matching_quotes "${raw_val}" val
         printf -v "${key}" '%s' "${val}"
     done <"${file_path}"
 }
 
 _parse_mark_u32() {
-    local raw="${1:-}"
-    if [[ "${raw}" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
-        printf '%u\n' $((raw))
+    local _pm_raw="${1:-}"
+    local _pm_out="${2:?missing outvar}"
+    if [[ "${_pm_raw}" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
+        printf -v "${_pm_out}" '%u' $((_pm_raw))
         return 0
     fi
-    if [[ "${raw}" =~ ^[0-9]+$ ]]; then
-        printf '%u\n' $((10#${raw}))
+    if [[ "${_pm_raw}" =~ ^[0-9]+$ ]]; then
+        printf -v "${_pm_out}" '%u' $((10#${_pm_raw}))
         return 0
     fi
     return 1
@@ -120,9 +123,9 @@ _validate_p2p_subnet() {
     local prefix="${subnet#*/}"
     ((10#${prefix} >= 15 && 10#${prefix} <= 29)) || return 1
     local ip_int
-    ip_int="$(ipv4_to_int "${addr}")" || return 1
+    ipv4_to_int "${addr}" ip_int || return 1
     local rfc2544_base
-    rfc2544_base="$(ipv4_to_int "198.18.0.0")"
+    ipv4_to_int "198.18.0.0" rfc2544_base
     local rfc2544_mask=$((0xFFFE0000))
     (((ip_int & rfc2544_mask) == rfc2544_base))
 }
@@ -132,16 +135,13 @@ _validate_dns_custom_ips() {
     [[ -n "${raw}" ]] || return 1
     local normalized="${raw//,/ }"
     local -a ips=()
-    local old_ifs="${IFS}"
-    IFS=' '
-    read -r -a ips <<<"${normalized}"
-    IFS="${old_ifs}"
+    IFS=' ' read -r -a ips <<<"${normalized}"
     ((${#ips[@]} > 0)) || return 1
-    local ip
+    local ip _unused
     for ip in "${ips[@]}"; do
         [[ -n "${ip}" ]] || continue
         if [[ "${ip}" == *:* ]]; then
-            ipv6_expand_bytes "${ip}" >/dev/null || return 1
+            ipv6_expand_bytes "${ip}" _unused || return 1
         else
             is_valid_ipv4 "${ip}" || return 1
         fi
@@ -179,11 +179,11 @@ config_validate() {
         die "Invalid HANDSHAKE_WAIT_SEC: ${HANDSHAKE_WAIT_SEC}"
 
     local m_inet m_p2p m_api
-    m_inet="$(_parse_mark_u32 "${MARK_INET}")" ||
+    _parse_mark_u32 "${MARK_INET}" m_inet ||
         die "Invalid MARK_INET: ${MARK_INET}"
-    m_p2p="$(_parse_mark_u32 "${MARK_P2P}")" ||
+    _parse_mark_u32 "${MARK_P2P}" m_p2p ||
         die "Invalid MARK_P2P: ${MARK_P2P}"
-    m_api="$(_parse_mark_u32 "${MARK_API}")" ||
+    _parse_mark_u32 "${MARK_API}" m_api ||
         die "Invalid MARK_API: ${MARK_API}"
 
     local mask=0xfff00 domain=0x51800
@@ -221,7 +221,7 @@ config_load_excludes() {
         lineno=$((lineno + 1))
         line="${line%$'\r'}"
         line="${line%%#*}"
-        line="$(_trim_ws "${line}")"
+        _trim_ws "${line}" line
         [[ -z "${line}" ]] && continue
         if ! is_valid_cidr "${line}"; then
             die "${file_path}:${lineno}: invalid CIDR '${line}'"
@@ -289,25 +289,34 @@ config_load_p2p() {
 }
 
 _sanitize_host_label() {
-    local raw
-    raw="$(hostname 2>/dev/null || printf 'linux')"
+    local outvar="${1:?missing outvar}"
+    local raw="${HOSTNAME:-}"
+    if [[ -z "${raw}" && -r /proc/sys/kernel/hostname ]]; then
+        IFS= read -r raw </proc/sys/kernel/hostname || true
+    fi
+    raw="${raw:-linux}"
     raw="${raw%%.*}"
-    raw="$(printf '%s' "${raw}" | tr '[:upper:]' '[:lower:]' |
-        tr --complement --squeeze-repeats 'a-z0-9-' '-')"
+    raw="${raw,,}"
+    while [[ "${raw}" =~ [^a-z0-9-]+ ]]; do
+        raw="${raw//"${BASH_REMATCH[0]}"/-}"
+    done
+    while [[ "${raw}" == *--* ]]; do
+        raw="${raw//--/-}"
+    done
     raw="${raw#-}"
     raw="${raw%-}"
-    printf '%s' "${raw:-linux}"
+    printf -v "${outvar}" '%s' "${raw:-linux}"
 }
 
 config_ensure_device_ids() {
     local suffix_a suffix_b host_tag
-    host_tag="$(_sanitize_host_label)"
+    _sanitize_host_label host_tag
     if [[ -z "${DEVICE_ID_INET:-}" ]]; then
-        suffix_a="$(generate_uuid)"
+        generate_uuid suffix_a
         DEVICE_ID_INET="gcm-${host_tag}-inet-${suffix_a:0:8}"
     fi
     if [[ -z "${DEVICE_ID_P2P:-}" ]]; then
-        suffix_b="$(generate_uuid)"
+        generate_uuid suffix_b
         DEVICE_ID_P2P="gcm-${host_tag}-p2p-${suffix_b:0:8}"
     fi
 }
@@ -315,13 +324,11 @@ config_ensure_device_ids() {
 config_write_auth_env() {
     local config_dir="${1:?missing config dir}"
     local content
-    content="$(
-        printf 'SESSION_AUTH_HASH=%s\n' "${SESSION_AUTH_HASH}"
-        printf 'DEVICE_ID_INET=%s\n' "${DEVICE_ID_INET}"
-        printf 'DEVICE_ID_P2P=%s\n' "${DEVICE_ID_P2P}"
-        printf 'WS_IS_PREMIUM=%s\n' "${WS_IS_PREMIUM:-0}"
-    )"
-    write_secret_file "${config_dir}/auth.env" "0600" "${content}"$'\n'
+    printf -v content \
+        'SESSION_AUTH_HASH=%s\nDEVICE_ID_INET=%s\nDEVICE_ID_P2P=%s\n%s\n' \
+        "${SESSION_AUTH_HASH}" "${DEVICE_ID_INET}" \
+        "${DEVICE_ID_P2P}" "WS_IS_PREMIUM=${WS_IS_PREMIUM:-0}"
+    write_secret_file "${config_dir}/auth.env" "0600" "${content}"
 }
 
 tunnels_state_write() {
@@ -329,13 +336,14 @@ tunnels_state_write() {
     local json="${2:?missing json payload}"
     printf '%s' "${json}" | jq --exit-status '.schema_version == 1' \
         >/dev/null || die "Refusing to write invalid tunnels.json payload"
-    printf '%s\n' "${json}" | write_file_atomic "${state_dir}/tunnels.json" \
-        "0600"
+    write_file_atomic "${state_dir}/tunnels.json" "0600" "${json}"$'\n'
 }
 
 tunnels_state_read() {
     local state_dir="${1:?missing state dir}"
     local path="${state_dir}/tunnels.json"
     [[ -r "${path}" ]] || return 1
-    cat "${path}"
+    local data=""
+    IFS= read -r -d '' data <"${path}" || true
+    printf '%s' "${data}"
 }

@@ -2,7 +2,9 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-REPO_ROOT="$(realpath "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/..")"
+_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
+REPO_ROOT="${_gcm_self%/*/*}"
+unset _gcm_self
 # shellcheck source=../lib/common.sh
 source "${REPO_ROOT}/lib/common.sh"
 # shellcheck source=../lib/config.sh
@@ -41,7 +43,7 @@ python3 "${REPO_ROOT}/tests/mock_windscribe_api.py" \
     --port-file "${port_file}" &
 mock_pid="$!"
 
-for _ in $(seq 1 50); do
+for ((_i = 0; _i < 50; _i++)); do
     if [[ -s "${port_file}" ]]; then
         break
     fi
@@ -49,7 +51,7 @@ for _ in $(seq 1 50); do
 done
 [[ -s "${port_file}" ]] || die "Mock Windscribe API failed to bind port"
 
-MOCK_PORT="$(cat "${port_file}")"
+MOCK_PORT="$(<"${port_file}")"
 export WS_API_BASE="http://127.0.0.1:${MOCK_PORT}"
 export WS_RETRY_SLEEP_SEC=0
 export GCM_FORCE_STDIN=1
@@ -70,14 +72,14 @@ _assert_eq "203.0.113.55" "${ip_res}" "MyIp user_ip"
 # 2. Test Base64 CAPTCHA login + key generation + WgConfigs/init + auth.env.
 cfg_a="${tmp_dir}/cfg_a"
 st_a="${tmp_dir}/st_a"
-mkdir --parents "${cfg_a}" "${st_a}"
+create_directory "${cfg_a}" "${st_a}"
 export WS_P2P_ENABLED=0
 config_set_defaults
 
 if ! command -v wg >/dev/null 2>&1; then
     # Provide deterministic valid 32-byte keypair stub for keygen tests only.
     fake_bin="${tmp_dir}/fake_wg"
-    mkdir --parents "${fake_bin}"
+    create_directory "${fake_bin}"
     cat >"${fake_bin}/wg" <<'SH'
 #!/usr/bin/env bash
 if [[ "$1" == "genkey" ]]; then
@@ -86,7 +88,7 @@ elif [[ "$1" == "pubkey" ]]; then
     openssl rand -base64 32
 fi
 SH
-    chmod 0755 "${fake_bin}/wg"
+    set_permissions 0755 "${fake_bin}/wg"
     PATH="${fake_bin}:${PATH}"
 fi
 
@@ -100,11 +102,11 @@ config_load_auth "${cfg_a}"
 _assert_eq "sess-user_captcha" "${SESSION_AUTH_HASH}" "captcha login hash"
 _assert_eq "1" "${WS_IS_PREMIUM}" "captcha is_premium"
 _assert_eq "cHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcGs=" \
-    "$(cat "${cfg_a}/wg_inet.psk")" "wg_inet.psk persisted"
+    "$(<"${cfg_a}/wg_inet.psk")" "wg_inet.psk persisted"
 
 # 3. Test 2FA flow (1340 missing -> 1341 bad -> valid 123456).
 cfg_b="${tmp_dir}/cfg_b"
-mkdir --parents "${cfg_b}"
+create_directory "${cfg_b}"
 ws_login_interactive "${cfg_b}" "${st_a}" "user_2fa" 0 <<'EOF'
 goodpass
 000000
@@ -128,7 +130,7 @@ _assert_eq "us-mia-nop2p.windscribe.com" \
     "$(jq -r '.host' "${node_nop2p}")" "Free/non-P2P node filter"
 
 # 5. Test WgConfigs/init 1310 single retry and 1313 -> force_init=1 flow.
-pub_test="$(cat "${cfg_a}/wg_inet.pub")"
+pub_test="$(<"${cfg_a}/wg_inet.pub")"
 wgi_out="${tmp_dir}/wgi_retry.json"
 ws_wg_init "${SESSION_AUTH_HASH}" "${pub_test}" "retry-1310" 0 "${wgi_out}"
 _assert_eq "10.255.255.3" \

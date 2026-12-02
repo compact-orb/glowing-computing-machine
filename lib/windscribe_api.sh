@@ -12,10 +12,6 @@ _ws_api_base() {
     printf '%s' "${WS_API_BASE:-https://api.windscribe.com}"
 }
 
-_ws_user_agent() {
-    printf 'Windscribe/%s (%s)' "${WS_APP_VER}" "${WS_PLATFORM}"
-}
-
 ws_http_call() {
     local method="${1:?missing method}"
     local endpoint="${2:?missing endpoint}"
@@ -24,9 +20,8 @@ ws_http_call() {
     shift 4
 
     [[ -n "${auth_token}" ]] || auth_token="0"
-    local base_url ua
-    base_url="$(_ws_api_base)"
-    ua="$(_ws_user_agent)"
+    local base_url="${WS_API_BASE:-https://api.windscribe.com}"
+    local ua="Windscribe/${WS_APP_VER} (${WS_PLATFORM})"
 
     local -a curl_args=(
         --max-time 20
@@ -62,21 +57,25 @@ ws_http_call() {
 }
 
 _ws_sha256_pubkey_hex() {
-    local wg_pubkey="${1:?missing wg pubkey}"
-    is_valid_b64_key "${wg_pubkey}" ||
+    local _ws_pub="${1:?missing wg pubkey}"
+    local _ws_outvar="${2:-}"
+    is_valid_b64_key "${_ws_pub}" ||
         die "Invalid 32-byte base64 WireGuard public key"
-    local digest_hex
-    digest_hex="$(
-        printf '%s' "${wg_pubkey}" |
+    local _ws_hex
+    _ws_hex="$(
+        printf '%s' "${_ws_pub}" |
             base64 --decode |
-            openssl dgst -sha256 -binary |
-            od -An -tx1 -v |
-            tr --delete ' \n'
+            openssl dgst -sha256 -r
     )"
-    if ((${#digest_hex} != 64)); then
+    _ws_hex="${_ws_hex%% *}"
+    if ((${#_ws_hex} != 64)); then
         die "Failed to compute 256-bit SHA-256 digest"
     fi
-    printf '%s\n' "${digest_hex}"
+    if [[ -n "${_ws_outvar}" ]]; then
+        printf -v "${_ws_outvar}" '%s' "${_ws_hex}"
+    else
+        printf '%s\n' "${_ws_hex}"
+    fi
 }
 
 _derive_ipv4_from_hex() {
@@ -85,7 +84,7 @@ _derive_ipv4_from_hex() {
     local net_ip="${cidr%/*}"
     local prefix="${cidr#*/}"
     local net_int
-    net_int="$(ipv4_to_int "${net_ip}")" ||
+    ipv4_to_int "${net_ip}" net_int ||
         die "Invalid IPv4 HashedCIDR: ${cidr}"
     local hash_u32=$((16#${digest_hex:0:8}))
     local host_bits=$((32 - 10#${prefix}))
@@ -97,7 +96,9 @@ _derive_ipv4_from_hex() {
     fi
     local net_mask=$(((~host_mask) & 0xFFFFFFFF))
     local ip_int=$(((net_int & net_mask) | (hash_u32 & host_mask)))
-    printf '%s/32\n' "$(int_to_ipv4 "${ip_int}")"
+    local ip_str
+    int_to_ipv4 "${ip_int}" ip_str
+    printf '%s/32\n' "${ip_str}"
 }
 
 _format_ipv6_rfc5952() {
@@ -133,7 +134,7 @@ _format_ipv6_rfc5952() {
         best_len=0
     fi
 
-    local out=""
+    local out="" hex_w=""
     for ((i = 0; i < 8; i++)); do
         if ((best_start != -1 && i == best_start)); then
             out+="::"
@@ -143,7 +144,8 @@ _format_ipv6_rfc5952() {
         if [[ -n "${out}" && "${out}" != *:: ]]; then
             out+=":"
         fi
-        out+="$(printf '%x' "${words[${i}]}")"
+        printf -v hex_w '%x' "${words[${i}]}"
+        out+="${hex_w}"
     done
     printf '%s/128\n' "${out}"
 }
@@ -154,14 +156,11 @@ _derive_ipv6_from_hex() {
     local addr="${cidr%/*}"
     local prefix="${cidr#*/}"
     local bytes_str
-    bytes_str="$(ipv6_expand_bytes "${addr}")" ||
+    ipv6_expand_bytes "${addr}" bytes_str ||
         die "Invalid IPv6 HashedCIDRv6: ${cidr}"
 
     local -a net_bytes=() hash_bytes=()
-    local old_ifs="${IFS}"
-    IFS=' '
-    read -r -a net_bytes <<<"${bytes_str}"
-    IFS="${old_ifs}"
+    IFS=' ' read -r -a net_bytes <<<"${bytes_str}"
 
     local j
     for ((j = 0; j < 32; j++)); do
@@ -191,7 +190,7 @@ derive_hashed_ip() {
     local cidr="${2:?missing cidr}"
     is_valid_cidr "${cidr}" || die "Invalid HashedCIDR value: ${cidr}"
     local digest_hex
-    digest_hex="$(_ws_sha256_pubkey_hex "${wg_pubkey}")"
+    _ws_sha256_pubkey_hex "${wg_pubkey}" digest_hex
     if [[ "${cidr}" == *:* ]]; then
         _derive_ipv6_from_hex "${digest_hex}" "${cidr}"
     else
@@ -457,7 +456,8 @@ ws_login_interactive() {
 
         local sec_sig
         sec_sig="$(printf '%s%s' "${sec_token}" "${WS_SIG_TOKEN}" |
-            openssl dgst -sha256 -r | awk '{print $1}')"
+            openssl dgst -sha256 -r)"
+        sec_sig="${sec_sig%% *}"
 
         local -a params=(
             --data-urlencode "username=${username}"
@@ -526,23 +526,24 @@ ws_login_interactive() {
             "${config_dir}/wg_p2p_transport.pub"
     fi
 
-    local pub_inet wg_init_f="${tmp_dir}/wg_init.json"
-    pub_inet="$(cat "${config_dir}/wg_inet.pub")"
+    local pub_inet wg_init_f="${tmp_dir}/wg_init.json" psk_inet
+    pub_inet="$(<"${config_dir}/wg_inet.pub")"
     ws_wg_init "${SESSION_AUTH_HASH}" "${pub_inet}" "${DEVICE_ID_INET}" \
         "${force_init}" "${wg_init_f}"
-    jq -r '.data.config.PresharedKey' "${wg_init_f}" |
-        write_file_atomic "${config_dir}/wg_inet.psk" "0600"
+    psk_inet="$(jq -r '.data.config.PresharedKey' "${wg_init_f}")"
+    write_file_atomic "${config_dir}/wg_inet.psk" "0600" "${psk_inet}"$'\n'
 
     if ((WS_P2P_ENABLED == 1)); then
-        local pub_p2p wg_p2p_f="${tmp_dir}/wg_p2p_init.json"
-        pub_p2p="$(cat "${config_dir}/wg_p2p_transport.pub")"
+        local pub_p2p wg_p2p_f="${tmp_dir}/wg_p2p_init.json" psk_p2p
+        pub_p2p="$(<"${config_dir}/wg_p2p_transport.pub")"
         ws_wg_init "${SESSION_AUTH_HASH}" "${pub_p2p}" "${DEVICE_ID_P2P}" \
             "${force_init}" "${wg_p2p_f}"
-        jq -r '.data.config.PresharedKey' "${wg_p2p_f}" |
-            write_file_atomic "${config_dir}/wg_p2p_transport.psk" "0600"
+        psk_p2p="$(jq -r '.data.config.PresharedKey' "${wg_p2p_f}")"
+        write_file_atomic "${config_dir}/wg_p2p_transport.psk" \
+            "0600" "${psk_p2p}"$'\n'
     fi
 
-    mkdir --parents "${state_dir}"
+    create_directory "${state_dir}"
     log_info "Login OK (is_premium=${WS_IS_PREMIUM}, dir=${config_dir})."
 }
 
@@ -568,9 +569,9 @@ ws_logout_session() {
         return 0
     fi
 
-    rm --force "${config_dir}/auth.env"
+    force_remove "${config_dir}/auth.env"
     if ((purge_keys == 1)); then
-        rm --force \
+        force_remove \
             "${config_dir}/wg_inet.key" "${config_dir}/wg_inet.psk" \
             "${config_dir}/wg_inet.pub" "${config_dir}/wg_p2p_transport.key" \
             "${config_dir}/wg_p2p_transport.psk" \

@@ -2,7 +2,9 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-REPO_ROOT="$(realpath "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/..")"
+_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
+REPO_ROOT="${_gcm_self%/*/*}"
+unset _gcm_self
 # shellcheck source=../lib/common.sh
 source "${REPO_ROOT}/lib/common.sh"
 # shellcheck source=../lib/config.sh
@@ -53,8 +55,8 @@ cfg_dir="${tmp_dir}/etc-gcm"
 state_dir="${tmp_dir}/var-gcm"
 sync_state="${tmp_dir}/var-sync"
 sync_run="${tmp_dir}/run-sync"
-mkdir --parents "${cfg_dir}" "${state_dir}" "${sync_state}" "${sync_run}"
-chmod 0750 "${cfg_dir}" "${state_dir}" "${sync_state}" "${sync_run}"
+create_directory "${cfg_dir}" "${state_dir}" "${sync_state}" "${sync_run}"
+set_permissions 0750 "${cfg_dir}" "${state_dir}" "${sync_state}" "${sync_run}"
 
 cat >"${cfg_dir}/config.env" <<'EOF'
 P2P_SUBNET=198.19.240.0/24
@@ -239,12 +241,12 @@ python3 "${tmp_dir}/mock_ctrl.py" "${peer_b_pub}" "${port_file}" \
     "${log_file}" "${edge_sec}" "${boot_sec}" &
 mock_pid="$!"
 
-for _ in $(seq 1 50); do
+for ((_i = 0; _i < 50; _i++)); do
     [[ -s "${port_file}" ]] && break
     sleep 0.1
 done
 [[ -s "${port_file}" ]] || die "Mock control server failed to start"
-MOCK_URL="http://127.0.0.1:$(cat "${port_file}")"
+MOCK_URL="http://127.0.0.1:$(<"${port_file}")"
 
 export GCM_P2P_REQUIRE_INET=0
 export GCM_SYNC_STATE_DIR="${sync_state}"
@@ -259,9 +261,12 @@ reg_out="$(
 [[ "${reg_out}" != *"${boot_sec}"* ]] || die "Bootstrap secret leaked"
 [[ "${reg_out}" != *"devtok-secret-123"* ]] || die "Bearer token leaked"
 
-_assert_eq "600" "$(stat -c '%a' "${cfg_dir}/wg_p2p.key")" "wg_p2p.key mode"
-_assert_eq "600" "$(stat -c '%a' "${cfg_dir}/p2p.token")" "p2p.token mode"
-_assert_eq "600" "$(stat -c '%a' "${cfg_dir}/edge.secret")" "edge.secret mode"
+_assert_eq "600" "$(stat --format='%a' "${cfg_dir}/wg_p2p.key")" \
+    "wg_p2p.key mode"
+_assert_eq "600" "$(stat --format='%a' "${cfg_dir}/p2p.token")" \
+    "p2p.token mode"
+_assert_eq "600" "$(stat --format='%a' "${cfg_dir}/edge.secret")" \
+    "edge.secret mode"
 _assert_eq "1" "$(jq -r '.peers | length' "${sync_run}/peers.json")" \
     "self filtered from peers.json"
 
@@ -290,18 +295,18 @@ _assert_eq "" "${P2P_ENDPOINT_IP}" "cleared P2P_ENDPOINT_IP"
 # 4) Test p2p_sync_loop via CREDENTIALS_DIRECTORY.
 cred_dir="${tmp_dir}/creds"
 mkdir --mode=0700 "${cred_dir}"
-cp "${cfg_dir}/edge.secret" "${cred_dir}/edge_secret"
-cp "${cfg_dir}/p2p.token" "${cred_dir}/p2p_token"
-cp "${cfg_dir}/config.env" "${cred_dir}/config_env"
-cp "${cfg_dir}/p2p.env" "${cred_dir}/p2p_env"
-cp "${cfg_dir}/wg_p2p.pub" "${cred_dir}/wg_p2p_pub"
+copy_file "${cfg_dir}/edge.secret" "${cred_dir}/edge_secret"
+copy_file "${cfg_dir}/p2p.token" "${cred_dir}/p2p_token"
+copy_file "${cfg_dir}/config.env" "${cred_dir}/config_env"
+copy_file "${cfg_dir}/p2p.env" "${cred_dir}/p2p_env"
+copy_file "${cfg_dir}/wg_p2p.pub" "${cred_dir}/wg_p2p_pub"
 
 CREDENTIALS_DIRECTORY="${cred_dir}" p2p_sync_loop "${cfg_dir}" \
     >"${tmp_dir}/sync.log" 2>&1 &
 sync_pid="$!"
 
 # Wait for reconnect (call 2 triggers 403 auth_error after rev=3 applied).
-for _ in $(seq 1 80); do
+for ((_i = 0; _i < 80; _i++)); do
     if [[ -r "${sync_run}/state.json" ]]; then
         cur_st="$(jq -r '.status' "${sync_run}/state.json" 2>/dev/null || true)"
         [[ "${cur_st}" == "auth_error" ]] && break
@@ -318,7 +323,7 @@ _assert_eq "3" "$(jq -r '.revision' "${sync_run}/peers.json")" \
 _assert_eq "198.51.100.44" \
     "$(jq -r '.peers[0].endpoint_ip' "${sync_run}/peers.json")" \
     "synced peer endpoint"
-_assert_eq "3" "$(cat "${sync_state}/last_event_id")" "last_event_id cursor"
+_assert_eq "3" "$(<"${sync_state}/last_event_id")" "last_event_id cursor"
 
 last_hdr="$(
     jq -r 'select(.path == "/v1/events" and .call == 2) | .last_event_id' \

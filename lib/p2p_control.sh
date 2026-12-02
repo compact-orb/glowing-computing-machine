@@ -5,22 +5,22 @@
 readonly _GCM_P2P_CONTROL_LOADED=1
 
 _p2p_read_secret_file() {
-    local path="${1:?missing secret file path}"
-    [[ -r "${path}" ]] || die "Cannot read secret file: ${path}"
-    local val
-    val="$(cat "${path}")"
-    while [[ -n "${val}" ]] &&
-        [[ "${val: -1}" == $'\n' || "${val: -1}" == $'\r' ]]; do
-        val="${val%?}"
+    local _pr_path="${1:?missing secret file path}"
+    local _pr_out="${2:?missing outvar}"
+    [[ -r "${_pr_path}" ]] || die "Cannot read secret file: ${_pr_path}"
+    local _pr_val
+    _pr_val="$(<"${_pr_path}")"
+    while [[ "${_pr_val}" == *$'\r' || "${_pr_val}" == *$'\n' ]]; do
+        _pr_val="${_pr_val%?}"
     done
-    [[ -n "${val}" ]] || die "Secret file is empty: ${path}"
-    printf '%s' "${val}"
+    [[ -n "${_pr_val}" ]] || die "Secret file is empty: ${_pr_path}"
+    printf -v "${_pr_out}" '%s' "${_pr_val}"
 }
 
 _p2p_is_valid_unicast_ipv4() {
     local ip_str="${1:-}"
     local ip_int
-    ip_int="$(ipv4_to_int "${ip_str}")" || return 1
+    ipv4_to_int "${ip_str}" ip_int || return 1
     local first=$(((ip_int >> 24) & 255))
     if ((first == 0 || first == 127 || first >= 224)); then
         return 1
@@ -37,8 +37,8 @@ _p2p_ip_in_subnet() {
     local net_str="${cidr%/*}"
     local prefix="${cidr#*/}"
     local ip_int net_int
-    ip_int="$(ipv4_to_int "${ip_str}")" || return 1
-    net_int="$(ipv4_to_int "${net_str}")" || return 1
+    ipv4_to_int "${ip_str}" ip_int || return 1
+    ipv4_to_int "${net_str}" net_int || return 1
     local host_bits=$((32 - 10#${prefix}))
     local host_mask=$(((1 << host_bits) - 1))
     local mask=$(((~host_mask) & 0xFFFFFFFF))
@@ -54,48 +54,54 @@ _p2p_is_valid_device_id() {
 _p2p_write_env() {
     local cfg_dir="${1:?missing config dir}"
     local content
-    content="$(
-        printf 'CDN_URL=%s\n' "${CDN_URL}"
-        printf 'P2P_DEVICE_ID=%s\n' "${P2P_DEVICE_ID}"
-        printf 'P2P_ASSIGNED_IP=%s\n' "${P2P_ASSIGNED_IP}"
-        printf 'P2P_LISTEN_PORT=%s\n' "${P2P_LISTEN_PORT}"
-        printf 'P2P_ENDPOINT_IP=%s\n' "${P2P_ENDPOINT_IP}"
-        printf 'P2P_ENDPOINT_PORT=%s\n' "${P2P_ENDPOINT_PORT}"
-    )"
-    printf '%s\n' "${content}" | write_file_atomic "${cfg_dir}/p2p.env" "0640"
+    printf -v content \
+        'CDN_URL=%s\nP2P_DEVICE_ID=%s\nP2P_ASSIGNED_IP=%s\n%s\n%s\n%s\n' \
+        "${CDN_URL}" "${P2P_DEVICE_ID}" "${P2P_ASSIGNED_IP}" \
+        "P2P_LISTEN_PORT=${P2P_LISTEN_PORT}" \
+        "P2P_ENDPOINT_IP=${P2P_ENDPOINT_IP}" \
+        "P2P_ENDPOINT_PORT=${P2P_ENDPOINT_PORT}"
+    write_file_atomic "${cfg_dir}/p2p.env" "0640" "${content}"
 }
 
 _p2p_parse_http_code() {
-    local hdr_file="${1:?missing header file}"
-    [[ -r "${hdr_file}" ]] || {
-        printf '0'
-        return 0
-    }
-    local code
-    code="$(awk '/^HTTP\//{c=$2} END{print c+0}' "${hdr_file}" 2>/dev/null)"
-    printf '%s' "${code:-0}"
+    local _ph_file="${1:?missing header file}"
+    local _ph_out="${2:?missing outvar}"
+    local _ph_code=0 _ph_line=""
+    if [[ -r "${_ph_file}" ]]; then
+        while IFS= read -r _ph_line || [[ -n "${_ph_line}" ]]; do
+            _ph_line="${_ph_line%$'\r'}"
+            if [[ "${_ph_line}" == HTTP/* ]]; then
+                local _ph_proto _ph_rest
+                IFS=' ' read -r _ph_proto _ph_rest <<<"${_ph_line}"
+                _ph_rest="${_ph_rest%% *}"
+                if [[ "${_ph_rest}" =~ ^[0-9]+$ ]]; then
+                    _ph_code=$((10#${_ph_rest}))
+                else
+                    _ph_code=0
+                fi
+            fi
+        done <"${_ph_file}"
+    fi
+    printf -v "${_ph_out}" '%s' "${_ph_code}"
 }
 
 _p2p_parse_req_id() {
-    local hdr_file="${1:?missing header file}"
-    local fallback="${2:-}"
-    [[ -r "${hdr_file}" ]] || {
-        printf '%s' "${fallback}"
-        return 0
-    }
-    local rid
-    rid="$(
-        awk '
-            BEGIN{IGNORECASE=1}
-            /^x-request-id:/{
-                sub(/^[^:]*:[[:space:]]*/, "");
-                gsub(/[^A-Za-z0-9._-]/, "");
-                val=substr($0, 1, 64)
-            }
-            END{print val}
-        ' "${hdr_file}" 2>/dev/null
-    )"
-    printf '%s' "${rid:-${fallback}}"
+    local _pq_file="${1:?missing header file}"
+    local _pq_fb="${2:-}"
+    local _pq_out="${3:?missing outvar}"
+    local _pq_rid="" _pq_line=""
+    if [[ -r "${_pq_file}" ]]; then
+        while IFS= read -r _pq_line || [[ -n "${_pq_line}" ]]; do
+            _pq_line="${_pq_line%$'\r'}"
+            if [[ "${_pq_line,,}" == x-request-id:* ]]; then
+                local _pq_val="${_pq_line#*:}"
+                _pq_val="${_pq_val#"${_pq_val%%[![:space:]]*}"}"
+                _pq_val="${_pq_val//[^A-Za-z0-9._-]/}"
+                _pq_rid="${_pq_val:0:64}"
+            fi
+        done <"${_pq_file}"
+    fi
+    printf -v "${_pq_out}" '%s' "${_pq_rid:-${_pq_fb}}"
 }
 
 _p2p_curl_common_args() {
@@ -206,23 +212,15 @@ _p2p_write_sync_state() {
     local status="${3:-backoff}"
     local http_code="${4:-0}"
     local req_id="${5:-}"
-    local state_json
-    state_json="$(
-        jq -n -c \
-            --argjson rev "${revision}" \
-            --arg st "${status}" \
-            --argjson code "${http_code}" \
-            --arg rid "${req_id}" \
-            '{
-                schema_version: 1,
-                revision: $rev,
-                status: $st,
-                http_code: $code,
-                request_id: $rid
-            }'
-    )"
-    printf '%s\n' "${state_json}" |
-        write_file_atomic "${run_dir}/state.json" "0644"
+    status="${status//[^A-Za-z0-9_-]/}"
+    req_id="${req_id//[^A-Za-z0-9._-]/}"
+    req_id="${req_id:0:64}"
+    local state_json fmt
+    fmt='{"schema_version":1,"revision":%d,"status":"%s",'
+    fmt+='"http_code":%d,"request_id":"%s"}\n'
+    printf -v state_json "${fmt}" \
+        "$((10#${revision}))" "${status}" "$((10#${http_code}))" "${req_id}"
+    write_file_atomic "${run_dir}/state.json" "0644" "${state_json}"
 }
 
 _p2p_seed_sync_dirs() {
@@ -232,14 +230,12 @@ _p2p_seed_sync_dirs() {
     local run_dir="${GCM_SYNC_RUN_DIR:-/run/gcm-sync}"
 
     if [[ -n "${GCM_SYNC_STATE_DIR:-}" || -d "${state_dir}" ]]; then
-        printf '%s\n' "${snap_json}" |
-            write_file_atomic "${state_dir}/peers.json" "0644"
-        printf '%s\n' "${revision}" |
-            write_file_atomic "${state_dir}/last_event_id" "0644"
+        write_file_atomic "${state_dir}/peers.json" "0644" "${snap_json}"$'\n'
+        write_file_atomic "${state_dir}/last_event_id" "0644" \
+            "${revision}"$'\n'
     fi
     if [[ -n "${GCM_SYNC_RUN_DIR:-}" || -d "${run_dir}" ]]; then
-        printf '%s\n' "${snap_json}" |
-            write_file_atomic "${run_dir}/peers.json" "0644"
+        write_file_atomic "${run_dir}/peers.json" "0644" "${snap_json}"$'\n'
     fi
 }
 
@@ -268,8 +264,8 @@ p2p_register_device() {
         edge_file="${cfg_dir}/edge.secret"
     fi
     local bootstrap_secret edge_secret
-    bootstrap_secret="$(_p2p_read_secret_file "${bootstrap_file}")"
-    edge_secret="$(_p2p_read_secret_file "${edge_file}")"
+    _p2p_read_secret_file "${bootstrap_file}" bootstrap_secret
+    _p2p_read_secret_file "${edge_file}" edge_secret
 
     config_load "${cfg_dir}"
     config_load_p2p "${cfg_dir}"
@@ -295,7 +291,8 @@ p2p_register_device() {
     fi
 
     local wg_pub
-    wg_pub="$(tr --delete '\r\n ' <"${pub_file}")"
+    wg_pub="$(<"${pub_file}")"
+    wg_pub="${wg_pub//[$'\r\n ']/}"
     is_valid_b64_key "${wg_pub}" || die "Invalid wg_p2p.pub key"
 
     local ep_ip_json="null" ep_port_json="null"
@@ -325,19 +322,19 @@ p2p_register_device() {
     tmp_dir="$(gcm_mktemp_dir)"
     resp_file="${tmp_dir}/register.json"
     hdr_file="${tmp_dir}/register.hdr"
-    req_id="$(generate_uuid)"
+    generate_uuid req_id
 
     _p2p_http_post "${cdn_url}/v1/register" "${edge_secret}" \
         "${bootstrap_secret}" "${payload}" "${resp_file}" "${hdr_file}" \
         "${req_id}" || die "POST ${cdn_url}/v1/register failed"
 
     local http_code srv_req_id
-    http_code="$(_p2p_parse_http_code "${hdr_file}")"
-    srv_req_id="$(_p2p_parse_req_id "${hdr_file}" "${req_id}")"
+    _p2p_parse_http_code "${hdr_file}" http_code
+    _p2p_parse_req_id "${hdr_file}" "${req_id}" srv_req_id
     if [[ "${http_code}" != "200" ]]; then
         local err_msg
         err_msg="$(jq -r '.message // .error // "unknown error"' \
-            "${resp_file}" 2>/dev/null || cat "${resp_file}")"
+            "${resp_file}" 2>/dev/null || printf '%s' "$(<"${resp_file}")")"
         die "Registration failed (HTTP ${http_code}, id=${srv_req_id}):" \
             "${err_msg}"
     fi
@@ -371,8 +368,7 @@ p2p_register_device() {
     P2P_ASSIGNED_IP="${assigned_ip}"
     _p2p_write_env "${cfg_dir}"
 
-    printf '%s\n' "${filtered_snap}" |
-        write_file_atomic "${state_dir}/peers.json" "0644"
+    write_file_atomic "${state_dir}/peers.json" "0644" "${filtered_snap}"$'\n'
     _p2p_seed_sync_dirs "${filtered_snap}" "${rev}"
 
     if command -v systemctl >/dev/null 2>&1 &&
@@ -428,8 +424,8 @@ p2p_set_endpoint() {
         die "Invalid --listen-port (1..65535): ${listen_port}"
 
     local edge_secret bearer_tok
-    edge_secret="$(_p2p_read_secret_file "${cfg_dir}/edge.secret")"
-    bearer_tok="$(_p2p_read_secret_file "${cfg_dir}/p2p.token")"
+    _p2p_read_secret_file "${cfg_dir}/edge.secret" edge_secret
+    _p2p_read_secret_file "${cfg_dir}/p2p.token" bearer_tok
 
     if ((${GCM_DRY_RUN:-0} == 1)); then
         log_info "Dry-run: would set wg-p2p ListenPort=${listen_port} and" \
@@ -459,19 +455,19 @@ p2p_set_endpoint() {
     tmp_dir="$(gcm_mktemp_dir)"
     resp_file="${tmp_dir}/endpoint.json"
     hdr_file="${tmp_dir}/endpoint.hdr"
-    req_id="$(generate_uuid)"
+    generate_uuid req_id
 
     _p2p_http_post "${CDN_URL%/}/v1/endpoint" "${edge_secret}" "${bearer_tok}" \
         "${payload}" "${resp_file}" "${hdr_file}" "${req_id}" ||
         die "POST ${CDN_URL%/}/v1/endpoint failed"
 
     local http_code srv_req_id rev
-    http_code="$(_p2p_parse_http_code "${hdr_file}")"
-    srv_req_id="$(_p2p_parse_req_id "${hdr_file}" "${req_id}")"
+    _p2p_parse_http_code "${hdr_file}" http_code
+    _p2p_parse_req_id "${hdr_file}" "${req_id}" srv_req_id
     if [[ "${http_code}" != "200" ]]; then
         local err_msg
         err_msg="$(jq -r '.message // .error // "unknown error"' \
-            "${resp_file}" 2>/dev/null || cat "${resp_file}")"
+            "${resp_file}" 2>/dev/null || printf '%s' "$(<"${resp_file}")")"
         die "Endpoint update failed (HTTP ${http_code}, id=${srv_req_id}):" \
             "${err_msg}"
     fi
@@ -489,12 +485,13 @@ p2p_set_endpoint() {
 _p2p_resolve_sync_cred() {
     local cred_name="$1"
     local cfg_fallback="$2"
+    local outvar="${3:?missing outvar}"
     if [[ -n "${CREDENTIALS_DIRECTORY:-}" ]] &&
         [[ -r "${CREDENTIALS_DIRECTORY}/${cred_name}" ]]; then
-        printf '%s' "${CREDENTIALS_DIRECTORY}/${cred_name}"
+        printf -v "${outvar}" '%s' "${CREDENTIALS_DIRECTORY}/${cred_name}"
         return 0
     fi
-    printf '%s' "${cfg_fallback}"
+    printf -v "${outvar}" '%s' "${cfg_fallback}"
 }
 
 _p2p_backoff_sleep() {
@@ -505,7 +502,9 @@ _p2p_backoff_sleep() {
     local wait_ms=$((min_ms + (RANDOM % span)))
     local whole=$((wait_ms / 1000))
     local frac=$((wait_ms % 1000))
-    sleep "$(printf '%d.%03d' "${whole}" "${frac}")"
+    local dur
+    printf -v dur '%d.%03d' "${whole}" "${frac}"
+    sleep "${dur}"
 }
 
 p2p_sync_loop() {
@@ -515,16 +514,17 @@ p2p_sync_loop() {
     local run_dir="${GCM_SYNC_RUN_DIR:-${RUNTIME_DIRECTORY:-/run/gcm-sync}}"
 
     local edge_p tok_p cfg_env_p p2p_env_p pub_p
-    edge_p="$(_p2p_resolve_sync_cred "edge_secret" "${cfg_dir}/edge.secret")"
-    tok_p="$(_p2p_resolve_sync_cred "p2p_token" "${cfg_dir}/p2p.token")"
-    cfg_env_p="$(_p2p_resolve_sync_cred "config_env" "${cfg_dir}/config.env")"
-    p2p_env_p="$(_p2p_resolve_sync_cred "p2p_env" "${cfg_dir}/p2p.env")"
-    pub_p="$(_p2p_resolve_sync_cred "wg_p2p_pub" "${cfg_dir}/wg_p2p.pub")"
+    _p2p_resolve_sync_cred "edge_secret" "${cfg_dir}/edge.secret" edge_p
+    _p2p_resolve_sync_cred "p2p_token" "${cfg_dir}/p2p.token" tok_p
+    _p2p_resolve_sync_cred "config_env" "${cfg_dir}/config.env" cfg_env_p
+    _p2p_resolve_sync_cred "p2p_env" "${cfg_dir}/p2p.env" p2p_env_p
+    _p2p_resolve_sync_cred "wg_p2p_pub" "${cfg_dir}/wg_p2p.pub" pub_p
 
     local edge_secret bearer_tok own_pub
-    edge_secret="$(_p2p_read_secret_file "${edge_p}")"
-    bearer_tok="$(_p2p_read_secret_file "${tok_p}")"
-    own_pub="$(tr --delete '\r\n ' <"${pub_p}")"
+    _p2p_read_secret_file "${edge_p}" edge_secret
+    _p2p_read_secret_file "${tok_p}" bearer_tok
+    own_pub="$(<"${pub_p}")"
+    own_pub="${own_pub//[$'\r\n ']/}"
     is_valid_b64_key "${own_pub}" || die "Invalid wg_p2p_pub credential"
 
     config_set_defaults
@@ -541,22 +541,22 @@ p2p_sync_loop() {
     parse_env_allowlist "${p2p_env_p}" "${_GCM_P2P_KEYS_RE}"
     [[ -n "${CDN_URL}" ]] || die "Missing CDN_URL in p2p.env"
 
-    mkdir --parents "${state_dir}" "${run_dir}"
+    create_directory "${state_dir}" "${run_dir}"
 
     local last_rev=0
     if [[ -r "${state_dir}/peers.json" ]]; then
         local cached
-        cached="$(cat "${state_dir}/peers.json")"
+        cached="$(<"${state_dir}/peers.json")"
         if _p2p_validate_and_filter_snapshot "${cached}" "${own_pub}" \
             "${P2P_SUBNET}" >/dev/null 2>&1; then
-            printf '%s\n' "${cached}" |
-                write_file_atomic "${run_dir}/peers.json" "0644"
+            write_file_atomic "${run_dir}/peers.json" "0644" "${cached}"$'\n'
             last_rev="$(jq -r '.revision // 0' "${state_dir}/peers.json")"
         fi
     fi
     if [[ -r "${state_dir}/last_event_id" ]]; then
         local file_rev
-        file_rev="$(tr --delete '\r\n ' <"${state_dir}/last_event_id")"
+        file_rev="$(<"${state_dir}/last_event_id")"
+        file_rev="${file_rev//[$'\r\n ']/}"
         if [[ "${file_rev}" =~ ^[0-9]+$ ]]; then
             last_rev="${file_rev}"
         fi
@@ -572,7 +572,7 @@ p2p_sync_loop() {
         tmp_dir="$(gcm_mktemp_dir)"
         fifo="${tmp_dir}/sse.fifo"
         hdr_file="${tmp_dir}/sse.hdr"
-        req_id="$(generate_uuid)"
+        generate_uuid req_id
         mkfifo --mode=0600 "${fifo}"
 
         local -a curl_cfg=(
@@ -609,10 +609,10 @@ p2p_sync_loop() {
             line="${line%$'\r'}"
             if ((got_ok == 0)); then
                 local hc
-                hc="$(_p2p_parse_http_code "${hdr_file}")"
+                _p2p_parse_http_code "${hdr_file}" hc
                 if [[ "${hc}" == "200" ]]; then
                     got_ok=1
-                    srv_req_id="$(_p2p_parse_req_id "${hdr_file}" "${req_id}")"
+                    _p2p_parse_req_id "${hdr_file}" "${req_id}" srv_req_id
                     delay_sec=2
                     _p2p_write_sync_state "${run_dir}" "${last_rev}" "ok" \
                         200 "${srv_req_id}"
@@ -630,13 +630,12 @@ p2p_sync_loop() {
                         local new_rev
                         new_rev="$(jq -r '.revision' <<<"${clean_snap}")"
                         last_rev="${new_rev}"
-                        printf '%s\n' "${clean_snap}" |
-                            write_file_atomic "${state_dir}/peers.json" "0644"
-                        printf '%s\n' "${clean_snap}" |
-                            write_file_atomic "${run_dir}/peers.json" "0644"
-                        printf '%s\n' "${new_rev}" |
-                            write_file_atomic "${state_dir}/last_event_id" \
-                                "0644"
+                        write_file_atomic "${state_dir}/peers.json" "0644" \
+                            "${clean_snap}"$'\n'
+                        write_file_atomic "${run_dir}/peers.json" "0644" \
+                            "${clean_snap}"$'\n'
+                        write_file_atomic "${state_dir}/last_event_id" \
+                            "0644" "${new_rev}"$'\n'
                         _p2p_write_sync_state "${run_dir}" "${new_rev}" \
                             "ok" 200 "${srv_req_id}"
                         delay_sec=2
@@ -675,8 +674,8 @@ p2p_sync_loop() {
         gcm_pop_trap
 
         local exit_code srv_rid
-        exit_code="$(_p2p_parse_http_code "${hdr_file}")"
-        srv_rid="$(_p2p_parse_req_id "${hdr_file}" "${req_id}")"
+        _p2p_parse_http_code "${hdr_file}" exit_code
+        _p2p_parse_req_id "${hdr_file}" "${req_id}" srv_rid
         if [[ "${exit_code}" == "403" ]]; then
             log_error "SSE auth rejected (HTTP 403, id=${srv_rid})"
             _p2p_write_sync_state "${run_dir}" "${last_rev}" "auth_error" \
@@ -688,7 +687,7 @@ p2p_sync_loop() {
                 "${exit_code:-0}" "${srv_rid}"
         fi
 
-        rm --force --recursive "${tmp_dir}"
+        force_remove "${tmp_dir}"
         gcm_pop_trap
 
         _p2p_backoff_sleep "${delay_sec}"
@@ -698,53 +697,28 @@ p2p_sync_loop() {
 }
 
 _p2p_usage() {
-    cat <<'EOF'
-Usage: gcm p2p <action> [options]
-
-Actions:
-  register      Enroll host wg-p2p key and obtain control bearer token
-  set-endpoint  Update local ListenPort and publish Windscribe EPF endpoint
-  sync          Stream GET /v1/events SSE snapshots into peers.json
-EOF
+    printf '%s\n' \
+        'Usage: gcm p2p <action> [options]' \
+        '' \
+        'Actions:' \
+        '  register      Enroll host wg-p2p key and get bearer token' \
+        '  set-endpoint  Update ListenPort and publish Windscribe EPF' \
+        '  sync          Stream GET /v1/events SSE snapshots to peers.json'
 }
 
 _p2p_cmd_register() {
     local bootstrap_file="" cdn_url="" device_id="" edge_file=""
-    while (($# > 0)); do
-        case "$1" in
-        --bootstrap-secret-file)
-            (($# >= 2)) || die "--bootstrap-secret-file requires an argument"
-            bootstrap_file="$2"
-            shift 2
-            ;;
-        --cdn-url)
-            (($# >= 2)) || die "--cdn-url requires an argument"
-            cdn_url="$2"
-            shift 2
-            ;;
-        --device-id)
-            (($# >= 2)) || die "--device-id requires an argument"
-            device_id="$2"
-            shift 2
-            ;;
-        --edge-secret-file)
-            (($# >= 2)) || die "--edge-secret-file requires an argument"
-            edge_file="$2"
-            shift 2
-            ;;
-        --help)
-            printf 'Usage: gcm p2p register --bootstrap-secret-file <p> '
-            printf '%s\n' \
-                '--cdn-url <u> --device-id <id> [--edge-secret-file <p>]'
-            return 0
-            ;;
-        *) die "Unknown p2p register option: $1" ;;
-        esac
-    done
-
-    [[ -n "${cdn_url}" ]] || die "Missing --cdn-url"
-    [[ -n "${device_id}" ]] || die "Missing --device-id"
-    [[ -n "${bootstrap_file}" ]] || die "Missing --bootstrap-secret-file"
+    cli_reset
+    cli_set_help "Usage: gcm p2p register [options]"
+    cli_define_option "bootstrap_file" "-b|--bootstrap-secret-file" \
+        "Path to bootstrap secret file" 1
+    cli_define_option "cdn_url" "-u|--cdn-url" \
+        "Control-plane base URL" 1
+    cli_define_option "device_id" "-d|--device-id" \
+        "Unique P2P device identifier" 1
+    cli_define_option "edge_file" "-e|--edge-secret-file" \
+        "Path to edge secret file" 0 ""
+    cli_parse "$@"
 
     ((${GCM_DRY_RUN:-0} == 1)) || require_root
     require_commands curl jq openssl wg ip
@@ -755,33 +729,16 @@ _p2p_cmd_register() {
 
 _p2p_cmd_set_endpoint() {
     local ep_ip="" ep_port="" listen_port=""
-    while (($# > 0)); do
-        case "$1" in
-        --help)
-            printf 'Usage: gcm p2p set-endpoint --ip <ipv4|none> '
-            printf '[--listen-port <1..65535>] [--port <1..65535>]\n'
-            return 0
-            ;;
-        --ip)
-            (($# >= 2)) || die "--ip requires an argument"
-            ep_ip="$2"
-            shift 2
-            ;;
-        --listen-port)
-            (($# >= 2)) || die "--listen-port requires an argument"
-            listen_port="$2"
-            shift 2
-            ;;
-        --port)
-            (($# >= 2)) || die "--port requires an argument"
-            ep_port="$2"
-            shift 2
-            ;;
-        *) die "Unknown p2p set-endpoint option: $1" ;;
-        esac
-    done
+    cli_reset
+    cli_set_help "Usage: gcm p2p set-endpoint [options]"
+    cli_define_option "ep_ip" "-i|--ip" \
+        "Public unicast IPv4 endpoint or 'none' to clear" 1
+    cli_define_option "listen_port" "-l|--listen-port" \
+        "Local WireGuard listen port (1..65535)" 0 ""
+    cli_define_option "ep_port" "-p|--port" \
+        "Public endpoint port (1..65535; needed unless --ip none)" 0 ""
+    cli_parse "$@"
 
-    [[ -n "${ep_ip}" ]] || die "Missing --ip"
     if [[ "${ep_ip}" != "none" ]]; then
         [[ -n "${ep_port}" ]] || die "Missing --port"
     fi
@@ -794,15 +751,9 @@ _p2p_cmd_set_endpoint() {
 }
 
 _p2p_cmd_sync() {
-    while (($# > 0)); do
-        case "$1" in
-        --help)
-            printf 'Usage: gcm p2p sync\n'
-            return 0
-            ;;
-        *) die "Unknown p2p sync option: $1" ;;
-        esac
-    done
+    cli_reset
+    cli_set_help "Usage: gcm p2p sync [options]"
+    cli_parse "$@"
     require_commands curl jq
     p2p_sync_loop "${GCM_CONFIG_DIR}"
 }
@@ -818,7 +769,7 @@ gcm_cmd_p2p() {
     register) _p2p_cmd_register "$@" ;;
     set-endpoint) _p2p_cmd_set_endpoint "$@" ;;
     sync) _p2p_cmd_sync "$@" ;;
-    --help | help) _p2p_usage ;;
+    -h | --help | help) _p2p_usage ;;
     *) die "Unknown p2p action: ${action}" ;;
     esac
 }

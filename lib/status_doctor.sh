@@ -5,7 +5,9 @@
 readonly _GCM_STATUS_DOCTOR_LOADED=1
 
 if [[ -z "${GCM_LIB_DIR:-}" ]]; then
-    GCM_LIB_DIR="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
+    _gcm_self="$(realpath "${BASH_SOURCE[0]}")"
+    GCM_LIB_DIR="${_gcm_self%/*}"
+    unset _gcm_self
 fi
 # shellcheck source=../lib/netns_wg.sh
 source "${GCM_LIB_DIR}/netns_wg.sh"
@@ -15,22 +17,28 @@ _wg_iface_json() {
     local netns_name="${2:-}"
     local link_up=0 mtu=0 hs_json="[]"
 
+    local link_info=""
     if [[ -n "${netns_name}" ]]; then
-        if _ns_ip "${netns_name}" link show dev "${iface}" \
-            >/dev/null 2>&1; then
+        link_info="$(
+            _ns_ip "${netns_name}" link show dev "${iface}" \
+                2>/dev/null || true
+        )"
+        if [[ -n "${link_info}" ]]; then
             link_up=1
-            mtu="$(_ns_ip "${netns_name}" link show dev "${iface}" |
-                awk '/mtu/{for(i=1;i<=NF;i++)if($i=="mtu")print $(i+1)}')"
+            if [[ "${link_info}" =~ [[:space:]]mtu[[:space:]]+([0-9]+) ]]; then
+                mtu="${BASH_REMATCH[1]}"
+            fi
         fi
-    elif ip link show dev "${iface}" >/dev/null 2>&1; then
+    elif [[ -d "/sys/class/net/${iface}" ]]; then
         link_up=1
-        mtu="$(ip link show dev "${iface}" |
-            awk '/mtu/{for(i=1;i<=NF;i++)if($i=="mtu")print $(i+1)}')"
+        if [[ -r "/sys/class/net/${iface}/mtu" ]]; then
+            mtu="$(<"/sys/class/net/${iface}/mtu")"
+        fi
     fi
 
     if ((link_up == 1)) && command -v wg >/dev/null 2>&1; then
         local now
-        now="$(date '+%s')"
+        printf -v now '%(%s)T' -1
         local hs_lines
         hs_lines="$(_wg_latest_handshakes "${iface}" "${netns_name}")"
         hs_json="$(
@@ -73,17 +81,17 @@ _collect_status_json() {
     wg_p2p_j="$(_wg_iface_json "${GCM_IF_P2P}")"
 
     if [[ -r /run/gcm-sync/state.json ]]; then
-        sync_j="$(cat /run/gcm-sync/state.json)"
+        sync_j="$(</run/gcm-sync/state.json)"
     else
         sync_j='{"schema_version":1,"status":"inactive","revision":0}'
     fi
 
     local nft_present=0 api_count=0 dns_drops=0
     if command -v nft >/dev/null 2>&1 &&
-        nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1; then
+        _run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1; then
         nft_present=1
         local nft_json
-        nft_json="$(nft -j list table "${GCM_NFT_TABLE}" 2>/dev/null ||
+        nft_json="$(_run_nft -j list table "${GCM_NFT_TABLE}" 2>/dev/null ||
             printf '{}')"
         api_count="$(
             jq '[.nftables[]?.set? | select(.name=="api_ips") |
@@ -98,10 +106,12 @@ _collect_status_json() {
         )"
     fi
 
-    local rule_count
-    rule_count="$(ip rule list 2>/dev/null |
-        grep --count --extended-regexp \
-            '^(50|100|101|200|300|301|500|501|600):' || printf '0')"
+    local rule_count=0 _r_line
+    local _rule_re='^(50|100|101|200|300|301|500|501|600):'
+    while IFS= read -r _r_line; do
+        [[ "${_r_line}" =~ ${_rule_re} ]] &&
+            rule_count=$((rule_count + 1))
+    done < <(_run_ip rule list 2>/dev/null || true)
 
     fw_j="$(
         jq --null-input \
@@ -118,12 +128,17 @@ _collect_status_json() {
     )"
 
     local stub_ok=0 res_status="" rc_path="/etc/resolv.conf"
-    if grep --fixed-strings --quiet '127.0.0.53' "${rc_path}" 2>/dev/null; then
+    if [[ -r "${rc_path}" && "$(<"${rc_path}")" == *"127.0.0.53"* ]]; then
         stub_ok=1
     fi
     if command -v resolvectl >/dev/null 2>&1; then
-        res_status="$(resolvectl status "${GCM_IF_INET}" 2>/dev/null |
-            grep --max-count=1 'DNS Servers:' || true)"
+        local _res_line
+        while IFS= read -r _res_line; do
+            if [[ "${_res_line}" == *"DNS Servers:"* ]]; then
+                res_status="${_res_line}"
+                break
+            fi
+        done < <(_run_resolvectl status "${GCM_IF_INET}" 2>/dev/null || true)
     fi
     dns_j="$(
         jq --null-input \
@@ -139,7 +154,7 @@ _collect_status_json() {
 
     local meta_j="null"
     if [[ -r "${state_dir}/tunnels.json" ]]; then
-        meta_j="$(cat "${state_dir}/tunnels.json")"
+        meta_j="$(<"${state_dir}/tunnels.json")"
     fi
 
     jq --null-input \
@@ -180,19 +195,11 @@ _print_status_human() {
 
 gcm_cmd_status() {
     local as_json=0
-    while (($# > 0)); do
-        case "$1" in
-        --json)
-            as_json=1
-            shift
-            ;;
-        --help)
-            printf 'Usage: gcm status [--json]\n'
-            return 0
-            ;;
-        *) die "Unknown status option: $1" ;;
-        esac
-    done
+    cli_reset
+    cli_set_help "Usage: gcm status [options]"
+    cli_define_flag "as_json" "-j|--json" \
+        "Emit machine-readable JSON telemetry" 0
+    cli_parse "$@"
     require_commands jq ip
     local payload
     payload="$(_collect_status_json)"
@@ -204,15 +211,9 @@ gcm_cmd_status() {
 }
 
 gcm_cmd_doctor() {
-    while (($# > 0)); do
-        case "$1" in
-        --help)
-            printf 'Usage: gcm doctor\n'
-            return 0
-            ;;
-        *) die "Unknown doctor option: $1" ;;
-        esac
-    done
+    cli_reset
+    cli_set_help "Usage: gcm doctor [options]"
+    cli_parse "$@"
     require_commands jq ip
     local payload rc=0
     payload="$(_collect_status_json)"

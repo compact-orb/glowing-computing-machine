@@ -3,18 +3,19 @@ set -euo pipefail
 IFS=$'\n\t'
 
 _resolve_lib_dir() {
+    local outvar="${1:?missing outvar}"
     local script_path
     script_path="$(realpath "${BASH_SOURCE[0]}")"
     local repo_lib
-    repo_lib="$(realpath "$(dirname "${script_path}")/../lib")"
+    repo_lib="$(realpath "${script_path%/*}/../lib")"
     if [[ -r "${repo_lib}/common.sh" ]]; then
-        printf '%s\n' "${repo_lib}"
+        printf -v "${outvar}" '%s' "${repo_lib}"
         return 0
     fi
-    printf '/usr/local/lib/gcm\n'
+    printf -v "${outvar}" '%s' '/usr/local/lib/gcm'
 }
 
-GCM_LIB_DIR="$(_resolve_lib_dir)"
+_resolve_lib_dir GCM_LIB_DIR
 readonly GCM_LIB_DIR
 # shellcheck source=../lib/common.sh
 source "${GCM_LIB_DIR}/common.sh"
@@ -28,51 +29,27 @@ GCM_STATE_DIR="${GCM_STATE_DIR:-/var/lib/gcm}"
 export GCM_DRY_RUN=0
 export GCM_VERBOSE=0
 
-_gcm_usage() {
-    cat <<'EOF'
-Usage: gcm [global options] <subcommand> [options]
-
-Global options:
-  --config-dir <dir>   Configuration directory (default: /etc/gcm)
-  --dry-run            Validate and trace actions without changing host state
-  --help               Show this help message
-  --state-dir <dir>    Persistent state directory (default: /var/lib/gcm)
-  --verbose            Enable debug logging
-
-Subcommands:
-  login                Authenticate with Windscribe and persist auth.env
-  logout               Revoke Windscribe session and remove auth.env
-  connect              Start managed Windscribe and P2P systemd units
-  disconnect           Stop managed tunnels and restore host routing/DNS
-  reconcile            Idempotent tunnel/route/firewall reconciler
-  switch               Switch ws-inet exit location in place
-  p2p                  Manage P2P enrollment, endpoints, and SSE sync
-  status               Print redacted tunnel and P2P telemetry
-  doctor               Verify routes, firewall rules, DNS, and sync health
-EOF
-}
+_GCM_SUBCOMMANDS_HELP="Subcommands:
+  login       Authenticate with Windscribe and persist auth.env
+  logout      Revoke Windscribe session and remove auth.env
+  connect     Start managed Windscribe and P2P systemd units
+  disconnect  Stop managed tunnels and restore host routing/DNS
+  reconcile   Idempotent tunnel/route/firewall reconciler
+  switch      Switch ws-inet exit location in place
+  p2p         Manage P2P enrollment, endpoints, and SSE sync
+  status      Print redacted tunnel and P2P telemetry
+  doctor      Verify routes, firewall rules, DNS, and sync health"
 
 _cmd_login() {
     local force_init=0
     local username=""
-    while (($# > 0)); do
-        case "$1" in
-        --force-init)
-            force_init=1
-            shift
-            ;;
-        --username)
-            (($# >= 2)) || die "--username requires an argument"
-            username="$2"
-            shift 2
-            ;;
-        --help)
-            printf 'Usage: gcm login [--force-init] [--username <user>]\n'
-            return 0
-            ;;
-        *) die "Unknown login option: $1" ;;
-        esac
-    done
+    cli_reset
+    cli_set_help "Usage: gcm login [options]"
+    cli_define_flag "force_init" "-f|--force-init" \
+        "Force replacement of existing WireGuard key slot" 0
+    cli_define_option "username" "-u|--username" \
+        "Windscribe account username" 0 ""
+    cli_parse "$@"
     ((GCM_DRY_RUN == 1)) || require_root
     require_commands curl jq openssl base64 wg
     config_load "${GCM_CONFIG_DIR}"
@@ -83,19 +60,11 @@ _cmd_login() {
 
 _cmd_logout() {
     local purge_keys=0
-    while (($# > 0)); do
-        case "$1" in
-        --purge-keys)
-            purge_keys=1
-            shift
-            ;;
-        --help)
-            printf 'Usage: gcm logout [--purge-keys]\n'
-            return 0
-            ;;
-        *) die "Unknown logout option: $1" ;;
-        esac
-    done
+    cli_reset
+    cli_set_help "Usage: gcm logout [options]"
+    cli_define_flag "purge_keys" "-p|--purge-keys" \
+        "Remove local WireGuard keys in addition to auth.env" 0
+    cli_parse "$@"
     ((GCM_DRY_RUN == 1)) || require_root
     require_commands curl jq
     with_flock "${GCM_STATE_DIR}/state.lock" \
@@ -115,44 +84,25 @@ _require_optional_module() {
 main() {
     gcm_init_traps
 
-    while (($# > 0)); do
-        case "$1" in
-        --config-dir)
-            (($# >= 2)) || die "--config-dir requires an argument"
-            GCM_CONFIG_DIR="$2"
-            shift 2
-            ;;
-        --dry-run)
-            GCM_DRY_RUN=1
-            shift
-            ;;
-        --help)
-            _gcm_usage
-            return 0
-            ;;
-        --state-dir)
-            (($# >= 2)) || die "--state-dir requires an argument"
-            GCM_STATE_DIR="$2"
-            shift 2
-            ;;
-        --verbose)
-            GCM_VERBOSE=1
-            shift
-            ;;
-        --)
-            shift
-            break
-            ;;
-        -*) die "Unknown global option: $1" ;;
-        *) break ;;
-        esac
-    done
+    cli_reset
+    cli_set_help "Usage: gcm [global options] <subcommand> [options]" \
+        "${_GCM_SUBCOMMANDS_HELP}"
+    cli_define_option "GCM_CONFIG_DIR" "-c|--config-dir" \
+        "Configuration directory" 0 "${GCM_CONFIG_DIR}"
+    cli_define_flag "GCM_DRY_RUN" "-n|--dry-run" \
+        "Validate and trace actions without changing host state" 0
+    cli_define_option "GCM_STATE_DIR" "-s|--state-dir" \
+        "Persistent state directory" 0 "${GCM_STATE_DIR}"
+    cli_define_flag "GCM_VERBOSE" "-v|--verbose" \
+        "Enable debug logging" 0
+    cli_parse --stop-on-positional -- "$@"
 
-    if (($# == 0)); then
-        _gcm_usage >&2
+    if ((${#CLI_REMAINDER[@]} == 0)); then
+        cli_show_help >&2
         return 2
     fi
 
+    set -- "${CLI_REMAINDER[@]}"
     local subcmd="$1"
     shift
     case "${subcmd}" in
@@ -170,7 +120,7 @@ main() {
         _require_optional_module "status_doctor"
         "gcm_cmd_${subcmd}" "$@"
         ;;
-    help) _gcm_usage ;;
+    help) cli_show_help ;;
     *) die "Unknown subcommand: ${subcmd}" ;;
     esac
 }

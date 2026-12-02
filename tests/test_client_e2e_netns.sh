@@ -2,7 +2,9 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-REPO_ROOT="$(realpath "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/..")"
+_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
+REPO_ROOT="${_gcm_self%/*/*}"
+unset _gcm_self
 # shellcheck source=../lib/common.sh
 source "${REPO_ROOT}/lib/common.sh"
 # shellcheck source=../lib/config.sh
@@ -90,16 +92,16 @@ SRV_P2P_PUB="$(printf '%s' "${SRV_P2P_KEY}" | wg pubkey)"
 SRV_SW_KEY="$(wg genkey)"
 SRV_SW_PUB="$(printf '%s' "${SRV_SW_KEY}" | wg pubkey)"
 
-mkdir --parents "${TMP_DIR}/srv" "${TMP_DIR}/cfg" "${TMP_DIR}/st" \
+create_directory "${TMP_DIR}/srv" "${TMP_DIR}/cfg" "${TMP_DIR}/st" \
     "${TMP_DIR}/bin" /run/gcm-sync /var/lib/gcm-sync
-chmod 0755 "${TMP_DIR}" "${TMP_DIR}/srv" "${TMP_DIR}/bin"
+set_permissions 0755 "${TMP_DIR}" "${TMP_DIR}/srv" "${TMP_DIR}/bin"
 
 # Mock resolvectl logger inside PATH so D-Bus resolved is not touched.
 cat >"${TMP_DIR}/bin/resolvectl" <<SH
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "${TMP_DIR}/resolvectl.log"
 SH
-chmod 0755 "${TMP_DIR}/bin/resolvectl"
+set_permissions 0755 "${TMP_DIR}/bin/resolvectl"
 
 # Serve tailored Windscribe mock API inside NS_SRV pointing to local WG ports.
 cat >"${TMP_DIR}/srv_api.py" <<PY
@@ -227,8 +229,8 @@ nsenter --net="/run/netns/${NS_CLI}" -- \
 testpass
 EOF
 
-INET_PUB="$(cat "${TMP_DIR}/cfg/wg_inet.pub")"
-P2P_PUB="$(cat "${TMP_DIR}/cfg/wg_p2p_transport.pub")"
+INET_PUB="$(<"${TMP_DIR}/cfg/wg_inet.pub")"
+P2P_PUB="$(<"${TMP_DIR}/cfg/wg_p2p_transport.pub")"
 PSK_PATH="${TMP_DIR}/cfg/wg_inet.psk"
 P2P_PSK_PATH="${TMP_DIR}/cfg/wg_p2p_transport.psk"
 INET_IP="$(derive_hashed_ip "${INET_PUB}" "100.64.0.0/10")"
@@ -273,7 +275,7 @@ gcm_push_trap "_cleanup_e2e_extra"
 printf '%s' "${SRV_INET_KEY}" >"${TMP_DIR}/srv/i.key"
 printf '%s' "${SRV_P2P_KEY}" >"${TMP_DIR}/srv/p.key"
 printf '%s' "${SRV_SW_KEY}" >"${TMP_DIR}/srv/s.key"
-chmod 0600 "${TMP_DIR}"/srv/*.key
+set_permissions 0600 "${TMP_DIR}"/srv/*.key
 
 nsenter --net="/run/netns/${NS_SRV}" -- bash -euo pipefail -c "
     ip link add srv-inet type wireguard
@@ -316,7 +318,7 @@ cat >"${TMP_DIR}/peers_2.json" <<JSON
    "assigned_ip":"198.19.240.4","endpoint_ip":null,"endpoint_port":null}
 ]}
 JSON
-cp "${TMP_DIR}/peers_2.json" /run/gcm-sync/peers.json
+copy_file "${TMP_DIR}/peers_2.json" /run/gcm-sync/peers.json
 
 nsenter --net="/run/netns/${NS_CLI}" -- \
     "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
@@ -324,8 +326,8 @@ nsenter --net="/run/netns/${NS_CLI}" -- \
 
 # 1. Verify wg-p2p (0 -> 2 peers via setconf), ip rules, nft counters, doctor.
 nsenter --net="/run/netns/${NS_CLI}" -- bash -euo pipefail -c '
-    p_cnt=$(wg show wg-p2p peers | wc --lines)
-    [[ "${p_cnt}" -eq 2 ]]
+    mapfile -t _peers < <(wg show wg-p2p peers)
+    ((${#_peers[@]} == 2))
     mtu_line=$(ip link show dev wg-p2p)
     [[ "${mtu_line}" =~ mtu[[:space:]]+([0-9]+) ]]
     mtu_p2p="${BASH_REMATCH[1]}"
@@ -334,9 +336,8 @@ nsenter --net="/run/netns/${NS_CLI}" -- bash -euo pipefail -c '
     [[ "${r_dns}" == *"dev ws-inet"* ]]
     r_ex=$(ip route get 172.31.50.1)
     [[ "${r_ex}" == *"dev veth_cli1"* ]]
-    api_left=$(nft list set inet gcm api_ips | \
-        grep --count "172.30.0.1" || true)
-    [[ "${api_left}" -eq 0 ]]
+    api_set=$(nft list set inet gcm api_ips)
+    [[ "${api_set}" != *"172.30.0.1"* ]]
     st_j=$("'"${REPO_ROOT}"'/bin/gcm" --config-dir "'"${TMP_DIR}"'/cfg" \
         --state-dir "'"${TMP_DIR}"'/st" status --json)
     d_before=$(jq -r ".firewall.output_drop_packets" <<< "${st_j}")
@@ -360,22 +361,24 @@ cat >"${TMP_DIR}/peers_1.json" <<JSON
    "assigned_ip":"198.19.240.3","endpoint_ip":null,"endpoint_port":null}
 ]}
 JSON
-cp "${TMP_DIR}/peers_1.json" /run/gcm-sync/peers.json
+copy_file "${TMP_DIR}/peers_1.json" /run/gcm-sync/peers.json
 nsenter --net="/run/netns/${NS_CLI}" -- \
     "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
     --state-dir "${TMP_DIR}/st" reconcile --delta
-p_after1="$(nsenter --net="/run/netns/${NS_CLI}" -- wg show wg-p2p peers |
-    wc --lines)"
-[[ "${p_after1}" -eq 1 ]]
+mapfile -t _p1 < <(
+    nsenter --net="/run/netns/${NS_CLI}" -- wg show wg-p2p peers
+)
+((${#_p1[@]} == 1))
 
 printf '{"schema_version":1,"revision":3,"peers":[]}\n' \
     >/run/gcm-sync/peers.json
 nsenter --net="/run/netns/${NS_CLI}" -- \
     "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
     --state-dir "${TMP_DIR}/st" reconcile --delta
-p_after0="$(nsenter --net="/run/netns/${NS_CLI}" -- wg show wg-p2p peers |
-    wc --lines)"
-[[ "${p_after0}" -eq 0 ]]
+mapfile -t _p0 < <(
+    nsenter --net="/run/netns/${NS_CLI}" -- wg show wg-p2p peers
+)
+((${#_p0[@]} == 0))
 
 # 3. Verify Wi-Fi to LTE gateway flip retains exclude routing automatically.
 nsenter --net="/run/netns/${NS_CLI}" -- bash -euo pipefail -c '
@@ -388,13 +391,15 @@ nsenter --net="/run/netns/${NS_CLI}" -- bash -euo pipefail -c '
 '
 
 # 4. Verify switch --location (--inet-only) preserves ws-p2p / wg-p2p!
-wsp2p_ifindex_before="$(ip -n "${GCM_P2P_NS}" link show dev ws-p2p |
-    awk -F: 'NR==1{print $1}')"
+IFS=: read -r wsp2p_ifindex_before _ < <(
+    ip -n "${GCM_P2P_NS}" link show dev ws-p2p
+)
 nsenter --net="/run/netns/${NS_CLI}" -- \
     "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
     --state-dir "${TMP_DIR}/st" switch --location Switch
-wsp2p_ifindex_after="$(ip -n "${GCM_P2P_NS}" link show dev ws-p2p |
-    awk -F: 'NR==1{print $1}')"
+IFS=: read -r wsp2p_ifindex_after _ < <(
+    ip -n "${GCM_P2P_NS}" link show dev ws-p2p
+)
 [[ "${wsp2p_ifindex_before}" == "${wsp2p_ifindex_after}" ]]
 
 # 5. Verify 180s (configured 10s) stale-handshake recovery path triggers
@@ -414,16 +419,21 @@ nsenter --net="/run/netns/${NS_CLI}" -- \
     "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
     --state-dir "${TMP_DIR}/st" disconnect --system
 ! ip -n "${NS_CLI}" link show dev ws-inet 2>/dev/null
-! ip netns list | awk '{print $1}' |
-    grep --fixed-strings --line-regexp --quiet "${GCM_P2P_NS}"
+_assert_no_p2p_ns() {
+    local _ns _rest
+    while IFS=' ' read -r _ns _rest; do
+        [[ "${_ns}" != "${GCM_P2P_NS}" ]] || return 1
+    done < <(ip netns list)
+}
+_assert_no_p2p_ns
 
-sed --in-place 's/^WS_P2P_ENABLED=1/WS_P2P_ENABLED=0/' \
-    "${TMP_DIR}/cfg/config.env"
+cfg_raw="$(<"${TMP_DIR}/cfg/config.env")"
+printf '%s\n' "${cfg_raw/WS_P2P_ENABLED=1/WS_P2P_ENABLED=0}" \
+    >"${TMP_DIR}/cfg/config.env"
 nsenter --net="/run/netns/${NS_CLI}" -- \
     "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
     --state-dir "${TMP_DIR}/st" reconcile --init
-! ip netns list | awk '{print $1}' |
-    grep --fixed-strings --line-regexp --quiet "${GCM_P2P_NS}"
+_assert_no_p2p_ns
 nsenter --net="/run/netns/${NS_CLI}" -- ip link show dev wg-p2p >/dev/null
 nsenter --net="/run/netns/${NS_CLI}" -- \
     "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \

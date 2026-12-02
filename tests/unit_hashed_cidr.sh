@@ -2,7 +2,9 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-REPO_ROOT="$(realpath "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/..")"
+_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
+REPO_ROOT="${_gcm_self%/*/*}"
+unset _gcm_self
 # shellcheck source=../lib/common.sh
 source "${REPO_ROOT}/lib/common.sh"
 # shellcheck source=../lib/config.sh
@@ -112,7 +114,10 @@ printf 'PASS: %d HashedCIDR / HashedCIDRv6 vectors matched C++ oracle.\n' \
 
 # Test log_info spacing under IFS=$'\n\t' and ANSI stripping.
 log_out="$(log_info "alpha" "beta" "gamma")"
-_assert_eq "[${0##*/}] INFO: alpha beta gamma" "${log_out}" "log_info space"
+_assert_eq "[${0##*/}] alpha beta gamma" "${log_out}" "log_info space"
+
+dbg_out="$(GCM_VERBOSE=1 log_debug "dbg" "msg" 2>&1 >/dev/null)"
+_assert_eq "[${0##*/}] DEBUG: dbg msg" "${dbg_out}" "log_debug stderr"
 
 ansi_raw=$'\033[1;32m1234\033[0m\r\n\033[31mABCD\033[0m'
 ansi_clean="$(printf '%s' "${ansi_raw}" | strip_ansi)"
@@ -138,11 +143,11 @@ trap_trace="${tmp_dir}/traps.log"
     gcm_push_trap "printf 'second\n' >> '${trap_trace}'"
     false
 ) || true
-_assert_eq $'second\nfirst' "$(cat "${trap_trace}")" "LIFO trap order"
+_assert_eq $'second\nfirst' "$(<"${trap_trace}")" "LIFO trap order"
 
 # Test config.sh strict allowlist parsing and validation.
 cfg_dir="${tmp_dir}/cfg"
-mkdir --parents "${cfg_dir}"
+create_directory "${cfg_dir}"
 cat >"${cfg_dir}/config.env" <<'EOF'
 # comment
 WS_LOCATION="$(echo injected)"
@@ -195,9 +200,28 @@ while IFS=$'\t' read -r k ts; do
 done <<<"${hs_lines}"
 _assert_eq "pubB:1700000000" "${seen_nonzero}" "wg show tab + 0 ts"
 
-# CLI surface sanity checks (--help, unknown flag, invalid subcommand).
+# CLI surface & fluffy-couscous cli_parse checks.
 "${REPO_ROOT}/bin/gcm" --help >/dev/null
+"${REPO_ROOT}/bin/gcm" -h >/dev/null
 _assert_fails "unknown global option" "${REPO_ROOT}/bin/gcm" --bogus
 _assert_fails "unknown subcommand" "${REPO_ROOT}/bin/gcm" boguscmd
+_assert_fails "mutually exclusive reconcile" \
+    "${REPO_ROOT}/bin/gcm" --dry-run reconcile --init --delta
+
+cli_reset
+cli_define_option "T_OPT" "-o|--opt" "Test option" 1
+cli_define_flag "T_FLG" "-f|--flag" "Test flag" 0
+cli_parse --stop-on-positional -- -f --opt=hello subcmd --subarg
+_assert_eq "1" "${T_FLG}" "cli_parse short flag"
+_assert_eq "hello" "${T_OPT}" "cli_parse --opt=val"
+_assert_eq "subcmd" "${CLI_REMAINDER[0]}" "cli_parse remainder"
+_assert_fails "cli_parse missing req" bash -c \
+    'source "$1/lib/common.sh"
+     cli_define_option X "-x|--x" "Req" 1; cli_parse' \
+    _ "${REPO_ROOT}"
+_assert_fails "cli_parse flag value" bash -c \
+    'source "$1/lib/common.sh"
+     cli_define_flag F "-f|--flag" "Flg"; cli_parse -f=1' \
+    _ "${REPO_ROOT}"
 
 printf 'All unit_hashed_cidr.sh tests passed.\n'
