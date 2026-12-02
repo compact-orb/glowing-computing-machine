@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=$'\n\t'
+
+_resolve_lib_dir() {
+    local script_path
+    script_path="$(realpath "${BASH_SOURCE[0]}")"
+    local repo_lib
+    repo_lib="$(realpath "$(dirname "${script_path}")/../lib")"
+    if [[ -r "${repo_lib}/common.sh" ]]; then
+        printf '%s\n' "${repo_lib}"
+        return 0
+    fi
+    printf '/usr/local/lib/gcm\n'
+}
+
+GCM_LIB_DIR="$(_resolve_lib_dir)"
+readonly GCM_LIB_DIR
+# shellcheck source=../lib/common.sh
+source "${GCM_LIB_DIR}/common.sh"
+# shellcheck source=../lib/config.sh
+source "${GCM_LIB_DIR}/config.sh"
+# shellcheck source=../lib/windscribe_api.sh
+source "${GCM_LIB_DIR}/windscribe_api.sh"
+
+GCM_CONFIG_DIR="${GCM_CONFIG_DIR:-/etc/gcm}"
+GCM_STATE_DIR="${GCM_STATE_DIR:-/var/lib/gcm}"
+export GCM_DRY_RUN=0
+export GCM_VERBOSE=0
+
+_gcm_usage() {
+    cat <<'EOF'
+Usage: gcm [global options] <subcommand> [options]
+
+Global options:
+  --config-dir <dir>   Configuration directory (default: /etc/gcm)
+  --dry-run            Validate and trace actions without changing host state
+  --help               Show this help message
+  --state-dir <dir>    Persistent state directory (default: /var/lib/gcm)
+  --verbose            Enable debug logging
+
+Subcommands:
+  login                Authenticate with Windscribe and persist auth.env
+  logout               Revoke Windscribe session and remove auth.env
+  connect              Start managed Windscribe and P2P systemd units
+  disconnect           Stop managed tunnels and restore host routing/DNS
+  reconcile            Idempotent tunnel/route/firewall reconciler
+  switch               Switch ws-inet exit location in place
+  p2p                  Manage P2P enrollment, endpoints, and SSE sync
+  status               Print redacted tunnel and P2P telemetry
+  doctor               Verify routes, firewall rules, DNS, and sync health
+EOF
+}
+
+_cmd_login() {
+    local force_init=0
+    local username=""
+    while (($# > 0)); do
+        case "$1" in
+        --force-init)
+            force_init=1
+            shift
+            ;;
+        --username)
+            (($# >= 2)) || die "--username requires an argument"
+            username="$2"
+            shift 2
+            ;;
+        --help)
+            printf 'Usage: gcm login [--force-init] [--username <user>]\n'
+            return 0
+            ;;
+        *) die "Unknown login option: $1" ;;
+        esac
+    done
+    ((GCM_DRY_RUN == 1)) || require_root
+    require_commands curl jq openssl base64 wg
+    config_load "${GCM_CONFIG_DIR}"
+    with_flock "${GCM_STATE_DIR}/state.lock" \
+        ws_login_interactive "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
+        "${username}" "${force_init}"
+}
+
+_cmd_logout() {
+    local purge_keys=0
+    while (($# > 0)); do
+        case "$1" in
+        --purge-keys)
+            purge_keys=1
+            shift
+            ;;
+        --help)
+            printf 'Usage: gcm logout [--purge-keys]\n'
+            return 0
+            ;;
+        *) die "Unknown logout option: $1" ;;
+        esac
+    done
+    ((GCM_DRY_RUN == 1)) || require_root
+    require_commands curl jq
+    with_flock "${GCM_STATE_DIR}/state.lock" \
+        ws_logout_session "${GCM_CONFIG_DIR}" "${purge_keys}"
+}
+
+_require_optional_module() {
+    local module="${1:?missing module}"
+    local path="${GCM_LIB_DIR}/${module}.sh"
+    if [[ ! -r "${path}" ]]; then
+        die "Module ${module}.sh is not implemented yet in this phase."
+    fi
+    # shellcheck source=/dev/null
+    source "${path}"
+}
+
+main() {
+    gcm_init_traps
+
+    while (($# > 0)); do
+        case "$1" in
+        --config-dir)
+            (($# >= 2)) || die "--config-dir requires an argument"
+            GCM_CONFIG_DIR="$2"
+            shift 2
+            ;;
+        --dry-run)
+            GCM_DRY_RUN=1
+            shift
+            ;;
+        --help)
+            _gcm_usage
+            return 0
+            ;;
+        --state-dir)
+            (($# >= 2)) || die "--state-dir requires an argument"
+            GCM_STATE_DIR="$2"
+            shift 2
+            ;;
+        --verbose)
+            GCM_VERBOSE=1
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*) die "Unknown global option: $1" ;;
+        *) break ;;
+        esac
+    done
+
+    if (($# == 0)); then
+        _gcm_usage >&2
+        return 2
+    fi
+
+    local subcmd="$1"
+    shift
+    case "${subcmd}" in
+    login) _cmd_login "$@" ;;
+    logout) _cmd_logout "$@" ;;
+    connect | disconnect | reconcile | switch)
+        _require_optional_module "netns_wg"
+        "gcm_cmd_${subcmd}" "$@"
+        ;;
+    p2p)
+        _require_optional_module "p2p_control"
+        gcm_cmd_p2p "$@"
+        ;;
+    status | doctor)
+        _require_optional_module "status_doctor"
+        "gcm_cmd_${subcmd}" "$@"
+        ;;
+    help) _gcm_usage ;;
+    *) die "Unknown subcommand: ${subcmd}" ;;
+    esac
+}
+
+main "$@"

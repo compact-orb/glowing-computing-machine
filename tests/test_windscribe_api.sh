@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=$'\n\t'
+
+REPO_ROOT="$(realpath "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/..")"
+# shellcheck source=../lib/common.sh
+source "${REPO_ROOT}/lib/common.sh"
+# shellcheck source=../lib/config.sh
+source "${REPO_ROOT}/lib/config.sh"
+# shellcheck source=../lib/windscribe_api.sh
+source "${REPO_ROOT}/lib/windscribe_api.sh"
+
+gcm_init_traps
+
+missing_tools=()
+for cmd in curl jq openssl; do
+    if ! command -v "${cmd}" >/dev/null 2>&1; then
+        missing_tools+=("${cmd}")
+    fi
+done
+if ((${#missing_tools[@]} > 0)); then
+    printf 'SKIP: test_windscribe_api.sh requires: %s\n' \
+        "${missing_tools[*]}" >&2
+    exit 77
+fi
+
+tmp_dir="$(gcm_mktemp_dir)"
+port_file="${tmp_dir}/mock.port"
+mock_pid=""
+
+_stop_mock() {
+    if [[ -n "${mock_pid}" ]]; then
+        kill "${mock_pid}" 2>/dev/null || true
+        wait "${mock_pid}" 2>/dev/null || true
+    fi
+}
+gcm_push_trap "_stop_mock"
+
+python3 "${REPO_ROOT}/tests/mock_windscribe_api.py" \
+    --large-inventory \
+    --port-file "${port_file}" &
+mock_pid="$!"
+
+for _ in $(seq 1 50); do
+    if [[ -s "${port_file}" ]]; then
+        break
+    fi
+    sleep 0.1
+done
+[[ -s "${port_file}" ]] || die "Mock Windscribe API failed to bind port"
+
+MOCK_PORT="$(cat "${port_file}")"
+export WS_API_BASE="http://127.0.0.1:${MOCK_PORT}"
+export WS_RETRY_SLEEP_SEC=0
+export GCM_FORCE_STDIN=1
+
+_assert_eq() {
+    local expected="$1" actual="$2" label="$3"
+    if [[ "${expected}" != "${actual}" ]]; then
+        printf 'FAIL [%s]: expected=%s actual=%s\n' \
+            "${label}" "${expected}" "${actual}" >&2
+        exit 1
+    fi
+}
+
+# 1. Test MyIp with Bearer 0 -> user_ip extraction.
+ip_res="$(ws_myip)"
+_assert_eq "203.0.113.55" "${ip_res}" "MyIp user_ip"
+
+# 2. Test Base64 CAPTCHA login + key generation + WgConfigs/init + auth.env.
+cfg_a="${tmp_dir}/cfg_a"
+st_a="${tmp_dir}/st_a"
+mkdir --parents "${cfg_a}" "${st_a}"
+export WS_P2P_ENABLED=0
+config_set_defaults
+
+if ! command -v wg >/dev/null 2>&1; then
+    # Provide deterministic valid 32-byte keypair stub for keygen tests only.
+    fake_bin="${tmp_dir}/fake_wg"
+    mkdir --parents "${fake_bin}"
+    cat >"${fake_bin}/wg" <<'SH'
+#!/usr/bin/env bash
+if [[ "$1" == "genkey" ]]; then
+    openssl rand -base64 32
+elif [[ "$1" == "pubkey" ]]; then
+    openssl rand -base64 32
+fi
+SH
+    chmod 0755 "${fake_bin}/wg"
+    PATH="${fake_bin}:${PATH}"
+fi
+
+# shellcheck disable=SC2034
+GCM_DRY_RUN=0
+ws_login_interactive "${cfg_a}" "${st_a}" "user_captcha" 0 <<'EOF'
+goodpass
+9421
+EOF
+config_load_auth "${cfg_a}"
+_assert_eq "sess-user_captcha" "${SESSION_AUTH_HASH}" "captcha login hash"
+_assert_eq "1" "${WS_IS_PREMIUM}" "captcha is_premium"
+_assert_eq "cHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcGs=" \
+    "$(cat "${cfg_a}/wg_inet.psk")" "wg_inet.psk persisted"
+
+# 3. Test 2FA flow (1340 missing -> 1341 bad -> valid 123456).
+cfg_b="${tmp_dir}/cfg_b"
+mkdir --parents "${cfg_b}"
+ws_login_interactive "${cfg_b}" "${st_a}" "user_2fa" 0 <<'EOF'
+goodpass
+000000
+123456
+EOF
+config_load_auth "${cfg_b}"
+_assert_eq "sess-user_2fa" "${SESSION_AUTH_HASH}" "2FA login hash"
+
+# 4. Test Node Selection over >150KB inventory (fd omitted, nullable ip3).
+node_p2p="${tmp_dir}/node_p2p.json"
+ws_select_node "${SESSION_AUTH_HASH}" "US" "" 1 1 "" "${node_p2p}"
+_assert_eq "us-east-good.windscribe.com" \
+    "$(jq -r '.host' "${node_p2p}")" "P2P selection skips fd=1 and null ip3"
+_assert_eq "198.51.100.22" \
+    "$(jq -r '.endpoint_ip' "${node_p2p}")" "PortMap ip3"
+_assert_eq "443" "$(jq -r '.port' "${node_p2p}")" "PortMap WireGuard port"
+
+node_nop2p="${tmp_dir}/node_nop2p.json"
+ws_select_node "${SESSION_AUTH_HASH}" "MIA" "" 0 0 "" "${node_nop2p}"
+_assert_eq "us-mia-nop2p.windscribe.com" \
+    "$(jq -r '.host' "${node_nop2p}")" "Free/non-P2P node filter"
+
+# 5. Test WgConfigs/init 1310 single retry and 1313 -> force_init=1 flow.
+pub_test="$(cat "${cfg_a}/wg_inet.pub")"
+wgi_out="${tmp_dir}/wgi_retry.json"
+ws_wg_init "${SESSION_AUTH_HASH}" "${pub_test}" "retry-1310" 0 "${wgi_out}"
+_assert_eq "10.255.255.3" \
+    "$(jq -r '.data.config.DNS' "${wgi_out}")" "1310 retry + dynamic DNS"
+
+if (ws_wg_init "${SESSION_AUTH_HASH}" "${pub_test}" "fourth-slot" 0 \
+    "${tmp_dir}/wgi_1313.json") 2>/dev/null; then
+    die "Expected 1313 without force_init=1 to fail"
+fi
+ws_wg_init "${SESSION_AUTH_HASH}" "${pub_test}" "fourth-slot" 1 \
+    "${tmp_dir}/wgi_force.json"
+
+# 6. Test tunnels.json persistence and DELETE /Session logout + purge.
+sample_tj='{"schema_version":1,"api_ips":["198.51.100.5"],"ws_inet":null}'
+tunnels_state_write "${st_a}" "${sample_tj}"
+_assert_eq "198.51.100.5" \
+    "$(tunnels_state_read "${st_a}" | jq -r '.api_ips[0]')" "tunnels.json"
+
+ws_logout_session "${cfg_a}" 1
+[[ ! -e "${cfg_a}/auth.env" ]] || die "auth.env not removed on logout"
+[[ ! -e "${cfg_a}/wg_inet.key" ]] || die "wg_inet.key not purged"
+
+printf 'All test_windscribe_api.sh tests passed.\n'

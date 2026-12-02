@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=$'\n\t'
+
+REPO_ROOT="$(realpath "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/..")"
+# shellcheck source=../lib/common.sh
+source "${REPO_ROOT}/lib/common.sh"
+# shellcheck source=../lib/config.sh
+source "${REPO_ROOT}/lib/config.sh"
+# shellcheck source=../lib/windscribe_api.sh
+source "${REPO_ROOT}/lib/windscribe_api.sh"
+
+gcm_init_traps
+
+_assert_eq() {
+    local expected="$1"
+    local actual="$2"
+    local label="$3"
+    if [[ "${expected}" != "${actual}" ]]; then
+        printf 'FAIL [%s]: expected=%q actual=%q\n' \
+            "${label}" "${expected}" "${actual}" >&2
+        exit 1
+    fi
+}
+
+_assert_fails() {
+    local label="$1"
+    shift
+    if ("$@") >/dev/null 2>&1; then
+        printf 'FAIL [%s]: expected non-zero exit\n' "${label}" >&2
+        exit 1
+    fi
+}
+
+# Generate test keys in Python, including keys whose SHA-256 contains 0x00 bytes
+# at offset 0 and in IPv6-mapped ranges, plus Desktop-App C++-equivalent oracle.
+mapfile -t VECTORS < <(
+    python3 - <<'PY'
+import base64
+import hashlib
+import ipaddress
+
+def find_key_with_zero(offset):
+    for i in range(1, 50000):
+        raw = i.to_bytes(32, "little")
+        d = hashlib.sha256(raw).digest()
+        if d[offset] == 0:
+            return base64.b64encode(raw).decode()
+    raise RuntimeError(f"no key found with zero at {offset}")
+
+keys = [
+    base64.b64encode(bytes(range(32))).decode(),
+    find_key_with_zero(0),
+    find_key_with_zero(2),
+    find_key_with_zero(8),
+]
+
+cidrs_v4 = ["100.64.0.0/10", "10.0.0.0/8", "172.16.128.0/17", "192.0.2.5/32"]
+cidrs_v6 = [
+    "fd00:1234::/48",
+    "2607:f010::/53",
+    "2001:db8::/64",
+    "fe80::/120",
+    "::/128",
+]
+
+def oracle_v4(pub_b64, cidr):
+    key_bytes = base64.b64decode(pub_b64)
+    digest = hashlib.sha256(key_bytes).digest()
+    h = (digest[0] << 24) | (digest[1] << 16) | (digest[2] << 8) | digest[3]
+    net = ipaddress.IPv4Network(cidr, strict=False)
+    prefix = net.prefixlen
+    host_bits = 32 - prefix
+    host_mask = 0xFFFFFFFF if host_bits == 32 else (1 << host_bits) - 1
+    net_mask = (~host_mask) & 0xFFFFFFFF
+    ip_int = (int(net.network_address) & net_mask) | (h & host_mask)
+    return f"{ipaddress.IPv4Address(ip_int)}/32"
+
+def oracle_v6(pub_b64, cidr):
+    key_bytes = base64.b64decode(pub_b64)
+    digest = hashlib.sha256(key_bytes).digest()
+    addr_s, pref_s = cidr.split("/")
+    prefix = int(pref_s)
+    buf = bytearray(ipaddress.IPv6Address(addr_s).packed)
+    for i in range(prefix, 128):
+        b_idx = i // 8
+        b_bit = 7 - (i % 8)
+        h_bit_pos = i - prefix
+        h_idx = h_bit_pos // 8
+        h_bit = 7 - (h_bit_pos % 8)
+        if digest[h_idx] & (1 << h_bit):
+            buf[b_idx] |= (1 << b_bit)
+        else:
+            buf[b_idx] &= ~(1 << b_bit) & 0xFF
+    return f"{ipaddress.IPv6Address(bytes(buf))}/128"
+
+for k in keys:
+    for c in cidrs_v4:
+        print(f"{k}\t{c}\t{oracle_v4(k, c)}")
+    for c in cidrs_v6:
+        print(f"{k}\t{c}\t{oracle_v6(k, c)}")
+PY
+)
+
+for row in "${VECTORS[@]}"; do
+    IFS=$'\t' read -r pub cidr expected <<<"${row}"
+    actual="$(derive_hashed_ip "${pub}" "${cidr}")"
+    _assert_eq "${expected}" "${actual}" "HashedCIDR ${cidr}"
+done
+printf 'PASS: %d HashedCIDR / HashedCIDRv6 vectors matched C++ oracle.\n' \
+    "${#VECTORS[@]}"
+
+# Test log_info spacing under IFS=$'\n\t' and ANSI stripping.
+log_out="$(log_info "alpha" "beta" "gamma")"
+_assert_eq "[${0##*/}] INFO: alpha beta gamma" "${log_out}" "log_info space"
+
+ansi_raw=$'\033[1;32m1234\033[0m\r\n\033[31mABCD\033[0m'
+ansi_clean="$(printf '%s' "${ansi_raw}" | strip_ansi)"
+_assert_eq $'1234\nABCD' "${ansi_clean}" "strip_ansi"
+
+_assert_eq '<unset>' "$(redact_secret '')" "redact empty"
+_assert_eq '[REDACTED:6]' "$(redact_secret 'secret')" "redact short"
+_assert_eq 'abcd...[REDACTED:12]' "$(redact_secret 'abcdefghijkl')" \
+    "redact long"
+
+# Test LIFO trap stack cleanup and atomic secret file permissions.
+tmp_dir="$(gcm_mktemp_dir)"
+_assert_eq "0" "$([[ -d "${tmp_dir}" ]] && echo 0 || echo 1)" "tmp exists"
+write_secret_file "${tmp_dir}/sec.key" "0600" "topsecret"$'\n'
+mode="$(stat --format='%a' "${tmp_dir}/sec.key")"
+_assert_eq "600" "${mode}" "atomic 0600 mode"
+
+# Test LIFO exit trap inside subshell.
+trap_trace="${tmp_dir}/traps.log"
+(
+    gcm_init_traps
+    gcm_push_trap "printf 'first\n' >> '${trap_trace}'"
+    gcm_push_trap "printf 'second\n' >> '${trap_trace}'"
+    false
+) || true
+_assert_eq $'second\nfirst' "$(cat "${trap_trace}")" "LIFO trap order"
+
+# Test config.sh strict allowlist parsing and validation.
+cfg_dir="${tmp_dir}/cfg"
+mkdir --parents "${cfg_dir}"
+cat >"${cfg_dir}/config.env" <<'EOF'
+# comment
+WS_LOCATION="$(echo injected)"
+WS_P2P_ENABLED=1
+P2P_SUBNET="198.19.240.0/24"
+ALLOW_LAN_BYPASS=0
+EOF
+cat >"${cfg_dir}/excludes.cidr" <<'EOF'
+# LAN bypasses
+192.168.1.0/24 # home
+fd12:3456:789a::/48
+EOF
+config_load "${cfg_dir}"
+_assert_eq '$(echo injected)' "${WS_LOCATION}" "no shell expansion in env"
+_assert_eq "1" "${WS_P2P_ENABLED}" "WS_P2P_ENABLED parsed"
+_assert_eq "192.168.1.0/24" "${GCM_EXCLUDES_V4[0]}" "v4 exclude parsed"
+_assert_eq "fd12:3456:789a::/48" "${GCM_EXCLUDES_V6[0]}" "v6 exclude parsed"
+
+# Disallowed key check.
+printf 'EVIL_KEY=1\n' >"${cfg_dir}/bad_key.env"
+_assert_fails "disallowed key" \
+    parse_env_allowlist "${cfg_dir}/bad_key.env" "${_GCM_CONFIG_KEYS_RE}"
+
+# Out-of-range P2P_SUBNET check.
+cat >"${cfg_dir}/config.env" <<'EOF'
+P2P_SUBNET=10.20.30.0/24
+EOF
+_assert_fails "out of range P2P_SUBNET" config_load "${cfg_dir}"
+
+# Duplicate fwmark check.
+cat >"${cfg_dir}/config.env" <<'EOF'
+MARK_INET=0x51801
+MARK_P2P=0x51801
+EOF
+_assert_fails "duplicate fwmark" config_load "${cfg_dir}"
+
+# Mark outside 0x51800/0xfff00 domain check.
+cat >"${cfg_dir}/config.env" <<'EOF'
+MARK_API=0x99999
+EOF
+_assert_fails "mark outside bitmask domain" config_load "${cfg_dir}"
+
+# Tab-delimited latest-handshakes edge check (ts == 0 vs positive ts).
+hs_lines=$'pubA\t0\npubB\t1700000000'
+seen_nonzero=""
+while IFS=$'\t' read -r k ts; do
+    if ((ts > 0)); then
+        seen_nonzero="${k}:${ts}"
+    fi
+done <<<"${hs_lines}"
+_assert_eq "pubB:1700000000" "${seen_nonzero}" "wg show tab + 0 ts"
+
+# CLI surface sanity checks (--help, unknown flag, invalid subcommand).
+"${REPO_ROOT}/bin/gcm" --help >/dev/null
+_assert_fails "unknown global option" "${REPO_ROOT}/bin/gcm" --bogus
+_assert_fails "unknown subcommand" "${REPO_ROOT}/bin/gcm" boguscmd
+
+printf 'All unit_hashed_cidr.sh tests passed.\n'

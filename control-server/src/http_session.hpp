@@ -1,0 +1,151 @@
+#pragma once
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <set>
+#include <string>
+
+#include <boost/asio.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
+
+#include "store.hpp"
+
+namespace gcm {
+
+namespace asio = boost::asio;
+namespace beast = boost::beast;
+namespace http = beast::http;
+using stream_protocol = asio::local::stream_protocol;
+
+struct ServerConfig {
+    std::string edge_secret;
+    std::string bootstrap_secret;
+    std::size_t max_sse_clients = 128;
+    std::size_t max_sse_queue_bytes = 256 * 1024;
+    int ping_interval_sec = 20;
+    int sse_max_age_sec = 0;
+    double rate_limit_rps = 50.0;
+    double rate_limit_burst = 100.0;
+};
+
+class TokenBucket {
+public:
+    TokenBucket(double rps, double burst)
+        : rps_(rps), burst_(burst), tokens_(burst),
+          last_(std::chrono::steady_clock::now()) {}
+
+    void configure(double rps, double burst) {
+        rps_ = rps;
+        burst_ = burst;
+        if (tokens_ > burst_) {
+            tokens_ = burst_;
+        }
+    }
+
+    bool consume() {
+        if (rps_ <= 0.0) {
+            return true;
+        }
+        auto now = std::chrono::steady_clock::now();
+        double elapsed = std::chrono::duration<double>(now - last_).count();
+        last_ = now;
+        tokens_ = std::min(burst_, tokens_ + elapsed * rps_);
+        if (tokens_ < 1.0) {
+            return false;
+        }
+        tokens_ -= 1.0;
+        return true;
+    }
+
+private:
+    double rps_;
+    double burst_;
+    double tokens_;
+    std::chrono::steady_clock::time_point last_;
+};
+
+class SseSession;
+
+class SseHub {
+public:
+    SseHub(asio::io_context &ioc, Store &store, const ServerConfig &cfg);
+
+    std::size_t client_count() const { return sessions_.size(); }
+    void add_session(const std::shared_ptr<SseSession> &sess);
+    void remove_session(SseSession *sess);
+
+    void broadcast_snapshot(const Snapshot &snap);
+    void sync_from_db();
+    void stop_all();
+
+private:
+    void arm_poll_timer();
+
+    Store &store_;
+    const ServerConfig &cfg_;
+    asio::steady_timer poll_timer_;
+    std::int64_t last_seen_revision_ = 0;
+    std::set<std::shared_ptr<SseSession>> sessions_;
+};
+
+class SseSession : public std::enable_shared_from_this<SseSession> {
+public:
+    SseSession(stream_protocol::socket socket, SseHub &hub, Store &store,
+               const ServerConfig &cfg, std::string device_id,
+               std::string request_id, std::optional<std::int64_t> last_event_id);
+
+    void start();
+    void enqueue_frame(std::string frame);
+    void close();
+    const std::string &device_id() const { return device_id_; }
+
+private:
+    void schedule_ping();
+    void schedule_max_age();
+    void do_write();
+
+    stream_protocol::socket socket_;
+    SseHub &hub_;
+    Store &store_;
+    const ServerConfig &cfg_;
+    std::string device_id_;
+    std::string request_id_;
+    std::optional<std::int64_t> last_event_id_;
+    asio::steady_timer ping_timer_;
+    asio::steady_timer max_age_timer_;
+    std::deque<std::string> write_queue_;
+    std::size_t queued_bytes_ = 0;
+    bool writing_ = false;
+    bool closed_ = false;
+};
+
+class HttpSession : public std::enable_shared_from_this<HttpSession> {
+public:
+    HttpSession(stream_protocol::socket socket, Store &store, SseHub &hub,
+                const ServerConfig &cfg, TokenBucket &limiter);
+
+    void start();
+
+private:
+    void do_read();
+    void handle_request(http::request<http::string_body> req);
+    void send_json(http::status status, const nlohmann::json &body,
+                   const std::string &req_id, bool keep_alive);
+    void send_error(http::status status, const std::string &code,
+                    const std::string &msg, const std::string &req_id,
+                    bool keep_alive);
+
+    stream_protocol::socket socket_;
+    Store &store_;
+    SseHub &hub_;
+    const ServerConfig &cfg_;
+    TokenBucket &limiter_;
+    beast::flat_buffer buffer_;
+    std::optional<http::request_parser<http::string_body>> parser_;
+};
+
+} // namespace gcm

@@ -1,0 +1,908 @@
+#include "store.hpp"
+
+#include <arpa/inet.h>
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#include <sqlite3.h>
+
+#include <array>
+#include <charconv>
+#include <ctime>
+#include <unordered_set>
+
+namespace gcm {
+
+namespace {
+
+constexpr std::uint32_t kRfc2544Base = 0xC6120000U; // 198.18.0.0
+constexpr std::uint32_t kRfc2544Mask = 0xFFFE0000U; // /15
+
+class TxGuard {
+public:
+    explicit TxGuard(sqlite3 *db) : db_(db) {}
+    ~TxGuard() {
+        if (active_ && db_ != nullptr) {
+            sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+        }
+    }
+    bool begin(std::string *err_msg) {
+        char *err = nullptr;
+        int rc = sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, &err);
+        if (rc != SQLITE_OK) {
+            if (err_msg) {
+                *err_msg = err ? err : sqlite3_errmsg(db_);
+            }
+            sqlite3_free(err);
+            return false;
+        }
+        active_ = true;
+        return true;
+    }
+    bool commit(std::string *err_msg) {
+        char *err = nullptr;
+        int rc = sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, &err);
+        if (rc != SQLITE_OK) {
+            if (err_msg) {
+                *err_msg = err ? err : sqlite3_errmsg(db_);
+            }
+            sqlite3_free(err);
+            return false;
+        }
+        active_ = false;
+        return true;
+    }
+
+private:
+    sqlite3 *db_ = nullptr;
+    bool active_ = false;
+};
+
+struct StmtGuard {
+    sqlite3_stmt *stmt = nullptr;
+    ~StmtGuard() {
+        if (stmt != nullptr) {
+            sqlite3_finalize(stmt);
+        }
+    }
+};
+
+std::string to_hex(const unsigned char *buf, std::size_t len) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.resize(len * 2);
+    for (std::size_t i = 0; i < len; ++i) {
+        out[2 * i] = kHex[(buf[i] >> 4) & 0xF];
+        out[2 * i + 1] = kHex[buf[i] & 0xF];
+    }
+    return out;
+}
+
+bool sha256_raw(std::string_view input,
+                std::array<unsigned char, 32> *out) {
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx) {
+        return false;
+    }
+    unsigned int out_len = 0;
+    bool ok = EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1 &&
+              EVP_DigestUpdate(ctx, input.data(), input.size()) == 1 &&
+              EVP_DigestFinal_ex(ctx, out->data(), &out_len) == 1 &&
+              out_len == 32;
+    EVP_MD_CTX_free(ctx);
+    return ok;
+}
+
+std::optional<std::string> col_opt_text(sqlite3_stmt *s, int col) {
+    if (sqlite3_column_type(s, col) == SQLITE_NULL) {
+        return std::nullopt;
+    }
+    const unsigned char *txt = sqlite3_column_text(s, col);
+    int len = sqlite3_column_bytes(s, col);
+    if (!txt) {
+        return std::string();
+    }
+    return std::string(reinterpret_cast<const char *>(txt),
+                       static_cast<std::size_t>(len));
+}
+
+} // namespace
+
+std::string sha256_hex(std::string_view input) {
+    std::array<unsigned char, 32> digest{};
+    if (!sha256_raw(input, &digest)) {
+        return {};
+    }
+    return to_hex(digest.data(), digest.size());
+}
+
+std::string random_hex_token(std::size_t num_bytes) {
+    std::vector<unsigned char> buf(num_bytes);
+    if (RAND_bytes(buf.data(), static_cast<int>(buf.size())) != 1) {
+        return {};
+    }
+    return to_hex(buf.data(), buf.size());
+}
+
+bool constant_time_equal(std::string_view a, std::string_view b) {
+    std::array<unsigned char, 32> da{};
+    std::array<unsigned char, 32> db{};
+    if (!sha256_raw(a, &da) || !sha256_raw(b, &db)) {
+        return false;
+    }
+    return CRYPTO_memcmp(da.data(), db.data(), 32) == 0 && !a.empty();
+}
+
+bool parse_ipv4(std::string_view text, std::uint32_t *out) {
+    if (text.empty() || text.size() > 15) {
+        return false;
+    }
+    std::string s(text);
+    struct in_addr addr{};
+    if (inet_pton(AF_INET, s.c_str(), &addr) != 1) {
+        return false;
+    }
+    std::uint32_t host_ip = ntohl(addr.s_addr);
+    if (format_ipv4(host_ip) != text) {
+        return false;
+    }
+    if (out) {
+        *out = host_ip;
+    }
+    return true;
+}
+
+std::string format_ipv4(std::uint32_t ip) {
+    struct in_addr addr{};
+    addr.s_addr = htonl(ip);
+    char buf[INET_ADDRSTRLEN] = {};
+    if (!inet_ntop(AF_INET, &addr, buf, sizeof(buf))) {
+        return {};
+    }
+    return std::string(buf);
+}
+
+bool is_valid_unicast_ipv4(std::string_view text) {
+    std::uint32_t ip = 0;
+    if (!parse_ipv4(text, &ip)) {
+        return false;
+    }
+    std::uint32_t first_octet = (ip >> 24) & 0xFFU;
+    if (first_octet == 0 || first_octet == 127 || first_octet >= 224) {
+        return false;
+    }
+    if ((ip & 0xFFFF0000U) == 0xA9FE0000U) { // 169.254.0.0/16 link-local
+        return false;
+    }
+    return true;
+}
+
+bool parse_rfc2544_subnet(std::string_view cidr, SubnetRange *out,
+                          std::string *err_msg) {
+    auto slash = cidr.find('/');
+    if (slash == std::string_view::npos || slash == 0 ||
+        slash + 1 >= cidr.size()) {
+        if (err_msg) *err_msg = "Subnet must be in IPv4 CIDR notation";
+        return false;
+    }
+    std::uint32_t net = 0;
+    if (!parse_ipv4(cidr.substr(0, slash), &net)) {
+        if (err_msg) *err_msg = "Invalid IPv4 address in subnet";
+        return false;
+    }
+    int prefix = -1;
+    auto psv = cidr.substr(slash + 1);
+    auto res = std::from_chars(psv.data(), psv.data() + psv.size(), prefix);
+    if (res.ec != std::errc() || res.ptr != psv.data() + psv.size() ||
+        prefix < 15 || prefix > 29) {
+        if (err_msg) *err_msg = "Subnet prefix must be /15../29";
+        return false;
+    }
+    std::uint32_t host_mask = (1ULL << (32 - prefix)) - 1U;
+    std::uint32_t netmask = ~host_mask;
+    if ((net & host_mask) != 0) {
+        if (err_msg) *err_msg = "Subnet address has host bits set";
+        return false;
+    }
+    if ((net & kRfc2544Mask) != kRfc2544Base) {
+        if (err_msg) *err_msg = "Subnet must fall inside 198.18.0.0/15";
+        return false;
+    }
+    if (out) {
+        out->network = net;
+        out->netmask = netmask;
+        out->first_host = net + 2; // Keep .1 unused to avoid gateway clash
+        out->last_host = (net | host_mask) - 1;
+    }
+    return true;
+}
+
+bool is_valid_device_id(std::string_view id) {
+    if (id.empty() || id.size() > 64) {
+        return false;
+    }
+    for (unsigned char c : id) {
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_valid_wg_pubkey(std::string_view b64) {
+    if (b64.size() != 44 || b64[43] != '=') {
+        return false;
+    }
+    for (std::size_t i = 0; i < 43; ++i) {
+        unsigned char c = static_cast<unsigned char>(b64[i]);
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '+' || c == '/';
+        if (!ok) {
+            return false;
+        }
+    }
+    unsigned char out[48] = {};
+    int decoded = EVP_DecodeBlock(
+        out, reinterpret_cast<const unsigned char *>(b64.data()), 44);
+    if (decoded < 0) {
+        return false;
+    }
+    // 44 base64 chars with 1 trailing '=' always encode 32 bytes;
+    // verify canonical WireGuard clamping (last char encodes top 2 bits 0).
+    return decoded == 33 || decoded == 32;
+}
+
+std::string sanitize_request_id(std::string_view raw) {
+    std::string out;
+    out.reserve(64);
+    for (unsigned char c : raw) {
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (ok) {
+            out.push_back(static_cast<char>(c));
+            if (out.size() == 64) {
+                break;
+            }
+        }
+    }
+    if (out.empty()) {
+        return random_hex_token(8);
+    }
+    return out;
+}
+
+nlohmann::json peer_to_json(const PeerRecord &p) {
+    nlohmann::json obj = {
+        {"device_id", p.device_id},
+        {"wg_p2p_pubkey", p.wg_p2p_pubkey},
+        {"assigned_ip", p.assigned_ip},
+        {"endpoint_ip", nullptr},
+        {"endpoint_port", nullptr},
+    };
+    if (p.endpoint_ip.has_value() && p.endpoint_port.has_value()) {
+        obj["endpoint_ip"] = *p.endpoint_ip;
+        obj["endpoint_port"] = *p.endpoint_port;
+    }
+    return obj;
+}
+
+nlohmann::json snapshot_to_json(const Snapshot &s) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto &p : s.peers) {
+        arr.push_back(peer_to_json(p));
+    }
+    return {
+        {"schema_version", 1},
+        {"revision", s.revision},
+        {"peers", std::move(arr)},
+    };
+}
+
+Store::~Store() {
+    if (db_ != nullptr) {
+        sqlite3_close(db_);
+        db_ = nullptr;
+    }
+}
+
+bool Store::exec_sql(const char *sql, std::string *err_msg) {
+    char *err = nullptr;
+    int rc = sqlite3_exec(db_, sql, nullptr, nullptr, &err);
+    if (rc != SQLITE_OK) {
+        if (err_msg) {
+            *err_msg = err ? err : sqlite3_errmsg(db_);
+        }
+        sqlite3_free(err);
+        return false;
+    }
+    return true;
+}
+
+bool Store::open(const std::string &db_path, const SubnetRange &subnet,
+                 std::string *err_msg) {
+    subnet_ = subnet;
+    int rc = sqlite3_open_v2(
+        db_path.c_str(), &db_,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+    if (rc != SQLITE_OK) {
+        if (err_msg) {
+            *err_msg = db_ ? sqlite3_errmsg(db_) : "sqlite3_open_v2 failed";
+        }
+        if (db_) {
+            sqlite3_close(db_);
+            db_ = nullptr;
+        }
+        return false;
+    }
+    sqlite3_busy_timeout(db_, 5000);
+
+    static constexpr const char *kInitSql = R"SQL(
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS devices (
+    device_id TEXT PRIMARY KEY,
+    wg_p2p_pubkey TEXT NOT NULL UNIQUE,
+    assigned_ip TEXT NOT NULL UNIQUE,
+    endpoint_ip TEXT,
+    endpoint_port INTEGER,
+    token_hash TEXT NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '1');
+INSERT OR IGNORE INTO meta (key, value) VALUES ('revision', '0');
+)SQL";
+    if (!exec_sql(kInitSql, err_msg)) {
+        return false;
+    }
+
+    StmtGuard st;
+    if (sqlite3_prepare_v2(
+            db_, "SELECT value FROM meta WHERE key = 'schema_version';",
+            -1, &st.stmt, nullptr) != SQLITE_OK) {
+        if (err_msg) *err_msg = sqlite3_errmsg(db_);
+        return false;
+    }
+    if (sqlite3_step(st.stmt) != SQLITE_ROW) {
+        if (err_msg) *err_msg = "Missing meta.schema_version";
+        return false;
+    }
+    auto ver = col_opt_text(st.stmt, 0);
+    if (!ver.has_value() || *ver != "1") {
+        if (err_msg) *err_msg = "Unsupported DB schema_version";
+        return false;
+    }
+    return true;
+}
+
+std::int64_t Store::read_revision_locked() {
+    StmtGuard st;
+    if (sqlite3_prepare_v2(
+            db_,
+            "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'revision';",
+            -1, &st.stmt, nullptr) != SQLITE_OK) {
+        return 0;
+    }
+    if (sqlite3_step(st.stmt) == SQLITE_ROW) {
+        return sqlite3_column_int64(st.stmt, 0);
+    }
+    return 0;
+}
+
+bool Store::bump_revision_locked(std::int64_t *new_rev, std::string *err_msg) {
+    if (!exec_sql(
+            "UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) "
+            "WHERE key = 'revision';",
+            err_msg)) {
+        return false;
+    }
+    *new_rev = read_revision_locked();
+    return true;
+}
+
+std::vector<PeerRecord> Store::fetch_active_peers_locked() {
+    std::vector<PeerRecord> peers;
+    StmtGuard st;
+    const char *sql =
+        "SELECT device_id, wg_p2p_pubkey, assigned_ip, endpoint_ip, "
+        "endpoint_port FROM devices WHERE revoked = 0 ORDER BY assigned_ip ASC;";
+    if (sqlite3_prepare_v2(db_, sql, -1, &st.stmt, nullptr) != SQLITE_OK) {
+        return peers;
+    }
+    while (sqlite3_step(st.stmt) == SQLITE_ROW) {
+        PeerRecord p;
+        p.device_id = col_opt_text(st.stmt, 0).value_or("");
+        p.wg_p2p_pubkey = col_opt_text(st.stmt, 1).value_or("");
+        p.assigned_ip = col_opt_text(st.stmt, 2).value_or("");
+        p.endpoint_ip = col_opt_text(st.stmt, 3);
+        if (sqlite3_column_type(st.stmt, 4) != SQLITE_NULL) {
+            p.endpoint_port = sqlite3_column_int(st.stmt, 4);
+        }
+        peers.push_back(std::move(p));
+    }
+    return peers;
+}
+
+std::int64_t Store::current_revision() {
+    return read_revision_locked();
+}
+
+Snapshot Store::get_snapshot() {
+    Snapshot snap;
+    TxGuard tx(db_);
+    char *err = nullptr;
+    if (sqlite3_exec(db_, "BEGIN DEFERRED;", nullptr, nullptr, &err) !=
+        SQLITE_OK) {
+        sqlite3_free(err);
+        return snap;
+    }
+    snap.revision = read_revision_locked();
+    snap.peers = fetch_active_peers_locked();
+    sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
+    return snap;
+}
+
+bool Store::is_device_revoked(const std::string &device_id) {
+    StmtGuard st;
+    if (sqlite3_prepare_v2(
+            db_, "SELECT revoked FROM devices WHERE device_id = ?1;",
+            -1, &st.stmt, nullptr) != SQLITE_OK) {
+        return true;
+    }
+    sqlite3_bind_text(st.stmt, 1, device_id.c_str(),
+                      static_cast<int>(device_id.size()), SQLITE_TRANSIENT);
+    if (sqlite3_step(st.stmt) != SQLITE_ROW) {
+        return true;
+    }
+    return sqlite3_column_int(st.stmt, 0) != 0;
+}
+
+AuthResult Store::authenticate_token(std::string_view bearer_token) {
+    AuthResult res;
+    if (bearer_token.empty()) {
+        return res;
+    }
+    std::string hash = sha256_hex(bearer_token);
+    if (hash.empty()) {
+        return res;
+    }
+    StmtGuard st;
+    if (sqlite3_prepare_v2(
+            db_,
+            "SELECT device_id, token_hash, revoked FROM devices "
+            "WHERE token_hash = ?1;",
+            -1, &st.stmt, nullptr) != SQLITE_OK) {
+        return res;
+    }
+    sqlite3_bind_text(st.stmt, 1, hash.c_str(), static_cast<int>(hash.size()),
+                      SQLITE_TRANSIENT);
+    if (sqlite3_step(st.stmt) != SQLITE_ROW) {
+        return res;
+    }
+    auto db_hash = col_opt_text(st.stmt, 1).value_or("");
+    int revoked = sqlite3_column_int(st.stmt, 2);
+    if (revoked != 0 || !constant_time_equal(hash, db_hash)) {
+        return res;
+    }
+    res.ok = true;
+    res.device_id = col_opt_text(st.stmt, 0).value_or("");
+    return res;
+}
+
+RegisterResult Store::register_device(
+    const std::string &device_id,
+    const std::string &wg_pubkey,
+    const std::optional<std::string> &endpoint_ip,
+    const std::optional<int> &endpoint_port) {
+    RegisterResult out;
+    if (!is_valid_device_id(device_id)) {
+        out.http_status = 422;
+        out.error_code = "invalid_device_id";
+        out.error_message = "Invalid device_id";
+        return out;
+    }
+    if (!is_valid_wg_pubkey(wg_pubkey)) {
+        out.http_status = 422;
+        out.error_code = "invalid_pubkey";
+        out.error_message = "Invalid wg_p2p_pubkey";
+        return out;
+    }
+    if (endpoint_ip.has_value() != endpoint_port.has_value()) {
+        out.http_status = 422;
+        out.error_code = "invalid_endpoint";
+        out.error_message = "endpoint_ip and endpoint_port must be paired";
+        return out;
+    }
+    if (endpoint_ip.has_value()) {
+        if (!is_valid_unicast_ipv4(*endpoint_ip) ||
+            *endpoint_port < 1 || *endpoint_port > 65535) {
+            out.http_status = 422;
+            out.error_code = "invalid_endpoint";
+            out.error_message = "Invalid endpoint IP or port";
+            return out;
+        }
+    }
+
+    std::string raw_tok = random_hex_token(32);
+    if (raw_tok.empty()) {
+        out.error_code = "crypto_error";
+        out.error_message = "Failed to generate token";
+        return out;
+    }
+    std::string tok_hash = sha256_hex(raw_tok);
+    std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
+
+    std::string err_msg;
+    TxGuard tx(db_);
+    if (!tx.begin(&err_msg)) {
+        out.error_code = "db_error";
+        out.error_message = err_msg;
+        return out;
+    }
+
+    // Check existing device_id row first.
+    {
+        StmtGuard st;
+        if (sqlite3_prepare_v2(
+                db_,
+                "SELECT wg_p2p_pubkey, assigned_ip, revoked FROM devices "
+                "WHERE device_id = ?1;",
+                -1, &st.stmt, nullptr) != SQLITE_OK) {
+            out.error_code = "db_error";
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
+        sqlite3_bind_text(st.stmt, 1, device_id.c_str(),
+                          static_cast<int>(device_id.size()), SQLITE_TRANSIENT);
+        int step = sqlite3_step(st.stmt);
+        if (step == SQLITE_ROW) {
+            std::string cur_pub = col_opt_text(st.stmt, 0).value_or("");
+            std::string cur_ip = col_opt_text(st.stmt, 1).value_or("");
+            int revoked = sqlite3_column_int(st.stmt, 2);
+            if (revoked != 0) {
+                out.http_status = 403;
+                out.error_code = "device_revoked";
+                out.error_message = "Device has been revoked";
+                return out;
+            }
+            if (cur_pub != wg_pubkey) {
+                out.http_status = 409;
+                out.error_code = "pubkey_mismatch";
+                out.error_message = "device_id bound to a different pubkey";
+                return out;
+            }
+
+            StmtGuard upd;
+            if (sqlite3_prepare_v2(
+                    db_,
+                    "UPDATE devices SET token_hash = ?1, endpoint_ip = ?2, "
+                    "endpoint_port = ?3, updated_at = ?4 WHERE device_id = ?5;",
+                    -1, &upd.stmt, nullptr) != SQLITE_OK) {
+                out.error_code = "db_error";
+                out.error_message = sqlite3_errmsg(db_);
+                return out;
+            }
+            sqlite3_bind_text(upd.stmt, 1, tok_hash.c_str(),
+                              static_cast<int>(tok_hash.size()),
+                              SQLITE_TRANSIENT);
+            if (endpoint_ip.has_value()) {
+                sqlite3_bind_text(upd.stmt, 2, endpoint_ip->c_str(),
+                                  static_cast<int>(endpoint_ip->size()),
+                                  SQLITE_TRANSIENT);
+                sqlite3_bind_int(upd.stmt, 3, *endpoint_port);
+            } else {
+                sqlite3_bind_null(upd.stmt, 2);
+                sqlite3_bind_null(upd.stmt, 3);
+            }
+            sqlite3_bind_int64(upd.stmt, 4, now);
+            sqlite3_bind_text(upd.stmt, 5, device_id.c_str(),
+                              static_cast<int>(device_id.size()),
+                              SQLITE_TRANSIENT);
+            if (sqlite3_step(upd.stmt) != SQLITE_DONE) {
+                out.error_code = "db_error";
+                out.error_message = sqlite3_errmsg(db_);
+                return out;
+            }
+            std::int64_t rev = 0;
+            if (!bump_revision_locked(&rev, &err_msg)) {
+                out.error_code = "db_error";
+                out.error_message = err_msg;
+                return out;
+            }
+            auto peers = fetch_active_peers_locked();
+            if (!tx.commit(&err_msg)) {
+                out.error_code = "db_error";
+                out.error_message = err_msg;
+                return out;
+            }
+            out.ok = true;
+            out.http_status = 200;
+            out.device_id = device_id;
+            out.assigned_ip = cur_ip;
+            out.revision = rev;
+            out.bearer_token = raw_tok;
+            out.peers = std::move(peers);
+            return out;
+        }
+    }
+
+    // Check whether pubkey is already owned by another device_id.
+    {
+        StmtGuard st;
+        if (sqlite3_prepare_v2(
+                db_, "SELECT device_id FROM devices WHERE wg_p2p_pubkey = ?1;",
+                -1, &st.stmt, nullptr) != SQLITE_OK) {
+            out.error_code = "db_error";
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
+        sqlite3_bind_text(st.stmt, 1, wg_pubkey.c_str(),
+                          static_cast<int>(wg_pubkey.size()), SQLITE_TRANSIENT);
+        if (sqlite3_step(st.stmt) == SQLITE_ROW) {
+            out.http_status = 409;
+            out.error_code = "pubkey_conflict";
+            out.error_message = "wg_p2p_pubkey belongs to another device";
+            return out;
+        }
+    }
+
+    // Allocate first unused host IP in subnet_.
+    std::unordered_set<std::uint32_t> used_ips;
+    {
+        StmtGuard st;
+        if (sqlite3_prepare_v2(db_, "SELECT assigned_ip FROM devices;",
+                               -1, &st.stmt, nullptr) != SQLITE_OK) {
+            out.error_code = "db_error";
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
+        while (sqlite3_step(st.stmt) == SQLITE_ROW) {
+            std::uint32_t val = 0;
+            if (parse_ipv4(col_opt_text(st.stmt, 0).value_or(""), &val)) {
+                used_ips.insert(val);
+            }
+        }
+    }
+
+    std::string chosen_ip;
+    for (std::uint32_t ip = subnet_.first_host; ip <= subnet_.last_host;
+         ++ip) {
+        if (used_ips.find(ip) == used_ips.end()) {
+            chosen_ip = format_ipv4(ip);
+            break;
+        }
+    }
+    if (chosen_ip.empty()) {
+        out.http_status = 409;
+        out.error_code = "ip_pool_exhausted";
+        out.error_message = "No free IPv4 addresses remain in subnet";
+        return out;
+    }
+
+    {
+        StmtGuard ins;
+        if (sqlite3_prepare_v2(
+                db_,
+                "INSERT INTO devices (device_id, wg_p2p_pubkey, assigned_ip, "
+                "endpoint_ip, endpoint_port, token_hash, revoked, updated_at) "
+                "VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7);",
+                -1, &ins.stmt, nullptr) != SQLITE_OK) {
+            out.error_code = "db_error";
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
+        sqlite3_bind_text(ins.stmt, 1, device_id.c_str(),
+                          static_cast<int>(device_id.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins.stmt, 2, wg_pubkey.c_str(),
+                          static_cast<int>(wg_pubkey.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins.stmt, 3, chosen_ip.c_str(),
+                          static_cast<int>(chosen_ip.size()), SQLITE_TRANSIENT);
+        if (endpoint_ip.has_value()) {
+            sqlite3_bind_text(ins.stmt, 4, endpoint_ip->c_str(),
+                              static_cast<int>(endpoint_ip->size()),
+                              SQLITE_TRANSIENT);
+            sqlite3_bind_int(ins.stmt, 5, *endpoint_port);
+        } else {
+            sqlite3_bind_null(ins.stmt, 4);
+            sqlite3_bind_null(ins.stmt, 5);
+        }
+        sqlite3_bind_text(ins.stmt, 6, tok_hash.c_str(),
+                          static_cast<int>(tok_hash.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(ins.stmt, 7, now);
+        if (sqlite3_step(ins.stmt) != SQLITE_DONE) {
+            out.error_code = "db_error";
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
+    }
+
+    std::int64_t rev = 0;
+    if (!bump_revision_locked(&rev, &err_msg)) {
+        out.error_code = "db_error";
+        out.error_message = err_msg;
+        return out;
+    }
+    auto peers = fetch_active_peers_locked();
+    if (!tx.commit(&err_msg)) {
+        out.error_code = "db_error";
+        out.error_message = err_msg;
+        return out;
+    }
+
+    out.ok = true;
+    out.http_status = 200;
+    out.device_id = device_id;
+    out.assigned_ip = std::move(chosen_ip);
+    out.revision = rev;
+    out.bearer_token = std::move(raw_tok);
+    out.peers = std::move(peers);
+    return out;
+}
+
+EndpointResult Store::update_endpoint(
+    const std::string &auth_device_id,
+    const std::optional<std::string> &req_device_id,
+    const std::optional<std::string> &endpoint_ip,
+    const std::optional<int> &endpoint_port) {
+    EndpointResult out;
+    if (req_device_id.has_value() && *req_device_id != auth_device_id) {
+        out.http_status = 403;
+        out.error_code = "device_mismatch";
+        out.error_message = "device_id does not match bearer token";
+        return out;
+    }
+    if (endpoint_ip.has_value() != endpoint_port.has_value()) {
+        out.http_status = 422;
+        out.error_code = "invalid_endpoint";
+        out.error_message = "endpoint_ip and endpoint_port must be paired";
+        return out;
+    }
+    if (endpoint_ip.has_value()) {
+        if (!is_valid_unicast_ipv4(*endpoint_ip) ||
+            *endpoint_port < 1 || *endpoint_port > 65535) {
+            out.http_status = 422;
+            out.error_code = "invalid_endpoint";
+            out.error_message = "Invalid endpoint IP or port";
+            return out;
+        }
+    }
+
+    std::string err_msg;
+    TxGuard tx(db_);
+    if (!tx.begin(&err_msg)) {
+        out.error_code = "db_error";
+        out.error_message = err_msg;
+        return out;
+    }
+
+    {
+        StmtGuard st;
+        if (sqlite3_prepare_v2(
+                db_, "SELECT revoked FROM devices WHERE device_id = ?1;",
+                -1, &st.stmt, nullptr) != SQLITE_OK) {
+            out.error_code = "db_error";
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
+        sqlite3_bind_text(st.stmt, 1, auth_device_id.c_str(),
+                          static_cast<int>(auth_device_id.size()),
+                          SQLITE_TRANSIENT);
+        if (sqlite3_step(st.stmt) != SQLITE_ROW ||
+            sqlite3_column_int(st.stmt, 0) != 0) {
+            out.http_status = 403;
+            out.error_code = "forbidden";
+            out.error_message = "Device unknown or revoked";
+            return out;
+        }
+    }
+
+    std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
+    {
+        StmtGuard upd;
+        if (sqlite3_prepare_v2(
+                db_,
+                "UPDATE devices SET endpoint_ip = ?1, endpoint_port = ?2, "
+                "updated_at = ?3 WHERE device_id = ?4;",
+                -1, &upd.stmt, nullptr) != SQLITE_OK) {
+            out.error_code = "db_error";
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
+        if (endpoint_ip.has_value()) {
+            sqlite3_bind_text(upd.stmt, 1, endpoint_ip->c_str(),
+                              static_cast<int>(endpoint_ip->size()),
+                              SQLITE_TRANSIENT);
+            sqlite3_bind_int(upd.stmt, 2, *endpoint_port);
+        } else {
+            sqlite3_bind_null(upd.stmt, 1);
+            sqlite3_bind_null(upd.stmt, 2);
+        }
+        sqlite3_bind_int64(upd.stmt, 3, now);
+        sqlite3_bind_text(upd.stmt, 4, auth_device_id.c_str(),
+                          static_cast<int>(auth_device_id.size()),
+                          SQLITE_TRANSIENT);
+        if (sqlite3_step(upd.stmt) != SQLITE_DONE) {
+            out.error_code = "db_error";
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
+    }
+
+    std::int64_t rev = 0;
+    if (!bump_revision_locked(&rev, &err_msg) || !tx.commit(&err_msg)) {
+        out.error_code = "db_error";
+        out.error_message = err_msg;
+        return out;
+    }
+
+    out.ok = true;
+    out.http_status = 200;
+    out.revision = rev;
+    return out;
+}
+
+RevokeResult Store::revoke_device(const std::string &device_id) {
+    RevokeResult out;
+    std::string err_msg;
+    TxGuard tx(db_);
+    if (!tx.begin(&err_msg)) {
+        out.error_message = err_msg;
+        return out;
+    }
+
+    {
+        StmtGuard st;
+        if (sqlite3_prepare_v2(
+                db_, "SELECT revoked FROM devices WHERE device_id = ?1;",
+                -1, &st.stmt, nullptr) != SQLITE_OK) {
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
+        sqlite3_bind_text(st.stmt, 1, device_id.c_str(),
+                          static_cast<int>(device_id.size()), SQLITE_TRANSIENT);
+        if (sqlite3_step(st.stmt) != SQLITE_ROW) {
+            out.error_message = "Device not found: " + device_id;
+            return out;
+        }
+    }
+
+    std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
+    {
+        StmtGuard upd;
+        if (sqlite3_prepare_v2(
+                db_,
+                "UPDATE devices SET revoked = 1, endpoint_ip = NULL, "
+                "endpoint_port = NULL, updated_at = ?1 WHERE device_id = ?2;",
+                -1, &upd.stmt, nullptr) != SQLITE_OK) {
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
+        sqlite3_bind_int64(upd.stmt, 1, now);
+        sqlite3_bind_text(upd.stmt, 2, device_id.c_str(),
+                          static_cast<int>(device_id.size()), SQLITE_TRANSIENT);
+        if (sqlite3_step(upd.stmt) != SQLITE_DONE) {
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
+    }
+
+    std::int64_t rev = 0;
+    if (!bump_revision_locked(&rev, &err_msg) || !tx.commit(&err_msg)) {
+        out.error_message = err_msg;
+        return out;
+    }
+
+    out.ok = true;
+    out.found = true;
+    out.revision = rev;
+    return out;
+}
+
+} // namespace gcm

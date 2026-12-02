@@ -1,0 +1,47 @@
+[Unit]
+Description=GCM Control Plane AF_UNIX Daemon
+After=local-fs.target
+
+[Service]
+Type=simple
+User=gcm-control
+Group=www-data
+StateDirectory=gcm-control
+RuntimeDirectory=gcm-control
+RuntimeDirectoryMode=0750
+LoadCredential=edge_secret:/etc/gcm-control/edge.secret
+LoadCredential=bootstrap_secret:/etc/gcm-control/bootstrap.secret
+ExecStart=/usr/local/bin/gcm-control --socket /run/gcm-control/control.sock --db /var/lib/gcm-control/control.db --edge-secret-file %d/edge_secret --bootstrap-secret-file %d/bootstrap_secret
+Restart=on-failure
+RestartSec=2
+
+PrivateNetwork=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @swap @reboot @obsolete @debug @module @raw-io @cpu-emulation
+KeyringMode=private
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

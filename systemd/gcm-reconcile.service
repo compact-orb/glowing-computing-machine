@@ -1,0 +1,36 @@
+[Unit]
+Description=GCM Windscribe and P2P Reconciler
+Requisite=gcm-tunnel.service
+After=gcm-tunnel.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/gcm reconcile --delta
+TimeoutStartSec=60
+
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+KeyringMode=private
+RuntimeDirectory=gcm netns
+RuntimeDirectoryPreserve=yes
+StateDirectory=gcm
+ReadWritePaths=/etc/gcm

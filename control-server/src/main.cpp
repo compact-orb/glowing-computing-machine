@@ -1,0 +1,419 @@
+#include "http_session.hpp"
+#include "store.hpp"
+
+#include <csignal>
+#include <cerrno>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace {
+
+struct CliOptions {
+    std::string socket_path = "/run/gcm-control/control.sock";
+    std::string db_path = "/var/lib/gcm-control/control.db";
+    std::string edge_secret_file;
+    std::string bootstrap_secret_file;
+    std::string subnet_cidr = "198.19.240.0/24";
+    std::optional<std::string> revoke_device_id;
+    std::size_t max_sse_clients = 128;
+    std::size_t max_sse_queue_bytes = 256 * 1024;
+    int ping_interval_sec = 20;
+    int sse_max_age_sec = 0;
+    double rate_limit_rps = 50.0;
+    double rate_limit_burst = 100.0;
+    bool show_help = false;
+};
+
+void print_usage(const char *prog) {
+    std::cerr << "Usage: " << prog << " [OPTIONS]\n"
+              << "  --socket <path>                  Unix socket path\n"
+              << "  --db <path>                      SQLite DB path\n"
+              << "  --edge-secret-file <path>        X-Edge-Secret file\n"
+              << "  --bootstrap-secret-file <path>   Bootstrap secret file\n"
+              << "  --subnet <cidr>                  RFC2544 CIDR (198.18/15)\n"
+              << "  --max-sse-clients <N>            Max concurrent SSE streams\n"
+              << "  --max-sse-queue-bytes <N>        Slow-client drop limit\n"
+              << "  --ping-interval-sec <N>          SSE ping seconds (0=off)\n"
+              << "  --sse-max-age-sec <N>            SSE recycle age (0=off)\n"
+              << "  --rate-limit-rps <float>         Token bucket refill RPS\n"
+              << "  --rate-limit-burst <float>       Token bucket burst cap\n"
+              << "  --revoke <device_id>             Revoke peer locally\n";
+}
+
+bool parse_size(const std::string &s, std::size_t *out) {
+    try {
+        std::size_t pos = 0;
+        unsigned long long v = std::stoull(s, &pos, 10);
+        if (pos != s.size()) {
+            return false;
+        }
+        *out = static_cast<std::size_t>(v);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool parse_int(const std::string &s, int *out) {
+    try {
+        std::size_t pos = 0;
+        int v = std::stoi(s, &pos, 10);
+        if (pos != s.size()) {
+            return false;
+        }
+        *out = v;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool parse_double(const std::string &s, double *out) {
+    try {
+        std::size_t pos = 0;
+        double v = std::stod(s, &pos);
+        if (pos != s.size()) {
+            return false;
+        }
+        *out = v;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool parse_args(int argc, char **argv, CliOptions *opts, std::string *err) {
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
+            opts->show_help = true;
+            return true;
+        }
+
+        std::string key = arg;
+        std::string val;
+        bool has_eq = false;
+        auto eq = arg.find('=');
+        if (eq != std::string::npos) {
+            key = arg.substr(0, eq);
+            val = arg.substr(eq + 1);
+            has_eq = true;
+        }
+
+        auto need_val = [&](std::string *out) -> bool {
+            if (has_eq) {
+                *out = val;
+                return true;
+            }
+            if (i + 1 >= argc) {
+                *err = "Missing value for " + key;
+                return false;
+            }
+            *out = argv[++i];
+            return true;
+        };
+
+        std::string v;
+        if (key == "--socket") {
+            if (!need_val(&opts->socket_path)) return false;
+        } else if (key == "--db") {
+            if (!need_val(&opts->db_path)) return false;
+        } else if (key == "--edge-secret-file") {
+            if (!need_val(&opts->edge_secret_file)) return false;
+        } else if (key == "--bootstrap-secret-file") {
+            if (!need_val(&opts->bootstrap_secret_file)) return false;
+        } else if (key == "--subnet") {
+            if (!need_val(&opts->subnet_cidr)) return false;
+        } else if (key == "--revoke") {
+            if (!need_val(&v)) return false;
+            opts->revoke_device_id = v;
+        } else if (key == "--max-sse-clients") {
+            if (!need_val(&v) || !parse_size(v, &opts->max_sse_clients) ||
+                opts->max_sse_clients == 0) {
+                *err = "Invalid --max-sse-clients";
+                return false;
+            }
+        } else if (key == "--max-sse-queue-bytes") {
+            if (!need_val(&v) || !parse_size(v, &opts->max_sse_queue_bytes) ||
+                opts->max_sse_queue_bytes < 1024) {
+                *err = "Invalid --max-sse-queue-bytes (min 1024)";
+                return false;
+            }
+        } else if (key == "--ping-interval-sec") {
+            if (!need_val(&v) || !parse_int(v, &opts->ping_interval_sec) ||
+                opts->ping_interval_sec < 0) {
+                *err = "Invalid --ping-interval-sec";
+                return false;
+            }
+        } else if (key == "--sse-max-age-sec") {
+            if (!need_val(&v) || !parse_int(v, &opts->sse_max_age_sec) ||
+                opts->sse_max_age_sec < 0) {
+                *err = "Invalid --sse-max-age-sec";
+                return false;
+            }
+        } else if (key == "--rate-limit-rps") {
+            if (!need_val(&v) || !parse_double(v, &opts->rate_limit_rps) ||
+                opts->rate_limit_rps < 0.0) {
+                *err = "Invalid --rate-limit-rps";
+                return false;
+            }
+        } else if (key == "--rate-limit-burst") {
+            if (!need_val(&v) || !parse_double(v, &opts->rate_limit_burst) ||
+                opts->rate_limit_burst < 1.0) {
+                *err = "Invalid --rate-limit-burst";
+                return false;
+            }
+        } else {
+            *err = "Unknown argument: " + key;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool read_secret_file(const std::string &path, std::string *out,
+                      std::string *err) {
+    if (path.empty()) {
+        *err = "Secret file path is empty";
+        return false;
+    }
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+        *err = "Cannot open secret file: " + path;
+        return false;
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    if (ifs.bad()) {
+        *err = "Failed reading secret file: " + path;
+        return false;
+    }
+    std::string content = ss.str();
+    while (!content.empty() &&
+           (content.back() == '\n' || content.back() == '\r')) {
+        content.pop_back();
+    }
+    if (content.empty()) {
+        *err = "Secret file is empty: " + path;
+        return false;
+    }
+    *out = std::move(content);
+    return true;
+}
+
+bool load_secrets(const CliOptions &opts, gcm::ServerConfig *cfg,
+                  std::string *err) {
+    std::string edge;
+    std::string bootstrap;
+    if (!read_secret_file(opts.edge_secret_file, &edge, err)) {
+        return false;
+    }
+    if (!read_secret_file(opts.bootstrap_secret_file, &bootstrap, err)) {
+        return false;
+    }
+    cfg->edge_secret = std::move(edge);
+    cfg->bootstrap_secret = std::move(bootstrap);
+    return true;
+}
+
+class Listener {
+public:
+    Listener(gcm::asio::io_context &ioc, gcm::stream_protocol::acceptor acceptor,
+             gcm::Store &store, gcm::SseHub &hub, const gcm::ServerConfig &cfg,
+             gcm::TokenBucket &limiter)
+        : acceptor_(std::move(acceptor)),
+          store_(store),
+          hub_(hub),
+          cfg_(cfg),
+          limiter_(limiter),
+          retry_timer_(ioc) {}
+
+    void start() { do_accept(); }
+
+    void stop() {
+        stopping_ = true;
+        retry_timer_.cancel();
+        gcm::beast::error_code ec;
+        acceptor_.close(ec);
+    }
+
+private:
+    void do_accept() {
+        if (stopping_ || !acceptor_.is_open()) {
+            return;
+        }
+        acceptor_.async_accept(
+            [this](const gcm::beast::error_code &ec,
+                   gcm::stream_protocol::socket sock) {
+                if (ec == gcm::asio::error::operation_aborted || stopping_) {
+                    return;
+                }
+                if (ec) {
+                    std::cerr << "accept error: " << ec.message() << "\n";
+                    retry_timer_.expires_after(std::chrono::milliseconds(50));
+                    retry_timer_.async_wait(
+                        [this](const gcm::beast::error_code &tec) {
+                            if (!tec && !stopping_) {
+                                do_accept();
+                            }
+                        });
+                    return;
+                }
+                std::make_shared<gcm::HttpSession>(std::move(sock), store_,
+                                                   hub_, cfg_, limiter_)
+                    ->start();
+                do_accept();
+            });
+    }
+
+    gcm::stream_protocol::acceptor acceptor_;
+    gcm::Store &store_;
+    gcm::SseHub &hub_;
+    const gcm::ServerConfig &cfg_;
+    gcm::TokenBucket &limiter_;
+    gcm::asio::steady_timer retry_timer_;
+    bool stopping_ = false;
+};
+
+} // namespace
+
+int main(int argc, char **argv) {
+    std::signal(SIGPIPE, SIG_IGN);
+    ::umask(0077);
+
+    CliOptions opts;
+    std::string err;
+    if (!parse_args(argc, argv, &opts, &err)) {
+        std::cerr << "Error: " << err << "\n";
+        print_usage(argv[0]);
+        return 1;
+    }
+    if (opts.show_help) {
+        print_usage(argv[0]);
+        return 0;
+    }
+
+    gcm::SubnetRange subnet{};
+    if (!gcm::parse_rfc2544_subnet(opts.subnet_cidr, &subnet, &err)) {
+        std::cerr << "Error: " << err << "\n";
+        return 1;
+    }
+
+    gcm::Store store;
+    if (!store.open(opts.db_path, subnet, &err)) {
+        std::cerr << "Database error: " << err << "\n";
+        return 1;
+    }
+
+    if (opts.revoke_device_id.has_value()) {
+        gcm::RevokeResult res = store.revoke_device(*opts.revoke_device_id);
+        if (!res.ok) {
+            std::cerr << "Revoke failed: " << res.error_message << "\n";
+            return 1;
+        }
+        nlohmann::json out = {
+            {"schema_version", 1},
+            {"revoked", *opts.revoke_device_id},
+            {"revision", res.revision},
+        };
+        std::cout << out.dump() << "\n";
+        return 0;
+    }
+
+    gcm::ServerConfig cfg;
+    cfg.max_sse_clients = opts.max_sse_clients;
+    cfg.max_sse_queue_bytes = opts.max_sse_queue_bytes;
+    cfg.ping_interval_sec = opts.ping_interval_sec;
+    cfg.sse_max_age_sec = opts.sse_max_age_sec;
+    cfg.rate_limit_rps = opts.rate_limit_rps;
+    cfg.rate_limit_burst = opts.rate_limit_burst;
+
+    if (!load_secrets(opts, &cfg, &err)) {
+        std::cerr << "Secret error: " << err << "\n";
+        return 1;
+    }
+
+    if (::unlink(opts.socket_path.c_str()) != 0 && errno != ENOENT) {
+        std::cerr << "Cannot unlink existing socket " << opts.socket_path
+                  << ": " << std::strerror(errno) << "\n";
+        return 1;
+    }
+
+    gcm::asio::io_context ioc(1);
+    gcm::stream_protocol::acceptor acceptor(ioc);
+    gcm::beast::error_code bec;
+    gcm::stream_protocol::endpoint ep(opts.socket_path);
+    acceptor.open(ep.protocol(), bec);
+    if (bec) {
+        std::cerr << "Socket open error: " << bec.message() << "\n";
+        return 1;
+    }
+    acceptor.bind(ep, bec);
+    if (bec) {
+        std::cerr << "Socket bind error (" << opts.socket_path
+                  << "): " << bec.message() << "\n";
+        return 1;
+    }
+    if (::chmod(opts.socket_path.c_str(), 0660) != 0) {
+        std::cerr << "Socket chmod error: " << std::strerror(errno) << "\n";
+        ::unlink(opts.socket_path.c_str());
+        return 1;
+    }
+    acceptor.listen(gcm::asio::socket_base::max_listen_connections, bec);
+    if (bec) {
+        std::cerr << "Socket listen error: " << bec.message() << "\n";
+        ::unlink(opts.socket_path.c_str());
+        return 1;
+    }
+
+    gcm::TokenBucket limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
+    gcm::SseHub hub(ioc, store, cfg);
+    Listener listener(ioc, std::move(acceptor), store, hub, cfg, limiter);
+    listener.start();
+
+    gcm::asio::signal_set sighup_sig(ioc, SIGHUP);
+    std::function<void()> arm_sighup;
+    arm_sighup = [&]() {
+        sighup_sig.async_wait([&](const gcm::beast::error_code &ec, int sig) {
+            (void)sig;
+            if (ec) {
+                return;
+            }
+            gcm::ServerConfig next_cfg = cfg;
+            std::string reload_err;
+            if (load_secrets(opts, &next_cfg, &reload_err)) {
+                cfg.edge_secret = std::move(next_cfg.edge_secret);
+                cfg.bootstrap_secret = std::move(next_cfg.bootstrap_secret);
+                std::cerr << "Reloaded secrets on SIGHUP\n";
+            } else {
+                std::cerr << "SIGHUP secret reload failed (keeping prior): "
+                          << reload_err << "\n";
+            }
+            hub.sync_from_db();
+            arm_sighup();
+        });
+    };
+    arm_sighup();
+
+    gcm::asio::signal_set stop_sig(ioc, SIGINT, SIGTERM);
+    stop_sig.async_wait([&](const gcm::beast::error_code &ec, int sig) {
+        (void)sig;
+        if (ec) {
+            return;
+        }
+        listener.stop();
+        hub.stop_all();
+        sighup_sig.cancel();
+    });
+
+    ioc.run();
+    ::unlink(opts.socket_path.c_str());
+    return 0;
+}

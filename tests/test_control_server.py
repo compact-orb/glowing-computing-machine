@@ -1,0 +1,710 @@
+#!/usr/bin/env python3
+"""Integration test suite for control-server gcm-control daemon (stdlib only)."""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import os
+import signal
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Dict, Optional, Tuple
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+ASAN_BIN = REPO_ROOT / "control-server" / "gcm-control-asan"
+NORM_BIN = REPO_ROOT / "control-server" / "gcm-control"
+
+
+def resolve_binary() -> str:
+    override = os.environ.get("GCM_CONTROL_BIN")
+    if override:
+        return override
+    if ASAN_BIN.exists():
+        return str(ASAN_BIN)
+    return str(NORM_BIN)
+
+
+def make_pubkey(tag: int) -> str:
+    raw = bytearray(((tag * 41 + i) & 0xFF) for i in range(32))
+    raw[0] &= 248
+    raw[31] &= 127
+    raw[31] |= 64
+    return base64.b64encode(bytes(raw)).decode("ascii")
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTP/1.1 connection over AF_UNIX stream socket."""
+
+    def __init__(self, socket_path: str, timeout: float = 5.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self.socket_path = socket_path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self.socket_path)
+        self.sock = sock
+
+
+def read_sse_event(fp, timeout_sec: float = 4.0) -> Tuple[Optional[int], Optional[str], Optional[dict], bool]:
+    """Read next SSE frame or comment from an open HTTP stream socket."""
+    sock = fp.raw._sock if hasattr(fp, "raw") else None
+    if sock is not None:
+        sock.settimeout(timeout_sec)
+
+    event_id: Optional[int] = None
+    event_name: Optional[str] = None
+    data_lines = []
+    saw_comment = False
+
+    while True:
+        raw_line = fp.readline()
+        if not raw_line:
+            raise EOFError("SSE stream closed")
+        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+        if line == "":
+            if saw_comment and not data_lines and event_name is None:
+                return None, None, None, True
+            if data_lines or event_name is not None or event_id is not None:
+                payload = json.loads("\n".join(data_lines)) if data_lines else None
+                return event_id, event_name, payload, False
+            continue
+        if line.startswith(":"):
+            saw_comment = True
+            continue
+        if line.startswith("id:"):
+            event_id = int(line[3:].strip())
+        elif line.startswith("event:"):
+            event_name = line[6:].strip()
+        elif line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+
+
+class DaemonFixture:
+    def __init__(self, extra_args: Optional[list] = None) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory(prefix="gcm-ctrl-test-")
+        self.dir = Path(self.tmpdir.name)
+        self.sock_path = str(self.dir / "control.sock")
+        self.db_path = str(self.dir / "control.db")
+        self.edge_file = self.dir / "edge.secret"
+        self.boot_file = self.dir / "bootstrap.secret"
+        self.edge_secret = "edge-secret-value-123"
+        self.boot_secret = "boot-secret-value-456"
+        self.edge_file.write_text(self.edge_secret + "\n", encoding="utf-8")
+        self.boot_file.write_text(self.boot_secret + "\n", encoding="utf-8")
+        self.bin_path = resolve_binary()
+        self.extra_args = extra_args or []
+        self.proc: Optional[subprocess.Popen] = None
+
+    def start(self) -> None:
+        cmd = [
+            self.bin_path,
+            "--socket",
+            self.sock_path,
+            "--db",
+            self.db_path,
+            "--edge-secret-file",
+            str(self.edge_file),
+            "--bootstrap-secret-file",
+            str(self.boot_file),
+            *self.extra_args,
+        ]
+        self.proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                out, err = self.proc.communicate()
+                raise RuntimeError(
+                    f"gcm-control exited early ({self.proc.returncode}): "
+                    f"{err.decode()}"
+                )
+            if os.path.exists(self.sock_path):
+                return
+            time.sleep(0.02)
+        raise TimeoutError("Timed out waiting for control socket")
+
+    def stop(self) -> int:
+        if self.proc is None:
+            return 0
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGTERM)
+            try:
+                rc = self.proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                rc = self.proc.wait(timeout=2.0)
+        else:
+            rc = self.proc.returncode
+        self.proc.stdout.close()
+        stderr_data = self.proc.stderr.read().decode("utf-8", errors="replace")
+        self.proc.stderr.close()
+        self.proc = None
+        if rc != 0:
+            raise AssertionError(
+                f"gcm-control exited with {rc}, stderr:\n{stderr_data}"
+            )
+        return rc
+
+    def cleanup(self) -> None:
+        try:
+            if self.proc is not None and self.proc.poll() is None:
+                self.stop()
+        finally:
+            self.tmpdir.cleanup()
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: Optional[object] = None,
+        headers: Optional[Dict[str, str]] = None,
+        edge_secret: Optional[str] = None,
+        bearer: Optional[str] = None,
+    ) -> Tuple[int, Dict[str, str], dict]:
+        hdrs: Dict[str, str] = {}
+        if edge_secret is not None:
+            hdrs["X-Edge-Secret"] = edge_secret
+        else:
+            hdrs["X-Edge-Secret"] = self.edge_secret
+        if bearer is not None:
+            hdrs["Authorization"] = f"Bearer {bearer}"
+        if headers:
+            hdrs.update(headers)
+
+        raw_body: Optional[bytes] = None
+        if isinstance(body, (bytes, bytearray)):
+            raw_body = bytes(body)
+        elif body is not None:
+            raw_body = json.dumps(body).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+
+        conn = UnixHTTPConnection(self.sock_path, timeout=5.0)
+        try:
+            conn.request(method, path, body=raw_body, headers=hdrs)
+            resp = conn.getresponse()
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            payload = resp.read().decode("utf-8")
+            return resp.status, resp_headers, json.loads(payload)
+        finally:
+            conn.close()
+
+    def open_sse(
+        self,
+        bearer: str,
+        last_event_id: Optional[str] = None,
+        request_id: Optional[str] = None,
+        rcvbuf: Optional[int] = None,
+    ) -> Tuple[int, Dict[str, str], socket.socket, object]:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if rcvbuf is not None:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+        sock.settimeout(5.0)
+        sock.connect(self.sock_path)
+
+        lines = [
+            "GET /v1/events HTTP/1.1",
+            "Host: localhost",
+            f"X-Edge-Secret: {self.edge_secret}",
+            f"Authorization: Bearer {bearer}",
+        ]
+        if last_event_id is not None:
+            lines.append(f"Last-Event-ID: {last_event_id}")
+        if request_id is not None:
+            lines.append(f"X-Request-Id: {request_id}")
+        raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+        sock.sendall(raw_req)
+
+        fp = sock.makefile("rb", buffering=0)
+        status_line = fp.readline().decode("utf-8").strip()
+        status = int(status_line.split()[1])
+        hdrs: Dict[str, str] = {}
+        while True:
+            hline = fp.readline().decode("utf-8").rstrip("\r\n")
+            if hline == "":
+                break
+            k, v = hline.split(":", 1)
+            hdrs[k.lower()] = v.strip()
+        return status, hdrs, sock, fp
+
+
+class TestControlServer(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fix: Optional[DaemonFixture] = None
+
+    def tearDown(self) -> None:
+        if self.fix is not None:
+            self.fix.cleanup()
+
+    def test_auth_size_sanitization_and_schema(self) -> None:
+        self.fix = DaemonFixture()
+        self.fix.start()
+
+        # Bad X-Edge-Secret rejected before JSON parsing.
+        st, _, data = self.fix.request(
+            "POST", "/v1/register", body=b"{not-json", edge_secret="wrong"
+        )
+        self.assertEqual(st, 403)
+        self.assertEqual(data["schema_version"], 1)
+
+        # >64 KiB rejected as 413 with valid X-Edge-Secret.
+        big_body = b'{"device_id":"a","wg_p2p_pubkey":"' + b"x" * 66000 + b'"}'
+        st, _, data = self.fix.request(
+            "POST", "/v1/register", body=big_body, bearer=self.fix.boot_secret
+        )
+        self.assertEqual(st, 413)
+        self.assertEqual(data["error"], "payload_too_large")
+
+        # >64 KiB with wrong X-Edge-Secret still gets 403.
+        st, _, _ = self.fix.request(
+            "POST",
+            "/v1/register",
+            body=big_body,
+            edge_secret="wrong",
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 403)
+
+        # Bad bootstrap secret -> 403.
+        st, _, _ = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": "d1", "wg_p2p_pubkey": make_pubkey(1)},
+            bearer="bad-boot",
+        )
+        self.assertEqual(st, 403)
+
+        # X-Request-Id strips disallowed characters and caps at 64 chars.
+        st, hdrs, _ = self.fix.request(
+            "POST",
+            "/v1/register",
+            body=b"{not-json",
+            headers={"X-Request-Id": "req-42; /bad=id:1"},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(hdrs.get("x-request-id"), "req-42badid1")
+
+        st, hdrs, _ = self.fix.request(
+            "POST",
+            "/v1/register",
+            body=b"{not-json",
+            headers={"X-Request-Id": "a" * 100},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(hdrs.get("x-request-id"), "a" * 64)
+
+        # Malformed JSON / wrong schema types -> 400.
+        st, _, _ = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": 123, "wg_p2p_pubkey": make_pubkey(1)},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 400)
+
+        # Register dev-1 cleanly.
+        st, _, reg1 = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": "dev-1", "wg_p2p_pubkey": make_pubkey(1)},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 200)
+        tok1 = reg1["bearer_token"]
+
+        # Unpaired & invalid endpoint checks -> 400 / 422 / 403.
+        for bad_ep in [
+            {"endpoint_ip": "198.51.100.1"},
+            {"endpoint_port": 11135},
+            {"endpoint_ip": None, "endpoint_port": None},
+            {"endpoint_ip": "127.0.0.1", "endpoint_port": 11135},
+            {"endpoint_ip": "224.0.0.1", "endpoint_port": 11135},
+            {"endpoint_ip": "198.51.100.1", "endpoint_port": 0},
+            {"endpoint_ip": "198.51.100.1", "endpoint_port": 65536},
+        ]:
+            st, _, _ = self.fix.request(
+                "POST", "/v1/endpoint", body=bad_ep, bearer=tok1
+            )
+            self.assertEqual(st, 422, f"Expected 422 for {bad_ep}, got {st}")
+
+        st, _, _ = self.fix.request(
+            "POST", "/v1/endpoint", body={}, bearer=tok1
+        )
+        self.assertEqual(st, 400)
+
+        # Mismatched optional device_id -> 403.
+        st, _, _ = self.fix.request(
+            "POST",
+            "/v1/endpoint",
+            body={
+                "device_id": "other-dev",
+                "endpoint_ip": "198.51.100.1",
+                "endpoint_port": 11135,
+            },
+            bearer=tok1,
+        )
+        self.assertEqual(st, 403)
+
+        # Non-integer Last-Event-ID -> 400.
+        st, hdrs, sock_err, fp = self.fix.open_sse(tok1, last_event_id="abc")
+        clen = int(hdrs.get("content-length", "0"))
+        raw_err = fp.read(clen) if clen > 0 else fp.read()
+        fp.close()
+        sock_err.close()
+        body = json.loads(raw_err.decode("utf-8"))
+        self.assertEqual(st, 400)
+        self.assertEqual(body["error"], "bad_request")
+
+        self.fix.stop()
+
+    def test_ipam_pool_rotation_reclaim_and_restart(self) -> None:
+        self.fix = DaemonFixture(extra_args=["--subnet", "198.19.241.0/29"])
+        self.fix.start()
+
+        tokens = {}
+        for i in range(1, 6):
+            st, _, reg = self.fix.request(
+                "POST",
+                "/v1/register",
+                body={"device_id": f"d{i}", "wg_p2p_pubkey": make_pubkey(i)},
+                bearer=self.fix.boot_secret,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(reg["assigned_ip"], f"198.19.241.{i + 1}")
+            tokens[f"d{i}"] = reg["bearer_token"]
+
+        # Pool full on 6th host -> 409.
+        st, _, full = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": "d6", "wg_p2p_pubkey": make_pubkey(6)},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 409)
+        self.assertEqual(full["error"], "ip_pool_exhausted")
+
+        # Key rotation preserves IP and invalidates old token.
+        st, _, rot = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": "d1", "wg_p2p_pubkey": make_pubkey(1)},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(rot["assigned_ip"], "198.19.241.2")
+        self.assertNotEqual(rot["bearer_token"], tokens["d1"])
+        st, _, _ = self.fix.request(
+            "POST",
+            "/v1/endpoint",
+            body={"endpoint_ip": "198.51.100.2", "endpoint_port": 443},
+            bearer=tokens["d1"],
+        )
+        self.assertEqual(st, 403)
+        tokens["d1"] = rot["bearer_token"]
+
+        # Pubkey mismatch or reuse -> 409.
+        st, _, _ = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": "d1", "wg_p2p_pubkey": make_pubkey(99)},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 409)
+        st, _, _ = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": "d7", "wg_p2p_pubkey": make_pubkey(2)},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 409)
+
+        # Direct DB delete reclaims d3's .4 IP.
+        conn = sqlite3.connect(self.fix.db_path)
+        conn.execute("DELETE FROM devices WHERE device_id = 'd3';")
+        conn.commit()
+        conn.close()
+
+        st, _, reg6 = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": "d6", "wg_p2p_pubkey": make_pubkey(6)},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(reg6["assigned_ip"], "198.19.241.4")
+
+        # Restart daemon and confirm state survives across restarts.
+        self.fix.stop()
+        self.fix.start()
+        st, _, ep_res = self.fix.request(
+            "POST",
+            "/v1/endpoint",
+            body={"endpoint_ip": "198.51.100.9", "endpoint_port": 11135},
+            bearer=tokens["d1"],
+        )
+        self.assertEqual(st, 200)
+        self.assertGreater(ep_res["revision"], reg6["revision"])
+        self.fix.stop()
+
+    def test_sse_live_replay_ping_revoke_and_sighup(self) -> None:
+        self.fix = DaemonFixture(
+            extra_args=["--ping-interval-sec", "1", "--max-sse-clients", "2"]
+        )
+        self.fix.start()
+
+        st, _, r1 = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": "dev-a", "wg_p2p_pubkey": make_pubkey(1)},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 200)
+        st, _, r2 = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": "dev-b", "wg_p2p_pubkey": make_pubkey(2)},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 200)
+
+        # Connect dev-a SSE and validate headers & initial snapshot.
+        st, hdrs, sock_a, fp_a = self.fix.open_sse(
+            r1["bearer_token"], request_id="sse-req-1"
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("content-type"), "text/event-stream")
+        self.assertEqual(hdrs.get("content-encoding"), "identity")
+        self.assertIn("no-store", hdrs.get("cache-control", ""))
+        self.assertIn("no-cache", hdrs.get("cache-control", ""))
+        self.assertEqual(hdrs.get("x-accel-buffering"), "no")
+
+        ev_id, ev_name, snap, is_ping = read_sse_event(fp_a)
+        self.assertFalse(is_ping)
+        self.assertEqual(ev_name, "snapshot")
+        self.assertEqual(ev_id, r2["revision"])
+        self.assertEqual(len(snap["peers"]), 2)
+
+        # Connect dev-b SSE with matching Last-Event-ID -> skips snapshot, gets ping.
+        st, _, sock_b, fp_b = self.fix.open_sse(
+            r2["bearer_token"], last_event_id=str(ev_id)
+        )
+        self.assertEqual(st, 200)
+        _, _, _, got_ping = read_sse_event(fp_b, timeout_sec=3.0)
+        self.assertTrue(got_ping)
+
+        # 3rd concurrent SSE rejected with 503 (--max-sse-clients 2).
+        st, _, sock_c, fp_c = self.fix.open_sse(r1["bearer_token"])
+        fp_c.read()
+        fp_c.close()
+        sock_c.close()
+        self.assertEqual(st, 503)
+
+        # Live endpoint update pushes snapshot to both streams.
+        st, _, ep = self.fix.request(
+            "POST",
+            "/v1/endpoint",
+            body={"endpoint_ip": "198.51.100.55", "endpoint_port": 11135},
+            bearer=r2["bearer_token"],
+        )
+        self.assertEqual(st, 200)
+
+        while True:
+            id_a, name_a, data_a, ping_a = read_sse_event(fp_a, timeout_sec=3.0)
+            if not ping_a:
+                break
+        self.assertEqual(name_a, "snapshot")
+        self.assertEqual(id_a, ep["revision"])
+        peers_by_id = {p["device_id"]: p for p in data_a["peers"]}
+        self.assertEqual(peers_by_id["dev-b"]["endpoint_ip"], "198.51.100.55")
+        self.assertEqual(peers_by_id["dev-b"]["endpoint_port"], 11135)
+
+        # Stale Last-Event-ID=0 triggers immediate snapshot after closing dev-b.
+        fp_b.close()
+        sock_b.close()
+        time.sleep(1.3)  # Allow 1s ping cycle to reap closed dev-b socket.
+        st, _, sock_b2, fp_b2 = self.fix.open_sse(
+            r2["bearer_token"], last_event_id="0"
+        )
+        self.assertEqual(st, 200)
+        id_b2, name_b2, data_b2, ping_b2 = read_sse_event(fp_b2, timeout_sec=3.0)
+        self.assertFalse(ping_b2)
+        self.assertEqual(name_b2, "snapshot")
+        self.assertEqual(id_b2, ep["revision"])
+
+        # SIGHUP rotates X-Edge-Secret while keeping SSE alive.
+        new_edge = "rotated-edge-secret-789"
+        tmp_edge = self.fix.dir / "edge.secret.tmp"
+        tmp_edge.write_text(new_edge + "\n", encoding="utf-8")
+        os.replace(tmp_edge, self.fix.edge_file)
+        self.fix.proc.send_signal(signal.SIGHUP)
+        time.sleep(0.2)
+
+        st, _, _ = self.fix.request(
+            "POST",
+            "/v1/endpoint",
+            body={"endpoint_ip": "198.51.100.56", "endpoint_port": 11136},
+            bearer=r2["bearer_token"],
+            edge_secret=self.fix.edge_secret,
+        )
+        self.assertEqual(st, 403)
+        self.fix.edge_secret = new_edge
+        st, _, ep2 = self.fix.request(
+            "POST",
+            "/v1/endpoint",
+            body={"endpoint_ip": "198.51.100.56", "endpoint_port": 11136},
+            bearer=r2["bearer_token"],
+        )
+        self.assertEqual(st, 200)
+        while True:
+            id_s, _, data_s, ping_s = read_sse_event(fp_b2, timeout_sec=3.0)
+            if not ping_s and id_s == ep2["revision"]:
+                break
+        peers_s = {p["device_id"]: p for p in data_s["peers"]}
+        self.assertEqual(peers_s["dev-b"]["endpoint_ip"], "198.51.100.56")
+
+        # Local --revoke drops dev-a's SSE stream and pushes updated peers to dev-b.
+        rev_res = subprocess.run(
+            [self.fix.bin_path, "--db", self.fix.db_path, "--revoke", "dev-a"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn("dev-a", rev_res.stdout)
+
+        with self.assertRaises(EOFError):
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                read_sse_event(fp_a, timeout_sec=1.5)
+
+        while True:
+            _, name_b2, data_b2, ping_b2 = read_sse_event(
+                fp_b2, timeout_sec=3.5
+            )
+            if not ping_b2 and len(data_b2["peers"]) == 1:
+                break
+        self.assertEqual(data_b2["peers"][0]["device_id"], "dev-b")
+
+        st, _, _ = self.fix.request(
+            "POST",
+            "/v1/endpoint",
+            body={"endpoint_ip": "198.51.100.99", "endpoint_port": 443},
+            bearer=r1["bearer_token"],
+        )
+        self.assertEqual(st, 403)
+
+        fp_a.close()
+        sock_a.close()
+        fp_b2.close()
+        sock_b2.close()
+        self.fix.stop()
+
+    def test_sse_max_age_and_slow_consumer_drop_and_rate_limit(self) -> None:
+        # 1) --sse-max-age-sec recycles stream cleanly.
+        self.fix = DaemonFixture(
+            extra_args=["--sse-max-age-sec", "1", "--ping-interval-sec", "10"]
+        )
+        self.fix.start()
+        st, _, reg = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": "age-dev", "wg_p2p_pubkey": make_pubkey(10)},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 200)
+        st, _, sock, fp = self.fix.open_sse(reg["bearer_token"])
+        self.assertEqual(st, 200)
+        read_sse_event(fp, timeout_sec=2.0)
+        with self.assertRaises(EOFError):
+            read_sse_event(fp, timeout_sec=3.0)
+        fp.close()
+        sock.close()
+        self.fix.cleanup()
+
+        # 2) Slow subscriber past max_sse_queue_bytes is closed directly.
+        self.fix = DaemonFixture(
+            extra_args=[
+                "--max-sse-queue-bytes",
+                "8192",
+                "--ping-interval-sec",
+                "0",
+                "--rate-limit-rps",
+                "5000",
+                "--rate-limit-burst",
+                "5000",
+            ]
+        )
+        self.fix.start()
+        toks = []
+        for i in range(1, 12):
+            st, _, reg = self.fix.request(
+                "POST",
+                "/v1/register",
+                body={"device_id": f"peer-{i:02d}", "wg_p2p_pubkey": make_pubkey(i)},
+                bearer=self.fix.boot_secret,
+            )
+            self.assertEqual(st, 200)
+            toks.append(reg["bearer_token"])
+
+        st, _, slow_sock, slow_fp = self.fix.open_sse(toks[0], rcvbuf=4096)
+        self.assertEqual(st, 200)
+        # Do NOT drain slow_fp; flood snapshots until kernel buf + 8 KiB queue overflow.
+        for n in range(500):
+            self.fix.request(
+                "POST",
+                "/v1/endpoint",
+                body={
+                    "endpoint_ip": "198.51.100.77",
+                    "endpoint_port": 10000 + (n % 5000),
+                },
+                bearer=toks[1],
+            )
+        # Expect EOF (never an HTTP 429 JSON error mid-stream).
+        chunks = []
+        slow_sock.settimeout(2.0)
+        while True:
+            try:
+                data = slow_fp.read(65536)
+            except socket.timeout:
+                self.fail("Slow SSE subscriber was not disconnected cleanly")
+            if not data:
+                break
+            chunks.append(data)
+        raw_tail = b"".join(chunks)
+        self.assertNotIn(b"HTTP/1.1 429", raw_tail)
+        slow_fp.close()
+        slow_sock.close()
+        self.fix.cleanup()
+
+        # 3) Rate limiter triggers 429.
+        self.fix = DaemonFixture(
+            extra_args=["--rate-limit-rps", "0.5", "--rate-limit-burst", "2"]
+        )
+        self.fix.start()
+        statuses = []
+        for _ in range(5):
+            st, _, _ = self.fix.request(
+                "POST",
+                "/v1/register",
+                body=b"{",
+                bearer=self.fix.boot_secret,
+            )
+            statuses.append(st)
+        self.assertIn(429, statuses)
+        self.fix.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

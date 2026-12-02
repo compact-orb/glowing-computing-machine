@@ -1,0 +1,50 @@
+[Unit]
+Description=GCM P2P Peer Sync SSE Client
+BindsTo=gcm-tunnel.service
+After=gcm-tunnel.service network-online.target
+ConditionPathExists=/etc/gcm/p2p.token
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/gcm p2p sync
+Restart=always
+RestartSec=5
+DynamicUser=yes
+StateDirectory=gcm-sync
+RuntimeDirectory=gcm-sync
+RuntimeDirectoryMode=0755
+LoadCredential=edge_secret:/etc/gcm/edge.secret
+LoadCredential=p2p_token:/etc/gcm/p2p.token
+LoadCredential=config_env:/etc/gcm/config.env
+LoadCredential=p2p_env:/etc/gcm/p2p.env
+LoadCredential=wg_p2p_pub:/etc/gcm/wg_p2p.pub
+
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @swap @reboot @obsolete @debug @module @raw-io @cpu-emulation
+KeyringMode=private
+UMask=0027
+
+[Install]
+WantedBy=gcm-tunnel.service

@@ -1,0 +1,11 @@
+[Unit]
+Description=Watch P2P Peer Snapshot Changes
+BindsTo=gcm-tunnel.service
+PartOf=gcm-tunnel.service
+After=gcm-tunnel.service
+
+[Path]
+PathChanged=/run/gcm-sync/peers.json
+
+[Install]
+WantedBy=gcm-tunnel.service

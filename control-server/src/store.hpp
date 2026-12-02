@@ -1,0 +1,124 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+struct sqlite3;
+
+namespace gcm {
+
+struct PeerRecord {
+    std::string device_id;
+    std::string wg_p2p_pubkey;
+    std::string assigned_ip;
+    std::optional<std::string> endpoint_ip;
+    std::optional<int> endpoint_port;
+};
+
+struct Snapshot {
+    std::int64_t revision = 0;
+    std::vector<PeerRecord> peers;
+};
+
+struct RegisterResult {
+    bool ok = false;
+    int http_status = 500;
+    std::string error_code;
+    std::string error_message;
+    std::string device_id;
+    std::string assigned_ip;
+    std::int64_t revision = 0;
+    std::string bearer_token;
+    std::vector<PeerRecord> peers;
+};
+
+struct EndpointResult {
+    bool ok = false;
+    int http_status = 500;
+    std::string error_code;
+    std::string error_message;
+    std::int64_t revision = 0;
+};
+
+struct AuthResult {
+    bool ok = false;
+    std::string device_id;
+};
+
+struct RevokeResult {
+    bool ok = false;
+    bool found = false;
+    std::int64_t revision = 0;
+    std::string error_message;
+};
+
+struct SubnetRange {
+    std::uint32_t network = 0;
+    std::uint32_t netmask = 0;
+    std::uint32_t first_host = 0;  // skips .0 network and .1 gateway slot
+    std::uint32_t last_host = 0;   // skips broadcast
+};
+
+std::string sha256_hex(std::string_view input);
+std::string random_hex_token(std::size_t num_bytes = 32);
+bool constant_time_equal(std::string_view a, std::string_view b);
+
+bool parse_ipv4(std::string_view text, std::uint32_t *out = nullptr);
+std::string format_ipv4(std::uint32_t ip);
+bool is_valid_unicast_ipv4(std::string_view text);
+bool parse_rfc2544_subnet(std::string_view cidr, SubnetRange *out,
+                          std::string *err_msg);
+bool is_valid_device_id(std::string_view id);
+bool is_valid_wg_pubkey(std::string_view b64);
+std::string sanitize_request_id(std::string_view raw);
+
+nlohmann::json peer_to_json(const PeerRecord &p);
+nlohmann::json snapshot_to_json(const Snapshot &s);
+
+class Store {
+public:
+    Store() = default;
+    ~Store();
+
+    Store(const Store &) = delete;
+    Store &operator=(const Store &) = delete;
+
+    bool open(const std::string &db_path, const SubnetRange &subnet,
+              std::string *err_msg);
+
+    RegisterResult register_device(
+        const std::string &device_id,
+        const std::string &wg_pubkey,
+        const std::optional<std::string> &endpoint_ip,
+        const std::optional<int> &endpoint_port);
+
+    AuthResult authenticate_token(std::string_view bearer_token);
+
+    EndpointResult update_endpoint(
+        const std::string &auth_device_id,
+        const std::optional<std::string> &req_device_id,
+        const std::optional<std::string> &endpoint_ip,
+        const std::optional<int> &endpoint_port);
+
+    RevokeResult revoke_device(const std::string &device_id);
+
+    std::int64_t current_revision();
+    Snapshot get_snapshot();
+    bool is_device_revoked(const std::string &device_id);
+
+private:
+    bool exec_sql(const char *sql, std::string *err_msg);
+    std::int64_t read_revision_locked();
+    bool bump_revision_locked(std::int64_t *new_rev, std::string *err_msg);
+    std::vector<PeerRecord> fetch_active_peers_locked();
+
+    sqlite3 *db_ = nullptr;
+    SubnetRange subnet_{};
+};
+
+} // namespace gcm

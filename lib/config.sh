@@ -1,0 +1,341 @@
+# shellcheck shell=bash
+# Strict configuration, allowlist parsing, and state file helpers.
+
+[[ -n "${_GCM_CONFIG_LOADED:-}" ]] && return 0
+readonly _GCM_CONFIG_LOADED=1
+
+_GCM_CONFIG_KEYS_RE='^(WS_LOCATION|WS_SERVER_OVERRIDE|WS_PROTOCOL|WS_PORT|'
+_GCM_CONFIG_KEYS_RE+='WS_P2P_ENABLED|WS_P2P_LOCATION|DNS_MODE|DNS_CUSTOM_IPS|'
+_GCM_CONFIG_KEYS_RE+='DNS_DNSSEC|DNS_DOT|P2P_SUBNET|HANDSHAKE_STALE_SEC|'
+_GCM_CONFIG_KEYS_RE+='HANDSHAKE_WAIT_SEC|ALLOW_LAN_BYPASS|MARK_INET|'
+_GCM_CONFIG_KEYS_RE+='MARK_P2P|MARK_API|TABLE_INET|TABLE_P2P)$'
+readonly _GCM_CONFIG_KEYS_RE
+
+_GCM_AUTH_KEYS_RE='^(SESSION_AUTH_HASH|DEVICE_ID_INET|'
+_GCM_AUTH_KEYS_RE+='DEVICE_ID_P2P|WS_IS_PREMIUM)$'
+readonly _GCM_AUTH_KEYS_RE
+
+_GCM_P2P_KEYS_RE='^(CDN_URL|P2P_DEVICE_ID|P2P_ASSIGNED_IP|'
+_GCM_P2P_KEYS_RE+='P2P_LISTEN_PORT|P2P_ENDPOINT_IP|P2P_ENDPOINT_PORT)$'
+readonly _GCM_P2P_KEYS_RE
+
+declare -a GCM_EXCLUDES_V4=()
+declare -a GCM_EXCLUDES_V6=()
+
+config_set_defaults() {
+    WS_LOCATION="${WS_LOCATION:-}"
+    WS_SERVER_OVERRIDE="${WS_SERVER_OVERRIDE:-}"
+    WS_PROTOCOL="${WS_PROTOCOL:-wireguard}"
+    WS_PORT="${WS_PORT:-}"
+    WS_P2P_ENABLED="${WS_P2P_ENABLED:-0}"
+    WS_P2P_LOCATION="${WS_P2P_LOCATION:-}"
+    DNS_MODE="${DNS_MODE:-robert}"
+    DNS_CUSTOM_IPS="${DNS_CUSTOM_IPS:-}"
+    DNS_DNSSEC="${DNS_DNSSEC:-no}"
+    DNS_DOT="${DNS_DOT:-no}"
+    P2P_SUBNET="${P2P_SUBNET:-198.19.240.0/24}"
+    HANDSHAKE_STALE_SEC="${HANDSHAKE_STALE_SEC:-180}"
+    HANDSHAKE_WAIT_SEC="${HANDSHAKE_WAIT_SEC:-15}"
+    ALLOW_LAN_BYPASS="${ALLOW_LAN_BYPASS:-1}"
+    MARK_INET="${MARK_INET:-0x51801}"
+    MARK_P2P="${MARK_P2P:-0x51802}"
+    MARK_API="${MARK_API:-0x51804}"
+    TABLE_INET="${TABLE_INET:-51801}"
+    TABLE_P2P="${TABLE_P2P:-51802}"
+}
+
+_trim_ws() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "${s}"
+}
+
+_strip_matching_quotes() {
+    local val="$1"
+    local len="${#val}"
+    if ((len >= 2)); then
+        local first="${val:0:1}"
+        local last="${val:$((len - 1)):1}"
+        if [[ "${first}" == '"' && "${last}" == '"' ]] ||
+            [[ "${first}" == "'" && "${last}" == "'" ]]; then
+            printf '%s' "${val:1:$((len - 2))}"
+            return 0
+        fi
+    fi
+    printf '%s' "${val}"
+}
+
+parse_env_allowlist() {
+    local file_path="${1:?missing env file path}"
+    local allowed_re="${2:?missing allowed keys regex}"
+    local lineno=0
+    local line=""
+
+    [[ -f "${file_path}" ]] || return 0
+    [[ -r "${file_path}" ]] || die "Cannot read env file: ${file_path}"
+
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        lineno=$((lineno + 1))
+        line="${line%$'\r'}"
+        local trimmed
+        trimmed="$(_trim_ws "${line}")"
+        if [[ -z "${trimmed}" || "${trimmed}" == \#* ]]; then
+            continue
+        fi
+        if [[ "${trimmed}" != *=* ]]; then
+            die "${file_path}:${lineno}: expected KEY=VALUE"
+        fi
+        local key="${trimmed%%=*}"
+        local raw_val="${trimmed#*=}"
+        key="$(_trim_ws "${key}")"
+        if [[ ! "${key}" =~ ${allowed_re} ]]; then
+            die "${file_path}:${lineno}: disallowed key '${key}'"
+        fi
+        raw_val="$(_trim_ws "${raw_val}")"
+        local val
+        val="$(_strip_matching_quotes "${raw_val}")"
+        printf -v "${key}" '%s' "${val}"
+    done <"${file_path}"
+}
+
+_parse_mark_u32() {
+    local raw="${1:-}"
+    if [[ "${raw}" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
+        printf '%u\n' $((raw))
+        return 0
+    fi
+    if [[ "${raw}" =~ ^[0-9]+$ ]]; then
+        printf '%u\n' $((10#${raw}))
+        return 0
+    fi
+    return 1
+}
+
+_validate_p2p_subnet() {
+    local subnet="${1:-}"
+    is_valid_cidr "${subnet}" || return 1
+    [[ "${subnet}" != *:* ]] || return 1
+    local addr="${subnet%/*}"
+    local prefix="${subnet#*/}"
+    ((10#${prefix} >= 15 && 10#${prefix} <= 29)) || return 1
+    local ip_int
+    ip_int="$(ipv4_to_int "${addr}")" || return 1
+    local rfc2544_base
+    rfc2544_base="$(ipv4_to_int "198.18.0.0")"
+    local rfc2544_mask=$((0xFFFE0000))
+    (((ip_int & rfc2544_mask) == rfc2544_base))
+}
+
+_validate_dns_custom_ips() {
+    local raw="${1:-}"
+    [[ -n "${raw}" ]] || return 1
+    local normalized="${raw//,/ }"
+    local -a ips=()
+    local old_ifs="${IFS}"
+    IFS=' '
+    read -r -a ips <<<"${normalized}"
+    IFS="${old_ifs}"
+    ((${#ips[@]} > 0)) || return 1
+    local ip
+    for ip in "${ips[@]}"; do
+        [[ -n "${ip}" ]] || continue
+        if [[ "${ip}" == *:* ]]; then
+            ipv6_expand_bytes "${ip}" >/dev/null || return 1
+        else
+            is_valid_ipv4 "${ip}" || return 1
+        fi
+    done
+    return 0
+}
+
+config_validate() {
+    [[ "${WS_PROTOCOL}" == "wireguard" ]] ||
+        die "Unsupported WS_PROTOCOL: ${WS_PROTOCOL}"
+    if [[ -n "${WS_PORT}" ]] && ! is_valid_port "${WS_PORT}"; then
+        die "Invalid WS_PORT: ${WS_PORT}"
+    fi
+    [[ "${WS_P2P_ENABLED}" =~ ^[01]$ ]] ||
+        die "WS_P2P_ENABLED must be 0 or 1"
+    [[ "${ALLOW_LAN_BYPASS}" =~ ^[01]$ ]] ||
+        die "ALLOW_LAN_BYPASS must be 0 or 1"
+    [[ "${DNS_MODE}" =~ ^(robert|custom)$ ]] ||
+        die "DNS_MODE must be robert or custom"
+    if [[ "${DNS_MODE}" == "custom" ]]; then
+        _validate_dns_custom_ips "${DNS_CUSTOM_IPS}" ||
+            die "Invalid DNS_CUSTOM_IPS for DNS_MODE=custom"
+    fi
+    [[ "${DNS_DNSSEC}" =~ ^(no|yes|allow-downgrade)$ ]] ||
+        die "Invalid DNS_DNSSEC: ${DNS_DNSSEC}"
+    [[ "${DNS_DOT}" =~ ^(no|yes|opportunistic)$ ]] ||
+        die "Invalid DNS_DOT: ${DNS_DOT}"
+    _validate_p2p_subnet "${P2P_SUBNET}" ||
+        die "P2P_SUBNET must sit in 198.18.0.0/15 (/15../29): ${P2P_SUBNET}"
+    [[ "${HANDSHAKE_STALE_SEC}" =~ ^[0-9]+$ ]] &&
+        ((10#${HANDSHAKE_STALE_SEC} >= 10)) ||
+        die "Invalid HANDSHAKE_STALE_SEC: ${HANDSHAKE_STALE_SEC}"
+    [[ "${HANDSHAKE_WAIT_SEC}" =~ ^[0-9]+$ ]] &&
+        ((10#${HANDSHAKE_WAIT_SEC} >= 1)) ||
+        die "Invalid HANDSHAKE_WAIT_SEC: ${HANDSHAKE_WAIT_SEC}"
+
+    local m_inet m_p2p m_api
+    m_inet="$(_parse_mark_u32 "${MARK_INET}")" ||
+        die "Invalid MARK_INET: ${MARK_INET}"
+    m_p2p="$(_parse_mark_u32 "${MARK_P2P}")" ||
+        die "Invalid MARK_P2P: ${MARK_P2P}"
+    m_api="$(_parse_mark_u32 "${MARK_API}")" ||
+        die "Invalid MARK_API: ${MARK_API}"
+
+    local mask=0xfff00 domain=0x51800
+    (((m_inet & mask) == domain)) ||
+        die "MARK_INET must sit under 0x51800/0xfff00"
+    (((m_p2p & mask) == domain)) ||
+        die "MARK_P2P must sit under 0x51800/0xfff00"
+    (((m_api & mask) == domain)) ||
+        die "MARK_API must sit under 0x51800/0xfff00"
+    if ((m_inet == m_p2p || m_inet == m_api || m_p2p == m_api)); then
+        die "MARK_INET, MARK_P2P, and MARK_API must be distinct"
+    fi
+
+    [[ "${TABLE_INET}" =~ ^[0-9]+$ ]] &&
+        ((10#${TABLE_INET} >= 1 && 10#${TABLE_INET} <= 2147483647)) ||
+        die "Invalid TABLE_INET: ${TABLE_INET}"
+    [[ "${TABLE_P2P}" =~ ^[0-9]+$ ]] &&
+        ((10#${TABLE_P2P} >= 1 && 10#${TABLE_P2P} <= 2147483647)) ||
+        die "Invalid TABLE_P2P: ${TABLE_P2P}"
+    if ((10#${TABLE_INET} == 10#${TABLE_P2P})); then
+        die "TABLE_INET and TABLE_P2P must be distinct"
+    fi
+}
+
+config_load_excludes() {
+    local file_path="${1:?missing excludes file}"
+    GCM_EXCLUDES_V4=()
+    GCM_EXCLUDES_V6=()
+    [[ -f "${file_path}" ]] || return 0
+    [[ -r "${file_path}" ]] || die "Cannot read excludes file: ${file_path}"
+
+    local lineno=0
+    local line=""
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        lineno=$((lineno + 1))
+        line="${line%$'\r'}"
+        line="${line%%#*}"
+        line="$(_trim_ws "${line}")"
+        [[ -z "${line}" ]] && continue
+        if ! is_valid_cidr "${line}"; then
+            die "${file_path}:${lineno}: invalid CIDR '${line}'"
+        fi
+        if [[ "${line}" == *:* ]]; then
+            GCM_EXCLUDES_V6+=("${line}")
+        else
+            GCM_EXCLUDES_V4+=("${line}")
+        fi
+    done <"${file_path}"
+}
+
+config_load() {
+    local config_dir="${1:?missing config dir}"
+    WS_LOCATION=""
+    WS_SERVER_OVERRIDE=""
+    WS_PROTOCOL=""
+    WS_PORT=""
+    WS_P2P_ENABLED=""
+    WS_P2P_LOCATION=""
+    DNS_MODE=""
+    DNS_CUSTOM_IPS=""
+    DNS_DNSSEC=""
+    DNS_DOT=""
+    P2P_SUBNET=""
+    HANDSHAKE_STALE_SEC=""
+    HANDSHAKE_WAIT_SEC=""
+    ALLOW_LAN_BYPASS=""
+    MARK_INET=""
+    MARK_P2P=""
+    MARK_API=""
+    TABLE_INET=""
+    TABLE_P2P=""
+
+    config_set_defaults
+    parse_env_allowlist "${config_dir}/config.env" "${_GCM_CONFIG_KEYS_RE}"
+    config_validate
+    config_load_excludes "${config_dir}/excludes.cidr"
+}
+
+config_load_auth() {
+    local config_dir="${1:?missing config dir}"
+    SESSION_AUTH_HASH=""
+    DEVICE_ID_INET=""
+    DEVICE_ID_P2P=""
+    WS_IS_PREMIUM="0"
+    parse_env_allowlist "${config_dir}/auth.env" "${_GCM_AUTH_KEYS_RE}"
+}
+
+config_load_p2p() {
+    local config_dir="${1:?missing config dir}"
+    # shellcheck disable=SC2034
+    CDN_URL=""
+    # shellcheck disable=SC2034
+    P2P_DEVICE_ID=""
+    # shellcheck disable=SC2034
+    P2P_ASSIGNED_IP=""
+    # shellcheck disable=SC2034
+    P2P_LISTEN_PORT=""
+    # shellcheck disable=SC2034
+    P2P_ENDPOINT_IP=""
+    # shellcheck disable=SC2034
+    P2P_ENDPOINT_PORT=""
+    parse_env_allowlist "${config_dir}/p2p.env" "${_GCM_P2P_KEYS_RE}"
+}
+
+_sanitize_host_label() {
+    local raw
+    raw="$(hostname 2>/dev/null || printf 'linux')"
+    raw="${raw%%.*}"
+    raw="$(printf '%s' "${raw}" | tr '[:upper:]' '[:lower:]' |
+        tr --complement --squeeze-repeats 'a-z0-9-' '-')"
+    raw="${raw#-}"
+    raw="${raw%-}"
+    printf '%s' "${raw:-linux}"
+}
+
+config_ensure_device_ids() {
+    local suffix_a suffix_b host_tag
+    host_tag="$(_sanitize_host_label)"
+    if [[ -z "${DEVICE_ID_INET:-}" ]]; then
+        suffix_a="$(generate_uuid)"
+        DEVICE_ID_INET="gcm-${host_tag}-inet-${suffix_a:0:8}"
+    fi
+    if [[ -z "${DEVICE_ID_P2P:-}" ]]; then
+        suffix_b="$(generate_uuid)"
+        DEVICE_ID_P2P="gcm-${host_tag}-p2p-${suffix_b:0:8}"
+    fi
+}
+
+config_write_auth_env() {
+    local config_dir="${1:?missing config dir}"
+    local content
+    content="$(
+        printf 'SESSION_AUTH_HASH=%s\n' "${SESSION_AUTH_HASH}"
+        printf 'DEVICE_ID_INET=%s\n' "${DEVICE_ID_INET}"
+        printf 'DEVICE_ID_P2P=%s\n' "${DEVICE_ID_P2P}"
+        printf 'WS_IS_PREMIUM=%s\n' "${WS_IS_PREMIUM:-0}"
+    )"
+    write_secret_file "${config_dir}/auth.env" "0600" "${content}"$'\n'
+}
+
+tunnels_state_write() {
+    local state_dir="${1:?missing state dir}"
+    local json="${2:?missing json payload}"
+    printf '%s' "${json}" | jq --exit-status '.schema_version == 1' \
+        >/dev/null || die "Refusing to write invalid tunnels.json payload"
+    printf '%s\n' "${json}" | write_file_atomic "${state_dir}/tunnels.json" \
+        "0600"
+}
+
+tunnels_state_read() {
+    local state_dir="${1:?missing state dir}"
+    local path="${state_dir}/tunnels.json"
+    [[ -r "${path}" ]] || return 1
+    cat "${path}"
+}

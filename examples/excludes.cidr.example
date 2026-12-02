@@ -1,0 +1,6 @@
+# Split-tunnel CIDRs routed via host main table (pref 300/301 blackhole).
+# Lines starting with '#' are comments.
+#
+# Example home LAN / management subnet:
+# 192.168.10.0/24
+# fd00:10::/64

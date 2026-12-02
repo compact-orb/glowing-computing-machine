@@ -1,0 +1,43 @@
+[Unit]
+Description=GCM Windscribe and P2P WireGuard Tunnel Manager
+After=network-online.target systemd-resolved.service
+Wants=network-online.target systemd-resolved.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/gcm reconcile --init
+ExecStop=/usr/local/bin/gcm disconnect --system
+TimeoutStartSec=90
+TimeoutStopSec=30
+
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+KeyringMode=private
+RuntimeDirectory=gcm netns
+RuntimeDirectoryPreserve=yes
+StateDirectory=gcm
+ReadWritePaths=/etc/gcm
+
+[Install]
+WantedBy=multi-user.target
+Also=gcm-reconcile.path gcm-reconcile-watchdog.timer gcm-sync.service
