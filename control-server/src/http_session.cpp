@@ -11,6 +11,54 @@ namespace gcm {
 namespace {
 
 constexpr std::size_t kMaxRequestBodyBytes = 64 * 1024;
+constexpr int kMaxJsonDepth = 16;
+constexpr int kHttpReadTimeoutSec = 15;
+
+struct DepthGuardSax : public nlohmann::json::json_sax_t {
+    int depth = 0;
+
+    bool check_enter() {
+        return ++depth <= kMaxJsonDepth;
+    }
+
+    bool null() override { return true; }
+    bool boolean(bool) override { return true; }
+    bool number_integer(number_integer_t) override { return true; }
+    bool number_unsigned(number_unsigned_t) override { return true; }
+    bool number_float(number_float_t, const string_t &) override {
+        return true;
+    }
+    bool string(string_t &) override { return true; }
+    bool binary(binary_t &) override { return true; }
+    bool start_object(std::size_t) override { return check_enter(); }
+    bool end_object() override {
+        --depth;
+        return true;
+    }
+    bool start_array(std::size_t) override { return check_enter(); }
+    bool end_array() override {
+        --depth;
+        return true;
+    }
+    bool key(string_t &) override { return true; }
+    bool parse_error(std::size_t, const std::string &,
+                     const nlohmann::json::exception &) override {
+        return false;
+    }
+};
+
+std::optional<nlohmann::json> parse_json_bounded(std::string_view body) {
+    DepthGuardSax sax;
+    if (!nlohmann::json::sax_parse(body, &sax, nlohmann::json::input_format_t::json,
+                                   false)) {
+        return std::nullopt;
+    }
+    auto j = nlohmann::json::parse(body, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) {
+        return std::nullopt;
+    }
+    return j;
+}
 
 std::string_view to_sv(beast::string_view sv) {
     return std::string_view(sv.data(), sv.size());
@@ -29,20 +77,20 @@ std::optional<std::string_view> extract_bearer_token(
         return std::nullopt;
     }
     std::string_view hdr = to_sv(it->value());
-    constexpr std::string_view kPrefix = "Bearer ";
-    if (hdr.size() <= kPrefix.size()) {
+    constexpr std::string_view kPrefix = "Bearer";
+    if (hdr.size() <= kPrefix.size() + 1) {
         return std::nullopt;
     }
-    for (std::size_t i = 0; i < 6; ++i) {
+    for (std::size_t i = 0; i < kPrefix.size(); ++i) {
         if (std::tolower(static_cast<unsigned char>(hdr[i])) !=
             std::tolower(static_cast<unsigned char>(kPrefix[i]))) {
             return std::nullopt;
         }
     }
-    if (hdr[6] != ' ') {
+    if (hdr[kPrefix.size()] != ' ') {
         return std::nullopt;
     }
-    std::string_view tok = hdr.substr(7);
+    std::string_view tok = hdr.substr(kPrefix.size() + 1);
     while (!tok.empty() && tok.front() == ' ') {
         tok.remove_prefix(1);
     }
@@ -307,20 +355,55 @@ void SseSession::do_write() {
 
 HttpSession::HttpSession(stream_protocol::socket socket, Store &store,
                          SseHub &hub, const ServerConfig &cfg,
-                         TokenBucket &limiter)
+                         TokenBucket &limiter,
+                         std::shared_ptr<std::size_t> active_sessions)
     : socket_(std::move(socket)),
       store_(store),
       hub_(hub),
       cfg_(cfg),
-      limiter_(limiter) {}
+      limiter_(limiter),
+      read_timer_(socket_.get_executor()),
+      active_sessions_(std::move(active_sessions)) {
+    if (active_sessions_) {
+        ++(*active_sessions_);
+    }
+}
+
+HttpSession::~HttpSession() {
+    cancel_read_timer();
+    if (active_sessions_) {
+        --(*active_sessions_);
+    }
+}
 
 void HttpSession::start() {
     do_read();
 }
 
+void HttpSession::arm_read_timer() {
+    read_timer_.expires_after(std::chrono::seconds(kHttpReadTimeoutSec));
+    read_timer_.async_wait(
+        [weak = weak_from_this()](const beast::error_code &ec) {
+            if (ec) {
+                return;
+            }
+            if (auto self = weak.lock()) {
+                beast::error_code sec;
+                self->socket_.shutdown(stream_protocol::socket::shutdown_both,
+                                       sec);
+                self->socket_.close(sec);
+            }
+        });
+}
+
+void HttpSession::cancel_read_timer() {
+    read_timer_.cancel();
+}
+
 void HttpSession::do_read() {
     parser_.emplace();
     parser_->body_limit(std::numeric_limits<std::uint64_t>::max());
+    arm_read_timer();
 
     auto self = shared_from_this();
     http::async_read_header(
@@ -328,6 +411,7 @@ void HttpSession::do_read() {
         [self](const beast::error_code &ec, std::size_t bytes_read) {
             (void)bytes_read;
             if (ec == http::error::end_of_stream) {
+                self->cancel_read_timer();
                 beast::error_code sec;
                 self->socket_.shutdown(stream_protocol::socket::shutdown_send,
                                        sec);
@@ -335,6 +419,7 @@ void HttpSession::do_read() {
                 return;
             }
             if (ec) {
+                self->cancel_read_timer();
                 if (ec.category() ==
                     http::make_error_code(http::error::bad_method).category()) {
                     self->send_error(http::status::bad_request, "bad_request",
@@ -351,6 +436,7 @@ void HttpSession::do_read() {
             if (edge_it == hdrs.end() ||
                 !constant_time_equal(to_sv(edge_it->value()),
                                      self->cfg_.edge_secret)) {
+                self->cancel_read_timer();
                 self->send_error(http::status::forbidden, "forbidden",
                                  "Invalid X-Edge-Secret", req_id, false);
                 return;
@@ -358,6 +444,7 @@ void HttpSession::do_read() {
 
             auto cl = self->parser_->content_length();
             if (cl.has_value() && *cl > kMaxRequestBodyBytes) {
+                self->cancel_read_timer();
                 self->send_error(http::status::payload_too_large,
                                  "payload_too_large",
                                  "Request body exceeds 64 KiB limit", req_id,
@@ -371,6 +458,7 @@ void HttpSession::do_read() {
                 [self, req_id](const beast::error_code &bec,
                                std::size_t body_bytes) {
                     (void)body_bytes;
+                    self->cancel_read_timer();
                     if (bec == http::error::body_limit) {
                         self->send_error(http::status::payload_too_large,
                                          "payload_too_large",
@@ -394,17 +482,22 @@ void HttpSession::do_read() {
         });
 }
 
+bool HttpSession::parse_json_object(std::string_view body, nlohmann::json *out,
+                                    const std::string &req_id,
+                                    bool keep_alive) {
+    auto parsed = parse_json_bounded(body);
+    if (!parsed.has_value()) {
+        send_error(http::status::bad_request, "bad_request",
+                   "Body must be a bounded JSON object", req_id, keep_alive);
+        return false;
+    }
+    *out = std::move(*parsed);
+    return true;
+}
+
 void HttpSession::handle_request(http::request<http::string_body> req) {
     const std::string req_id = sanitize_request_id(to_sv(req["X-Request-Id"]));
     const bool keep_alive = req.keep_alive();
-
-    auto edge_it = req.find("X-Edge-Secret");
-    if (edge_it == req.end() ||
-        !constant_time_equal(to_sv(edge_it->value()), cfg_.edge_secret)) {
-        send_error(http::status::forbidden, "forbidden",
-                   "Invalid X-Edge-Secret", req_id, keep_alive);
-        return;
-    }
 
     if (!limiter_.consume()) {
         send_error(http::status::too_many_requests, "rate_limited",
@@ -413,221 +506,219 @@ void HttpSession::handle_request(http::request<http::string_body> req) {
     }
 
     const std::string_view path = strip_query(to_sv(req.target()));
-
     if (path == "/v1/register") {
-        if (req.method() != http::verb::post) {
-            send_error(http::status::method_not_allowed, "method_not_allowed",
-                       "Method not allowed", req_id, keep_alive);
-            return;
-        }
-        auto tok = extract_bearer_token(req);
-        if (!tok.has_value() ||
-            !constant_time_equal(*tok, cfg_.bootstrap_secret)) {
-            send_error(http::status::forbidden, "forbidden",
-                       "Invalid bootstrap secret", req_id, keep_alive);
-            return;
-        }
-        auto j = nlohmann::json::parse(req.body(), nullptr, false);
-        if (j.is_discarded() || !j.is_object()) {
+        handle_register(req, req_id, keep_alive);
+    } else if (path == "/v1/endpoint") {
+        handle_endpoint(req, req_id, keep_alive);
+    } else if (path == "/v1/events") {
+        handle_events(req, req_id, keep_alive);
+    } else {
+        send_error(http::status::not_found, "not_found", "Unknown endpoint",
+                   req_id, keep_alive);
+    }
+}
+
+void HttpSession::handle_register(const http::request<http::string_body> &req,
+                                  const std::string &req_id, bool keep_alive) {
+    if (req.method() != http::verb::post) {
+        send_error(http::status::method_not_allowed, "method_not_allowed",
+                   "Method not allowed", req_id, keep_alive);
+        return;
+    }
+    auto tok = extract_bearer_token(req);
+    if (!tok.has_value() ||
+        !constant_time_equal(*tok, cfg_.bootstrap_secret)) {
+        send_error(http::status::forbidden, "forbidden",
+                   "Invalid bootstrap secret", req_id, keep_alive);
+        return;
+    }
+    nlohmann::json j;
+    if (!parse_json_object(req.body(), &j, req_id, keep_alive)) {
+        return;
+    }
+    if (!j.contains("device_id") || !j["device_id"].is_string() ||
+        !j.contains("wg_p2p_pubkey") || !j["wg_p2p_pubkey"].is_string()) {
+        send_error(http::status::bad_request, "bad_request",
+                   "device_id and wg_p2p_pubkey strings are required", req_id,
+                   keep_alive);
+        return;
+    }
+    std::optional<std::string> ep_ip;
+    std::optional<int> ep_port;
+    if (j.contains("endpoint_ip") && !j["endpoint_ip"].is_null()) {
+        if (!j["endpoint_ip"].is_string()) {
             send_error(http::status::bad_request, "bad_request",
-                       "Body must be a JSON object", req_id, keep_alive);
+                       "endpoint_ip must be a string", req_id, keep_alive);
             return;
         }
-        if (!j.contains("device_id") || !j["device_id"].is_string() ||
-            !j.contains("wg_p2p_pubkey") || !j["wg_p2p_pubkey"].is_string()) {
+        ep_ip = j["endpoint_ip"].get<std::string>();
+    }
+    if (j.contains("endpoint_port") && !j["endpoint_port"].is_null()) {
+        int p = 0;
+        if (!parse_optional_port_int(j["endpoint_port"], &p)) {
             send_error(http::status::bad_request, "bad_request",
-                       "device_id and wg_p2p_pubkey strings are required",
-                       req_id, keep_alive);
+                       "endpoint_port must be an integer", req_id, keep_alive);
             return;
         }
-        std::optional<std::string> ep_ip;
-        std::optional<int> ep_port;
-        if (j.contains("endpoint_ip") && !j["endpoint_ip"].is_null()) {
-            if (!j["endpoint_ip"].is_string()) {
-                send_error(http::status::bad_request, "bad_request",
-                           "endpoint_ip must be a string", req_id, keep_alive);
-                return;
-            }
-            ep_ip = j["endpoint_ip"].get<std::string>();
-        }
-        if (j.contains("endpoint_port") && !j["endpoint_port"].is_null()) {
-            int p = 0;
-            if (!parse_optional_port_int(j["endpoint_port"], &p)) {
-                send_error(http::status::bad_request, "bad_request",
-                           "endpoint_port must be an integer", req_id,
-                           keep_alive);
-                return;
-            }
-            ep_port = p;
-        }
+        ep_port = p;
+    }
 
-        RegisterResult res = store_.register_device(
-            j["device_id"].get<std::string>(),
-            j["wg_p2p_pubkey"].get<std::string>(), ep_ip, ep_port);
-        if (!res.ok) {
-            send_error(static_cast<http::status>(res.http_status),
-                       res.error_code, res.error_message, req_id, keep_alive);
-            return;
-        }
-
-        Snapshot snap{res.revision, res.peers};
-        hub_.broadcast_snapshot(snap);
-
-        nlohmann::json peers_arr = nlohmann::json::array();
-        for (const auto &p : res.peers) {
-            peers_arr.push_back(peer_to_json(p));
-        }
-        nlohmann::json resp = {
-            {"schema_version", 1},
-            {"device_id", res.device_id},
-            {"assigned_ip", res.assigned_ip},
-            {"bearer_token", res.bearer_token},
-            {"revision", res.revision},
-            {"peers", std::move(peers_arr)},
-        };
-        send_json(http::status::ok, resp, req_id, keep_alive);
+    RegisterResult res = store_.register_device(
+        j["device_id"].get<std::string>(),
+        j["wg_p2p_pubkey"].get<std::string>(), ep_ip, ep_port);
+    if (!res.ok) {
+        send_error(static_cast<http::status>(res.http_status), res.error_code,
+                   res.error_message, req_id, keep_alive);
         return;
     }
 
-    if (path == "/v1/endpoint") {
-        if (req.method() != http::verb::post) {
-            send_error(http::status::method_not_allowed, "method_not_allowed",
-                       "Method not allowed", req_id, keep_alive);
-            return;
-        }
-        auto tok = extract_bearer_token(req);
-        AuthResult auth = tok.has_value()
-                              ? store_.authenticate_token(*tok)
-                              : AuthResult{};
-        if (!auth.ok) {
-            send_error(http::status::forbidden, "forbidden",
-                       "Invalid or revoked bearer token", req_id, keep_alive);
-            return;
-        }
+    Snapshot snap{res.revision, res.peers};
+    hub_.broadcast_snapshot(snap);
 
-        auto j = nlohmann::json::parse(req.body(), nullptr, false);
-        if (j.is_discarded() || !j.is_object()) {
+    nlohmann::json peers_arr = nlohmann::json::array();
+    for (const auto &p : res.peers) {
+        peers_arr.push_back(peer_to_json(p));
+    }
+    nlohmann::json resp = {
+        {"schema_version", 1},
+        {"device_id", res.device_id},
+        {"assigned_ip", res.assigned_ip},
+        {"bearer_token", res.bearer_token},
+        {"revision", res.revision},
+        {"peers", std::move(peers_arr)},
+    };
+    send_json(http::status::ok, resp, req_id, keep_alive);
+}
+
+void HttpSession::handle_endpoint(const http::request<http::string_body> &req,
+                                  const std::string &req_id, bool keep_alive) {
+    if (req.method() != http::verb::post) {
+        send_error(http::status::method_not_allowed, "method_not_allowed",
+                   "Method not allowed", req_id, keep_alive);
+        return;
+    }
+    auto tok = extract_bearer_token(req);
+    AuthResult auth =
+        tok.has_value() ? store_.authenticate_token(*tok) : AuthResult{};
+    if (!auth.ok) {
+        send_error(http::status::forbidden, "forbidden",
+                   "Invalid or revoked bearer token", req_id, keep_alive);
+        return;
+    }
+
+    nlohmann::json j;
+    if (!parse_json_object(req.body(), &j, req_id, keep_alive)) {
+        return;
+    }
+
+    std::optional<std::string> req_device_id;
+    if (j.contains("device_id") && !j["device_id"].is_null()) {
+        if (!j["device_id"].is_string()) {
             send_error(http::status::bad_request, "bad_request",
-                       "Body must be a JSON object", req_id, keep_alive);
+                       "device_id must be a string", req_id, keep_alive);
             return;
         }
-
-        std::optional<std::string> req_device_id;
-        if (j.contains("device_id") && !j["device_id"].is_null()) {
-            if (!j["device_id"].is_string()) {
-                send_error(http::status::bad_request, "bad_request",
-                           "device_id must be a string", req_id, keep_alive);
-                return;
-            }
-            req_device_id = j["device_id"].get<std::string>();
-            if (*req_device_id != auth.device_id) {
-                send_error(http::status::forbidden, "device_mismatch",
-                           "device_id does not match bearer token", req_id,
-                           keep_alive);
-                return;
-            }
-        }
-
-        bool has_ip_key = j.contains("endpoint_ip");
-        bool has_port_key = j.contains("endpoint_port");
-        if (!has_ip_key && !has_port_key) {
-            send_error(http::status::bad_request, "bad_request",
-                       "endpoint_ip and endpoint_port are required", req_id,
+        req_device_id = j["device_id"].get<std::string>();
+        if (*req_device_id != auth.device_id) {
+            send_error(http::status::forbidden, "device_mismatch",
+                       "device_id does not match bearer token", req_id,
                        keep_alive);
             return;
         }
+    }
 
-        std::optional<std::string> ep_ip;
-        std::optional<int> ep_port;
-        if (has_ip_key && !j["endpoint_ip"].is_null()) {
-            if (!j["endpoint_ip"].is_string()) {
-                send_error(http::status::bad_request, "bad_request",
-                           "endpoint_ip must be a string", req_id, keep_alive);
-                return;
-            }
-            ep_ip = j["endpoint_ip"].get<std::string>();
-        }
-        if (has_port_key && !j["endpoint_port"].is_null()) {
-            int p = 0;
-            if (!parse_optional_port_int(j["endpoint_port"], &p)) {
-                send_error(http::status::bad_request, "bad_request",
-                           "endpoint_port must be an integer", req_id,
-                           keep_alive);
-                return;
-            }
-            ep_port = p;
-        }
-
-        if (!ep_ip.has_value() && !ep_port.has_value()) {
-            send_error(http::status::unprocessable_entity, "invalid_endpoint",
-                       "endpoint_ip and endpoint_port must be non-null", req_id,
-                       keep_alive);
-            return;
-        }
-
-        EndpointResult res = store_.update_endpoint(auth.device_id,
-                                                    req_device_id, ep_ip,
-                                                    ep_port);
-        if (!res.ok) {
-            send_error(static_cast<http::status>(res.http_status),
-                       res.error_code, res.error_message, req_id, keep_alive);
-            return;
-        }
-
-        hub_.broadcast_snapshot(store_.get_snapshot());
-
-        nlohmann::json resp = {
-            {"schema_version", 1},
-            {"device_id", auth.device_id},
-            {"revision", res.revision},
-        };
-        send_json(http::status::ok, resp, req_id, keep_alive);
+    bool has_ip_key = j.contains("endpoint_ip");
+    bool has_port_key = j.contains("endpoint_port");
+    if (!has_ip_key && !has_port_key) {
+        send_error(http::status::bad_request, "bad_request",
+                   "endpoint_ip and endpoint_port are required", req_id,
+                   keep_alive);
         return;
     }
 
-    if (path == "/v1/events") {
-        if (req.method() != http::verb::get) {
-            send_error(http::status::method_not_allowed, "method_not_allowed",
-                       "Method not allowed", req_id, keep_alive);
+    std::optional<std::string> ep_ip;
+    std::optional<int> ep_port;
+    if (has_ip_key && !j["endpoint_ip"].is_null()) {
+        if (!j["endpoint_ip"].is_string()) {
+            send_error(http::status::bad_request, "bad_request",
+                       "endpoint_ip must be a string", req_id, keep_alive);
             return;
         }
-        auto tok = extract_bearer_token(req);
-        AuthResult auth = tok.has_value()
-                              ? store_.authenticate_token(*tok)
-                              : AuthResult{};
-        if (!auth.ok) {
-            send_error(http::status::forbidden, "forbidden",
-                       "Invalid or revoked bearer token", req_id, false);
+        ep_ip = j["endpoint_ip"].get<std::string>();
+    }
+    if (has_port_key && !j["endpoint_port"].is_null()) {
+        int p = 0;
+        if (!parse_optional_port_int(j["endpoint_port"], &p)) {
+            send_error(http::status::bad_request, "bad_request",
+                       "endpoint_port must be an integer", req_id, keep_alive);
             return;
         }
+        ep_port = p;
+    }
 
-        std::optional<std::int64_t> last_event_id;
-        auto lei_it = req.find("Last-Event-ID");
-        if (lei_it != req.end()) {
-            std::int64_t parsed = 0;
-            if (!parse_nonneg_int64(to_sv(lei_it->value()), &parsed)) {
-                send_error(http::status::bad_request, "bad_request",
-                           "Invalid Last-Event-ID header", req_id, keep_alive);
-                return;
-            }
-            last_event_id = parsed;
-        }
-
-        if (hub_.client_count() >= cfg_.max_sse_clients) {
-            send_error(http::status::service_unavailable, "too_many_clients",
-                       "Maximum SSE client limit reached", req_id, false);
-            return;
-        }
-
-        auto sess = std::make_shared<SseSession>(
-            std::move(socket_), hub_, store_, cfg_, std::move(auth.device_id),
-            req_id, last_event_id);
-        sess->start();
+    if (!ep_ip.has_value() && !ep_port.has_value()) {
+        send_error(http::status::unprocessable_entity, "invalid_endpoint",
+                   "endpoint_ip and endpoint_port must be non-null", req_id,
+                   keep_alive);
         return;
     }
 
-    send_error(http::status::not_found, "not_found", "Unknown endpoint", req_id,
-               keep_alive);
+    EndpointResult res = store_.update_endpoint(auth.device_id, req_device_id,
+                                                ep_ip, ep_port);
+    if (!res.ok) {
+        send_error(static_cast<http::status>(res.http_status), res.error_code,
+                   res.error_message, req_id, keep_alive);
+        return;
+    }
+
+    hub_.broadcast_snapshot(store_.get_snapshot());
+
+    nlohmann::json resp = {
+        {"schema_version", 1},
+        {"device_id", auth.device_id},
+        {"revision", res.revision},
+    };
+    send_json(http::status::ok, resp, req_id, keep_alive);
+}
+
+void HttpSession::handle_events(const http::request<http::string_body> &req,
+                                const std::string &req_id, bool keep_alive) {
+    if (req.method() != http::verb::get) {
+        send_error(http::status::method_not_allowed, "method_not_allowed",
+                   "Method not allowed", req_id, keep_alive);
+        return;
+    }
+    auto tok = extract_bearer_token(req);
+    AuthResult auth =
+        tok.has_value() ? store_.authenticate_token(*tok) : AuthResult{};
+    if (!auth.ok) {
+        send_error(http::status::forbidden, "forbidden",
+                   "Invalid or revoked bearer token", req_id, false);
+        return;
+    }
+
+    std::optional<std::int64_t> last_event_id;
+    auto lei_it = req.find("Last-Event-ID");
+    if (lei_it != req.end()) {
+        std::int64_t parsed = 0;
+        if (!parse_nonneg_int64(to_sv(lei_it->value()), &parsed)) {
+            send_error(http::status::bad_request, "bad_request",
+                       "Invalid Last-Event-ID header", req_id, keep_alive);
+            return;
+        }
+        last_event_id = parsed;
+    }
+
+    if (hub_.client_count() >= cfg_.max_sse_clients) {
+        send_error(http::status::service_unavailable, "too_many_clients",
+                   "Maximum SSE client limit reached", req_id, false);
+        return;
+    }
+
+    auto sess = std::make_shared<SseSession>(
+        std::move(socket_), hub_, store_, cfg_, std::move(auth.device_id),
+        req_id, last_event_id);
+    sess->start();
 }
 
 void HttpSession::send_json(http::status status, const nlohmann::json &body,

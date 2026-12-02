@@ -2,20 +2,18 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-_resolve_lib_dir() {
-    local outvar="${1:?missing outvar}"
-    local script_path
+_init_lib_dir() {
+    local script_path repo_lib
     script_path="$(realpath "${BASH_SOURCE[0]}")"
-    local repo_lib
     repo_lib="$(realpath "${script_path%/*}/../lib")"
     if [[ -r "${repo_lib}/common.sh" ]]; then
-        printf -v "${outvar}" '%s' "${repo_lib}"
-        return 0
+        GCM_LIB_DIR="${repo_lib}"
+    else
+        GCM_LIB_DIR='/usr/local/lib/gcm'
     fi
-    printf -v "${outvar}" '%s' '/usr/local/lib/gcm'
 }
 
-_resolve_lib_dir GCM_LIB_DIR
+_init_lib_dir
 readonly GCM_LIB_DIR
 # shellcheck source=../lib/common.sh
 source "${GCM_LIB_DIR}/common.sh"
@@ -34,7 +32,7 @@ _GCM_SUBCOMMANDS_HELP="Subcommands:
   logout      Revoke Windscribe session and remove auth.env
   connect     Start managed Windscribe and P2P systemd units
   disconnect  Stop managed tunnels and restore host routing/DNS
-  reconcile   Idempotent tunnel/route/firewall reconciler
+  reconcile   Reconcile tunnels, routes, and firewall rules idempotently
   switch      Switch ws-inet exit location in place
   p2p         Manage P2P enrollment, endpoints, and SSE sync
   status      Print redacted tunnel and P2P telemetry
@@ -71,11 +69,11 @@ _cmd_logout() {
         ws_logout_session "${GCM_CONFIG_DIR}" "${purge_keys}"
 }
 
-_require_optional_module() {
+_load_module() {
     local module="${1:?missing module}"
     local path="${GCM_LIB_DIR}/${module}.sh"
     if [[ ! -r "${path}" ]]; then
-        die "Module ${module}.sh is not implemented yet in this phase."
+        die "Required module '${path}' not found; check GCM_LIB_DIR."
     fi
     # shellcheck source=/dev/null
     source "${path}"
@@ -109,19 +107,19 @@ main() {
     login) _cmd_login "$@" ;;
     logout) _cmd_logout "$@" ;;
     connect | disconnect | reconcile | switch)
-        _require_optional_module "netns_wg"
+        _load_module "netns_wg"
         "gcm_cmd_${subcmd}" "$@"
         ;;
     p2p)
-        _require_optional_module "p2p_control"
+        _load_module "p2p_control"
         gcm_cmd_p2p "$@"
         ;;
     status | doctor)
-        _require_optional_module "status_doctor"
+        _load_module "status_doctor"
         "gcm_cmd_${subcmd}" "$@"
         ;;
     help) cli_show_help ;;
-    *) die "Unknown subcommand: ${subcmd}" ;;
+    *) die "Unknown subcommand '${subcmd}'; run 'gcm --help' for usage." ;;
     esac
 }
 

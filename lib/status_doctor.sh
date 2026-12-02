@@ -80,10 +80,14 @@ _collect_status_json() {
     fi
     wg_p2p_j="$(_wg_iface_json "${GCM_IF_P2P}")"
 
+    local sync_def='{"schema_version":1,"status":"inactive","revision":0}'
+    sync_j="${sync_def}"
     if [[ -r /run/gcm-sync/state.json ]]; then
-        sync_j="$(</run/gcm-sync/state.json)"
-    else
-        sync_j='{"schema_version":1,"status":"inactive","revision":0}'
+        local raw_sync
+        raw_sync="$(</run/gcm-sync/state.json)"
+        if printf '%s' "${raw_sync}" | jq --exit-status . >/dev/null 2>&1; then
+            sync_j="${raw_sync}"
+        fi
     fi
 
     local nft_present=0 api_count=0 dns_drops=0
@@ -99,18 +103,21 @@ _collect_status_json() {
                 2>/dev/null || printf '0'
         )"
         dns_drops="$(
-            jq '[.nftables[]?.rule? | select(.chain=="output") |
+            jq '[.nftables[]?.rule? |
+                 select(.chain=="output" or .chain=="dns_guard") |
                  select(any(.expr[]?; has("drop"))) |
                  .expr[]?.counter?.packets // 0] |
                  add // 0' <<<"${nft_json}" 2>/dev/null || printf '0'
         )"
     fi
 
-    local rule_count=0 _r_line
-    local _rule_re='^(50|100|101|200|300|301|500|501|600):'
+    local rule_count=0 has_pref600=0 _r_line _rule_re
+    local IFS='|'
+    _rule_re="^(${GCM_RULE_PREFS[*]}):"
     while IFS= read -r _r_line; do
         [[ "${_r_line}" =~ ${_rule_re} ]] &&
             rule_count=$((rule_count + 1))
+        [[ "${_r_line}" == 600:* ]] && has_pref600=1
     done < <(_run_ip rule list 2>/dev/null || true)
 
     fw_j="$(
@@ -119,11 +126,13 @@ _collect_status_json() {
             --argjson api_cnt "${api_count}" \
             --argjson drops "${dns_drops}" \
             --argjson rules "${rule_count}" \
+            --argjson p600 "${has_pref600}" \
             '{
               table_present: ($active == 1),
               api_ips_count: $api_cnt,
               output_drop_packets: $drops,
-              gcm_rule_count: $rules
+              gcm_rule_count: $rules,
+              has_pref600: ($p600 == 1)
             }'
     )"
 
@@ -154,7 +163,11 @@ _collect_status_json() {
 
     local meta_j="null"
     if [[ -r "${state_dir}/tunnels.json" ]]; then
-        meta_j="$(<"${state_dir}/tunnels.json")"
+        local raw_meta
+        raw_meta="$(<"${state_dir}/tunnels.json")"
+        if printf '%s' "${raw_meta}" | jq --exit-status . >/dev/null 2>&1; then
+            meta_j="${raw_meta}"
+        fi
     fi
 
     jq --null-input \
@@ -181,7 +194,9 @@ _print_status_human() {
     jq -r '
         "ws-inet: up=\(.ws_inet.up) mtu=\(.ws_inet.mtu)" +
             " host=\(.ws_inet.host // "-")",
-        "ws-p2p:  \(.ws_p2p // "disabled")",
+        "ws-p2p:  " + (if .ws_p2p then
+            "up=\(.ws_p2p.up) mtu=\(.ws_p2p.mtu)"
+            else "disabled" end),
         "wg-p2p:  up=\(.wg_p2p.up) mtu=\(.wg_p2p.mtu)" +
             " peers=\(.wg_p2p.peers | length)",
         "fw:      table=\(.firewall.table_present)" +
@@ -218,31 +233,60 @@ gcm_cmd_doctor() {
     local payload rc=0
     payload="$(_collect_status_json)"
 
-    local inet_up fw_ok api_cnt rule_cnt stub_ok
+    local inet_up fw_ok api_cnt rule_cnt p600 stub_ok ws_dns
     inet_up="$(jq -r '.ws_inet.up' <<<"${payload}")"
     fw_ok="$(jq -r '.firewall.table_present' <<<"${payload}")"
     api_cnt="$(jq -r '.firewall.api_ips_count' <<<"${payload}")"
     rule_cnt="$(jq -r '.firewall.gcm_rule_count' <<<"${payload}")"
+    p600="$(jq -r '.firewall.has_pref600' <<<"${payload}")"
     stub_ok="$(jq -r '.dns.resolv_conf_stub_127_0_0_53' <<<"${payload}")"
+    ws_dns="$(jq -r '.dns.ws_inet_dns' <<<"${payload}")"
 
     [[ "${inet_up}" == "true" ]] || {
-        log_error "ws-inet is down"
+        log_error "ws-inet is down; run 'gcm connect' or" \
+            "'gcm reconcile --init'."
         rc=1
     }
     [[ "${fw_ok}" == "true" ]] || {
-        log_error "nft inet gcm absent"
+        log_error "nftables table 'inet gcm' is absent;" \
+            "run 'gcm reconcile --init'."
         rc=1
     }
     ((api_cnt == 0)) || {
-        log_error "api_ips bootstrap set is non-empty (${api_cnt})"
+        log_error "nftables api_ips bootstrap set is non-empty (${api_cnt});" \
+            "run 'gcm reconcile --init' to flush."
         rc=1
     }
+    # Minimum core rules: pref 50 (DNS), 100/101 (P2P), 200 (main), 501/600.
     ((rule_cnt >= 4)) || {
-        log_error "Missing gcm ip rules (${rule_cnt})"
+        log_error "Missing gcm policy routing rules (${rule_cnt});" \
+            "run 'gcm reconcile --init'."
         rc=1
     }
+    [[ "${p600}" == "true" ]] || {
+        log_error "Catch-all policy rule pref 600 is absent;" \
+            "run 'gcm reconcile --init'."
+        rc=1
+    }
+    if ((${GCM_SKIP_RESOLVECTL:-0} == 0)) &&
+        command -v resolvectl >/dev/null 2>&1; then
+        [[ -n "${ws_dns}" ]] || {
+            log_error "ws-inet has no DNS server configured in" \
+                "systemd-resolved; run 'gcm reconcile --init'."
+            rc=1
+        }
+    fi
     if [[ "${stub_ok}" != "true" ]]; then
-        log_warn "/etc/resolv.conf does not reference 127.0.0.53 stub"
+        if ((${GCM_SKIP_RESOLVECTL:-0} == 0)) &&
+            command -v systemctl >/dev/null 2>&1 &&
+            systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+            log_error "/etc/resolv.conf does not use 127.0.0.53 stub while" \
+                "systemd-resolved is active."
+            rc=1
+        else
+            log_warn "/etc/resolv.conf does not reference systemd-resolved" \
+                "stub 127.0.0.53; check systemd-resolved."
+        fi
     fi
     _print_status_human "${payload}"
     return "${rc}"

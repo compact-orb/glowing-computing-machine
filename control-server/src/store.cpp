@@ -26,9 +26,10 @@ public:
             sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
         }
     }
-    bool begin(std::string *err_msg) {
+    bool begin(std::string *err_msg, bool deferred = false) {
+        const char *sql = deferred ? "BEGIN DEFERRED;" : "BEGIN IMMEDIATE;";
         char *err = nullptr;
-        int rc = sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, &err);
+        int rc = sqlite3_exec(db_, sql, nullptr, nullptr, &err);
         if (rc != SQLITE_OK) {
             if (err_msg) {
                 *err_msg = err ? err : sqlite3_errmsg(db_);
@@ -91,6 +92,39 @@ bool sha256_raw(std::string_view input,
               out_len == 32;
     EVP_MD_CTX_free(ctx);
     return ok;
+}
+
+bool validate_endpoint(const std::optional<std::string> &endpoint_ip,
+                       const std::optional<int> &endpoint_port,
+                       std::string *err_code, std::string *err_msg) {
+    if (endpoint_ip.has_value() != endpoint_port.has_value()) {
+        *err_code = "invalid_endpoint";
+        *err_msg = "endpoint_ip and endpoint_port must both be set or null";
+        return false;
+    }
+    if (endpoint_ip.has_value()) {
+        if (!is_valid_unicast_ipv4(*endpoint_ip) ||
+            *endpoint_port < 1 || *endpoint_port > 65535) {
+            *err_code = "invalid_endpoint";
+            *err_msg = "Invalid endpoint IP or port";
+            return false;
+        }
+    }
+    return true;
+}
+
+void bind_optional_endpoint(sqlite3_stmt *stmt, int ip_col, int port_col,
+                            const std::optional<std::string> &endpoint_ip,
+                            const std::optional<int> &endpoint_port) {
+    if (endpoint_ip.has_value()) {
+        sqlite3_bind_text(stmt, ip_col, endpoint_ip->c_str(),
+                          static_cast<int>(endpoint_ip->size()),
+                          SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt, port_col, *endpoint_port);
+    } else {
+        sqlite3_bind_null(stmt, ip_col);
+        sqlite3_bind_null(stmt, port_col);
+    }
 }
 
 std::optional<std::string> col_opt_text(sqlite3_stmt *s, int col) {
@@ -235,6 +269,11 @@ bool is_valid_wg_pubkey(std::string_view b64) {
     if (b64.size() != 44 || b64[43] != '=') {
         return false;
     }
+    // RFC 4648 canonical base64 for 32 bytes requires 2 zero padding bits.
+    static constexpr std::string_view kCanonicalLast = "AEIMQUYcgkosw048";
+    if (kCanonicalLast.find(b64[42]) == std::string_view::npos) {
+        return false;
+    }
     for (std::size_t i = 0; i < 43; ++i) {
         unsigned char c = static_cast<unsigned char>(b64[i]);
         bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
@@ -249,8 +288,6 @@ bool is_valid_wg_pubkey(std::string_view b64) {
     if (decoded < 0) {
         return false;
     }
-    // 44 base64 chars with 1 trailing '=' always encode 32 bytes;
-    // verify canonical WireGuard clamping (last char encodes top 2 bits 0).
     return decoded == 33 || decoded == 32;
 }
 
@@ -321,7 +358,11 @@ bool Store::exec_sql(const char *sql, std::string *err_msg) {
 }
 
 bool Store::open(const std::string &db_path, const SubnetRange &subnet,
-                 std::string *err_msg) {
+                 std::string *err_msg, int busy_timeout_ms) {
+    if (db_ != nullptr) {
+        sqlite3_close(db_);
+        db_ = nullptr;
+    }
     subnet_ = subnet;
     int rc = sqlite3_open_v2(
         db_path.c_str(), &db_,
@@ -336,7 +377,16 @@ bool Store::open(const std::string &db_path, const SubnetRange &subnet,
         }
         return false;
     }
-    sqlite3_busy_timeout(db_, 5000);
+    sqlite3_busy_timeout(db_, busy_timeout_ms);
+
+    auto fail_open = [&](std::string msg) -> bool {
+        if (err_msg) {
+            *err_msg = std::move(msg);
+        }
+        sqlite3_close(db_);
+        db_ = nullptr;
+        return false;
+    };
 
     static constexpr const char *kInitSql = R"SQL(
 PRAGMA journal_mode=WAL;
@@ -359,25 +409,23 @@ CREATE TABLE IF NOT EXISTS devices (
 INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '1');
 INSERT OR IGNORE INTO meta (key, value) VALUES ('revision', '0');
 )SQL";
-    if (!exec_sql(kInitSql, err_msg)) {
-        return false;
+    std::string init_err;
+    if (!exec_sql(kInitSql, &init_err)) {
+        return fail_open(std::move(init_err));
     }
 
     StmtGuard st;
     if (sqlite3_prepare_v2(
             db_, "SELECT value FROM meta WHERE key = 'schema_version';",
             -1, &st.stmt, nullptr) != SQLITE_OK) {
-        if (err_msg) *err_msg = sqlite3_errmsg(db_);
-        return false;
+        return fail_open(sqlite3_errmsg(db_));
     }
     if (sqlite3_step(st.stmt) != SQLITE_ROW) {
-        if (err_msg) *err_msg = "Missing meta.schema_version";
-        return false;
+        return fail_open("Missing meta.schema_version");
     }
     auto ver = col_opt_text(st.stmt, 0);
     if (!ver.has_value() || *ver != "1") {
-        if (err_msg) *err_msg = "Unsupported DB schema_version";
-        return false;
+        return fail_open("Unsupported DB schema_version");
     }
     return true;
 }
@@ -437,15 +485,14 @@ std::int64_t Store::current_revision() {
 Snapshot Store::get_snapshot() {
     Snapshot snap;
     TxGuard tx(db_);
-    char *err = nullptr;
-    if (sqlite3_exec(db_, "BEGIN DEFERRED;", nullptr, nullptr, &err) !=
-        SQLITE_OK) {
-        sqlite3_free(err);
+    if (!tx.begin(nullptr, true)) {
         return snap;
     }
     snap.revision = read_revision_locked();
     snap.peers = fetch_active_peers_locked();
-    sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
+    if (!tx.commit(nullptr)) {
+        return {};
+    }
     return snap;
 }
 
@@ -514,20 +561,12 @@ RegisterResult Store::register_device(
         out.error_message = "Invalid wg_p2p_pubkey";
         return out;
     }
-    if (endpoint_ip.has_value() != endpoint_port.has_value()) {
+    std::string ep_code, ep_msg;
+    if (!validate_endpoint(endpoint_ip, endpoint_port, &ep_code, &ep_msg)) {
         out.http_status = 422;
-        out.error_code = "invalid_endpoint";
-        out.error_message = "endpoint_ip and endpoint_port must be paired";
+        out.error_code = std::move(ep_code);
+        out.error_message = std::move(ep_msg);
         return out;
-    }
-    if (endpoint_ip.has_value()) {
-        if (!is_valid_unicast_ipv4(*endpoint_ip) ||
-            *endpoint_port < 1 || *endpoint_port > 65535) {
-            out.http_status = 422;
-            out.error_code = "invalid_endpoint";
-            out.error_message = "Invalid endpoint IP or port";
-            return out;
-        }
     }
 
     std::string raw_tok = random_hex_token(32);
@@ -592,15 +631,7 @@ RegisterResult Store::register_device(
             sqlite3_bind_text(upd.stmt, 1, tok_hash.c_str(),
                               static_cast<int>(tok_hash.size()),
                               SQLITE_TRANSIENT);
-            if (endpoint_ip.has_value()) {
-                sqlite3_bind_text(upd.stmt, 2, endpoint_ip->c_str(),
-                                  static_cast<int>(endpoint_ip->size()),
-                                  SQLITE_TRANSIENT);
-                sqlite3_bind_int(upd.stmt, 3, *endpoint_port);
-            } else {
-                sqlite3_bind_null(upd.stmt, 2);
-                sqlite3_bind_null(upd.stmt, 3);
-            }
+            bind_optional_endpoint(upd.stmt, 2, 3, endpoint_ip, endpoint_port);
             sqlite3_bind_int64(upd.stmt, 4, now);
             sqlite3_bind_text(upd.stmt, 5, device_id.c_str(),
                               static_cast<int>(device_id.size()),
@@ -704,15 +735,7 @@ RegisterResult Store::register_device(
                           static_cast<int>(wg_pubkey.size()), SQLITE_TRANSIENT);
         sqlite3_bind_text(ins.stmt, 3, chosen_ip.c_str(),
                           static_cast<int>(chosen_ip.size()), SQLITE_TRANSIENT);
-        if (endpoint_ip.has_value()) {
-            sqlite3_bind_text(ins.stmt, 4, endpoint_ip->c_str(),
-                              static_cast<int>(endpoint_ip->size()),
-                              SQLITE_TRANSIENT);
-            sqlite3_bind_int(ins.stmt, 5, *endpoint_port);
-        } else {
-            sqlite3_bind_null(ins.stmt, 4);
-            sqlite3_bind_null(ins.stmt, 5);
-        }
+        bind_optional_endpoint(ins.stmt, 4, 5, endpoint_ip, endpoint_port);
         sqlite3_bind_text(ins.stmt, 6, tok_hash.c_str(),
                           static_cast<int>(tok_hash.size()), SQLITE_TRANSIENT);
         sqlite3_bind_int64(ins.stmt, 7, now);
@@ -758,20 +781,12 @@ EndpointResult Store::update_endpoint(
         out.error_message = "device_id does not match bearer token";
         return out;
     }
-    if (endpoint_ip.has_value() != endpoint_port.has_value()) {
+    std::string ep_code, ep_msg;
+    if (!validate_endpoint(endpoint_ip, endpoint_port, &ep_code, &ep_msg)) {
         out.http_status = 422;
-        out.error_code = "invalid_endpoint";
-        out.error_message = "endpoint_ip and endpoint_port must be paired";
+        out.error_code = std::move(ep_code);
+        out.error_message = std::move(ep_msg);
         return out;
-    }
-    if (endpoint_ip.has_value()) {
-        if (!is_valid_unicast_ipv4(*endpoint_ip) ||
-            *endpoint_port < 1 || *endpoint_port > 65535) {
-            out.http_status = 422;
-            out.error_code = "invalid_endpoint";
-            out.error_message = "Invalid endpoint IP or port";
-            return out;
-        }
     }
 
     std::string err_msg;
@@ -815,15 +830,7 @@ EndpointResult Store::update_endpoint(
             out.error_message = sqlite3_errmsg(db_);
             return out;
         }
-        if (endpoint_ip.has_value()) {
-            sqlite3_bind_text(upd.stmt, 1, endpoint_ip->c_str(),
-                              static_cast<int>(endpoint_ip->size()),
-                              SQLITE_TRANSIENT);
-            sqlite3_bind_int(upd.stmt, 2, *endpoint_port);
-        } else {
-            sqlite3_bind_null(upd.stmt, 1);
-            sqlite3_bind_null(upd.stmt, 2);
-        }
+        bind_optional_endpoint(upd.stmt, 1, 2, endpoint_ip, endpoint_port);
         sqlite3_bind_int64(upd.stmt, 3, now);
         sqlite3_bind_text(upd.stmt, 4, auth_device_id.c_str(),
                           static_cast<int>(auth_device_id.size()),

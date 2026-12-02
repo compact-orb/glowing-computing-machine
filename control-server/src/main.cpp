@@ -1,19 +1,23 @@
 #include "http_session.hpp"
 #include "store.hpp"
 
+#include <cctype>
 #include <csignal>
 #include <cerrno>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <openssl/crypto.h>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
+
+constexpr std::size_t kMaxSecretFileBytes = 4096;
+constexpr std::size_t kMaxHttpSessions = 256;
 
 struct CliOptions {
     std::string socket_path = "/run/gcm-control/control.sock";
@@ -44,49 +48,43 @@ void print_usage(const char *prog) {
               << "  --sse-max-age-sec <N>            SSE recycle age (0=off)\n"
               << "  --rate-limit-rps <float>         Token bucket refill RPS\n"
               << "  --rate-limit-burst <float>       Token bucket burst cap\n"
-              << "  --revoke <device_id>             Revoke peer locally\n";
+              << "  --revoke <device_id>             Revoke peer locally\n"
+              << "  -h, --help                       Show this help message\n";
+}
+
+template <typename Fn>
+bool parse_number(const std::string &s, Fn conv) {
+    if (s.empty() || std::isspace(static_cast<unsigned char>(s[0]))) {
+        return false;
+    }
+    try {
+        std::size_t pos = 0;
+        conv(s, &pos);
+        return pos == s.size();
+    } catch (...) {
+        return false;
+    }
 }
 
 bool parse_size(const std::string &s, std::size_t *out) {
-    try {
-        std::size_t pos = 0;
-        unsigned long long v = std::stoull(s, &pos, 10);
-        if (pos != s.size()) {
-            return false;
-        }
-        *out = static_cast<std::size_t>(v);
-        return true;
-    } catch (...) {
+    if (s.empty() || !std::isdigit(static_cast<unsigned char>(s[0]))) {
         return false;
     }
+    return parse_number(s, [&](const std::string &in, std::size_t *pos) {
+        *out = static_cast<std::size_t>(std::stoull(in, pos, 10));
+    });
 }
 
 bool parse_int(const std::string &s, int *out) {
-    try {
-        std::size_t pos = 0;
-        int v = std::stoi(s, &pos, 10);
-        if (pos != s.size()) {
-            return false;
-        }
-        *out = v;
-        return true;
-    } catch (...) {
-        return false;
-    }
+    return parse_number(s, [&](const std::string &in, std::size_t *pos) {
+        *out = std::stoi(in, pos, 10);
+    });
 }
 
 bool parse_double(const std::string &s, double *out) {
-    try {
-        std::size_t pos = 0;
-        double v = std::stod(s, &pos);
-        if (pos != s.size()) {
-            return false;
-        }
-        *out = v;
-        return true;
-    } catch (...) {
-        return false;
-    }
+    return parse_number(s, [&](const std::string &in, std::size_t *pos) {
+        *out = std::stod(in, pos);
+    });
 }
 
 bool parse_args(int argc, char **argv, CliOptions *opts, std::string *err) {
@@ -189,22 +187,36 @@ bool read_secret_file(const std::string &path, std::string *out,
         *err = "Cannot open secret file: " + path;
         return false;
     }
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
+    std::string content(kMaxSecretFileBytes + 1, '\0');
+    ifs.read(content.data(), static_cast<std::streamsize>(content.size()));
+    std::streamsize nread = ifs.gcount();
+    auto cleanse = [&]() {
+        if (!content.empty()) {
+            OPENSSL_cleanse(content.data(), content.size());
+        }
+    };
     if (ifs.bad()) {
+        cleanse();
         *err = "Failed reading secret file: " + path;
         return false;
     }
-    std::string content = ss.str();
+    if (static_cast<std::size_t>(nread) > kMaxSecretFileBytes) {
+        cleanse();
+        *err = "Secret file exceeds 4096 byte limit: " + path;
+        return false;
+    }
+    content.resize(static_cast<std::size_t>(nread));
     while (!content.empty() &&
            (content.back() == '\n' || content.back() == '\r')) {
         content.pop_back();
     }
     if (content.empty()) {
+        cleanse();
         *err = "Secret file is empty: " + path;
         return false;
     }
-    *out = std::move(content);
+    *out = content;
+    cleanse();
     return true;
 }
 
@@ -216,10 +228,13 @@ bool load_secrets(const CliOptions &opts, gcm::ServerConfig *cfg,
         return false;
     }
     if (!read_secret_file(opts.bootstrap_secret_file, &bootstrap, err)) {
+        OPENSSL_cleanse(edge.data(), edge.size());
         return false;
     }
-    cfg->edge_secret = std::move(edge);
-    cfg->bootstrap_secret = std::move(bootstrap);
+    cfg->edge_secret = edge;
+    cfg->bootstrap_secret = bootstrap;
+    OPENSSL_cleanse(edge.data(), edge.size());
+    OPENSSL_cleanse(bootstrap.data(), bootstrap.size());
     return true;
 }
 
@@ -233,7 +248,8 @@ public:
           hub_(hub),
           cfg_(cfg),
           limiter_(limiter),
-          retry_timer_(ioc) {}
+          retry_timer_(ioc),
+          active_sessions_(std::make_shared<std::size_t>(0)) {}
 
     void start() { do_accept(); }
 
@@ -256,7 +272,7 @@ private:
                     return;
                 }
                 if (ec) {
-                    std::cerr << "accept error: " << ec.message() << "\n";
+                    std::cerr << "Accept error: " << ec.message() << "\n";
                     retry_timer_.expires_after(std::chrono::milliseconds(50));
                     retry_timer_.async_wait(
                         [this](const gcm::beast::error_code &tec) {
@@ -266,9 +282,15 @@ private:
                         });
                     return;
                 }
-                std::make_shared<gcm::HttpSession>(std::move(sock), store_,
-                                                   hub_, cfg_, limiter_)
-                    ->start();
+                if (*active_sessions_ >= kMaxHttpSessions) {
+                    gcm::beast::error_code sec;
+                    sock.close(sec);
+                } else {
+                    std::make_shared<gcm::HttpSession>(
+                        std::move(sock), store_, hub_, cfg_, limiter_,
+                        active_sessions_)
+                        ->start();
+                }
                 do_accept();
             });
     }
@@ -279,6 +301,7 @@ private:
     const gcm::ServerConfig &cfg_;
     gcm::TokenBucket &limiter_;
     gcm::asio::steady_timer retry_timer_;
+    std::shared_ptr<std::size_t> active_sessions_;
     bool stopping_ = false;
 };
 
@@ -306,8 +329,9 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    const int busy_ms = opts.revoke_device_id.has_value() ? 5000 : 250;
     gcm::Store store;
-    if (!store.open(opts.db_path, subnet, &err)) {
+    if (!store.open(opts.db_path, subnet, &err, busy_ms)) {
         std::cerr << "Database error: " << err << "\n";
         return 1;
     }

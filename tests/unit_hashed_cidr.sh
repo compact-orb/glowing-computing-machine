@@ -11,6 +11,8 @@ source "${REPO_ROOT}/lib/common.sh"
 source "${REPO_ROOT}/lib/config.sh"
 # shellcheck source=../lib/windscribe_api.sh
 source "${REPO_ROOT}/lib/windscribe_api.sh"
+# shellcheck source=../lib/routing_fw.sh
+source "${REPO_ROOT}/lib/routing_fw.sh"
 
 gcm_init_traps
 
@@ -129,7 +131,8 @@ _assert_eq 'abcd...[REDACTED:12]' "$(redact_secret 'abcdefghijkl')" \
     "redact long"
 
 # Test LIFO trap stack cleanup and atomic secret file permissions.
-tmp_dir="$(gcm_mktemp_dir)"
+tmp_dir=""
+gcm_mktemp_dir tmp_dir
 _assert_eq "0" "$([[ -d "${tmp_dir}" ]] && echo 0 || echo 1)" "tmp exists"
 write_secret_file "${tmp_dir}/sec.key" "0600" "topsecret"$'\n'
 mode="$(stat --format='%a' "${tmp_dir}/sec.key")"
@@ -223,5 +226,30 @@ _assert_fails "cli_parse flag value" bash -c \
     'source "$1/lib/common.sh"
      cli_define_flag F "-f|--flag" "Flg"; cli_parse -f=1' \
     _ "${REPO_ROOT}"
+
+# Adversarial validator & nftables injection guards.
+_assert_fails "invalid ipv4 octet" is_valid_ipv4 "192.0.2.256"
+_assert_fails "invalid port 0" is_valid_port "0"
+_assert_fails "invalid port 65536" is_valid_port "65536"
+"${REPO_ROOT}/install.sh" --help >/dev/null
+_assert_fails "install unknown flag" "${REPO_ROOT}/install.sh" --bogus
+
+cat >"${cfg_dir}/config.env" <<'EOF'
+WS_P2P_ENABLED=0
+EOF
+printf '10.0.0.0/8; drop table inet gcm\n' >"${cfg_dir}/excludes.cidr"
+_assert_fails "excludes injection" config_load "${cfg_dir}"
+
+: >"${cfg_dir}/excludes.cidr"
+config_load "${cfg_dir}"
+_assert_fails "nft api_ips newline injection" fw_render_ruleset \
+    "10.0.0.2/32" "" "" "443" $'198.51.100.1\ndrop table inet gcm'
+_assert_fails "nft api_ips semicolon injection" fw_render_ruleset \
+    "10.0.0.2/32" "" "" "443" '198.51.100.1; drop'
+nft_out="$(fw_render_ruleset "10.0.0.2/32" "" "" "443" "198.51.100.1")"
+[[ "${nft_out}" == *"add chain inet gcm dns_guard"* ]] ||
+    die "Missing dns_guard chain"
+[[ "${nft_out}" == *"th dport { 53, 853 } counter drop"* ]] ||
+    die "Missing DNS leak drop rule"
 
 printf 'All unit_hashed_cidr.sh tests passed.\n'

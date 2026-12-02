@@ -11,7 +11,7 @@ Dual-tunnel Linux WireGuard split-tunneler + P2P overlay over Windscribe:
 Build `gcm-control` inside a pinned `debian:12` environment matching the target VM glibc/ABI (`e2-micro` runs the prebuilt binary without local compilers):
 
 ```bash
-docker run --rm -v "$PWD":/src -w /src/control-server debian:12 bash -c '
+podman run --rm -v "$PWD":/src -w /src/control-server debian:12 bash -c '
   apt-get update && apt-get install -y --no-install-recommends \
     g++ make pkg-config libboost-dev libsqlite3-dev libssl-dev nlohmann-json3-dev &&
   make clean all test
@@ -19,10 +19,12 @@ docker run --rm -v "$PWD":/src -w /src/control-server debian:12 bash -c '
 python3 -m unittest tests/test_control_server.py -v
 ```
 
+(`docker run` works identically if Docker is used in place of Podman.)
+
 ## Control Server Deployment (`e2-micro`)
 
-1. Run `sudo ./install.sh --server` after copying `control-server/gcm-control`.
-2. Copy `/etc/gcm-control/edge.secret` (matching Bunny CDN `X-Edge-Secret` Edge Rule) and `/etc/gcm-control/bootstrap.secret` cleanly (`0600 root:root`).
+1. Build `control-server/gcm-control` as non-root first, then run `sudo ./install.sh --server`.
+2. Verify or replace the generated `/etc/gcm-control/edge.secret` (matching Bunny CDN `X-Edge-Secret` Edge Rule) and `/etc/gcm-control/bootstrap.secret` (`0600 root:root`).
 3. If NGINX runs under `nginx` instead of `www-data`, add a systemd drop-in for `gcm-control.service` overriding `Group=nginx`.
 4. Configure external NGINX from [nginx-gcm.conf.example](examples/nginx-gcm.conf.example) with `proxy_buffering off`, `gzip off`, and Bunny CDN edge IP allowlisting.
 5. In Bunny CDN:

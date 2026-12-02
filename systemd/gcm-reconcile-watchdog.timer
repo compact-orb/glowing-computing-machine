@@ -1,5 +1,5 @@
 [Unit]
-Description=Periodic GCM Tunnel and Handshake Reconcile Timer
+Description=GCM Periodic Tunnel and Handshake Reconcile Timer
 BindsTo=gcm-tunnel.service
 PartOf=gcm-tunnel.service
 After=gcm-tunnel.service

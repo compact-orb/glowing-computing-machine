@@ -45,6 +45,11 @@ void test_validators_and_crypto() {
     CHECK(!gcm::constant_time_equal("secret123", "secret124"));
     CHECK(!gcm::constant_time_equal("secret", "secret123"));
     CHECK(!gcm::constant_time_equal("", ""));
+    CHECK(!gcm::constant_time_equal("", "a"));
+    CHECK(gcm::constant_time_equal(std::string_view("a\0b", 3),
+                                   std::string_view("a\0b", 3)));
+    CHECK(!gcm::constant_time_equal(std::string_view("a\0b", 3),
+                                    std::string_view("a\0c", 3)));
 
     CHECK(gcm::sanitize_request_id("abc-123_XYZ.9") == "abc-123_XYZ.9");
     CHECK(gcm::sanitize_request_id("id\r\nX-Injected: bad") ==
@@ -70,6 +75,9 @@ void test_validators_and_crypto() {
 
     std::string pub = make_wg_pubkey(1);
     CHECK(gcm::is_valid_wg_pubkey(pub));
+    std::string non_canon_pub = pub;
+    non_canon_pub[42] = 'B';
+    CHECK(!gcm::is_valid_wg_pubkey(non_canon_pub));
     CHECK(!gcm::is_valid_wg_pubkey("not-a-valid-key"));
     CHECK(!gcm::is_valid_wg_pubkey(std::string(44, 'A')));
 
@@ -89,8 +97,11 @@ void test_validators_and_crypto() {
 }
 
 void test_store_ipam_and_lifecycle() {
-    std::string db_path =
-        "/tmp/gcm-store-asan-" + std::to_string(::getpid()) + ".db";
+    char dir_tmpl[] = "/tmp/gcm-store-asan-XXXXXX";
+    char *dir_ptr = ::mkdtemp(dir_tmpl);
+    CHECK(dir_ptr != nullptr);
+    std::string tmp_dir(dir_ptr);
+    std::string db_path = tmp_dir + "/control.db";
     cleanup_db(db_path);
 
     gcm::SubnetRange subnet{};
@@ -206,6 +217,7 @@ void test_store_ipam_and_lifecycle() {
     }
 
     cleanup_db(db_path);
+    ::rmdir(tmp_dir.c_str());
 }
 
 } // namespace

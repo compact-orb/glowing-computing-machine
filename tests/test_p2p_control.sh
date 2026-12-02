@@ -26,7 +26,8 @@ if ((${#missing_tools[@]} > 0)); then
     exit 77
 fi
 
-tmp_dir="$(gcm_mktemp_dir)"
+tmp_dir=""
+gcm_mktemp_dir tmp_dir
 mock_pid=""
 sync_pid=""
 
@@ -334,5 +335,42 @@ _assert_eq "3" "${last_hdr}" "reconnect sent Last-Event-ID: 3"
 kill "${sync_pid}" 2>/dev/null || true
 wait "${sync_pid}" 2>/dev/null || true
 sync_pid=""
+
+# 5) Security & validation negative checks.
+bad_delim_snap="$(
+    jq -n -c --arg k "${peer_b_pub}" \
+        '{schema_version:1,revision:5,peers:[{device_id:"bad|id",
+        wg_p2p_pubkey:$k,assigned_ip:"198.19.240.9",
+        endpoint_ip:null,endpoint_port:null}]}'
+)"
+if _p2p_validate_and_filter_snapshot "${bad_delim_snap}" "" \
+    "198.19.240.0/24" >/dev/null 2>&1; then
+    die "Should reject pipe delimiter smuggling in snapshot"
+fi
+
+bad_rev_snap="$(
+    jq -n -c --arg k "${peer_b_pub}" \
+        '{schema_version:1,revision:1.5,peers:[{device_id:"ok-id",
+        wg_p2p_pubkey:$k,assigned_ip:"198.19.240.9",
+        endpoint_ip:null,endpoint_port:null}]}'
+)"
+if _p2p_validate_and_filter_snapshot "${bad_rev_snap}" "" \
+    "198.19.240.0/24" >/dev/null 2>&1; then
+    die "Should reject non-integer revision in snapshot"
+fi
+
+_assert_eq 'edge\"inj' "$(curl_config_escape 'edge"inj')" \
+    "curl config quote escape"
+if (_p2p_http_post "${MOCK_URL}/v1/endpoint" $'edge\ninj' "tok" '{}' \
+    "${tmp_dir}/b" "${tmp_dir}/h" "r1" 2>/dev/null); then
+    die "Should reject newline in X-Edge-Secret"
+fi
+if "${REPO_ROOT}/bin/gcm" p2p bogus >/dev/null 2>&1; then
+    die "Should reject unknown gcm p2p action"
+fi
+if "${REPO_ROOT}/bin/gcm" --dry-run p2p set-endpoint \
+    --ip 198.51.100.10 >/dev/null 2>&1; then
+    die "Should require --port unless --ip none"
+fi
 
 printf 'All test_p2p_control.sh tests passed.\n'

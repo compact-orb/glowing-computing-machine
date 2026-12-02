@@ -38,14 +38,6 @@ public:
         : rps_(rps), burst_(burst), tokens_(burst),
           last_(std::chrono::steady_clock::now()) {}
 
-    void configure(double rps, double burst) {
-        rps_ = rps;
-        burst_ = burst;
-        if (tokens_ > burst_) {
-            tokens_ = burst_;
-        }
-    }
-
     bool consume() {
         if (rps_ <= 0.0) {
             return true;
@@ -126,13 +118,25 @@ private:
 class HttpSession : public std::enable_shared_from_this<HttpSession> {
 public:
     HttpSession(stream_protocol::socket socket, Store &store, SseHub &hub,
-                const ServerConfig &cfg, TokenBucket &limiter);
+                const ServerConfig &cfg, TokenBucket &limiter,
+                std::shared_ptr<std::size_t> active_sessions = {});
+    ~HttpSession();
 
     void start();
 
 private:
+    void arm_read_timer();
+    void cancel_read_timer();
     void do_read();
     void handle_request(http::request<http::string_body> req);
+    void handle_register(const http::request<http::string_body> &req,
+                         const std::string &req_id, bool keep_alive);
+    void handle_endpoint(const http::request<http::string_body> &req,
+                         const std::string &req_id, bool keep_alive);
+    void handle_events(const http::request<http::string_body> &req,
+                       const std::string &req_id, bool keep_alive);
+    bool parse_json_object(std::string_view body, nlohmann::json *out,
+                           const std::string &req_id, bool keep_alive);
     void send_json(http::status status, const nlohmann::json &body,
                    const std::string &req_id, bool keep_alive);
     void send_error(http::status status, const std::string &code,
@@ -144,6 +148,8 @@ private:
     SseHub &hub_;
     const ServerConfig &cfg_;
     TokenBucket &limiter_;
+    asio::steady_timer read_timer_;
+    std::shared_ptr<std::size_t> active_sessions_;
     beast::flat_buffer buffer_;
     std::optional<http::request_parser<http::string_body>> parser_;
 };

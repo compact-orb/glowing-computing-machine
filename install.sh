@@ -10,12 +10,11 @@ unset _gcm_self
 source "${REPO_ROOT}/lib/common.sh"
 
 _install_cfg_has_p2p() {
-    local cfg_file="$1" line=""
+    local cfg_file="$1"
     [[ -r "${cfg_file}" ]] || return 1
-    while IFS= read -r line || [[ -n "${line}" ]]; do
-        [[ "${line}" == WS_P2P_ENABLED=1* ]] && return 0
-    done <"${cfg_file}"
-    return 1
+    grep --extended-regexp --quiet \
+        '^[[:space:]]*WS_P2P_ENABLED=("1"|'\''1'\''|1)([[:space:]]*(#.*)?)?$' \
+        "${cfg_file}"
 }
 
 _install_client() {
@@ -85,12 +84,8 @@ _install_server() {
     require_commands openssl systemctl
     local bin_src="${REPO_ROOT}/control-server/gcm-control"
     if [[ ! -x "${bin_src}" ]]; then
-        if command -v make >/dev/null 2>&1 &&
-            command -v g++ >/dev/null 2>&1; then
-            make --directory="${REPO_ROOT}/control-server" all
-        else
-            die "Missing ${bin_src}; build control-server on Debian 12 first."
-        fi
+        die "Missing ${bin_src}; build control-server as non-root first" \
+            "(make -C control-server all)."
     fi
 
     if ! id --user gcm-control >/dev/null 2>&1; then
@@ -115,7 +110,7 @@ _install_server() {
             local sec_hex
             sec_hex="$(openssl rand -hex 32)"
             write_secret_file "${dest}" "0600" "${sec_hex}"$'\n'
-            log_info "Generated ${dest} (0600)"
+            log_info "Generated ${dest} (mode 0600)."
         fi
     done
 
@@ -130,7 +125,7 @@ main() {
     cli_define_flag "do_client" "-c|--client" \
         "Install gcm CLI, libraries, client systemd units, and configs" 0
     cli_define_flag "do_server" "-s|--server" \
-        "Build/install gcm-control daemon and gcm-control.service" 0
+        "Install gcm-control daemon and gcm-control.service" 0
     cli_define_flag "with_netns" "-n|--with-netns" \
         "Install netns.conf drop-ins (needed when WS_P2P_ENABLED=1)" 0
     cli_parse "$@"

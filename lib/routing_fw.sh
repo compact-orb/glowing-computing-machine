@@ -5,6 +5,8 @@
 readonly _GCM_ROUTING_FW_LOADED=1
 
 readonly GCM_NFT_TABLE="inet gcm"
+# Rule priorities: 50=DNS/10.255.255/24, 100-101=P2P, 200=main non-default,
+# 300-301=excludes, 500-501=fwmark bypass, 600=catchall.
 readonly -a GCM_RULE_PREFS=(50 100 101 200 300 301 500 501 600)
 
 _run_ip() {
@@ -27,14 +29,23 @@ _api_host_and_port() {
     url="$(_ws_api_base)"
     local no_scheme="${url#*://}"
     local hostport="${no_scheme%%/*}"
-    local host="${hostport%%:*}"
+    local host="${hostport}"
     local port=""
-    if [[ "${hostport}" == *:* ]]; then
+    if [[ "${hostport}" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
+        host="${BASH_REMATCH[1]}"
+        port="${BASH_REMATCH[2]}"
+    elif [[ "${hostport}" =~ ^\[([^\]]+)\]$ ]]; then
+        host="${BASH_REMATCH[1]}"
+    elif [[ "${hostport}" == *:* ]]; then
+        host="${hostport%%:*}"
         port="${hostport##*:}"
-    elif [[ "${url}" == http://* ]]; then
-        port="80"
-    else
-        port="443"
+    fi
+    if [[ -z "${port}" ]]; then
+        if [[ "${url}" == http://* ]]; then
+            port="80"
+        else
+            port="443"
+        fi
     fi
     printf '%s|%s\n' "${host}" "${port}"
 }
@@ -70,12 +81,13 @@ _split_custom_dns() {
     local normalized="${DNS_CUSTOM_IPS//,/ }"
     local -a tokens=()
     IFS=' ' read -r -a tokens <<<"${normalized}"
-    local ip
+    local ip _u
     for ip in "${tokens[@]}"; do
         [[ -n "${ip}" ]] || continue
         if [[ "${ip}" == *:* ]]; then
+            ipv6_expand_bytes "${ip}" _u || continue
             out_v6+=("${ip}")
-        else
+        elif is_valid_ipv4 "${ip}"; then
             out_v4+=("${ip}")
         fi
     done
@@ -125,7 +137,24 @@ fw_render_ruleset() {
     local wg_p2p_v4="${3:-}"
     local api_port="${4:-443}"
     shift 4 || true
-    local -a api_ips=("$@")
+    local -a raw_api_ips=("$@")
+
+    is_valid_port "${api_port}" ||
+        die "fw_render_ruleset: invalid api_port '${api_port}'."
+    [[ -z "${ws_inet_v4}" ]] || is_valid_cidr "${ws_inet_v4}" ||
+        die "fw_render_ruleset: invalid ws_inet_v4 '${ws_inet_v4}'."
+    [[ -z "${ws_inet_v6}" ]] || is_valid_cidr "${ws_inet_v6}" ||
+        die "fw_render_ruleset: invalid ws_inet_v6 '${ws_inet_v6}'."
+    [[ -z "${wg_p2p_v4}" ]] || is_valid_cidr "${wg_p2p_v4}" ||
+        die "fw_render_ruleset: invalid wg_p2p_v4 '${wg_p2p_v4}'."
+    local -a api_ips=()
+    local _aip
+    for _aip in "${raw_api_ips[@]}"; do
+        [[ -n "${_aip}" ]] || continue
+        is_valid_ipv4 "${_aip}" ||
+            die "fw_render_ruleset: invalid API IP '${_aip}'."
+        api_ips+=("${_aip}")
+    done
 
     local -a dns4=() dns6=()
     _split_custom_dns dns4 dns6
@@ -167,9 +196,12 @@ fw_render_ruleset() {
     _nft_add_chain wg_raw_pre "type filter hook prerouting priority -300;"
     _nft_add_chain wg_mangle_post "type filter hook postrouting priority -150;"
     _nft_add_chain wg_mangle_pre "type filter hook prerouting priority -150;"
-    _nft_add_chain input "type filter hook input priority 0; policy drop;"
-    _nft_add_chain output "type filter hook output priority 0; policy drop;"
-    _nft_add_chain forward "type filter hook forward priority 0; policy accept;"
+    _nft_add_chain dns_guard \
+        "type filter hook output priority -25; policy accept;"
+    _nft_add_chain input "type filter hook input priority -10; policy drop;"
+    _nft_add_chain output "type filter hook output priority -10; policy drop;"
+    _nft_add_chain forward \
+        "type filter hook forward priority -10; policy accept;"
 
     _nft_rule forward 'iifname { "ws-inet", "wg-p2p" } counter drop'
     _nft_rule forward 'oifname { "ws-inet", "wg-p2p" } counter drop'
@@ -197,42 +229,99 @@ fw_render_ruleset() {
         "meta l4proto udp ct mark & 0xfff00 == 0x51800" \
         "meta mark set ct mark"
 
+    # Block non-loopback :53/:853 before conntrack established/related so
+    # pre-existing flows or ws-inet routes to physical resolvers cannot leak.
+    _nft_rule dns_guard 'oifname "lo" counter accept'
+    if [[ "${DNS_MODE}" == "custom" ]]; then
+        _nft_rule dns_guard \
+            'ip daddr @dns_custom_v4 meta l4proto { tcp, udp }' \
+            'th dport { 53, 853 } counter accept'
+        if [[ -n "${ws_inet_v6}" ]]; then
+            _nft_rule dns_guard \
+                'ip6 daddr @dns_custom_v6 meta l4proto { tcp, udp }' \
+                'th dport { 53, 853 } counter accept'
+        fi
+    else
+        _nft_rule dns_guard \
+            'oifname "ws-inet" ip daddr 10.255.255.0/24' \
+            'meta l4proto { tcp, udp } th dport { 53, 853 } counter accept'
+    fi
+    _nft_rule dns_guard \
+        'meta l4proto { tcp, udp } th dport { 53, 853 } counter drop'
+
     local nd_in="nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert"
     local mld_types="mld-listener-query, mld-listener-report"
     local nd_out="nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert"
     local icmp_in="{ ${nd_in}, ${mld_types}, mld2-listener-report }"
     local icmp_out="{ ${nd_out}, ${mld_types}, mld2-listener-report }"
-    local lan_v4="{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,"
-    lan_v4+=" 169.254.0.0/16, 224.0.0.0/4 }"
+    local rfc1918_v4="{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,"
+    rfc1918_v4+=" 169.254.0.0/16, 224.0.0.0/4 }"
 
     _nft_rule input 'iifname "lo" counter accept'
+    _nft_rule input 'iifname "ws-inet" ip saddr 10.255.255.0/24 counter accept'
+    _nft_rule input \
+        "iifname \"ws-inet\" ip saddr ${rfc1918_v4} counter drop"
+    _nft_rule input \
+        'iifname "ws-inet" ip6 saddr { fc00::/7, ff00::/8 } counter drop'
     _nft_rule input 'ct state established,related counter accept'
-    _nft_rule input 'iifname "ws-inet" counter accept'
+    _nft_rule input 'iifname "ws-inet" meta nfproto ipv4 counter accept'
+    if [[ -n "${ws_inet_v6}" ]]; then
+        _nft_rule input 'iifname "ws-inet" meta nfproto ipv6 counter accept'
+        _nft_rule input \
+            'iifname "ws-inet" icmpv6 type { 1, 2, 3, 4 } counter accept'
+    fi
     _nft_rule input 'iifname "wg-p2p" counter accept'
-    _nft_rule input 'udp sport 67 udp dport 68 counter accept'
-    _nft_rule input 'udp sport 547 udp dport 546 counter accept'
+    _nft_rule input \
+        'meta nfproto ipv4 udp sport 67 udp dport 68 counter accept'
+    _nft_rule input \
+        'meta nfproto ipv6 udp sport 547 udp dport 546 counter accept'
     _nft_rule input \
         "ip6 saddr fe80::/10 meta l4proto ipv6-icmp" \
         "icmpv6 type ${icmp_in} counter accept"
-    _nft_rule input 'ip saddr @excludes_v4 counter accept'
-    _nft_rule input 'ip6 saddr @excludes_v6 counter accept'
+    _nft_rule input \
+        'iifname != "ws-inet" ip saddr @excludes_v4 counter accept'
+    _nft_rule input \
+        'iifname != "ws-inet" ip6 saddr @excludes_v6 counter accept'
 
     if ((ALLOW_LAN_BYPASS == 1)); then
         _nft_rule input \
             'iifname != "ws-inet" ip saddr 10.255.255.0/24 counter drop'
-        _nft_rule input "ip saddr ${lan_v4} counter accept"
-        _nft_rule input 'ip6 saddr { fc00::/7, ff00::/8 } counter accept'
+        _nft_rule input \
+            "iifname != \"ws-inet\" ip saddr ${rfc1918_v4} counter accept"
+        _nft_rule input \
+            'iifname != "ws-inet" ip6 saddr { fc00::/7, ff00::/8 }' \
+            'counter accept'
     fi
 
     _nft_rule output 'oifname "lo" counter accept'
-    _nft_rule output 'ct state established,related counter accept'
+    _nft_rule output \
+        'oifname "ws-inet" ip daddr 10.255.255.0/24 counter accept'
+    _nft_rule output \
+        "oifname \"ws-inet\" ip daddr ${rfc1918_v4} counter drop"
+    _nft_rule output \
+        'oifname "ws-inet" ip6 daddr { fc00::/7, ff00::/8 } counter drop'
+    if [[ -n "${ws_inet_v6}" ]]; then
+        _nft_rule output 'ct state established,related counter accept'
+    else
+        _nft_rule output \
+            'meta nfproto ipv4 ct state established,related counter accept'
+        _nft_rule output \
+            'meta nfproto ipv6 ip6 daddr != ::1 counter drop'
+    fi
     _nft_rule output \
         "ip daddr ${P2P_SUBNET} oifname != \"wg-p2p\" counter drop"
     _nft_rule output \
         "oifname \"wg-p2p\" ip daddr ${P2P_SUBNET} counter accept"
-    _nft_rule output 'oifname "ws-inet" counter accept'
-    _nft_rule output 'udp sport 68 udp dport 67 counter accept'
-    _nft_rule output 'udp sport 546 udp dport 547 counter accept'
+    _nft_rule output 'oifname "ws-inet" meta nfproto ipv4 counter accept'
+    if [[ -n "${ws_inet_v6}" ]]; then
+        _nft_rule output 'oifname "ws-inet" meta nfproto ipv6 counter accept'
+        _nft_rule output \
+            'oifname "ws-inet" icmpv6 type { 1, 2, 3, 4 } counter accept'
+    fi
+    _nft_rule output \
+        'meta nfproto ipv4 udp sport 68 udp dport 67 counter accept'
+    _nft_rule output \
+        'meta nfproto ipv6 udp sport 546 udp dport 547 counter accept'
     _nft_rule output \
         "ip6 daddr { fe80::/10, ff02::/16 } meta l4proto ipv6-icmp" \
         "icmpv6 type ${icmp_out} counter accept"
@@ -240,31 +329,29 @@ fw_render_ruleset() {
         'meta l4proto udp meta mark & 0xfff00 == 0x51800 counter accept'
     _nft_rule output \
         "ip daddr @api_ips tcp dport ${api_port} counter accept"
-
     if [[ "${DNS_MODE}" == "custom" ]]; then
         _nft_rule output \
             'ip daddr @dns_custom_v4 meta l4proto { tcp, udp }' \
             'th dport { 53, 853 } counter accept'
-        _nft_rule output \
-            'ip6 daddr @dns_custom_v6 meta l4proto { tcp, udp }' \
-            'th dport { 53, 853 } counter accept'
+        if [[ -n "${ws_inet_v6}" ]]; then
+            _nft_rule output \
+                'ip6 daddr @dns_custom_v6 meta l4proto { tcp, udp }' \
+                'th dport { 53, 853 } counter accept'
+        fi
     fi
-
     _nft_rule output \
-        'oifname != "ws-inet" meta l4proto { tcp, udp }' \
-        'th dport { 53, 853 } counter drop'
-    _nft_rule output 'ip daddr @excludes_v4 counter accept'
-    _nft_rule output 'ip6 daddr @excludes_v6 counter accept'
+        'oifname != "ws-inet" ip daddr @excludes_v4 counter accept'
+    _nft_rule output \
+        'oifname != "ws-inet" ip6 daddr @excludes_v6 counter accept'
 
     if ((ALLOW_LAN_BYPASS == 1)); then
         _nft_rule output \
             'oifname != "ws-inet" ip daddr 10.255.255.0/24 counter drop'
-        _nft_rule output "ip daddr ${lan_v4} counter accept"
-        _nft_rule output 'ip6 daddr { fc00::/7, ff00::/8 } counter accept'
-    fi
-
-    if [[ -z "${ws_inet_v6}" ]]; then
-        _nft_rule output 'meta nfproto ipv6 counter drop'
+        _nft_rule output \
+            "oifname != \"ws-inet\" ip daddr ${rfc1918_v4} counter accept"
+        _nft_rule output \
+            'oifname != "ws-inet" ip6 daddr { fc00::/7, ff00::/8 }' \
+            'counter accept'
     fi
 }
 
@@ -297,20 +384,21 @@ fw_teardown() {
     fi
 }
 
-_clear_gcm_rules() {
+_del_rules_for_prefs() {
     local pref
-    for pref in "${GCM_RULE_PREFS[@]}"; do
+    for pref in "$@"; do
         while _run_ip -4 rule del pref "${pref}" 2>/dev/null; do :; done
         while _run_ip -6 rule del pref "${pref}" 2>/dev/null; do :; done
     done
 }
 
+_clear_gcm_rules() {
+    _del_rules_for_prefs "${GCM_RULE_PREFS[@]}"
+}
+
 rules_suspend_catchall() {
     ((GCM_DRY_RUN == 1)) && return 0
-    while _run_ip -4 rule del pref 50 2>/dev/null; do :; done
-    while _run_ip -6 rule del pref 50 2>/dev/null; do :; done
-    while _run_ip -4 rule del pref 600 2>/dev/null; do :; done
-    while _run_ip -6 rule del pref 600 2>/dev/null; do :; done
+    _del_rules_for_prefs 50 600
 }
 
 rules_install() {
@@ -323,13 +411,13 @@ rules_install() {
         return 0
     fi
 
-    _clear_gcm_rules
-
     _run_ip -4 route replace default dev ws-inet table "${TABLE_INET}"
     _run_ip -4 route replace blackhole default metric 10000 \
         table "${TABLE_INET}"
     if ((has_v6 == 1)); then
         _run_ip -6 route replace default dev ws-inet table "${TABLE_INET}"
+    else
+        _run_ip -6 route del default table "${TABLE_INET}" 2>/dev/null || true
     fi
     _run_ip -6 route replace blackhole default metric 10000 \
         table "${TABLE_INET}"
@@ -341,32 +429,36 @@ rules_install() {
         _run_ip -4 route flush table "${TABLE_P2P}" 2>/dev/null || true
     fi
 
-    _run_ip -4 rule add to 10.255.255.0/24 lookup "${TABLE_INET}" pref 50
-    _run_ip -4 rule add to "${P2P_SUBNET}" lookup "${TABLE_P2P}" pref 100
-    _run_ip -4 rule add to "${P2P_SUBNET}" blackhole pref 101
-    _run_ip -4 rule add suppress_prefixlength 0 lookup main pref 200
-    _run_ip -6 rule add suppress_prefixlength 0 lookup main pref 200
+    local batch=""
+    _clear_gcm_rules
+
+    batch+="-4 rule add to 10.255.255.0/24 lookup ${TABLE_INET} pref 50"$'\n'
+    batch+="-4 rule add to ${P2P_SUBNET} lookup ${TABLE_P2P} pref 100"$'\n'
+    batch+="-4 rule add to ${P2P_SUBNET} blackhole pref 101"$'\n'
+    batch+="-4 rule add suppress_prefixlength 0 lookup main pref 200"$'\n'
+    batch+="-6 rule add suppress_prefixlength 0 lookup main pref 200"$'\n'
 
     local cidr
     for cidr in "${GCM_EXCLUDES_V4[@]}"; do
-        _run_ip -4 rule add to "${cidr}" lookup main pref 300
-        _run_ip -4 rule add to "${cidr}" blackhole pref 301
+        batch+="-4 rule add to ${cidr} lookup main pref 300"$'\n'
+        batch+="-4 rule add to ${cidr} blackhole pref 301"$'\n'
     done
     for cidr in "${GCM_EXCLUDES_V6[@]}"; do
-        _run_ip -6 rule add to "${cidr}" lookup main pref 300
-        _run_ip -6 rule add to "${cidr}" blackhole pref 301
+        batch+="-6 rule add to ${cidr} lookup main pref 300"$'\n'
+        batch+="-6 rule add to ${cidr} blackhole pref 301"$'\n'
     done
 
     if ((has_ws_p2p == 1)); then
-        _run_ip -4 rule add fwmark "${MARK_P2P}" lookup main pref 500
+        batch+="-4 rule add fwmark ${MARK_P2P} lookup main pref 500"$'\n'
     fi
-    _run_ip -4 rule add fwmark "${MARK_INET}" lookup main pref 501
-    _run_ip -4 rule add not fwmark "${MARK_INET}" lookup "${TABLE_INET}" \
-        pref 600
-    if ((has_v6 == 1)); then
-        _run_ip -6 rule add not fwmark "${MARK_INET}" lookup "${TABLE_INET}" \
-            pref 600
-    fi
+    batch+="-4 rule add fwmark ${MARK_INET} lookup main pref 501"$'\n'
+    batch+="-4 rule add not fwmark ${MARK_INET} lookup ${TABLE_INET}"
+    batch+=" pref 600"$'\n'
+    # Keep IPv6 catchall so blackhole default catches leaks on v4-only.
+    batch+="-6 rule add not fwmark ${MARK_INET} lookup ${TABLE_INET}"
+    batch+=" pref 600"$'\n'
+
+    _run_ip -batch - <<<"${batch}"
 }
 
 rules_teardown() {

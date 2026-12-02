@@ -7,6 +7,7 @@ Type=simple
 User=gcm-control
 Group=www-data
 StateDirectory=gcm-control
+StateDirectoryMode=0700
 RuntimeDirectory=gcm-control
 RuntimeDirectoryMode=0750
 LoadCredential=edge_secret:/etc/gcm-control/edge.secret

@@ -20,17 +20,29 @@ ws_http_call() {
     shift 4
 
     [[ -n "${auth_token}" ]] || auth_token="0"
-    local base_url="${WS_API_BASE:-https://api.windscribe.com}"
+    local base_url
+    base_url="$(_ws_api_base)"
+    [[ "${base_url}" != *[$'\r\n"']* ]] || die "Invalid WS_API_BASE."
+    [[ "${endpoint}" != *[$'\r\n"']* ]] || die "Invalid API endpoint."
+    [[ "${auth_token}" =~ ^[A-Za-z0-9._~+/=-]+$ ]] ||
+        die "Invalid auth token format."
     local ua="Windscribe/${WS_APP_VER} (${WS_PLATFORM})"
 
     local -a curl_args=(
+        --connect-timeout 10
         --max-time 20
         --output "${out_body}"
         --request "${method}"
         --show-error
         --silent
+        --url "${base_url}/${endpoint}"
+        --user-agent "${ua}"
         --write-out '%{http_code}'
     )
+    if [[ "${base_url}" != http://127.0.0.1* &&
+        "${base_url}" != http://localhost* ]]; then
+        curl_args+=(--proto "=https" --tlsv1.2)
+    fi
     if [[ "${method}" == "GET" || "${method}" == "DELETE" ]]; then
         curl_args+=(--get)
     fi
@@ -44,16 +56,34 @@ ws_http_call() {
         curl_args+=(--resolve "${WS_CURL_RESOLVE}")
     fi
 
+    local -a secret_kv=()
+    while (($# > 0)); do
+        if [[ "$1" == "--secret-urlencode" && $# -ge 2 ]]; then
+            secret_kv+=("$2")
+            shift 2
+        else
+            curl_args+=("$1")
+            shift
+        fi
+    done
+
+    local auth_esc kv kv_esc
+    curl_config_escape "${auth_token}" auth_esc
+    local -a escaped_kv=()
+    for kv in "${secret_kv[@]}"; do
+        curl_config_escape "${kv}" kv_esc
+        escaped_kv+=("${kv_esc}")
+    done
     curl \
         --config <(
-            printf 'url = "%s/%s"\n' "${base_url}" "${endpoint}"
-            printf 'user-agent = "%s"\n' "${ua}"
-            printf 'header = "Authorization: Bearer %s"\n' "${auth_token}"
+            printf 'header = "Authorization: Bearer %s"\n' "${auth_esc}"
+            for kv_esc in "${escaped_kv[@]}"; do
+                printf 'data-urlencode = "%s"\n' "${kv_esc}"
+            done
         ) \
         "${curl_args[@]}" \
         --data-urlencode "platform=${WS_PLATFORM}" \
-        --data-urlencode "app_version=${WS_APP_VER}" \
-        "$@"
+        --data-urlencode "app_version=${WS_APP_VER}"
 }
 
 _ws_sha256_pubkey_hex() {
@@ -87,13 +117,8 @@ _derive_ipv4_from_hex() {
     ipv4_to_int "${net_ip}" net_int ||
         die "Invalid IPv4 HashedCIDR: ${cidr}"
     local hash_u32=$((16#${digest_hex:0:8}))
-    local host_bits=$((32 - 10#${prefix}))
     local host_mask
-    if ((host_bits == 32)); then
-        host_mask=4294967295
-    else
-        host_mask=$(((1 << host_bits) - 1))
-    fi
+    host_mask="$(ipv4_host_mask "${prefix}")"
     local net_mask=$(((~host_mask) & 0xFFFFFFFF))
     local ip_int=$(((net_int & net_mask) | (hash_u32 & host_mask)))
     local ip_str
@@ -234,7 +259,7 @@ ws_wg_init() {
     local out_file="${5:?missing output file}"
 
     is_valid_b64_key "${wg_pubkey}" ||
-        die "Invalid WireGuard pubkey for WgConfigs/init"
+        die "Invalid WireGuard public key for WgConfigs/init."
 
     local -a extra=(
         --data-urlencode "wg_pubkey=${wg_pubkey}"
@@ -246,14 +271,19 @@ ws_wg_init() {
 
     local attempt
     for attempt in 1 2; do
-        local http_code
+        local http_code="" rc=0
         http_code="$(ws_http_call POST "WgConfigs/init" "${session_hash}" \
-            "${out_file}" "${extra[@]}")"
+            "${out_file}" "${extra[@]}")" || rc=$?
+        if ((rc != 0)); then
+            die "WgConfigs/init request failed (curl exit ${rc}," \
+                "HTTP ${http_code:-000}); check connectivity."
+        fi
         local err_code
         err_code="$(jq -r '.errorCode // 0' "${out_file}" 2>/dev/null ||
             printf 'parse_err')"
         if [[ "${err_code}" == "parse_err" ]]; then
-            die "WgConfigs/init invalid JSON (HTTP ${http_code})"
+            die "WgConfigs/init returned invalid JSON (HTTP ${http_code});" \
+                "check connectivity and retry."
         fi
         if [[ "${err_code}" == "0" ]]; then
             jq --exit-status '
@@ -261,7 +291,11 @@ ws_wg_init() {
                 ((.data.config.HashedCIDR // []) | length) > 0 and
                 (.data.config.AllowedIPs // "") != ""
             ' "${out_file}" >/dev/null ||
-                die "WgConfigs/init response missing required config fields"
+                die "WgConfigs/init response missing required config fields."
+            local psk_chk
+            psk_chk="$(jq -r '.data.config.PresharedKey' "${out_file}")"
+            is_valid_b64_key "${psk_chk}" ||
+                die "Invalid PresharedKey from WgConfigs/init."
             return 0
         fi
         if [[ "${err_code}" == "1310" && "${attempt}" -eq 1 ]]; then
@@ -270,10 +304,12 @@ ws_wg_init() {
             continue
         fi
         if [[ "${err_code}" == "1313" ]]; then
-            die "Windscribe WG key limit (1313); re-login with --force-init"
+            die "Windscribe WireGuard key limit reached (1313);" \
+                "run 'gcm login --force-init'."
         fi
         if [[ "${err_code}" == "701" ]]; then
-            die "Windscribe session rejected (701); run gcm login"
+            die "Windscribe session rejected (701);" \
+                "run 'gcm login' to re-authenticate."
         fi
         local msg
         msg="$(jq -r '.errorMessage // "unknown error"' "${out_file}")"
@@ -291,17 +327,24 @@ ws_select_node() {
     local out_file="${7:?missing out file}"
 
     local tmp_dir
-    tmp_dir="$(gcm_mktemp_dir)"
+    gcm_mktemp_dir tmp_dir
     local pmap_f="${tmp_dir}/portmap.json"
     local locs_f="${tmp_dir}/locs.json"
     local srvs_f="${tmp_dir}/srvs.json"
 
-    ws_http_call GET "PortMap" "${session_hash}" "${pmap_f}" \
-        --data-urlencode "version=6" >/dev/null
-    ws_http_call GET "Inventory/locations" "${session_hash}" \
-        "${locs_f}" >/dev/null
-    ws_http_call GET "Inventory/servers" "${session_hash}" \
-        "${srvs_f}" >/dev/null
+    local rc=0 hc=""
+    hc="$(ws_http_call GET "PortMap" "${session_hash}" "${pmap_f}" \
+        --data-urlencode "version=6")" || rc=$?
+    ((rc == 0)) ||
+        die "PortMap request failed (curl exit ${rc}, HTTP ${hc:-000})."
+    hc="$(ws_http_call GET "Inventory/locations" "${session_hash}" \
+        "${locs_f}")" || rc=$?
+    ((rc == 0)) ||
+        die "Inventory/locations failed (curl exit ${rc}, HTTP ${hc:-000})."
+    hc="$(ws_http_call GET "Inventory/servers" "${session_hash}" \
+        "${srvs_f}")" || rc=$?
+    ((rc == 0)) ||
+        die "Inventory/servers failed (curl exit ${rc}, HTTP ${hc:-000})."
 
     local f
     for f in "${pmap_f}" "${locs_f}" "${srvs_f}"; do
@@ -311,7 +354,8 @@ ws_select_node() {
             die "Invalid JSON returned from ${f##*/}"
         fi
         if [[ "${ec}" == "701" ]]; then
-            die "Windscribe session expired (701); run gcm login"
+            die "Windscribe session expired (701);" \
+                "run 'gcm login' to re-authenticate."
         fi
         if [[ "${ec}" != "0" ]]; then
             local em
@@ -376,36 +420,41 @@ ws_select_node() {
     ' >"${out_file}"
 
     if [[ ! -s "${out_file}" ]]; then
-        die "No eligible Windscribe WireGuard server matched filter"
+        die "No eligible Windscribe WireGuard server matched filter;" \
+            "check WS_LOCATION, WS_SERVER_OVERRIDE, or WS_P2P_LOCATION."
     fi
+    local sel_ip sel_port sel_pub sel_host
+    sel_host="$(jq -r '.host // empty' "${out_file}")"
+    sel_ip="$(jq -r '.endpoint_ip // empty' "${out_file}")"
+    sel_port="$(jq -r '.port // empty' "${out_file}")"
+    sel_pub="$(jq -r '.wg_pubkey // empty' "${out_file}")"
+    [[ "${sel_host}" =~ ^[A-Za-z0-9._-]+$ ]] ||
+        die "Invalid server host from API: ${sel_host}"
+    is_valid_ipv4 "${sel_ip}" || die "Invalid endpoint_ip from API: ${sel_ip}"
+    is_valid_port "${sel_port}" || die "Invalid port from API: ${sel_port}"
+    is_valid_b64_key "${sel_pub}" || die "Invalid wg_pubkey from API."
+    force_remove "${tmp_dir}"
+    gcm_pop_trap
 }
 
 ws_myip() {
     local tmp_dir
-    tmp_dir="$(gcm_mktemp_dir)"
+    gcm_mktemp_dir tmp_dir
     local body="${tmp_dir}/myip.json"
-    ws_http_call GET "MyIp" "0" "${body}" "$@" >/dev/null
+    local rc=0 hc=""
+    hc="$(ws_http_call GET "MyIp" "0" "${body}" "$@")" || rc=$?
+    ((rc == 0)) || die "MyIp request failed (curl exit ${rc}, HTTP ${hc:-000})."
     local ip
     ip="$(jq -r '.data.user_ip // empty' "${body}")"
-    is_valid_ipv4 "${ip}" || die "Failed to obtain valid MyIp user_ip"
+    is_valid_ipv4 "${ip}" ||
+        die "Failed to obtain valid public IP from Windscribe MyIp."
+    force_remove "${tmp_dir}"
+    gcm_pop_trap
     printf '%s\n' "${ip}"
 }
 
 _ensure_local_wg_key() {
-    local priv_path="$1"
-    local pub_path="$2"
-    if [[ ! -r "${priv_path}" ]]; then
-        local priv
-        priv="$(wg genkey)"
-        write_secret_file "${priv_path}" "0600" "${priv}"$'\n'
-        local pub
-        pub="$(printf '%s' "${priv}" | wg pubkey)"
-        write_secret_file "${pub_path}" "0644" "${pub}"$'\n'
-    elif [[ ! -r "${pub_path}" ]]; then
-        local pub
-        pub="$(wg pubkey <"${priv_path}")"
-        write_secret_file "${pub_path}" "0644" "${pub}"$'\n'
-    fi
+    ensure_wg_keypair "$@"
 }
 
 ws_login_interactive() {
@@ -417,27 +466,30 @@ ws_login_interactive() {
     if [[ -z "${username}" ]]; then
         _ws_tty_prompt "Windscribe username: " 0 username
     fi
-    [[ -n "${username}" ]] || die "Username cannot be empty"
+    [[ -n "${username}" ]] || die "Username cannot be empty."
     local password=""
     _ws_tty_prompt "Windscribe password: " 1 password
-    [[ -n "${password}" ]] || die "Password cannot be empty"
+    [[ -n "${password}" ]] || die "Password cannot be empty."
 
     local tmp_dir
-    tmp_dir="$(gcm_mktemp_dir)"
+    gcm_mktemp_dir tmp_dir
     local auth_f="${tmp_dir}/auth_token.json"
     local sess_f="${tmp_dir}/session.json"
-    local two_fa=""
+    local two_fa="" tries_708=0
     while true; do
-        ws_http_call POST "AuthToken/login" "0" "${auth_f}" \
+        local rc=0 hc=""
+        hc="$(ws_http_call POST "AuthToken/login" "0" "${auth_f}" \
             --data-urlencode "username=${username}" \
-            --data-urlencode "captcha_type=ascii" >/dev/null
+            --data-urlencode "captcha_type=ascii")" || rc=$?
+        ((rc == 0)) ||
+            die "AuthToken/login failed (curl exit ${rc}, HTTP ${hc:-000})."
 
         local ec
         ec="$(jq -r '.errorCode // 0' "${auth_f}")"
         if [[ "${ec}" == "502" ]]; then
-            die "Windscribe rejected username (502)"
+            die "Windscribe rejected username (502); verify your username."
         elif [[ "${ec}" == "707" ]]; then
-            die "Windscribe rate limit reached (707); retry later"
+            die "Windscribe rate limit reached (707); retry later."
         elif [[ "${ec}" != "0" ]]; then
             local msg
             msg="$(jq -r '.errorMessage // "unknown error"' "${auth_f}")"
@@ -446,7 +498,7 @@ ws_login_interactive() {
 
         local sec_token ascii_b64 captcha_sol=""
         sec_token="$(jq -r '.data.token // empty' "${auth_f}")"
-        [[ -n "${sec_token}" ]] || die "AuthToken/login returned empty token"
+        [[ -n "${sec_token}" ]] || die "AuthToken/login returned empty token."
         ascii_b64="$(jq -r '.data.captcha.ascii_art // empty' "${auth_f}")"
         if [[ -n "${ascii_b64}" ]]; then
             printf '%s' "${ascii_b64}" | base64 --decode | strip_ansi >&2
@@ -461,7 +513,7 @@ ws_login_interactive() {
 
         local -a params=(
             --data-urlencode "username=${username}"
-            --data-urlencode "password=${password}"
+            --secret-urlencode "password=${password}"
             --data-urlencode "session_type_id=3"
             --data-urlencode "secure_token=${sec_token}"
             --data-urlencode "secure_token_sig=${sec_sig}"
@@ -474,10 +526,14 @@ ws_login_interactive() {
             )
         fi
         if [[ -n "${two_fa}" ]]; then
-            params+=(--data-urlencode "2fa_code=${two_fa}")
+            params+=(--secret-urlencode "2fa_code=${two_fa}")
         fi
 
-        ws_http_call POST "Session" "0" "${sess_f}" "${params[@]}" >/dev/null
+        rc=0
+        hc="$(ws_http_call POST "Session" "0" "${sess_f}" "${params[@]}")" ||
+            rc=$?
+        ((rc == 0)) ||
+            die "Session login failed (curl exit ${rc}, HTTP ${hc:-000})."
         ec="$(jq -r '.errorCode // 0' "${sess_f}")"
         if [[ "${ec}" == "0" ]]; then
             break
@@ -487,19 +543,24 @@ ws_login_interactive() {
                 log_warn "Invalid 2FA code (1341); try again."
             fi
             _ws_tty_prompt "2FA code (${ec}): " 0 two_fa
-            [[ -n "${two_fa}" ]] || die "Empty 2FA code"
+            [[ -n "${two_fa}" ]] || die "2FA code cannot be empty."
             continue
         fi
         if [[ "${ec}" == "702" ]]; then
-            die "Invalid Windscribe credentials (702)"
+            die "Invalid Windscribe credentials (702); check username/password."
         elif [[ "${ec}" == "703" || "${ec}" == "706" ]]; then
             local msg
             msg="$(jq -r '.errorMessage // "account disabled"' "${sess_f}")"
             die "Windscribe login blocked (${ec}): ${msg}"
         elif [[ "${ec}" == "707" ]]; then
-            die "Windscribe rate limit reached (707)"
+            die "Windscribe rate limit reached (707); retry later."
         elif [[ "${ec}" == "708" ]]; then
-            die "Security token expired (708); retry login"
+            tries_708=$((tries_708 + 1))
+            if ((tries_708 < 2)); then
+                log_warn "Security token expired (708); refreshing token."
+                continue
+            fi
+            die "Security token expired (708); re-run 'gcm login'."
         fi
         local msg
         msg="$(jq -r '.errorMessage // "login failed"' "${sess_f}")"
@@ -510,41 +571,48 @@ ws_login_interactive() {
     config_load_auth "${config_dir}"
     SESSION_AUTH_HASH="$(jq -r '.data.session_auth_hash // empty' "${sess_f}")"
     WS_IS_PREMIUM="$(jq -r '.data.is_premium // 0' "${sess_f}")"
-    [[ -n "${SESSION_AUTH_HASH}" ]] || die "Empty session_auth_hash"
+    [[ "${SESSION_AUTH_HASH}" =~ ^[A-Za-z0-9._~+/=-]+$ ]] ||
+        die "Invalid or empty session_auth_hash from Windscribe Session."
+    [[ "${WS_IS_PREMIUM}" =~ ^[01]$ ]] ||
+        die "Invalid is_premium value from Windscribe Session."
     config_ensure_device_ids
 
     if ((GCM_DRY_RUN == 1)); then
         log_info "Dry-run login succeeded (is_premium=${WS_IS_PREMIUM})."
+        force_remove "${tmp_dir}"
+        gcm_pop_trap
         return 0
     fi
 
-    config_write_auth_env "${config_dir}"
+    _ws_init_and_save_psk() {
+        local slot="$1" dev_id="$2" init_json="$3"
+        local pub psk
+        pub="$(<"${config_dir}/${slot}.pub")"
+        ws_wg_init "${SESSION_AUTH_HASH}" "${pub}" "${dev_id}" \
+            "${force_init}" "${init_json}"
+        psk="$(jq -r '.data.config.PresharedKey' "${init_json}")"
+        is_valid_b64_key "${psk}" ||
+            die "Invalid PresharedKey from WgConfigs/init."
+        write_file_atomic "${config_dir}/${slot}.psk" "0600" "${psk}"$'\n'
+    }
+
     _ensure_local_wg_key "${config_dir}/wg_inet.key" \
         "${config_dir}/wg_inet.pub"
+    _ws_init_and_save_psk "wg_inet" "${DEVICE_ID_INET}" \
+        "${tmp_dir}/wg_init.json"
+
     if ((WS_P2P_ENABLED == 1)); then
         _ensure_local_wg_key "${config_dir}/wg_p2p_transport.key" \
             "${config_dir}/wg_p2p_transport.pub"
+        _ws_init_and_save_psk "wg_p2p_transport" "${DEVICE_ID_P2P}" \
+            "${tmp_dir}/wg_p2p_init.json"
     fi
 
-    local pub_inet wg_init_f="${tmp_dir}/wg_init.json" psk_inet
-    pub_inet="$(<"${config_dir}/wg_inet.pub")"
-    ws_wg_init "${SESSION_AUTH_HASH}" "${pub_inet}" "${DEVICE_ID_INET}" \
-        "${force_init}" "${wg_init_f}"
-    psk_inet="$(jq -r '.data.config.PresharedKey' "${wg_init_f}")"
-    write_file_atomic "${config_dir}/wg_inet.psk" "0600" "${psk_inet}"$'\n'
-
-    if ((WS_P2P_ENABLED == 1)); then
-        local pub_p2p wg_p2p_f="${tmp_dir}/wg_p2p_init.json" psk_p2p
-        pub_p2p="$(<"${config_dir}/wg_p2p_transport.pub")"
-        ws_wg_init "${SESSION_AUTH_HASH}" "${pub_p2p}" "${DEVICE_ID_P2P}" \
-            "${force_init}" "${wg_p2p_f}"
-        psk_p2p="$(jq -r '.data.config.PresharedKey' "${wg_p2p_f}")"
-        write_file_atomic "${config_dir}/wg_p2p_transport.psk" \
-            "0600" "${psk_p2p}"$'\n'
-    fi
-
+    config_write_auth_env "${config_dir}"
     create_directory "${state_dir}"
-    log_info "Login OK (is_premium=${WS_IS_PREMIUM}, dir=${config_dir})."
+    force_remove "${tmp_dir}"
+    gcm_pop_trap
+    log_info "Login succeeded (is_premium=${WS_IS_PREMIUM}, dir=${config_dir})."
 }
 
 ws_logout_session() {
@@ -557,10 +625,12 @@ ws_logout_session() {
             log_info "Dry-run: would call DELETE Session"
         else
             local tmp_dir body
-            tmp_dir="$(gcm_mktemp_dir)"
+            gcm_mktemp_dir tmp_dir
             body="${tmp_dir}/logout.json"
             ws_http_call DELETE "Session" "${SESSION_AUTH_HASH}" \
                 "${body}" >/dev/null || true
+            force_remove "${tmp_dir}"
+            gcm_pop_trap
         fi
     fi
 
@@ -575,8 +645,7 @@ ws_logout_session() {
             "${config_dir}/wg_inet.key" "${config_dir}/wg_inet.psk" \
             "${config_dir}/wg_inet.pub" "${config_dir}/wg_p2p_transport.key" \
             "${config_dir}/wg_p2p_transport.psk" \
-            "${config_dir}/wg_p2p_transport.pub" "${config_dir}/wg_p2p.key" \
-            "${config_dir}/wg_p2p.pub"
+            "${config_dir}/wg_p2p_transport.pub"
     fi
     log_info "Windscribe session cleared from ${config_dir}."
 }

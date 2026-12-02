@@ -5,6 +5,7 @@
 readonly _GCM_COMMON_LOADED=1
 
 declare -a _GCM_CLEANUP_STACK=()
+_GCM_TRAP_OWNER_PID=""
 
 # === Logging ===
 
@@ -24,7 +25,8 @@ log_error() {
 }
 
 log_debug() {
-    if ((${DEBUG:-${GCM_DEBUG:-${GCM_VERBOSE:-0}}} == 0)); then
+    local dbg="${GCM_VERBOSE:-${GCM_DEBUG:-${DEBUG:-0}}}"
+    if [[ "${dbg}" != "1" ]]; then
         return 0
     fi
     local IFS=' '
@@ -58,10 +60,29 @@ redact_secret() {
     fi
 }
 
+curl_config_escape() {
+    local _ce_val="${1-}"
+    local _ce_outvar="${2:-}"
+    if [[ "${_ce_val}" == *$'\n'* || "${_ce_val}" == *$'\r'* ]]; then
+        die "Refusing control characters in curl config value."
+    fi
+    _ce_val="${_ce_val//\\/\\\\}"
+    _ce_val="${_ce_val//\"/\\\"}"
+    if [[ -n "${_ce_outvar}" ]]; then
+        printf -v "${_ce_outvar}" '%s' "${_ce_val}"
+    else
+        printf '%s' "${_ce_val}"
+    fi
+}
+
 # === Trap Stack & Temp Workspaces ===
 
 _gcm_run_traps() {
     local rc="$?"
+    if [[ -n "${_GCM_TRAP_OWNER_PID}" &&
+        "${_GCM_TRAP_OWNER_PID}" != "${BASHPID}" ]]; then
+        return "${rc}"
+    fi
     local idx
     for ((idx = ${#_GCM_CLEANUP_STACK[@]} - 1; idx >= 0; idx--)); do
         eval "${_GCM_CLEANUP_STACK[${idx}]}" || true
@@ -75,6 +96,8 @@ _gcm_signal_exit() {
 }
 
 gcm_init_traps() {
+    _GCM_CLEANUP_STACK=()
+    _GCM_TRAP_OWNER_PID="${BASHPID}"
     trap '_gcm_run_traps' EXIT
     trap '_gcm_signal_exit 130' INT
     trap '_gcm_signal_exit 143' TERM
@@ -93,19 +116,24 @@ gcm_pop_trap() {
 }
 
 gcm_mktemp_dir() {
-    local base="/dev/shm"
-    if [[ ! -d "${base}" || ! -w "${base}" ]]; then
-        base="${TMPDIR:-/tmp}"
+    local _mk_out="${1:-}"
+    local _mk_base="/dev/shm"
+    if [[ ! -d "${_mk_base}" || ! -w "${_mk_base}" ]]; then
+        _mk_base="${TMPDIR:-/tmp}"
     fi
-    local dir
-    dir="$(
+    local _mk_dir
+    _mk_dir="$(
         umask 077
-        mktemp --directory "${base}/gcm.XXXXXX"
+        mktemp --directory "${_mk_base}/gcm.XXXXXX"
     )"
-    local quoted
-    printf -v quoted '%q' "${dir}"
-    gcm_push_trap "force_remove ${quoted}"
-    printf '%s\n' "${dir}"
+    local _mk_quoted
+    printf -v _mk_quoted '%q' "${_mk_dir}"
+    gcm_push_trap "force_remove ${_mk_quoted}"
+    if [[ -n "${_mk_out}" ]]; then
+        printf -v "${_mk_out}" '%s' "${_mk_dir}"
+    else
+        printf '%s\n' "${_mk_dir}"
+    fi
 }
 
 # === File & Directory Helpers ===
@@ -115,25 +143,25 @@ create_directory() {
     for dir in "$@"; do
         [[ -d "${dir}" ]] && continue
         log_debug "Creating ${dir}"
-        mkdir --parents "${dir}"
+        mkdir --parents -- "${dir}"
     done
 }
 
 force_remove() {
     log_debug "Force removing ${*}"
-    rm --force --recursive "$@"
+    rm --force --recursive -- "$@"
 }
 
 copy_file() {
     log_debug "Copying ${1} to ${2}"
-    cp --dereference "${1}" "${2}"
+    cp --dereference -- "${1}" "${2}"
 }
 
 install_directory() {
     local mode="${1:?missing mode}"
     shift
     log_debug "Installing directory ${*} (mode ${mode})"
-    install --directory --mode="${mode}" "$@"
+    install --directory --mode="${mode}" -- "$@"
 }
 
 install_file() {
@@ -141,14 +169,14 @@ install_file() {
     local src="${2:?missing source}"
     local dest="${3:?missing destination}"
     log_debug "Installing ${src} to ${dest} (mode ${mode})"
-    install --mode="${mode}" "${src}" "${dest}"
+    install --mode="${mode}" -- "${src}" "${dest}"
 }
 
 set_permissions() {
     local mode="${1:?missing mode}"
     shift
     log_debug "Setting permissions ${mode} on ${*}"
-    chmod "${mode}" "$@"
+    chmod "${mode}" -- "$@"
 }
 
 # === CLI Argument Parsing ===
@@ -260,6 +288,12 @@ cli_show_help() {
     fi
 }
 
+_cli_fail() {
+    log_error "$1"
+    cli_show_help >&2
+    exit 1
+}
+
 cli_parse() {
     local _cli_stop_pos=0
     if [[ "${1:-}" == "--stop-on-positional" ]]; then
@@ -293,37 +327,24 @@ cli_parse() {
         --*=* | -[a-zA-Z0-9]=*)
             local _cli_opt_name="${_cli_opt%%=*}"
             local _cli_var="${_cli_opt_map[${_cli_opt_name}]:-}"
-            if [[ -z "${_cli_var}" ]]; then
-                log_error "Unknown option '${_cli_opt_name}'"
-                cli_show_help >&2
-                exit 1
-            fi
-            if ((_cli_flag_map[${_cli_var}] == 1)); then
-                log_error "Option '${_cli_opt_name}' takes no value"
-                cli_show_help >&2
-                exit 1
-            fi
+            [[ -n "${_cli_var}" ]] ||
+                _cli_fail "Unknown option '${_cli_opt_name}'"
+            ((_cli_flag_map[${_cli_var}] == 0)) ||
+                _cli_fail "Option '${_cli_opt_name}' takes no value"
             printf -v "${_cli_var}" '%s' "${_cli_opt#*=}"
             _cli_seen["${_cli_var}"]=1
             shift
             ;;
         --* | -[a-zA-Z0-9])
             local _cli_var="${_cli_opt_map[${_cli_opt}]:-}"
-            if [[ -z "${_cli_var}" ]]; then
-                log_error "Unknown option '${_cli_opt}'"
-                cli_show_help >&2
-                exit 1
-            fi
+            [[ -n "${_cli_var}" ]] || _cli_fail "Unknown option '${_cli_opt}'"
             if ((_cli_flag_map[${_cli_var}] == 1)); then
                 printf -v "${_cli_var}" '%s' 1
                 _cli_seen["${_cli_var}"]=1
                 shift
             else
-                if (($# < 2)); then
-                    log_error "Option '${_cli_opt}' requires an argument"
-                    cli_show_help >&2
-                    exit 1
-                fi
+                (($# >= 2)) ||
+                    _cli_fail "Option '${_cli_opt}' requires an argument"
                 printf -v "${_cli_var}" '%s' "${2}"
                 _cli_seen["${_cli_var}"]=1
                 shift 2
@@ -335,9 +356,7 @@ cli_parse() {
                 CLI_REMAINDER=("$@")
                 break
             fi
-            log_error "Unexpected argument '${_cli_opt}'"
-            cli_show_help >&2
-            exit 1
+            _cli_fail "Unexpected argument '${_cli_opt}'"
             ;;
         esac
     done
@@ -347,9 +366,7 @@ cli_parse() {
             [[ -z "${_cli_seen[${_cli_key}]:-}" ]]; then
             local _cli_sw="${_cli_long_map[${_cli_key}]:-}"
             _cli_sw="${_cli_sw:-${_cli_short_map[${_cli_key}]:-${_cli_key}}}"
-            log_error "Missing required option '${_cli_sw}'"
-            cli_show_help >&2
-            exit 1
+            _cli_fail "Missing required option '${_cli_sw}'"
         fi
     done
 }
@@ -371,13 +388,14 @@ require_commands() {
     done
     if ((${#missing[@]} > 0)); then
         local IFS=' '
-        die "Missing required commands: ${missing[*]}"
+        die "Missing required commands: ${missing[*]};" \
+            "install the corresponding packages and retry."
     fi
 }
 
 require_root() {
     if ((EUID != 0)); then
-        die "Root privileges (EUID 0) required for this command."
+        die "Root privileges (EUID 0) required; re-run with sudo or as root."
     fi
 }
 
@@ -402,6 +420,7 @@ generate_uuid() {
 
 strip_ansi() {
     local line=""
+    # Match ECMA-48 / ANSI CSI escape sequences (<ESC>[ ... <final byte>).
     local re=$'\x1b\\[[0-9;?]*[ -/]*[@-~]'
     while IFS= read -r line || [[ -n "${line}" ]]; do
         line="${line//$'\r'/}"
@@ -445,8 +464,8 @@ write_file_atomic() {
         force_remove "${tmp}"
         return 1
     fi
-    sync "${tmp}"
-    mv --force "${tmp}" "${dest}"
+    sync -- "${tmp}"
+    mv --force -- "${tmp}" "${dest}"
 }
 
 write_secret_file() {
@@ -454,6 +473,23 @@ write_secret_file() {
     local mode="${2:?missing mode}"
     local content="${3-}"
     write_file_atomic "${dest}" "${mode}" "${content}"
+}
+
+ensure_wg_keypair() {
+    local priv_path="${1:?missing private key path}"
+    local pub_path="${2:?missing public key path}"
+    local pub_mode="${3:-0644}"
+    if [[ ! -r "${priv_path}" ]]; then
+        local priv pub
+        priv="$(wg genkey)"
+        pub="$(printf '%s' "${priv}" | wg pubkey)"
+        write_secret_file "${priv_path}" "0600" "${priv}"$'\n'
+        write_secret_file "${pub_path}" "${pub_mode}" "${pub}"$'\n'
+    elif [[ ! -r "${pub_path}" ]]; then
+        local pub
+        pub="$(wg pubkey <"${priv_path}")"
+        write_secret_file "${pub_path}" "${pub_mode}" "${pub}"$'\n'
+    fi
 }
 
 # === Network & Encoding Validation ===
@@ -487,19 +523,27 @@ ipv4_to_int() {
 int_to_ipv4() {
     local _iv_val="${1:?missing ipv4 int}"
     local _iv_out="${2:-}"
-    if [[ -n "${_iv_out}" ]]; then
-        printf -v "${_iv_out}" '%d.%d.%d.%d' \
-            $(((_iv_val >> 24) & 255)) \
-            $(((_iv_val >> 16) & 255)) \
-            $(((_iv_val >> 8) & 255)) \
-            $((_iv_val & 255))
-        return 0
-    fi
-    printf '%d.%d.%d.%d\n' \
+    local _iv_str
+    printf -v _iv_str '%d.%d.%d.%d' \
         $(((_iv_val >> 24) & 255)) \
         $(((_iv_val >> 16) & 255)) \
         $(((_iv_val >> 8) & 255)) \
         $((_iv_val & 255))
+    if [[ -n "${_iv_out}" ]]; then
+        printf -v "${_iv_out}" '%s' "${_iv_str}"
+    else
+        printf '%s\n' "${_iv_str}"
+    fi
+}
+
+ipv4_host_mask() {
+    local prefix="${1:?missing prefix}"
+    local host_bits=$((32 - 10#${prefix}))
+    if ((host_bits == 32)); then
+        printf '4294967295\n'
+    else
+        printf '%u\n' $(((1 << host_bits) - 1))
+    fi
 }
 
 is_valid_ipv4() {
@@ -551,33 +595,26 @@ ipv6_expand_bytes() {
 
     local _v6_tot=$((${#_v6_lp[@]} + ${#_v6_rp[@]}))
     local -a _v6_words=()
+    local _v6_zeros=0
     if [[ "${_v6_addr}" == *::* ]]; then
-        if ((_v6_tot > 7)); then
-            return 1
-        fi
-        local _v6_zeros=$((8 - _v6_tot))
-        local _v6_p _v6_i
-        for _v6_p in "${_v6_lp[@]}"; do
-            [[ "${_v6_p}" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
-            _v6_words+=("$((16#${_v6_p}))")
-        done
-        for ((_v6_i = 0; _v6_i < _v6_zeros; _v6_i++)); do
-            _v6_words+=(0)
-        done
-        for _v6_p in "${_v6_rp[@]}"; do
-            [[ "${_v6_p}" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
-            _v6_words+=("$((16#${_v6_p}))")
-        done
-    else
-        if ((_v6_tot != 8)); then
-            return 1
-        fi
-        local _v6_p
-        for _v6_p in "${_v6_lp[@]}"; do
-            [[ "${_v6_p}" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
-            _v6_words+=("$((16#${_v6_p}))")
-        done
+        ((_v6_tot <= 7)) || return 1
+        _v6_zeros=$((8 - _v6_tot))
+    elif ((_v6_tot != 8)); then
+        return 1
     fi
+
+    local _v6_p _v6_i
+    for _v6_p in "${_v6_lp[@]}"; do
+        [[ "${_v6_p}" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+        _v6_words+=("$((16#${_v6_p}))")
+    done
+    for ((_v6_i = 0; _v6_i < _v6_zeros; _v6_i++)); do
+        _v6_words+=(0)
+    done
+    for _v6_p in "${_v6_rp[@]}"; do
+        [[ "${_v6_p}" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+        _v6_words+=("$((16#${_v6_p}))")
+    done
 
     local -a _v6_bytes=()
     local _v6_w
@@ -621,7 +658,7 @@ with_flock() {
     fi
     if [[ "${lock_file}" == */* ]]; then
         local lock_dir="${lock_file%/*}"
-        create_directory "${lock_dir:-/}"
+        [[ -d "${lock_dir:-/}" ]] || install_directory 0700 "${lock_dir:-/}"
     fi
     local lock_fd
     exec {lock_fd}>"${lock_file}"
@@ -629,6 +666,6 @@ with_flock() {
     local rc=0
     "$@" || rc=$?
     flock -u "${lock_fd}" || true
-    eval "exec ${lock_fd}>&-"
+    exec {lock_fd}>&-
     return "${rc}"
 }

@@ -40,7 +40,8 @@ ip link del "wgchk$$" 2>/dev/null || true
 
 NS_SRV="gcm_e2e_srv_$$"
 NS_CLI="gcm_e2e_cli_$$"
-TMP_DIR="$(gcm_mktemp_dir)"
+TMP_DIR=""
+gcm_mktemp_dir TMP_DIR
 MOCK_PID=""
 
 _cleanup_e2e() {

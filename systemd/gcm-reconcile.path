@@ -1,5 +1,5 @@
 [Unit]
-Description=Watch P2P Peer Snapshot Changes
+Description=GCM P2P Peer Snapshot Watcher
 BindsTo=gcm-tunnel.service
 PartOf=gcm-tunnel.service
 After=gcm-tunnel.service

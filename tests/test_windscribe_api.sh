@@ -26,7 +26,8 @@ if ((${#missing_tools[@]} > 0)); then
     exit 77
 fi
 
-tmp_dir="$(gcm_mktemp_dir)"
+tmp_dir=""
+gcm_mktemp_dir tmp_dir
 port_file="${tmp_dir}/mock.port"
 mock_pid=""
 
@@ -152,5 +153,19 @@ _assert_eq "198.51.100.5" \
 ws_logout_session "${cfg_a}" 1
 [[ ! -e "${cfg_a}/auth.env" ]] || die "auth.env not removed on logout"
 [[ ! -e "${cfg_a}/wg_inet.key" ]] || die "wg_inet.key not purged"
+
+# 7. Preserve keys when purge_keys=0 and reject curl config injection.
+ws_logout_session "${cfg_b}" 0
+[[ ! -e "${cfg_b}/auth.env" ]] || die "auth.env not removed on logout 0"
+[[ -e "${cfg_b}/wg_inet.key" ]] || die "wg_inet.key purged unexpectedly"
+
+if (ws_http_call GET $'MyIp\nurl="http://evil"' "0" \
+    "${tmp_dir}/bad_ep.json" 2>/dev/null); then
+    die "Should reject newline in endpoint"
+fi
+if (ws_http_call GET "Session" $'bad"header' \
+    "${tmp_dir}/bad_tok.json" 2>/dev/null); then
+    die "Should reject quote in auth token"
+fi
 
 printf 'All test_windscribe_api.sh tests passed.\n'

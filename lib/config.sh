@@ -151,60 +151,67 @@ _validate_dns_custom_ips() {
 
 config_validate() {
     [[ "${WS_PROTOCOL}" == "wireguard" ]] ||
-        die "Unsupported WS_PROTOCOL: ${WS_PROTOCOL}"
+        die "Unsupported WS_PROTOCOL '${WS_PROTOCOL}'; only 'wireguard'" \
+            "is supported."
     if [[ -n "${WS_PORT}" ]] && ! is_valid_port "${WS_PORT}"; then
-        die "Invalid WS_PORT: ${WS_PORT}"
+        die "Invalid WS_PORT '${WS_PORT}'; must be an integer in 1..65535."
     fi
     [[ "${WS_P2P_ENABLED}" =~ ^[01]$ ]] ||
-        die "WS_P2P_ENABLED must be 0 or 1"
+        die "Invalid WS_P2P_ENABLED '${WS_P2P_ENABLED}'; must be 0 or 1."
     [[ "${ALLOW_LAN_BYPASS}" =~ ^[01]$ ]] ||
-        die "ALLOW_LAN_BYPASS must be 0 or 1"
+        die "Invalid ALLOW_LAN_BYPASS '${ALLOW_LAN_BYPASS}'; must be 0 or 1."
     [[ "${DNS_MODE}" =~ ^(robert|custom)$ ]] ||
-        die "DNS_MODE must be robert or custom"
+        die "Invalid DNS_MODE '${DNS_MODE}'; must be 'robert' or 'custom'."
     if [[ "${DNS_MODE}" == "custom" ]]; then
         _validate_dns_custom_ips "${DNS_CUSTOM_IPS}" ||
-            die "Invalid DNS_CUSTOM_IPS for DNS_MODE=custom"
+            die "Invalid DNS_CUSTOM_IPS '${DNS_CUSTOM_IPS}'; provide valid" \
+                "IPv4/IPv6 addresses for DNS_MODE=custom."
     fi
     [[ "${DNS_DNSSEC}" =~ ^(no|yes|allow-downgrade)$ ]] ||
-        die "Invalid DNS_DNSSEC: ${DNS_DNSSEC}"
+        die "Invalid DNS_DNSSEC '${DNS_DNSSEC}'; must be 'no', 'yes'," \
+            "or 'allow-downgrade'."
     [[ "${DNS_DOT}" =~ ^(no|yes|opportunistic)$ ]] ||
-        die "Invalid DNS_DOT: ${DNS_DOT}"
+        die "Invalid DNS_DOT '${DNS_DOT}'; must be 'no', 'yes'," \
+            "or 'opportunistic'."
     _validate_p2p_subnet "${P2P_SUBNET}" ||
-        die "P2P_SUBNET must sit in 198.18.0.0/15 (/15../29): ${P2P_SUBNET}"
+        die "Invalid P2P_SUBNET '${P2P_SUBNET}'; must sit in" \
+            "198.18.0.0/15 with prefix /15../29."
     [[ "${HANDSHAKE_STALE_SEC}" =~ ^[0-9]+$ ]] &&
         ((10#${HANDSHAKE_STALE_SEC} >= 10)) ||
-        die "Invalid HANDSHAKE_STALE_SEC: ${HANDSHAKE_STALE_SEC}"
+        die "Invalid HANDSHAKE_STALE_SEC '${HANDSHAKE_STALE_SEC}';" \
+            "must be >= 10."
     [[ "${HANDSHAKE_WAIT_SEC}" =~ ^[0-9]+$ ]] &&
         ((10#${HANDSHAKE_WAIT_SEC} >= 1)) ||
-        die "Invalid HANDSHAKE_WAIT_SEC: ${HANDSHAKE_WAIT_SEC}"
+        die "Invalid HANDSHAKE_WAIT_SEC '${HANDSHAKE_WAIT_SEC}'; must be >= 1."
 
     local m_inet m_p2p m_api
     _parse_mark_u32 "${MARK_INET}" m_inet ||
-        die "Invalid MARK_INET: ${MARK_INET}"
+        die "Invalid MARK_INET '${MARK_INET}'; must be a valid uint32."
     _parse_mark_u32 "${MARK_P2P}" m_p2p ||
-        die "Invalid MARK_P2P: ${MARK_P2P}"
+        die "Invalid MARK_P2P '${MARK_P2P}'; must be a valid uint32."
     _parse_mark_u32 "${MARK_API}" m_api ||
-        die "Invalid MARK_API: ${MARK_API}"
+        die "Invalid MARK_API '${MARK_API}'; must be a valid uint32."
 
+    # All GCM fwmarks share the 0x51800/0xfff00 domain matched in nftables.
     local mask=0xfff00 domain=0x51800
     (((m_inet & mask) == domain)) ||
-        die "MARK_INET must sit under 0x51800/0xfff00"
+        die "MARK_INET '${MARK_INET}' must sit under 0x51800/0xfff00."
     (((m_p2p & mask) == domain)) ||
-        die "MARK_P2P must sit under 0x51800/0xfff00"
+        die "MARK_P2P '${MARK_P2P}' must sit under 0x51800/0xfff00."
     (((m_api & mask) == domain)) ||
-        die "MARK_API must sit under 0x51800/0xfff00"
+        die "MARK_API '${MARK_API}' must sit under 0x51800/0xfff00."
     if ((m_inet == m_p2p || m_inet == m_api || m_p2p == m_api)); then
-        die "MARK_INET, MARK_P2P, and MARK_API must be distinct"
+        die "MARK_INET, MARK_P2P, and MARK_API must be distinct."
     fi
 
     [[ "${TABLE_INET}" =~ ^[0-9]+$ ]] &&
         ((10#${TABLE_INET} >= 1 && 10#${TABLE_INET} <= 2147483647)) ||
-        die "Invalid TABLE_INET: ${TABLE_INET}"
+        die "Invalid TABLE_INET '${TABLE_INET}'; must be in 1..2147483647."
     [[ "${TABLE_P2P}" =~ ^[0-9]+$ ]] &&
         ((10#${TABLE_P2P} >= 1 && 10#${TABLE_P2P} <= 2147483647)) ||
-        die "Invalid TABLE_P2P: ${TABLE_P2P}"
+        die "Invalid TABLE_P2P '${TABLE_P2P}'; must be in 1..2147483647."
     if ((10#${TABLE_INET} == 10#${TABLE_P2P})); then
-        die "TABLE_INET and TABLE_P2P must be distinct"
+        die "TABLE_INET and TABLE_P2P must be distinct."
     fi
 }
 
@@ -213,7 +220,8 @@ config_load_excludes() {
     GCM_EXCLUDES_V4=()
     GCM_EXCLUDES_V6=()
     [[ -f "${file_path}" ]] || return 0
-    [[ -r "${file_path}" ]] || die "Cannot read excludes file: ${file_path}"
+    [[ -r "${file_path}" ]] ||
+        die "Cannot read excludes file '${file_path}'; check permissions."
 
     local lineno=0
     local line=""
@@ -269,6 +277,12 @@ config_load_auth() {
     DEVICE_ID_P2P=""
     WS_IS_PREMIUM="0"
     parse_env_allowlist "${config_dir}/auth.env" "${_GCM_AUTH_KEYS_RE}"
+    if [[ -n "${SESSION_AUTH_HASH}" &&
+        ! "${SESSION_AUTH_HASH}" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then
+        die "Invalid SESSION_AUTH_HASH in ${config_dir}/auth.env"
+    fi
+    [[ "${WS_IS_PREMIUM:-0}" =~ ^[01]$ ]] ||
+        die "Invalid WS_IS_PREMIUM in ${config_dir}/auth.env"
 }
 
 config_load_p2p() {
@@ -286,6 +300,10 @@ config_load_p2p() {
     # shellcheck disable=SC2034
     P2P_ENDPOINT_PORT=""
     parse_env_allowlist "${config_dir}/p2p.env" "${_GCM_P2P_KEYS_RE}"
+    if [[ -n "${CDN_URL}" ]] &&
+        [[ ! "${CDN_URL}" =~ ^https?://[^[:space:]\"]+$ ]]; then
+        die "Invalid CDN_URL in ${config_dir}/p2p.env"
+    fi
 }
 
 _sanitize_host_label() {
@@ -297,9 +315,7 @@ _sanitize_host_label() {
     raw="${raw:-linux}"
     raw="${raw%%.*}"
     raw="${raw,,}"
-    while [[ "${raw}" =~ [^a-z0-9-]+ ]]; do
-        raw="${raw//"${BASH_REMATCH[0]}"/-}"
-    done
+    raw="${raw//[^a-z0-9-]/-}"
     while [[ "${raw}" == *--* ]]; do
         raw="${raw//--/-}"
     done
@@ -323,6 +339,13 @@ config_ensure_device_ids() {
 
 config_write_auth_env() {
     local config_dir="${1:?missing config dir}"
+    [[ "${SESSION_AUTH_HASH}" =~ ^[A-Za-z0-9._~+/=-]+$ ]] ||
+        die "Refusing to persist invalid SESSION_AUTH_HASH."
+    [[ "${WS_IS_PREMIUM:-0}" =~ ^[01]$ ]] ||
+        die "Refusing to persist invalid WS_IS_PREMIUM."
+    [[ "${DEVICE_ID_INET}" =~ ^[A-Za-z0-9._-]+$ &&
+        "${DEVICE_ID_P2P}" =~ ^[A-Za-z0-9._-]+$ ]] ||
+        die "Refusing to persist invalid device identifiers."
     local content
     printf -v content \
         'SESSION_AUTH_HASH=%s\nDEVICE_ID_INET=%s\nDEVICE_ID_P2P=%s\n%s\n' \
@@ -335,7 +358,8 @@ tunnels_state_write() {
     local state_dir="${1:?missing state dir}"
     local json="${2:?missing json payload}"
     printf '%s' "${json}" | jq --exit-status '.schema_version == 1' \
-        >/dev/null || die "Refusing to write invalid tunnels.json payload"
+        >/dev/null ||
+        die "Refusing to write invalid tunnels.json (need schema_version=1)."
     write_file_atomic "${state_dir}/tunnels.json" "0600" "${json}"$'\n'
 }
 

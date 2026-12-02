@@ -1,7 +1,10 @@
 CXX ?= g++
-CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Werror -pthread
+CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Werror -pthread \
+	-D_FORTIFY_SOURCE=2 -fstack-protector-strong -fPIE
+LDFLAGS ?= -pie -Wl,-z,relro,-z,now
 SAN_FLAGS := -std=c++17 -O1 -g -Wall -Wextra -Werror -pthread \
-	-fsanitize=address,undefined -fno-omit-frame-pointer
+	-fsanitize=address,undefined -fno-omit-frame-pointer \
+	-fno-sanitize-recover=all
 LDLIBS := -lsqlite3 -lcrypto -lpthread
 
 BIN := gcm-control
@@ -15,7 +18,7 @@ SAN_OBJS := $(SRCS:.cpp=.asan.o)
 all: $(BIN)
 
 $(BIN): $(OBJS)
-	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDLIBS)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 src/%.o: src/%.cpp src/store.hpp src/http_session.hpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<

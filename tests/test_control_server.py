@@ -705,6 +705,85 @@ class TestControlServer(unittest.TestCase):
         self.assertIn(429, statuses)
         self.fix.stop()
 
+    def test_security_depth_methods_chunked_and_last_event_id(self) -> None:
+        self.fix = DaemonFixture()
+        self.fix.start()
+
+        # Deeply nested JSON must fail closed with 400 rather than crashing.
+        deep_body = ("[" * 20000 + "]" * 20000).encode("utf-8")
+        st, _, err = self.fix.request(
+            "POST",
+            "/v1/register",
+            body=deep_body,
+            headers={"Content-Type": "application/json"},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(err["error"], "bad_request")
+
+        # 405 Method Not Allowed & 404 Unknown Endpoint.
+        st, _, _ = self.fix.request("GET", "/v1/register", bearer=self.fix.boot_secret)
+        self.assertEqual(st, 405)
+        st, _, _ = self.fix.request("GET", "/v1/endpoint", bearer="invalid")
+        self.assertEqual(st, 405)
+        st, _, _ = self.fix.request("POST", "/v1/events", bearer="invalid")
+        self.assertEqual(st, 405)
+        st, _, _ = self.fix.request("GET", "/v1/unknown", bearer="invalid")
+        self.assertEqual(st, 404)
+
+        # Register one valid device to check Last-Event-ID & chunked 413.
+        st, _, reg = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": "sec-dev", "wg_p2p_pubkey": make_pubkey(20)},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 200)
+
+        for bad_lei in ("-1", "99999999999999999999999999", "1.5", "abc"):
+            st, _, sock, fp = self.fix.open_sse(
+                reg["bearer_token"], last_event_id=bad_lei
+            )
+            fp.close()
+            sock.close()
+            self.assertEqual(st, 400)
+
+        # Chunked request exceeding 64 KiB body limit must return 413.
+        big_chunk = b"a" * 70000
+        raw_chunked = (
+            f"POST /v1/register HTTP/1.1\r\n"
+            f"Host: localhost\r\n"
+            f"X-Edge-Secret: {self.fix.edge_secret}\r\n"
+            f"Authorization: Bearer {self.fix.boot_secret}\r\n"
+            f"Transfer-Encoding: chunked\r\n"
+            f"Connection: close\r\n\r\n"
+            f"{len(big_chunk):x}\r\n"
+        ).encode("utf-8") + big_chunk + b"\r\n0\r\n\r\n"
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(5.0)
+        sock.connect(self.fix.sock_path)
+        resp = b""
+        try:
+            try:
+                sock.sendall(raw_chunked)
+            except BrokenPipeError:
+                pass
+            while True:
+                try:
+                    chunk = sock.recv(4096)
+                except ConnectionResetError:
+                    break
+                if not chunk:
+                    break
+                resp += chunk
+        finally:
+            sock.close()
+        self.assertTrue(
+            resp.startswith(b"HTTP/1.1 413"),
+            f"Expected HTTP 413 for oversized chunked body, got: {resp[:120]!r}",
+        )
+        self.fix.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

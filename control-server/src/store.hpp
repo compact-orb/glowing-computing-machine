@@ -89,7 +89,7 @@ public:
     Store &operator=(const Store &) = delete;
 
     bool open(const std::string &db_path, const SubnetRange &subnet,
-              std::string *err_msg);
+              std::string *err_msg, int busy_timeout_ms = 5000);
 
     RegisterResult register_device(
         const std::string &device_id,
