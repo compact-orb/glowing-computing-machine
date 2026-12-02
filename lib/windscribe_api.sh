@@ -426,39 +426,39 @@ ws_login_interactive() {
     local tmp_dir
     tmp_dir="$(gcm_mktemp_dir)"
     local auth_f="${tmp_dir}/auth_token.json"
-    ws_http_call POST "AuthToken/login" "0" "${auth_f}" \
-        --data-urlencode "username=${username}" \
-        --data-urlencode "captcha_type=ascii" >/dev/null
-
-    local ec
-    ec="$(jq -r '.errorCode // 0' "${auth_f}")"
-    if [[ "${ec}" == "502" ]]; then
-        die "Windscribe rejected username (502)"
-    elif [[ "${ec}" == "707" ]]; then
-        die "Windscribe rate limit reached (707); retry later"
-    elif [[ "${ec}" != "0" ]]; then
-        local msg
-        msg="$(jq -r '.errorMessage // "unknown error"' "${auth_f}")"
-        die "AuthToken/login failed (${ec}): ${msg}"
-    fi
-
-    local sec_token ascii_b64 captcha_sol=""
-    sec_token="$(jq -r '.data.token // empty' "${auth_f}")"
-    [[ -n "${sec_token}" ]] || die "AuthToken/login returned empty token"
-    ascii_b64="$(jq -r '.data.captcha.ascii_art // empty' "${auth_f}")"
-    if [[ -n "${ascii_b64}" ]]; then
-        printf '%s' "${ascii_b64}" | base64 --decode | strip_ansi >&2
-        printf '\n' >&2
-        _ws_tty_prompt "CAPTCHA solution: " 0 captcha_sol
-    fi
-
-    local sec_sig
-    sec_sig="$(printf '%s%s' "${sec_token}" "${WS_SIG_TOKEN}" |
-        openssl dgst -sha256 -r | awk '{print $1}')"
-
     local sess_f="${tmp_dir}/session.json"
     local two_fa=""
     while true; do
+        ws_http_call POST "AuthToken/login" "0" "${auth_f}" \
+            --data-urlencode "username=${username}" \
+            --data-urlencode "captcha_type=ascii" >/dev/null
+
+        local ec
+        ec="$(jq -r '.errorCode // 0' "${auth_f}")"
+        if [[ "${ec}" == "502" ]]; then
+            die "Windscribe rejected username (502)"
+        elif [[ "${ec}" == "707" ]]; then
+            die "Windscribe rate limit reached (707); retry later"
+        elif [[ "${ec}" != "0" ]]; then
+            local msg
+            msg="$(jq -r '.errorMessage // "unknown error"' "${auth_f}")"
+            die "AuthToken/login failed (${ec}): ${msg}"
+        fi
+
+        local sec_token ascii_b64 captcha_sol=""
+        sec_token="$(jq -r '.data.token // empty' "${auth_f}")"
+        [[ -n "${sec_token}" ]] || die "AuthToken/login returned empty token"
+        ascii_b64="$(jq -r '.data.captcha.ascii_art // empty' "${auth_f}")"
+        if [[ -n "${ascii_b64}" ]]; then
+            printf '%s' "${ascii_b64}" | base64 --decode | strip_ansi >&2
+            printf '\n' >&2
+            _ws_tty_prompt "CAPTCHA solution: " 0 captcha_sol
+        fi
+
+        local sec_sig
+        sec_sig="$(printf '%s%s' "${sec_token}" "${WS_SIG_TOKEN}" |
+            openssl dgst -sha256 -r | awk '{print $1}')"
+
         local -a params=(
             --data-urlencode "username=${username}"
             --data-urlencode "password=${password}"

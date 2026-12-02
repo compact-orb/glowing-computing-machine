@@ -20,6 +20,8 @@ class MockState:
         self.used_slots = set()
         self.slot_limit = 3
         self.deleted_sessions = []
+        self.issued_tokens = set()
+        self.token_seq = 0
         self.calls = []
 
 
@@ -82,7 +84,10 @@ def make_handler(state: MockState):
                     return self._send_json(200, {"errorCode": 502, "errorMessage": "Bad user"})
                 if user == "user_707":
                     return self._send_json(200, {"errorCode": 707, "errorMessage": "Rate limit"})
-                resp = {"data": {"token": f"tok_{user}"}}
+                state.token_seq += 1
+                tok = f"tok_{user}_{state.token_seq}"
+                state.issued_tokens.add(tok)
+                resp = {"data": {"token": tok}}
                 if user == "user_captcha":
                     resp["data"]["captcha"] = {"ascii_art": ASCII_ART_B64}
                 return self._send_json(200, resp)
@@ -95,8 +100,9 @@ def make_handler(state: MockState):
                 tok = params.get("secure_token", "")
                 sig = params.get("secure_token_sig", "")
                 exp_sig = hashlib.sha256((tok + SIG_TOKEN).encode()).hexdigest()
-                if sig != exp_sig:
+                if sig != exp_sig or tok not in state.issued_tokens:
                     return self._send_json(200, {"errorCode": 708, "errorMessage": "Bad sig"})
+                state.issued_tokens.discard(tok)
                 user = params.get("username", "")
                 if user == "user_702" or params.get("password") == "wrongpass":
                     return self._send_json(200, {"errorCode": 702, "errorMessage": "Bad creds"})

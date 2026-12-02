@@ -42,9 +42,10 @@ _install_client() {
     done
 
     local cfg_file="/etc/gcm/config.env"
-    if ((with_netns == 1)) ||
+    if ((with_netns == 1)) || {
         [[ -r "${cfg_file}" ]] &&
-        grep --quiet --regexp='^WS_P2P_ENABLED=1' "${cfg_file}"; then
+            grep --quiet --regexp='^WS_P2P_ENABLED=1' "${cfg_file}"
+    }; then
         install --directory --mode=0755 \
             "${unit_dir}/gcm-tunnel.service.d" \
             "${unit_dir}/gcm-reconcile.service.d"

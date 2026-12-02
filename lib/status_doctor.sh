@@ -16,9 +16,10 @@ _wg_iface_json() {
     local link_up=0 mtu=0 hs_json="[]"
 
     if [[ -n "${netns_name}" ]]; then
-        if ip -n "${netns_name}" link show dev "${iface}" >/dev/null 2>&1; then
+        if _ns_ip "${netns_name}" link show dev "${iface}" \
+            >/dev/null 2>&1; then
             link_up=1
-            mtu="$(ip -n "${netns_name}" link show dev "${iface}" |
+            mtu="$(_ns_ip "${netns_name}" link show dev "${iface}" |
                 awk '/mtu/{for(i=1;i<=NF;i++)if($i=="mtu")print $(i+1)}')"
         fi
     elif ip link show dev "${iface}" >/dev/null 2>&1; then
