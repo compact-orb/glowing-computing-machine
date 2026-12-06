@@ -75,6 +75,15 @@ curl_config_escape() {
     fi
 }
 
+curl_tls_args() {
+    local _ct_url="${1-}"
+    local -n _ct_args="$2"
+    if [[ "${_ct_url}" != http://127.0.0.1* &&
+        "${_ct_url}" != http://localhost* ]]; then
+        _ct_args+=(--proto "=https" --tlsv1.3)
+    fi
+}
+
 # === Trap Stack & Temp Workspaces ===
 
 _gcm_run_traps() {
@@ -401,16 +410,12 @@ require_root() {
 
 generate_uuid() {
     local _gu_out="${1:-}"
-    local _gu_uuid=""
-    if [[ -r /proc/sys/kernel/random/uuid ]]; then
-        IFS= read -r _gu_uuid </proc/sys/kernel/random/uuid
-    else
-        local _gu_hex
-        _gu_hex="$(openssl rand -hex 16)"
-        printf -v _gu_uuid '%s-%s-4%s-8%s-%s' \
-            "${_gu_hex:0:8}" "${_gu_hex:8:4}" "${_gu_hex:13:3}" \
-            "${_gu_hex:17:3}" "${_gu_hex:20:12}"
-    fi
+    local _gu_hex _gu_uuid=""
+    _gu_hex="$(openssl rand -hex 16)" ||
+        die "Unable to generate UUID via openssl"
+    printf -v _gu_uuid '%s-%s-4%s-8%s-%s' \
+        "${_gu_hex:0:8}" "${_gu_hex:8:4}" "${_gu_hex:13:3}" \
+        "${_gu_hex:17:3}" "${_gu_hex:20:12}"
     if [[ -n "${_gu_out}" ]]; then
         printf -v "${_gu_out}" '%s' "${_gu_uuid}"
         return 0
@@ -559,6 +564,19 @@ is_valid_port() {
 is_valid_b64_key() {
     local key="${1:-}"
     [[ "${key}" =~ ^[A-Za-z0-9+/]{43}=$ ]]
+}
+
+is_valid_hostname_label() {
+    local lbl="${1:-}"
+    [[ "${lbl}" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]
+}
+
+is_valid_dns_domain() {
+    local dom="${1:-}"
+    local lbl_re='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+    ((${#dom} >= 1 && ${#dom} <= 253)) &&
+        [[ "${dom}" =~ ^${lbl_re}(\.${lbl_re})*$ ]] &&
+        [[ "${dom}" != "local" && "${dom}" != *.local ]]
 }
 
 ipv6_expand_bytes() {

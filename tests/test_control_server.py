@@ -94,11 +94,11 @@ class DaemonFixture:
         self.dir = Path(self.tmpdir.name)
         self.sock_path = str(self.dir / "control.sock")
         self.db_path = str(self.dir / "control.db")
-        self.edge_file = self.dir / "edge.secret"
+        self.control_file = self.dir / "control.secret"
         self.boot_file = self.dir / "bootstrap.secret"
-        self.edge_secret = "edge-secret-value-123"
+        self.control_secret = "control-secret-value-123"
         self.boot_secret = "boot-secret-value-456"
-        self.edge_file.write_text(self.edge_secret + "\n", encoding="utf-8")
+        self.control_file.write_text(self.control_secret + "\n", encoding="utf-8")
         self.boot_file.write_text(self.boot_secret + "\n", encoding="utf-8")
         self.bin_path = resolve_binary()
         self.extra_args = extra_args or []
@@ -111,8 +111,8 @@ class DaemonFixture:
             self.sock_path,
             "--db",
             self.db_path,
-            "--edge-secret-file",
-            str(self.edge_file),
+            "--control-secret-file",
+            str(self.control_file),
             "--bootstrap-secret-file",
             str(self.boot_file),
             *self.extra_args,
@@ -170,14 +170,14 @@ class DaemonFixture:
         path: str,
         body: Optional[object] = None,
         headers: Optional[Dict[str, str]] = None,
-        edge_secret: Optional[str] = None,
+        control_secret: Optional[str] = None,
         bearer: Optional[str] = None,
     ) -> Tuple[int, Dict[str, str], dict]:
         hdrs: Dict[str, str] = {}
-        if edge_secret is not None:
-            hdrs["X-Edge-Secret"] = edge_secret
+        if control_secret is not None:
+            hdrs["X-Control-Secret"] = control_secret
         else:
-            hdrs["X-Edge-Secret"] = self.edge_secret
+            hdrs["X-Control-Secret"] = self.control_secret
         if bearer is not None:
             hdrs["Authorization"] = f"Bearer {bearer}"
         if headers:
@@ -216,7 +216,7 @@ class DaemonFixture:
         lines = [
             "GET /v1/events HTTP/1.1",
             "Host: localhost",
-            f"X-Edge-Secret: {self.edge_secret}",
+            f"X-Control-Secret: {self.control_secret}",
             f"Authorization: Bearer {bearer}",
         ]
         if last_event_id is not None:
@@ -251,14 +251,14 @@ class TestControlServer(unittest.TestCase):
         self.fix = DaemonFixture()
         self.fix.start()
 
-        # Bad X-Edge-Secret rejected before JSON parsing.
+        # Bad X-Control-Secret rejected before JSON parsing.
         st, _, data = self.fix.request(
-            "POST", "/v1/register", body=b"{not-json", edge_secret="wrong"
+            "POST", "/v1/register", body=b"{not-json", control_secret="wrong"
         )
         self.assertEqual(st, 403)
         self.assertEqual(data["schema_version"], 1)
 
-        # >64 KiB rejected as 413 with valid X-Edge-Secret.
+        # >64 KiB rejected as 413 with valid X-Control-Secret.
         big_body = b'{"device_id":"a","wg_p2p_pubkey":"' + b"x" * 66000 + b'"}'
         st, _, data = self.fix.request(
             "POST", "/v1/register", body=big_body, bearer=self.fix.boot_secret
@@ -266,12 +266,12 @@ class TestControlServer(unittest.TestCase):
         self.assertEqual(st, 413)
         self.assertEqual(data["error"], "payload_too_large")
 
-        # >64 KiB with wrong X-Edge-Secret still gets 403.
+        # >64 KiB with wrong X-Control-Secret still gets 403.
         st, _, _ = self.fix.request(
             "POST",
             "/v1/register",
             body=big_body,
-            edge_secret="wrong",
+            control_secret="wrong",
             bearer=self.fix.boot_secret,
         )
         self.assertEqual(st, 403)
@@ -457,6 +457,29 @@ class TestControlServer(unittest.TestCase):
         )
         self.assertEqual(st, 200)
         self.assertGreater(ep_res["revision"], reg6["revision"])
+
+        # CLI revoke reclaims IP slot for a new registration.
+        self.fix.stop()
+        rc = subprocess.run(
+            [
+                self.fix.bin_path,
+                "--db",
+                self.fix.db_path,
+                "--revoke",
+                "d2",
+            ],
+            check=False,
+        ).returncode
+        self.assertEqual(rc, 0)
+        self.fix.start()
+        st, _, reg7 = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": "d8", "wg_p2p_pubkey": make_pubkey(8)},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(reg7["assigned_ip"], "198.19.241.3")
         self.fix.stop()
 
     def test_sse_live_replay_ping_revoke_and_sighup(self) -> None:
@@ -544,11 +567,11 @@ class TestControlServer(unittest.TestCase):
         self.assertEqual(name_b2, "snapshot")
         self.assertEqual(id_b2, ep["revision"])
 
-        # SIGHUP rotates X-Edge-Secret while keeping SSE alive.
-        new_edge = "rotated-edge-secret-789"
-        tmp_edge = self.fix.dir / "edge.secret.tmp"
-        tmp_edge.write_text(new_edge + "\n", encoding="utf-8")
-        os.replace(tmp_edge, self.fix.edge_file)
+        # SIGHUP rotates X-Control-Secret while keeping SSE alive.
+        new_ctrl = "rotated-control-secret-789"
+        tmp_ctrl = self.fix.dir / "control.secret.tmp"
+        tmp_ctrl.write_text(new_ctrl + "\n", encoding="utf-8")
+        os.replace(tmp_ctrl, self.fix.control_file)
         self.fix.proc.send_signal(signal.SIGHUP)
         time.sleep(0.2)
 
@@ -557,10 +580,10 @@ class TestControlServer(unittest.TestCase):
             "/v1/endpoint",
             body={"endpoint_ip": "198.51.100.56", "endpoint_port": 11136},
             bearer=r2["bearer_token"],
-            edge_secret=self.fix.edge_secret,
+            control_secret=self.fix.control_secret,
         )
         self.assertEqual(st, 403)
-        self.fix.edge_secret = new_edge
+        self.fix.control_secret = new_ctrl
         st, _, ep2 = self.fix.request(
             "POST",
             "/v1/endpoint",
@@ -753,7 +776,7 @@ class TestControlServer(unittest.TestCase):
         raw_chunked = (
             f"POST /v1/register HTTP/1.1\r\n"
             f"Host: localhost\r\n"
-            f"X-Edge-Secret: {self.fix.edge_secret}\r\n"
+            f"X-Control-Secret: {self.fix.control_secret}\r\n"
             f"Authorization: Bearer {self.fix.boot_secret}\r\n"
             f"Transfer-Encoding: chunked\r\n"
             f"Connection: close\r\n\r\n"
@@ -782,6 +805,53 @@ class TestControlServer(unittest.TestCase):
             resp.startswith(b"HTTP/1.1 413"),
             f"Expected HTTP 413 for oversized chunked body, got: {resp[:120]!r}",
         )
+        self.fix.stop()
+
+    def test_dns_policy_and_hostnames(self) -> None:
+        self.fix = DaemonFixture(
+            extra_args=[
+                "--dns-domain",
+                "mesh.example.net",
+                "--dns-upstream",
+                "1.1.1.1@853#cloudflare-dns.com",
+                "--dns-upstream",
+                "9.9.9.9@853#dns.quad9.net",
+            ]
+        )
+        self.fix.start()
+
+        st, _, r1 = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={
+                "device_id": "node-1",
+                "hostname": "alpha",
+                "wg_p2p_pubkey": make_pubkey(30),
+            },
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(r1["hostname"], "alpha")
+        self.assertEqual(r1["dns"]["domain"], "mesh.example.net")
+        self.assertEqual(
+            r1["dns"]["upstreams"],
+            ["1.1.1.1@853#cloudflare-dns.com", "9.9.9.9@853#dns.quad9.net"],
+        )
+        self.assertEqual(r1["peers"][0]["hostname"], "alpha")
+
+        # Duplicate hostname for different device_id -> 409 hostname_conflict.
+        st, _, err = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={
+                "device_id": "node-2",
+                "hostname": "alpha",
+                "wg_p2p_pubkey": make_pubkey(31),
+            },
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 409)
+        self.assertEqual(err["error"], "hostname_conflict")
         self.fix.stop()
 
 

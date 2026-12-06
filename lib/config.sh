@@ -4,44 +4,49 @@
 [[ -n "${_GCM_CONFIG_LOADED:-}" ]] && return 0
 readonly _GCM_CONFIG_LOADED=1
 
-_GCM_CONFIG_KEYS_RE='^(WS_LOCATION|WS_SERVER_OVERRIDE|WS_PROTOCOL|WS_PORT|'
-_GCM_CONFIG_KEYS_RE+='WS_P2P_ENABLED|WS_P2P_LOCATION|DNS_MODE|DNS_CUSTOM_IPS|'
-_GCM_CONFIG_KEYS_RE+='DNS_DNSSEC|DNS_DOT|P2P_SUBNET|HANDSHAKE_STALE_SEC|'
-_GCM_CONFIG_KEYS_RE+='HANDSHAKE_WAIT_SEC|ALLOW_LAN_BYPASS|MARK_INET|'
-_GCM_CONFIG_KEYS_RE+='MARK_P2P|MARK_API|TABLE_INET|TABLE_P2P)$'
+_GCM_CONFIG_KEYS_RE='^(ALLOW_LAN_BYPASS|DNS_DOMAIN|DNS_MODE|DNS_UPSTREAMS|'
+_GCM_CONFIG_KEYS_RE+='HANDSHAKE_STALE_SEC|HANDSHAKE_WAIT_SEC|MARK_API|'
+_GCM_CONFIG_KEYS_RE+='MARK_INET|MARK_P2P|P2P_SUBNET|TABLE_INET|TABLE_P2P|'
+_GCM_CONFIG_KEYS_RE+='WS_INET_ENABLED|WS_LOCATION|WS_P2P_ENABLED|'
+_GCM_CONFIG_KEYS_RE+='WS_P2P_LOCATION|WS_PORT|WS_PROTOCOL|WS_SERVER_OVERRIDE)$'
 readonly _GCM_CONFIG_KEYS_RE
 
-_GCM_AUTH_KEYS_RE='^(SESSION_AUTH_HASH|DEVICE_ID_INET|'
-_GCM_AUTH_KEYS_RE+='DEVICE_ID_P2P|WS_IS_PREMIUM)$'
+_GCM_APP_KEYS_RE='^(APP_ALLOW_P2P|APP_LOCAL_PORTS|APP_SLOT|'
+_GCM_APP_KEYS_RE+='WS_LOCATION|WS_PORT|WS_SERVER_OVERRIDE)$'
+readonly _GCM_APP_KEYS_RE
+
+_GCM_AUTH_KEYS_RE='^(DEVICE_ID_INET|DEVICE_ID_P2P|'
+_GCM_AUTH_KEYS_RE+='SESSION_AUTH_HASH|WS_IS_PREMIUM)$'
 readonly _GCM_AUTH_KEYS_RE
 
-_GCM_P2P_KEYS_RE='^(CDN_URL|P2P_DEVICE_ID|P2P_ASSIGNED_IP|'
-_GCM_P2P_KEYS_RE+='P2P_LISTEN_PORT|P2P_ENDPOINT_IP|P2P_ENDPOINT_PORT)$'
+_GCM_P2P_KEYS_RE='^(CONTROL_URL|P2P_ASSIGNED_IP|P2P_DEVICE_ID|'
+_GCM_P2P_KEYS_RE+='P2P_ENDPOINT_IP|P2P_ENDPOINT_PORT|P2P_HOSTNAME|'
+_GCM_P2P_KEYS_RE+='P2P_LISTEN_PORT)$'
 readonly _GCM_P2P_KEYS_RE
 
 declare -a GCM_EXCLUDES_V4=()
 declare -a GCM_EXCLUDES_V6=()
 
 config_set_defaults() {
-    WS_LOCATION="${WS_LOCATION:-}"
-    WS_SERVER_OVERRIDE="${WS_SERVER_OVERRIDE:-}"
-    WS_PROTOCOL="${WS_PROTOCOL:-wireguard}"
-    WS_PORT="${WS_PORT:-}"
-    WS_P2P_ENABLED="${WS_P2P_ENABLED:-0}"
-    WS_P2P_LOCATION="${WS_P2P_LOCATION:-}"
-    DNS_MODE="${DNS_MODE:-robert}"
-    DNS_CUSTOM_IPS="${DNS_CUSTOM_IPS:-}"
-    DNS_DNSSEC="${DNS_DNSSEC:-no}"
-    DNS_DOT="${DNS_DOT:-no}"
-    P2P_SUBNET="${P2P_SUBNET:-198.19.240.0/24}"
+    ALLOW_LAN_BYPASS="${ALLOW_LAN_BYPASS:-1}"
+    DNS_DOMAIN="${DNS_DOMAIN:-gcm.internal}"
+    DNS_MODE="${DNS_MODE:-dot}"
+    DNS_UPSTREAMS="${DNS_UPSTREAMS:-1.1.1.1@853#cloudflare-dns.com,9.9.9.9@853#dns.quad9.net}" # gcm-lint: long-line
     HANDSHAKE_STALE_SEC="${HANDSHAKE_STALE_SEC:-180}"
     HANDSHAKE_WAIT_SEC="${HANDSHAKE_WAIT_SEC:-15}"
-    ALLOW_LAN_BYPASS="${ALLOW_LAN_BYPASS:-1}"
+    MARK_API="${MARK_API:-0x51804}"
     MARK_INET="${MARK_INET:-0x51801}"
     MARK_P2P="${MARK_P2P:-0x51802}"
-    MARK_API="${MARK_API:-0x51804}"
+    P2P_SUBNET="${P2P_SUBNET:-198.19.240.0/24}"
     TABLE_INET="${TABLE_INET:-51801}"
     TABLE_P2P="${TABLE_P2P:-51802}"
+    WS_INET_ENABLED="${WS_INET_ENABLED:-1}"
+    WS_LOCATION="${WS_LOCATION:-}"
+    WS_P2P_ENABLED="${WS_P2P_ENABLED:-0}"
+    WS_P2P_LOCATION="${WS_P2P_LOCATION:-}"
+    WS_PORT="${WS_PORT:-}"
+    WS_PROTOCOL="${WS_PROTOCOL:-wireguard}"
+    WS_SERVER_OVERRIDE="${WS_SERVER_OVERRIDE:-}"
 }
 
 _trim_ws() {
@@ -130,49 +135,86 @@ _validate_p2p_subnet() {
     (((ip_int & rfc2544_mask) == rfc2544_base))
 }
 
-_validate_dns_custom_ips() {
+_validate_dns_upstream_entry() {
+    local entry="${1:-}"
+    [[ -n "${entry}" && ! "${entry}" =~ [[:space:]\"\;\\] ]] || return 1
+    local hostport="${entry%%#*}"
+    local sni=""
+    if [[ "${entry}" == *#* ]]; then
+        sni="${entry#*#}"
+        [[ -n "${sni}" && "${sni}" =~ ^[A-Za-z0-9.-]+$ ]] || return 1
+    else
+        return 1
+    fi
+    local ip="${hostport}" port="853"
+    if [[ "${hostport}" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
+        ip="${BASH_REMATCH[1]}"
+        port="${BASH_REMATCH[2]}"
+    elif [[ "${hostport}" =~ ^([^:]+):([0-9]+)$ ]]; then
+        ip="${BASH_REMATCH[1]}"
+        port="${BASH_REMATCH[2]}"
+    elif [[ "${hostport}" =~ ^\[([^\]]+)\]$ ]]; then
+        ip="${BASH_REMATCH[1]}"
+    elif [[ "${hostport}" == *@* ]]; then
+        ip="${hostport%%@*}"
+        port="${hostport#*@}"
+        ip="${ip#[}"
+        ip="${ip%]}"
+    fi
+    is_valid_port "${port}" || return 1
+    local _u
+    if [[ "${ip}" == *:* ]]; then
+        ipv6_expand_bytes "${ip}" _u || return 1
+    else
+        is_valid_ipv4 "${ip}" || return 1
+    fi
+}
+
+_validate_dns_upstreams() {
     local raw="${1:-}"
     [[ -n "${raw}" ]] || return 1
     local normalized="${raw//,/ }"
-    local -a ips=()
-    IFS=' ' read -r -a ips <<<"${normalized}"
-    ((${#ips[@]} > 0)) || return 1
-    local ip _unused
-    for ip in "${ips[@]}"; do
-        [[ -n "${ip}" ]] || continue
-        if [[ "${ip}" == *:* ]]; then
-            ipv6_expand_bytes "${ip}" _unused || return 1
-        else
-            is_valid_ipv4 "${ip}" || return 1
-        fi
+    local -a specs=()
+    IFS=' ' read -r -a specs <<<"${normalized}"
+    local s count=0
+    for s in "${specs[@]}"; do
+        [[ -n "${s}" ]] || continue
+        _validate_dns_upstream_entry "${s}" || return 1
+        count=$((count + 1))
     done
-    return 0
+    ((count > 0))
 }
 
 config_validate() {
     [[ "${WS_PROTOCOL}" == "wireguard" ]] ||
         die "Unsupported WS_PROTOCOL '${WS_PROTOCOL}'; only 'wireguard'" \
             "is supported."
+    [[ "${WS_INET_ENABLED}" =~ ^[01]$ ]] ||
+        die "Invalid WS_INET_ENABLED '${WS_INET_ENABLED}'; must be 0 or 1."
     if [[ -n "${WS_PORT}" ]] && ! is_valid_port "${WS_PORT}"; then
         die "Invalid WS_PORT '${WS_PORT}'; must be an integer in 1..65535."
+    fi
+    if [[ -n "${WS_SERVER_OVERRIDE}" &&
+        ! "${WS_SERVER_OVERRIDE}" =~ ^[A-Za-z0-9.-]+$ ]]; then
+        die "Invalid WS_SERVER_OVERRIDE '${WS_SERVER_OVERRIDE}'."
     fi
     [[ "${WS_P2P_ENABLED}" =~ ^[01]$ ]] ||
         die "Invalid WS_P2P_ENABLED '${WS_P2P_ENABLED}'; must be 0 or 1."
     [[ "${ALLOW_LAN_BYPASS}" =~ ^[01]$ ]] ||
         die "Invalid ALLOW_LAN_BYPASS '${ALLOW_LAN_BYPASS}'; must be 0 or 1."
-    [[ "${DNS_MODE}" =~ ^(robert|custom)$ ]] ||
-        die "Invalid DNS_MODE '${DNS_MODE}'; must be 'robert' or 'custom'."
-    if [[ "${DNS_MODE}" == "custom" ]]; then
-        _validate_dns_custom_ips "${DNS_CUSTOM_IPS}" ||
-            die "Invalid DNS_CUSTOM_IPS '${DNS_CUSTOM_IPS}'; provide valid" \
-                "IPv4/IPv6 addresses for DNS_MODE=custom."
+    [[ "${DNS_MODE}" =~ ^(dot|robert)$ ]] ||
+        die "Invalid DNS_MODE '${DNS_MODE}'; must be 'dot' or 'robert'."
+    if ((WS_INET_ENABLED == 0)) && [[ "${DNS_MODE}" == "robert" ]]; then
+        die "DNS_MODE=robert requires WS_INET_ENABLED=1."
     fi
-    [[ "${DNS_DNSSEC}" =~ ^(no|yes|allow-downgrade)$ ]] ||
-        die "Invalid DNS_DNSSEC '${DNS_DNSSEC}'; must be 'no', 'yes'," \
-            "or 'allow-downgrade'."
-    [[ "${DNS_DOT}" =~ ^(no|yes|opportunistic)$ ]] ||
-        die "Invalid DNS_DOT '${DNS_DOT}'; must be 'no', 'yes'," \
-            "or 'opportunistic'."
+    is_valid_dns_domain "${DNS_DOMAIN}" ||
+        die "Invalid DNS_DOMAIN '${DNS_DOMAIN}'; expected non-.local" \
+            "DNS name."
+    if [[ "${DNS_MODE}" == "dot" ]]; then
+        _validate_dns_upstreams "${DNS_UPSTREAMS}" ||
+            die "Invalid DNS_UPSTREAMS '${DNS_UPSTREAMS}'; expected" \
+                "ip@853#sni entries."
+    fi
     _validate_p2p_subnet "${P2P_SUBNET}" ||
         die "Invalid P2P_SUBNET '${P2P_SUBNET}'; must sit in" \
             "198.18.0.0/15 with prefix /15../29."
@@ -244,30 +286,75 @@ config_load_excludes() {
 
 config_load() {
     local config_dir="${1:?missing config dir}"
-    WS_LOCATION=""
-    WS_SERVER_OVERRIDE=""
-    WS_PROTOCOL=""
-    WS_PORT=""
-    WS_P2P_ENABLED=""
-    WS_P2P_LOCATION=""
+    ALLOW_LAN_BYPASS=""
+    DNS_DOMAIN=""
     DNS_MODE=""
-    DNS_CUSTOM_IPS=""
-    DNS_DNSSEC=""
-    DNS_DOT=""
-    P2P_SUBNET=""
+    DNS_UPSTREAMS=""
     HANDSHAKE_STALE_SEC=""
     HANDSHAKE_WAIT_SEC=""
-    ALLOW_LAN_BYPASS=""
+    MARK_API=""
     MARK_INET=""
     MARK_P2P=""
-    MARK_API=""
+    P2P_SUBNET=""
     TABLE_INET=""
     TABLE_P2P=""
+    WS_INET_ENABLED=""
+    WS_LOCATION=""
+    WS_P2P_ENABLED=""
+    WS_P2P_LOCATION=""
+    WS_PORT=""
+    WS_PROTOCOL=""
+    WS_SERVER_OVERRIDE=""
 
     config_set_defaults
     parse_env_allowlist "${config_dir}/config.env" "${_GCM_CONFIG_KEYS_RE}"
     config_validate
     config_load_excludes "${config_dir}/excludes.cidr"
+}
+
+config_load_app() {
+    local app_conf="${1:?missing app config path}"
+    [[ -r "${app_conf}" ]] || die "Missing app config '${app_conf}'."
+    APP_ALLOW_P2P="1"
+    APP_LOCAL_PORTS=""
+    APP_SLOT=""
+    WS_LOCATION=""
+    WS_PORT=""
+    WS_SERVER_OVERRIDE=""
+
+    parse_env_allowlist "${app_conf}" "${_GCM_APP_KEYS_RE}"
+    [[ "${APP_ALLOW_P2P}" =~ ^[01]$ ]] ||
+        die "${app_conf}: invalid APP_ALLOW_P2P '${APP_ALLOW_P2P}'."
+    [[ "${APP_SLOT}" =~ ^[0-9]+$ ]] &&
+        ((10#${APP_SLOT} >= 1 && 10#${APP_SLOT} <= 63)) ||
+        die "${app_conf}: APP_SLOT must be an integer in 1..63."
+    if [[ -n "${WS_SERVER_OVERRIDE}" &&
+        ! "${WS_SERVER_OVERRIDE}" =~ ^[A-Za-z0-9.-]+$ ]]; then
+        die "${app_conf}: invalid WS_SERVER_OVERRIDE '${WS_SERVER_OVERRIDE}'."
+    fi
+    if [[ -n "${WS_PORT}" ]] && ! is_valid_port "${WS_PORT}"; then
+        die "${app_conf}: invalid WS_PORT '${WS_PORT}'."
+    fi
+    if [[ -n "${APP_LOCAL_PORTS}" ]]; then
+        local -a ports=() norm_ports=()
+        local -A seen_ports=()
+        IFS=',' read -r -a ports <<<"${APP_LOCAL_PORTS}"
+        local p
+        for p in "${ports[@]}"; do
+            _trim_ws "${p}" p
+            is_valid_port "${p}" ||
+                die "${app_conf}: invalid APP_LOCAL_PORTS entry '${p}'."
+            if [[ -z "${seen_ports[${p}]:-}" ]]; then
+                seen_ports["${p}"]=1
+                norm_ports+=("${p}")
+            fi
+        done
+        ((${#norm_ports[@]} > 0)) ||
+            die "${app_conf}: APP_LOCAL_PORTS cannot be empty."
+        local joined=""
+        printf -v joined '%s,' "${norm_ports[@]}"
+        APP_LOCAL_PORTS="${joined%,}"
+    fi
 }
 
 config_load_auth() {
@@ -288,21 +375,27 @@ config_load_auth() {
 config_load_p2p() {
     local config_dir="${1:?missing config dir}"
     # shellcheck disable=SC2034
-    CDN_URL=""
+    CONTROL_URL=""
     # shellcheck disable=SC2034
     P2P_DEVICE_ID=""
     # shellcheck disable=SC2034
     P2P_ASSIGNED_IP=""
     # shellcheck disable=SC2034
-    P2P_LISTEN_PORT=""
-    # shellcheck disable=SC2034
     P2P_ENDPOINT_IP=""
     # shellcheck disable=SC2034
     P2P_ENDPOINT_PORT=""
+    # shellcheck disable=SC2034
+    P2P_HOSTNAME=""
+    # shellcheck disable=SC2034
+    P2P_LISTEN_PORT=""
     parse_env_allowlist "${config_dir}/p2p.env" "${_GCM_P2P_KEYS_RE}"
-    if [[ -n "${CDN_URL}" ]] &&
-        [[ ! "${CDN_URL}" =~ ^https?://[^[:space:]\"]+$ ]]; then
-        die "Invalid CDN_URL in ${config_dir}/p2p.env"
+    if [[ -n "${CONTROL_URL}" ]] &&
+        [[ ! "${CONTROL_URL}" =~ ^https?://[^[:space:]\"]+$ ]]; then
+        die "Invalid CONTROL_URL in ${config_dir}/p2p.env"
+    fi
+    if [[ -n "${P2P_HOSTNAME}" ]] &&
+        ! is_valid_hostname_label "${P2P_HOSTNAME}"; then
+        die "Invalid P2P_HOSTNAME in ${config_dir}/p2p.env"
     fi
 }
 

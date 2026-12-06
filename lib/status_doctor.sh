@@ -23,16 +23,13 @@ _wg_iface_json() {
             _ns_ip "${netns_name}" link show dev "${iface}" \
                 2>/dev/null || true
         )"
-        if [[ -n "${link_info}" ]]; then
-            link_up=1
-            if [[ "${link_info}" =~ [[:space:]]mtu[[:space:]]+([0-9]+) ]]; then
-                mtu="${BASH_REMATCH[1]}"
-            fi
-        fi
-    elif [[ -d "/sys/class/net/${iface}" ]]; then
+    else
+        link_info="$(_run_ip link show dev "${iface}" 2>/dev/null || true)"
+    fi
+    if [[ -n "${link_info}" ]]; then
         link_up=1
-        if [[ -r "/sys/class/net/${iface}/mtu" ]]; then
-            mtu="$(<"/sys/class/net/${iface}/mtu")"
+        if [[ "${link_info}" =~ [[:space:]]mtu[[:space:]]+([0-9]+) ]]; then
+            mtu="${BASH_REMATCH[1]}"
         fi
     fi
 
@@ -141,13 +138,14 @@ _collect_status_json() {
         stub_ok=1
     fi
     if command -v resolvectl >/dev/null 2>&1; then
-        local _res_line
+        local _res_line _dns_if="${GCM_IF_INET}"
+        ((WS_INET_ENABLED == 0)) && _dns_if="${GCM_IF_P2P}"
         while IFS= read -r _res_line; do
             if [[ "${_res_line}" == *"DNS Servers:"* ]]; then
                 res_status="${_res_line}"
                 break
             fi
-        done < <(_run_resolvectl status "${GCM_IF_INET}" 2>/dev/null || true)
+        done < <(resolvectl status "${_dns_if}" 2>/dev/null || true)
     fi
     dns_j="$(
         jq --null-input \
@@ -171,6 +169,7 @@ _collect_status_json() {
     fi
 
     jq --null-input \
+        --argjson inet_en "${WS_INET_ENABLED:-1}" \
         --argjson inet "${inet_j}" \
         --argjson ws_p2p "${p2p_tr_j}" \
         --argjson wg_p2p "${wg_p2p_j}" \
@@ -180,6 +179,7 @@ _collect_status_json() {
         --argjson meta "${meta_j}" \
         '{
           schema_version: 1,
+          ws_inet_enabled: ($inet_en == 1),
           ws_inet: ($inet + {host: ($meta.ws_inet.host // null)}),
           ws_p2p: $ws_p2p,
           wg_p2p: $wg_p2p,
@@ -192,8 +192,9 @@ _collect_status_json() {
 _print_status_human() {
     local payload="$1"
     jq -r '
-        "ws-inet: up=\(.ws_inet.up) mtu=\(.ws_inet.mtu)" +
-            " host=\(.ws_inet.host // "-")",
+        "ws-inet: " + (if .ws_inet_enabled then
+            "up=\(.ws_inet.up) mtu=\(.ws_inet.mtu) host=\(.ws_inet.host // "-")"
+            else "disabled (p2p-only)" end), # gcm-lint: long-line
         "ws-p2p:  " + (if .ws_p2p then
             "up=\(.ws_p2p.up) mtu=\(.ws_p2p.mtu)"
             else "disabled" end),
@@ -233,8 +234,10 @@ gcm_cmd_doctor() {
     local payload rc=0
     payload="$(_collect_status_json)"
 
-    local inet_up fw_ok api_cnt rule_cnt p600 stub_ok ws_dns
+    local inet_en inet_up wgp2p_up fw_ok api_cnt rule_cnt p600 stub_ok ws_dns
+    inet_en="$(jq -r '.ws_inet_enabled' <<<"${payload}")"
     inet_up="$(jq -r '.ws_inet.up' <<<"${payload}")"
+    wgp2p_up="$(jq -r '.wg_p2p.up' <<<"${payload}")"
     fw_ok="$(jq -r '.firewall.table_present' <<<"${payload}")"
     api_cnt="$(jq -r '.firewall.api_ips_count' <<<"${payload}")"
     rule_cnt="$(jq -r '.firewall.gcm_rule_count' <<<"${payload}")"
@@ -242,36 +245,48 @@ gcm_cmd_doctor() {
     stub_ok="$(jq -r '.dns.resolv_conf_stub_127_0_0_53' <<<"${payload}")"
     ws_dns="$(jq -r '.dns.ws_inet_dns' <<<"${payload}")"
 
-    [[ "${inet_up}" == "true" ]] || {
-        log_error "ws-inet is down; run 'gcm connect' or" \
-            "'gcm reconcile --init'."
-        rc=1
-    }
-    [[ "${fw_ok}" == "true" ]] || {
-        log_error "nftables table 'inet gcm' is absent;" \
-            "run 'gcm reconcile --init'."
-        rc=1
-    }
-    ((api_cnt == 0)) || {
-        log_error "nftables api_ips bootstrap set is non-empty (${api_cnt});" \
-            "run 'gcm reconcile --init' to flush."
-        rc=1
-    }
-    # Minimum core rules: pref 50 (DNS), 100/101 (P2P), 200 (main), 501/600.
-    ((rule_cnt >= 4)) || {
-        log_error "Missing gcm policy routing rules (${rule_cnt});" \
-            "run 'gcm reconcile --init'."
-        rc=1
-    }
-    [[ "${p600}" == "true" ]] || {
-        log_error "Catch-all policy rule pref 600 is absent;" \
-            "run 'gcm reconcile --init'."
-        rc=1
-    }
+    if [[ "${inet_en}" == "true" ]]; then
+        [[ "${inet_up}" == "true" ]] || {
+            log_error "ws-inet is down; run 'gcm connect' or" \
+                "'gcm reconcile --init'."
+            rc=1
+        }
+        [[ "${fw_ok}" == "true" ]] || {
+            log_error "nftables table 'inet gcm' is absent;" \
+                "run 'gcm reconcile --init'."
+            rc=1
+        }
+        ((api_cnt == 0)) || {
+            log_error "nftables api_ips bootstrap set is non-empty" \
+                "(${api_cnt}); run 'gcm reconcile --init' to flush."
+            rc=1
+        }
+        ((rule_cnt >= 4)) || {
+            log_error "Missing gcm policy routing rules (${rule_cnt});" \
+                "run 'gcm reconcile --init'."
+            rc=1
+        }
+        [[ "${p600}" == "true" ]] || {
+            log_error "Catch-all policy rule pref 600 is absent;" \
+                "run 'gcm reconcile --init'."
+            rc=1
+        }
+    else
+        [[ "${wgp2p_up}" == "true" ]] || {
+            log_error "wg-p2p is down in P2P-only mode; run" \
+                "'gcm reconcile --init'."
+            rc=1
+        }
+        ((rule_cnt >= 2)) || {
+            log_error "Missing P2P policy routing rules (${rule_cnt});" \
+                "run 'gcm reconcile --init'."
+            rc=1
+        }
+    fi
     if ((${GCM_SKIP_RESOLVECTL:-0} == 0)) &&
         command -v resolvectl >/dev/null 2>&1; then
         [[ -n "${ws_dns}" ]] || {
-            log_error "ws-inet has no DNS server configured in" \
+            log_error "Active gcm interface has no DNS server configured in" \
                 "systemd-resolved; run 'gcm reconcile --init'."
             rc=1
         }

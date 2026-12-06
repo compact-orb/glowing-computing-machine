@@ -1,0 +1,481 @@
+# shellcheck shell=bash
+# Per-app Windscribe Port-Forward namespaces (ns_app_<name>) and root NAT.
+
+[[ -n "${_GCM_APPS_PF_LOADED:-}" ]] && return 0
+readonly _GCM_APPS_PF_LOADED=1
+
+readonly GCM_APPS_RUN_DIR="/run/gcm/apps"
+readonly GCM_APPS_NFT_TABLE="inet gcm_apps"
+
+_app_validate_name() {
+    local name="${1:-}"
+    [[ "${name}" =~ ^[a-z0-9]([a-z0-9_-]{0,30}[a-z0-9])?$ ]] ||
+        die "Invalid app name '${name}'; use 1..32 lowercase [a-z0-9_-]."
+}
+
+_app_slot_ips() {
+    local slot="$1"
+    local out_host="${2:?missing out_host}"
+    local out_app="${3:?missing out_app}"
+    local oct4=$((10#${slot} * 4))
+    printf -v "${out_host}" '169.254.240.%d' $((oct4 + 1))
+    printf -v "${out_app}" '169.254.240.%d' $((oct4 + 2))
+}
+
+_app_fwmark() {
+    local slot="$1"
+    local out_mark="${2:?missing out_mark}"
+    printf -v "${out_mark}" '0x%x' $((0x51810 + 10#${slot}))
+}
+
+_app_check_unique_slot() {
+    local cfg_dir="$1"
+    local target_name="$2"
+    local target_slot="$3"
+    local target_ports="$4"
+    local -A used_ports=()
+    local p
+    if [[ -n "${target_ports}" ]]; then
+        local -a tlist=()
+        IFS=',' read -r -a tlist <<<"${target_ports}"
+        for p in "${tlist[@]}"; do
+            [[ -n "${p}" ]] && used_ports["${p}"]=1
+        done
+    fi
+
+    local f app_n prev_info prev_slot prev_ports
+    for f in "${cfg_dir}/apps.d/"*.conf; do
+        [[ -e "${f}" ]] || continue
+        app_n="${f##*/}"
+        app_n="${app_n%.conf}"
+        [[ "${app_n}" == "${target_name}" ]] && continue
+        prev_info="$(
+            config_load_app "${f}" >/dev/null
+            printf '%s|%s' "${APP_SLOT:-}" "${APP_LOCAL_PORTS:-}"
+        )"
+        IFS='|' read -r prev_slot prev_ports <<<"${prev_info}"
+        if [[ -n "${prev_slot}" ]] &&
+            ((10#${prev_slot} == 10#${target_slot})); then
+            die "Duplicate APP_SLOT=${target_slot} in ${f}"
+        fi
+        if [[ -n "${prev_ports}" ]]; then
+            local -a plist=()
+            IFS=',' read -r -a plist <<<"${prev_ports}"
+            for p in "${plist[@]}"; do
+                if [[ -n "${used_ports[${p}]:-}" ]]; then
+                    die "Duplicate APP_LOCAL_PORTS=${p} in ${f}"
+                fi
+            done
+        fi
+    done
+}
+
+_app_sync_root_nft() {
+    local cfg_dir="${1:?missing cfg_dir}"
+    config_load "${cfg_dir}"
+    config_load_p2p "${cfg_dir}"
+    local p2p_self="${P2P_ASSIGNED_IP:-}"
+
+    local -a state_files=()
+    local f
+    if [[ -d "${GCM_APPS_RUN_DIR}" ]]; then
+        for f in "${GCM_APPS_RUN_DIR}/"*.json; do
+            [[ -r "${f}" ]] && state_files+=("${f}")
+        done
+    fi
+
+    if ((${#state_files[@]} == 0)); then
+        if nft list table "${GCM_APPS_NFT_TABLE}" >/dev/null 2>&1; then
+            nft delete table "${GCM_APPS_NFT_TABLE}"
+        fi
+        return 0
+    fi
+
+    local batch=""
+    batch+="add table ${GCM_APPS_NFT_TABLE}"$'\n'
+    batch+="add chain ${GCM_APPS_NFT_TABLE} forward"
+    batch+=" { type filter hook forward priority -12; policy accept; }"$'\n'
+    batch+="flush chain ${GCM_APPS_NFT_TABLE} forward"$'\n'
+    batch+="add chain ${GCM_APPS_NFT_TABLE} nat_pre"
+    batch+=" { type nat hook prerouting priority -100; }"$'\n'
+    batch+="flush chain ${GCM_APPS_NFT_TABLE} nat_pre"$'\n'
+    batch+="add chain ${GCM_APPS_NFT_TABLE} nat_out"
+    batch+=" { type nat hook output priority -100; }"$'\n'
+    batch+="flush chain ${GCM_APPS_NFT_TABLE} nat_out"$'\n'
+    batch+="add chain ${GCM_APPS_NFT_TABLE} nat_post"
+    batch+=" { type nat hook postrouting priority 100; }"$'\n'
+    batch+="flush chain ${GCM_APPS_NFT_TABLE} nat_post"$'\n'
+
+    for f in "${state_files[@]}"; do
+        local vp_if host_ip app_ip allow_p2p ports_csv
+        vp_if="$(jq -r '.vp_if' "${f}")"
+        host_ip="$(jq -r '.host_ip' "${f}")"
+        app_ip="$(jq -r '.app_ip' "${f}")"
+        allow_p2p="$(jq -r '.allow_p2p' "${f}")"
+        ports_csv="$(jq -r '.ports // ""' "${f}")"
+
+        if [[ "${allow_p2p}" == "1" ]]; then
+            batch+="add rule ${GCM_APPS_NFT_TABLE} forward"
+            batch+=" iifname \"${vp_if}\" oifname \"wg-p2p\""
+            batch+=" ip saddr ${app_ip} ip daddr ${P2P_SUBNET}"
+            batch+=" counter accept"$'\n'
+            batch+="add rule ${GCM_APPS_NFT_TABLE} forward"
+            batch+=" iifname \"wg-p2p\" oifname \"${vp_if}\""
+            batch+=" ip saddr ${P2P_SUBNET} ip daddr ${app_ip}"
+            batch+=" counter accept"$'\n'
+            if is_valid_ipv4 "${p2p_self}"; then
+                batch+="add rule ${GCM_APPS_NFT_TABLE} nat_post"
+                batch+=" iifname \"${vp_if}\" oifname \"wg-p2p\""
+                batch+=" ip saddr ${app_ip} ip daddr ${P2P_SUBNET}"
+                batch+=" snat ip to ${p2p_self}"$'\n'
+            fi
+        fi
+        batch+="add rule ${GCM_APPS_NFT_TABLE} forward"
+        batch+=" iifname \"${vp_if}\" counter drop"$'\n'
+        batch+="add rule ${GCM_APPS_NFT_TABLE} forward"
+        batch+=" oifname \"${vp_if}\" counter drop"$'\n'
+
+        if [[ -n "${ports_csv}" ]]; then
+            local -a plist=()
+            IFS=',' read -r -a plist <<<"${ports_csv}"
+            local port
+            for port in "${plist[@]}"; do
+                [[ -n "${port}" ]] || continue
+                batch+="add rule ${GCM_APPS_NFT_TABLE} nat_out"
+                batch+=" ip daddr 127.0.0.1 tcp dport ${port}"
+                batch+=" dnat ip to ${app_ip}:${port}"$'\n'
+                if [[ "${allow_p2p}" == "1" ]] &&
+                    is_valid_ipv4 "${p2p_self}"; then
+                    batch+="add rule ${GCM_APPS_NFT_TABLE} nat_pre"
+                    batch+=" iifname \"wg-p2p\" ip daddr ${p2p_self}"
+                    batch+=" tcp dport ${port}"
+                    batch+=" dnat ip to ${app_ip}:${port}"$'\n'
+                    batch+="add rule ${GCM_APPS_NFT_TABLE} nat_out"
+                    batch+=" ip daddr ${p2p_self} tcp dport ${port}"
+                    batch+=" dnat ip to ${app_ip}:${port}"$'\n'
+                fi
+            done
+            batch+="add rule ${GCM_APPS_NFT_TABLE} nat_post"
+            batch+=" oifname \"${vp_if}\" ip daddr ${app_ip}"
+            batch+=" masquerade"$'\n'
+        fi
+    done
+
+    nft -f - <<<"${batch}"
+}
+
+_app_apply_ns_nft() {
+    local ns="$1"
+    local app_mark="$2"
+    local allow_p2p="$3"
+    local host_ip="$4"
+    local app_ip="$5"
+    local ports_csv="$6"
+    local ws_v4="$7"
+
+    local batch=""
+    batch+="add table inet gcm_app"$'\n'
+    batch+="add chain inet gcm_app wg_raw_pre"
+    batch+=" { type filter hook prerouting priority -300; }"$'\n'
+    batch+="flush chain inet gcm_app wg_raw_pre"$'\n'
+    batch+="add chain inet gcm_app input"
+    batch+=" { type filter hook input priority -10; policy drop; }"$'\n'
+    batch+="flush chain inet gcm_app input"$'\n'
+    batch+="add chain inet gcm_app output"
+    batch+=" { type filter hook output priority -10; policy drop; }"$'\n'
+    batch+="flush chain inet gcm_app output"$'\n'
+    batch+="add chain inet gcm_app forward"
+    batch+=" { type filter hook forward priority -10; policy drop; }"$'\n'
+    batch+="flush chain inet gcm_app forward"$'\n'
+
+    batch+="add rule inet gcm_app wg_raw_pre iifname != \"ws-pf\""
+    batch+=" ip daddr ${ws_v4} fib saddr type != local counter drop"$'\n'
+
+    batch+="add rule inet gcm_app input iifname \"lo\" counter accept"$'\n'
+    batch+="add rule inet gcm_app input ct state established,related"
+    batch+=" counter accept"$'\n'
+    batch+="add rule inet gcm_app input iifname \"ws-pf\" counter accept"$'\n'
+    if ((allow_p2p == 1)); then
+        batch+="add rule inet gcm_app input iifname \"vp-host\""
+        batch+=" ip saddr ${P2P_SUBNET} counter accept"$'\n'
+    fi
+    if [[ -n "${ports_csv}" ]]; then
+        batch+="add rule inet gcm_app input iifname \"vp-host\""
+        batch+=" ip saddr ${host_ip} tcp dport { ${ports_csv} }"
+        batch+=" counter accept"$'\n'
+    fi
+
+    batch+="add rule inet gcm_app output oifname \"lo\" counter accept"$'\n'
+    batch+="add rule inet gcm_app output oifname \"ws-pf\" counter accept"$'\n'
+    if ((allow_p2p == 1)); then
+        batch+="add rule inet gcm_app output oifname \"vp-host\""
+        batch+=" ip daddr ${P2P_SUBNET} counter accept"$'\n'
+    fi
+    batch+="add rule inet gcm_app output oifname \"vp-host\""
+    batch+=" ct state established,related counter accept"$'\n'
+
+    nsenter --net="/run/netns/${ns}" -- nft -f - <<<"${batch}"
+}
+
+_app_login() {
+    local name="$1"
+    shift
+    _app_validate_name "${name}"
+
+    local force_init=0 username=""
+    cli_reset
+    cli_set_help "Usage: gcm app login <name> [options]"
+    cli_define_flag "force_init" "-f|--force-init" \
+        "Force replacement of existing Windscribe WireGuard slot" 0
+    cli_define_option "username" "-u|--username" \
+        "Windscribe account username" 0 ""
+    cli_parse "$@"
+
+    ((${GCM_DRY_RUN:-0} == 1)) || require_root
+    require_commands curl jq openssl base64 wg
+
+    local cfg_dir="${GCM_CONFIG_DIR:-/etc/gcm}"
+    local st_dir="${GCM_STATE_DIR:-/var/lib/gcm}"
+    local app_dir="${cfg_dir}/apps.d/${name}"
+    local app_state="${st_dir}/apps/${name}"
+    create_directory "${app_dir}" "${app_state}"
+    set_permissions 0700 "${app_dir}" "${app_state}"
+
+    WS_P2P_ENABLED=0 ws_login_interactive "${app_dir}" "${app_state}" \
+        "${username}" "${force_init}"
+}
+
+_app_up() {
+    local name="$1"
+    _app_validate_name "${name}"
+    ((${GCM_DRY_RUN:-0} == 1)) || require_root
+    require_commands curl jq openssl base64 wg ip nft nsenter sysctl
+
+    local cfg_dir="${GCM_CONFIG_DIR:-/etc/gcm}"
+    local app_conf="${cfg_dir}/apps.d/${name}.conf"
+    local app_dir="${cfg_dir}/apps.d/${name}"
+    local app_state="${GCM_STATE_DIR:-/var/lib/gcm}/apps/${name}"
+
+    config_load "${cfg_dir}"
+    config_load_app "${app_conf}"
+    _app_check_unique_slot "${cfg_dir}" "${name}" "${APP_SLOT}" \
+        "${APP_LOCAL_PORTS}"
+
+    local app_loc="${WS_LOCATION}" app_port="${WS_PORT}"
+    local app_srv="${WS_SERVER_OVERRIDE}"
+    local allow_p2p="${APP_ALLOW_P2P}" slot="${APP_SLOT}"
+    local ports_csv="${APP_LOCAL_PORTS}"
+
+    if ((${GCM_DRY_RUN:-0} == 1)); then
+        log_info "Dry-run: would start ns_app_${name} (slot=${slot})"
+        return 0
+    fi
+
+    config_load_auth "${app_dir}"
+    [[ -n "${SESSION_AUTH_HASH}" && -r "${app_dir}/wg_inet.key" ]] ||
+        die "App '${name}' not logged in; run 'gcm app login ${name}'."
+
+    local ns="ns_app_${name}"
+    local _app_committed=0
+    _app_up_cleanup() {
+        if ((_app_committed == 0)); then
+            ip netns del "${ns}" 2>/dev/null || true
+            force_remove "${GCM_APPS_RUN_DIR}/${name}.json" \
+                "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" "/etc/netns/${ns}"
+        fi
+    }
+    gcm_push_trap "_app_up_cleanup"
+
+    local tmp_dir
+    gcm_mktemp_dir tmp_dir
+    local node_f="${tmp_dir}/node.json"
+    local init_f="${tmp_dir}/init.json"
+    ws_select_node "${SESSION_AUTH_HASH}" "${app_loc}" "${app_srv}" 1 \
+        "${WS_IS_PREMIUM:-0}" "${app_port}" "${node_f}"
+    ws_wg_init "${SESSION_AUTH_HASH}" "$(<"${app_dir}/wg_inet.pub")" \
+        "${DEVICE_ID_INET}" 0 "${init_f}"
+
+    local ep_ip ep_port peer_key psk_val ws_dns cidr_v4 ws_v4 outer_mtu
+    ep_ip="$(jq -r '.endpoint_ip // empty' "${node_f}")"
+    ep_port="$(jq -r '.port // empty' "${node_f}")"
+    peer_key="$(jq -r '.wg_pubkey // empty' "${node_f}")"
+    ws_dns="$(jq -r '.data.config.DNS // "10.255.255.1"' "${init_f}")"
+    psk_val="$(jq -r '.data.config.PresharedKey // empty' "${init_f}")"
+    cidr_v4="$(jq -r '.data.config.HashedCIDR[0]' "${init_f}")"
+
+    is_valid_ipv4 "${ep_ip}" || die "Invalid endpoint_ip for app '${name}'."
+    is_valid_port "${ep_port}" || die "Invalid port for app '${name}'."
+    is_valid_b64_key "${peer_key}" || die "Invalid peer key for app '${name}'."
+    is_valid_b64_key "${psk_val}" || die "Invalid PSK for app '${name}'."
+    is_valid_ipv4 "${ws_dns}" || die "Invalid DNS for app '${name}'."
+
+    write_file_atomic "${app_dir}/wg_inet.psk" "0600" "${psk_val}"$'\n'
+    ws_v4="$(derive_hashed_ip "$(<"${app_dir}/wg_inet.pub")" "${cidr_v4}")"
+
+    local app_mark host_ip app_ip
+    _app_fwmark "${slot}" app_mark
+    _app_slot_ips "${slot}" host_ip app_ip
+    outer_mtu="$(wg_compute_outer_mtu "${ep_ip}" "${app_mark}")"
+
+    local vp_if="vp_${slot}"
+    create_directory /run/netns "${GCM_APPS_RUN_DIR}" "/etc/netns/${ns}"
+    if ! nsenter --net="/run/netns/${ns}" -- true 2>/dev/null; then
+        force_remove "/run/netns/${ns}"
+        ip netns add "${ns}"
+    fi
+    _ns_ip "${ns}" link set lo up
+
+    _ns_ip "${ns}" link del ws-pf 2>/dev/null || true
+    ip link del "app_tmp_${slot}" 2>/dev/null || true
+    ip link add "app_tmp_${slot}" type wireguard
+    wg set "app_tmp_${slot}" \
+        fwmark "${app_mark}" \
+        private-key "${app_dir}/wg_inet.key" \
+        peer "${peer_key}" \
+        preshared-key "${app_dir}/wg_inet.psk" \
+        endpoint "${ep_ip}:${ep_port}" \
+        allowed-ips "0.0.0.0/0" \
+        persistent-keepalive 25
+    ip link set "app_tmp_${slot}" netns "${ns}" name ws-pf
+    _ns_ip "${ns}" addr add "${ws_v4}" dev ws-pf
+    _ns_ip "${ns}" link set ws-pf mtu "${outer_mtu}" up
+    _ns_ip "${ns}" route replace default dev ws-pf
+    _ns_ip "${ns}" route replace blackhole default metric 10000
+
+    ip link del "${vp_if}" 2>/dev/null || true
+    ip link add "${vp_if}" type veth peer name vp-host netns "${ns}"
+    ip addr add "${host_ip}/30" dev "${vp_if}"
+    ip link set "${vp_if}" up
+    sysctl -w "net.ipv4.conf.${vp_if}.forwarding=1" >/dev/null
+    sysctl -w "net.ipv4.conf.${vp_if}.route_localnet=1" >/dev/null
+    if ((allow_p2p == 1)) &&
+        ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
+        sysctl -w "net.ipv4.conf.${GCM_IF_P2P}.forwarding=1" >/dev/null
+    fi
+
+    _ns_ip "${ns}" addr add "${app_ip}/30" dev vp-host
+    _ns_ip "${ns}" link set vp-host up
+    if ((allow_p2p == 1)); then
+        _ns_ip "${ns}" route replace "${P2P_SUBNET}" via "${host_ip}" \
+            dev vp-host
+    fi
+
+    local resolv_body="nameserver ${ws_dns}"$'\n'
+    write_file_atomic "/etc/netns/${ns}/resolv.conf" "0644" "${resolv_body}"
+    write_file_atomic "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" "0644" \
+        "${resolv_body}"
+
+    _app_apply_ns_nft "${ns}" "${app_mark}" "${allow_p2p}" "${host_ip}" \
+        "${app_ip}" "${ports_csv}" "${ws_v4}"
+
+    if ! wg_wait_handshake ws-pf "${HANDSHAKE_WAIT_SEC}" "${ns}" \
+        "${peer_key}"; then
+        die "Timed out waiting for ws-pf handshake for app '${name}'."
+    fi
+
+    local state_json
+    state_json="$(
+        jq --null-input \
+            --arg name "${name}" \
+            --arg ns "${ns}" \
+            --arg vp_if "${vp_if}" \
+            --arg host_ip "${host_ip}" \
+            --arg app_ip "${app_ip}" \
+            --arg allow_p2p "${allow_p2p}" \
+            --arg ports "${ports_csv}" \
+            --arg ws_v4 "${ws_v4}" \
+            --arg ep "${ep_ip}:${ep_port}" \
+            '{
+                name: $name, ns: $ns, vp_if: $vp_if, host_ip: $host_ip,
+                app_ip: $app_ip, allow_p2p: $allow_p2p, ports: $ports,
+                ws_v4: $ws_v4, endpoint: $ep
+            }'
+    )"
+    write_file_atomic "${GCM_APPS_RUN_DIR}/${name}.json" "0644" \
+        "${state_json}"$'\n'
+    _app_sync_root_nft "${cfg_dir}"
+    _app_committed=1
+
+    force_remove "${tmp_dir}"
+    gcm_pop_trap
+    gcm_pop_trap
+    log_info "Started app '${name}' (ns=${ns}, veth=${app_ip}, ws-pf=${ws_v4})."
+}
+
+_app_down() {
+    local name="$1"
+    _app_validate_name "${name}"
+    ((${GCM_DRY_RUN:-0} == 1)) || require_root
+    require_commands ip nft
+
+    if ((${GCM_DRY_RUN:-0} == 1)); then
+        log_info "Dry-run: would stop app namespace ns_app_${name}"
+        return 0
+    fi
+
+    local ns="ns_app_${name}"
+    local st_file="${GCM_APPS_RUN_DIR}/${name}.json"
+    local vp_if=""
+    if [[ -r "${st_file}" ]]; then
+        vp_if="$(jq -r '.vp_if // empty' "${st_file}" 2>/dev/null || true)"
+    fi
+
+    [[ -n "${vp_if}" ]] && ip link del "${vp_if}" 2>/dev/null || true
+    ip netns del "${ns}" 2>/dev/null || true
+    force_remove "${st_file}" "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" \
+        "/etc/netns/${ns}"
+    _app_sync_root_nft "${GCM_CONFIG_DIR:-/etc/gcm}"
+    log_info "Stopped app namespace ns_app_${name}."
+}
+
+_app_status() {
+    local f
+    local found=0
+    if [[ -d "${GCM_APPS_RUN_DIR}" ]]; then
+        for f in "${GCM_APPS_RUN_DIR}/"*.json; do
+            [[ -r "${f}" ]] || continue
+            found=1
+            jq -c . "${f}"
+        done
+    fi
+    ((found == 1)) || printf 'No active app namespaces.\n'
+}
+
+_app_usage() {
+    printf '%s\n' \
+        'Usage: gcm app <action> [args]' \
+        '' \
+        'Actions:' \
+        '  down <name>           Tear down isolated app namespace' \
+        '  login <name> [opts]   Authenticate dedicated Windscribe slot' \
+        '  status                List active app namespaces' \
+        '  up <name>             Start isolated app namespace and NAT rules'
+}
+
+gcm_cmd_app() {
+    if (($# == 0)); then
+        _app_usage >&2
+        return 2
+    fi
+    local action="$1"
+    shift
+    case "${action}" in
+    down)
+        (($# == 1)) || die "Usage: gcm app down <name>"
+        _app_down "$1"
+        ;;
+    login)
+        (($# >= 1)) || die "Usage: gcm app login <name> [options]"
+        _app_login "$@"
+        ;;
+    status)
+        _app_status
+        ;;
+    up)
+        (($# == 1)) || die "Usage: gcm app up <name>"
+        _app_up "$1"
+        ;;
+    -h | --help | help) _app_usage ;;
+    *) die "Unknown app action '${action}'. Run 'gcm app --help'." ;;
+    esac
+}

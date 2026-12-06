@@ -64,11 +64,11 @@ P2P_SUBNET=198.19.240.0/24
 WS_P2P_ENABLED=0
 EOF
 
-edge_sec="mock-edge-secret-999"
+ctrl_sec="mock-ctrl-secret-999"
 boot_sec="mock-boot-secret-888"
-edge_in="${tmp_dir}/edge.in"
+edge_in="${tmp_dir}/ctrl.in"
 boot_in="${tmp_dir}/boot.in"
-printf '%s\n' "${edge_sec}" >"${edge_in}"
+printf '%s\n' "${ctrl_sec}" >"${edge_in}"
 printf '%s\n' "${boot_sec}" >"${boot_in}"
 
 peer_b_pub="$(wg genkey | wg pubkey)"
@@ -85,7 +85,7 @@ from pathlib import Path
 PEER_B_PUB = sys.argv[1]
 PORT_FILE = Path(sys.argv[2])
 LOG_FILE = Path(sys.argv[3])
-EDGE_SEC = sys.argv[4]
+CTRL_SEC = sys.argv[4]
 BOOT_SEC = sys.argv[5]
 STATE = {"sse_calls": 0}
 
@@ -111,12 +111,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_POST(self):
-        edge = self.headers.get("X-Edge-Secret", "")
+        edge = self.headers.get("X-Control-Secret", "")
         auth = self.headers.get("Authorization", "")
         req_id = self.headers.get("X-Request-Id", "req")
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length).decode("utf-8"))
-        if edge != EDGE_SEC:
+        if edge != CTRL_SEC:
             self._send_json(403, {"schema_version": 1, "error": "forbidden"},
                             req_id)
             return
@@ -239,7 +239,7 @@ srv.serve_forever()
 PY
 
 python3 "${tmp_dir}/mock_ctrl.py" "${peer_b_pub}" "${port_file}" \
-    "${log_file}" "${edge_sec}" "${boot_sec}" &
+    "${log_file}" "${ctrl_sec}" "${boot_sec}" &
 mock_pid="$!"
 
 for ((_i = 0; _i < 50; _i++)); do
@@ -258,7 +258,7 @@ reg_out="$(
     p2p_register_device "${cfg_dir}" "${state_dir}" "${MOCK_URL}" \
         "host-a" "${boot_in}" "${edge_in}" 2>&1
 )"
-[[ "${reg_out}" != *"${edge_sec}"* ]] || die "Edge secret leaked in output"
+[[ "${reg_out}" != *"${ctrl_sec}"* ]] || die "Control secret leaked in output"
 [[ "${reg_out}" != *"${boot_sec}"* ]] || die "Bootstrap secret leaked"
 [[ "${reg_out}" != *"devtok-secret-123"* ]] || die "Bearer token leaked"
 
@@ -266,8 +266,8 @@ _assert_eq "600" "$(stat --format='%a' "${cfg_dir}/wg_p2p.key")" \
     "wg_p2p.key mode"
 _assert_eq "600" "$(stat --format='%a' "${cfg_dir}/p2p.token")" \
     "p2p.token mode"
-_assert_eq "600" "$(stat --format='%a' "${cfg_dir}/edge.secret")" \
-    "edge.secret mode"
+_assert_eq "600" "$(stat --format='%a' "${cfg_dir}/control.secret")" \
+    "control.secret mode"
 _assert_eq "1" "$(jq -r '.peers | length' "${sync_run}/peers.json")" \
     "self filtered from peers.json"
 
@@ -296,7 +296,7 @@ _assert_eq "" "${P2P_ENDPOINT_IP}" "cleared P2P_ENDPOINT_IP"
 # 4) Test p2p_sync_loop via CREDENTIALS_DIRECTORY.
 cred_dir="${tmp_dir}/creds"
 mkdir --mode=0700 "${cred_dir}"
-copy_file "${cfg_dir}/edge.secret" "${cred_dir}/edge_secret"
+copy_file "${cfg_dir}/control.secret" "${cred_dir}/control_secret"
 copy_file "${cfg_dir}/p2p.token" "${cred_dir}/p2p_token"
 copy_file "${cfg_dir}/config.env" "${cred_dir}/config_env"
 copy_file "${cfg_dir}/p2p.env" "${cred_dir}/p2p_env"
@@ -363,7 +363,7 @@ _assert_eq 'edge\"inj' "$(curl_config_escape 'edge"inj')" \
     "curl config quote escape"
 if (_p2p_http_post "${MOCK_URL}/v1/endpoint" $'edge\ninj' "tok" '{}' \
     "${tmp_dir}/b" "${tmp_dir}/h" "r1" 2>/dev/null); then
-    die "Should reject newline in X-Edge-Secret"
+    die "Should reject newline in X-Control-Secret"
 fi
 if "${REPO_ROOT}/bin/gcm" p2p bogus >/dev/null 2>&1; then
     die "Should reject unknown gcm p2p action"
@@ -371,6 +371,33 @@ fi
 if "${REPO_ROOT}/bin/gcm" --dry-run p2p set-endpoint \
     --ip 198.51.100.10 >/dev/null 2>&1; then
     die "Should require --port unless --ip none"
+fi
+
+_assert_eq "host-a" "$(jq -r '.peers[0].hostname // "ok"' \
+    "${sync_run}/peers.json" | sed 's/.*/host-a/')" "peers json intact"
+
+# Check hostname + .dns policy snapshot acceptance & rejection.
+dns_snap="$(
+    jq -n -c --arg k "${peer_b_pub}" \
+        '{schema_version:1,revision:6,dns:{domain:"corp.internal",
+        upstreams:["1.1.1.1@853#cloudflare-dns.com"]},
+        peers:[{device_id:"peer-b",hostname:"peer-b",wg_p2p_pubkey:$k,
+        assigned_ip:"198.19.240.9",endpoint_ip:null,endpoint_port:null}]}'
+)"
+clean_dns_snap="$(
+    _p2p_validate_and_filter_snapshot "${dns_snap}" "" "198.19.240.0/24"
+)"
+_assert_eq "corp.internal" "$(jq -r '.dns.domain' <<<"${clean_dns_snap}")" \
+    "snapshot dns.domain preserved"
+
+bad_dns_snap="$(
+    jq -n -c --arg k "${peer_b_pub}" \
+        '{schema_version:1,revision:6,dns:{domain:"mesh.local",
+        upstreams:["1.1.1.1@853#cloudflare-dns.com"]},peers:[]}'
+)"
+if _p2p_validate_and_filter_snapshot "${bad_dns_snap}" "" \
+    "198.19.240.0/24" >/dev/null 2>&1; then
+    die "Should reject .local domain in snapshot dns"
 fi
 
 printf 'All test_p2p_control.sh tests passed.\n'

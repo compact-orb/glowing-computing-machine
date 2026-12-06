@@ -13,6 +13,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -20,36 +21,40 @@ constexpr std::size_t kMaxSecretFileBytes = 4096;
 constexpr std::size_t kMaxHttpSessions = 256;
 
 struct CliOptions {
-    std::string socket_path = "/run/gcm-control/control.sock";
-    std::string db_path = "/var/lib/gcm-control/control.db";
-    std::string edge_secret_file;
     std::string bootstrap_secret_file;
-    std::string subnet_cidr = "198.19.240.0/24";
-    std::optional<std::string> revoke_device_id;
+    std::string db_path = "/var/lib/gcm-control/control.db";
+    std::string dns_domain = "gcm.internal";
+    std::vector<std::string> dns_upstreams;
+    std::string control_secret_file;
     std::size_t max_sse_clients = 128;
     std::size_t max_sse_queue_bytes = 256 * 1024;
     int ping_interval_sec = 20;
-    int sse_max_age_sec = 0;
-    double rate_limit_rps = 50.0;
     double rate_limit_burst = 100.0;
+    double rate_limit_rps = 50.0;
+    std::optional<std::string> revoke_device_id;
     bool show_help = false;
+    std::string socket_path = "/run/gcm-control/control.sock";
+    int sse_max_age_sec = 0;
+    std::string subnet_cidr = "198.19.240.0/24";
 };
 
 void print_usage(const char *prog) {
     std::cerr << "Usage: " << prog << " [OPTIONS]\n"
-              << "  --socket <path>                  Unix socket path\n"
-              << "  --db <path>                      SQLite DB path\n"
-              << "  --edge-secret-file <path>        X-Edge-Secret file\n"
               << "  --bootstrap-secret-file <path>   Bootstrap secret file\n"
-              << "  --subnet <cidr>                  RFC2544 CIDR (198.18/15)\n"
+              << "  --db <path>                      SQLite DB path\n"
+              << "  --dns-domain <domain>            Internal P2P DNS suffix\n"
+              << "  --dns-upstream <ip@port#sni>     DoT upstream (repeatable)\n"
+              << "  --control-secret-file <path>     X-Control-Secret file\n"
+              << "  -h, --help                       Show this help message\n"
               << "  --max-sse-clients <N>            Max concurrent SSE streams\n"
               << "  --max-sse-queue-bytes <N>        Slow-client drop limit\n"
               << "  --ping-interval-sec <N>          SSE ping seconds (0=off)\n"
-              << "  --sse-max-age-sec <N>            SSE recycle age (0=off)\n"
-              << "  --rate-limit-rps <float>         Token bucket refill RPS\n"
               << "  --rate-limit-burst <float>       Token bucket burst cap\n"
+              << "  --rate-limit-rps <float>         Token bucket refill RPS\n"
               << "  --revoke <device_id>             Revoke peer locally\n"
-              << "  -h, --help                       Show this help message\n";
+              << "  --socket <path>                  Unix socket path\n"
+              << "  --sse-max-age-sec <N>            SSE recycle age (0=off)\n"
+              << "  --subnet <cidr>                  RFC2544 CIDR (198.18/15)\n";
 }
 
 template <typename Fn>
@@ -123,8 +128,39 @@ bool parse_args(int argc, char **argv, CliOptions *opts, std::string *err) {
             if (!need_val(&opts->socket_path)) return false;
         } else if (key == "--db") {
             if (!need_val(&opts->db_path)) return false;
-        } else if (key == "--edge-secret-file") {
-            if (!need_val(&opts->edge_secret_file)) return false;
+        } else if (key == "--dns-domain") {
+            if (!need_val(&v) || !gcm::is_valid_dns_domain(v)) {
+                *err = "Invalid --dns-domain (expected non-.local domain)";
+                return false;
+            }
+            opts->dns_domain = v;
+        } else if (key == "--dns-upstream") {
+            if (!need_val(&v)) return false;
+            std::size_t pos = 0;
+            bool added = false;
+            while (pos < v.size()) {
+                auto comma = v.find(',', pos);
+                std::string tok = (comma == std::string::npos)
+                                      ? v.substr(pos)
+                                      : v.substr(pos, comma - pos);
+                if (!tok.empty()) {
+                    if (!gcm::is_valid_dns_upstream(tok)) {
+                        *err = "Invalid --dns-upstream '" + tok +
+                               "' (expected ip@port#sni)";
+                        return false;
+                    }
+                    opts->dns_upstreams.push_back(std::move(tok));
+                    added = true;
+                }
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+            if (!added) {
+                *err = "Empty --dns-upstream value";
+                return false;
+            }
+        } else if (key == "--control-secret-file") {
+            if (!need_val(&opts->control_secret_file)) return false;
         } else if (key == "--bootstrap-secret-file") {
             if (!need_val(&opts->bootstrap_secret_file)) return false;
         } else if (key == "--subnet") {
@@ -222,26 +258,27 @@ bool read_secret_file(const std::string &path, std::string *out,
 
 bool load_secrets(const CliOptions &opts, gcm::ServerConfig *cfg,
                   std::string *err) {
-    std::string edge;
+    std::string ctrl_sec;
     std::string bootstrap;
-    if (!read_secret_file(opts.edge_secret_file, &edge, err)) {
+    if (!read_secret_file(opts.control_secret_file, &ctrl_sec, err)) {
         return false;
     }
     if (!read_secret_file(opts.bootstrap_secret_file, &bootstrap, err)) {
-        OPENSSL_cleanse(edge.data(), edge.size());
+        OPENSSL_cleanse(ctrl_sec.data(), ctrl_sec.size());
         return false;
     }
-    cfg->edge_secret = edge;
+    cfg->control_secret = ctrl_sec;
     cfg->bootstrap_secret = bootstrap;
-    OPENSSL_cleanse(edge.data(), edge.size());
+    OPENSSL_cleanse(ctrl_sec.data(), ctrl_sec.size());
     OPENSSL_cleanse(bootstrap.data(), bootstrap.size());
     return true;
 }
 
 class Listener {
 public:
-    Listener(gcm::asio::io_context &ioc, gcm::stream_protocol::acceptor acceptor,
-             gcm::Store &store, gcm::SseHub &hub, const gcm::ServerConfig &cfg,
+    Listener(gcm::asio::io_context &ioc,
+             gcm::stream_protocol::acceptor acceptor, gcm::Store &store,
+             gcm::SseHub &hub, const gcm::ServerConfig &cfg,
              gcm::TokenBucket &limiter)
         : acceptor_(std::move(acceptor)),
           store_(store),
@@ -352,6 +389,10 @@ int main(int argc, char **argv) {
     }
 
     gcm::ServerConfig cfg;
+    cfg.dns.domain = opts.dns_domain;
+    if (!opts.dns_upstreams.empty()) {
+        cfg.dns.upstreams = opts.dns_upstreams;
+    }
     cfg.max_sse_clients = opts.max_sse_clients;
     cfg.max_sse_queue_bytes = opts.max_sse_queue_bytes;
     cfg.ping_interval_sec = opts.ping_interval_sec;
@@ -413,7 +454,7 @@ int main(int argc, char **argv) {
             gcm::ServerConfig next_cfg = cfg;
             std::string reload_err;
             if (load_secrets(opts, &next_cfg, &reload_err)) {
-                cfg.edge_secret = std::move(next_cfg.edge_secret);
+                cfg.control_secret = std::move(next_cfg.control_secret);
                 cfg.bootstrap_secret = std::move(next_cfg.bootstrap_secret);
                 std::cerr << "Reloaded secrets on SIGHUP\n";
             } else {

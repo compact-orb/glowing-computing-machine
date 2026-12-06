@@ -265,6 +265,141 @@ bool is_valid_device_id(std::string_view id) {
     return true;
 }
 
+bool is_valid_hostname_label(std::string_view label) {
+    if (label.empty() || label.size() > 63 ||
+        label.front() == '-' || label.back() == '-') {
+        return false;
+    }
+    for (unsigned char c : label) {
+        bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                  c == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_valid_dns_domain(std::string_view dom) {
+    if (dom.empty() || dom.size() > 253 || dom == "local" ||
+        (dom.size() > 6 && dom.substr(dom.size() - 6) == ".local")) {
+        return false;
+    }
+    std::size_t pos = 0;
+    while (pos < dom.size()) {
+        auto dot = dom.find('.', pos);
+        std::string_view lbl =
+            (dot == std::string_view::npos)
+                ? dom.substr(pos)
+                : dom.substr(pos, dot - pos);
+        if (!is_valid_hostname_label(lbl)) {
+            return false;
+        }
+        if (dot == std::string_view::npos) {
+            break;
+        }
+        pos = dot + 1;
+        if (pos == dom.size()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_valid_sni_host(std::string_view host) {
+    if (host.empty() || host.size() > 253) {
+        return false;
+    }
+    std::size_t pos = 0;
+    while (pos < host.size()) {
+        std::size_t dot = host.find('.', pos);
+        if (dot == std::string_view::npos) {
+            dot = host.size();
+        }
+        std::size_t len = dot - pos;
+        if (len == 0 || len > 63 || host[pos] == '-' ||
+            host[dot - 1] == '-') {
+            return false;
+        }
+        for (std::size_t i = pos; i < dot; ++i) {
+            unsigned char c = static_cast<unsigned char>(host[i]);
+            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '-';
+            if (!ok) {
+                return false;
+            }
+        }
+        pos = dot + 1;
+        if (pos == host.size()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_valid_dns_upstream(std::string_view entry) {
+    if (entry.empty() || entry.size() > 256) {
+        return false;
+    }
+    auto hash = entry.find('#');
+    if (hash == std::string_view::npos || hash == 0 ||
+        hash + 1 >= entry.size()) {
+        return false;
+    }
+    std::string_view hp = entry.substr(0, hash);
+    std::string_view sni = entry.substr(hash + 1);
+    if (!is_valid_sni_host(sni)) {
+        return false;
+    }
+    auto at = hp.find('@');
+    if (at == std::string_view::npos || at == 0 || at + 1 >= hp.size()) {
+        return false;
+    }
+    std::string_view ip = hp.substr(0, at);
+    std::string_view port_sv = hp.substr(at + 1);
+    int port = 0;
+    auto pr = std::from_chars(port_sv.data(), port_sv.data() + port_sv.size(),
+                              port);
+    if (pr.ec != std::errc() || pr.ptr != port_sv.data() + port_sv.size() ||
+        port < 1 || port > 65535) {
+        return false;
+    }
+    if (!ip.empty() && ip.front() == '[' && ip.back() == ']' && ip.size() > 2) {
+        ip = ip.substr(1, ip.size() - 2);
+    }
+    struct in6_addr a6 {};
+    std::string ip_str(ip);
+    return parse_ipv4(ip) || ::inet_pton(AF_INET6, ip_str.c_str(), &a6) == 1;
+}
+
+std::string normalize_hostname_from_device(std::string_view id) {
+    std::string out;
+    out.reserve(id.size());
+    for (unsigned char c : id) {
+        if (c >= 'A' && c <= 'Z') {
+            out.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                   c == '-') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('-');
+        }
+    }
+    while (!out.empty() && out.front() == '-') {
+        out.erase(out.begin());
+    }
+    while (!out.empty() && out.back() == '-') {
+        out.pop_back();
+    }
+    if (out.size() > 63) {
+        out.resize(63);
+        while (!out.empty() && out.back() == '-') {
+            out.pop_back();
+        }
+    }
+    return out;
+}
+
 bool is_valid_wg_pubkey(std::string_view b64) {
     if (b64.size() != 44 || b64[43] != '=') {
         return false;
@@ -313,6 +448,9 @@ std::string sanitize_request_id(std::string_view raw) {
 nlohmann::json peer_to_json(const PeerRecord &p) {
     nlohmann::json obj = {
         {"device_id", p.device_id},
+        {"hostname", p.hostname.empty()
+                         ? normalize_hostname_from_device(p.device_id)
+                         : p.hostname},
         {"wg_p2p_pubkey", p.wg_p2p_pubkey},
         {"assigned_ip", p.assigned_ip},
         {"endpoint_ip", nullptr},
@@ -325,16 +463,27 @@ nlohmann::json peer_to_json(const PeerRecord &p) {
     return obj;
 }
 
-nlohmann::json snapshot_to_json(const Snapshot &s) {
+nlohmann::json dns_policy_to_json(const DnsPolicy &dns) {
+    return {
+        {"domain", dns.domain},
+        {"upstreams", dns.upstreams},
+    };
+}
+
+nlohmann::json snapshot_to_json(const Snapshot &s, const DnsPolicy *dns) {
     nlohmann::json arr = nlohmann::json::array();
     for (const auto &p : s.peers) {
         arr.push_back(peer_to_json(p));
     }
-    return {
+    nlohmann::json j = {
         {"schema_version", 1},
         {"revision", s.revision},
         {"peers", std::move(arr)},
     };
+    if (dns != nullptr) {
+        j["dns"] = dns_policy_to_json(*dns);
+    }
+    return j;
 }
 
 Store::~Store() {
@@ -398,6 +547,7 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 CREATE TABLE IF NOT EXISTS devices (
     device_id TEXT PRIMARY KEY,
+    hostname TEXT NOT NULL DEFAULT '',
     wg_p2p_pubkey TEXT NOT NULL UNIQUE,
     assigned_ip TEXT NOT NULL UNIQUE,
     endpoint_ip TEXT,
@@ -412,6 +562,31 @@ INSERT OR IGNORE INTO meta (key, value) VALUES ('revision', '0');
     std::string init_err;
     if (!exec_sql(kInitSql, &init_err)) {
         return fail_open(std::move(init_err));
+    }
+
+    {
+        StmtGuard cols;
+        bool has_hostname = false;
+        if (sqlite3_prepare_v2(db_, "PRAGMA table_info(devices);", -1,
+                               &cols.stmt, nullptr) != SQLITE_OK) {
+            return fail_open(sqlite3_errmsg(db_));
+        }
+        while (sqlite3_step(cols.stmt) == SQLITE_ROW) {
+            if (col_opt_text(cols.stmt, 1).value_or("") == "hostname") {
+                has_hostname = true;
+                break;
+            }
+        }
+        if (!has_hostname &&
+            !exec_sql("ALTER TABLE devices ADD COLUMN hostname TEXT "
+                      "NOT NULL DEFAULT '';", &init_err)) {
+            return fail_open(std::move(init_err));
+        }
+        if (!exec_sql("UPDATE devices SET assigned_ip = ('revoked:' || device_id) "
+                      "WHERE revoked != 0 AND assigned_ip NOT LIKE 'revoked:%';",
+                      &init_err)) {
+            return fail_open(std::move(init_err));
+        }
     }
 
     StmtGuard st;
@@ -459,7 +634,7 @@ std::vector<PeerRecord> Store::fetch_active_peers_locked() {
     std::vector<PeerRecord> peers;
     StmtGuard st;
     const char *sql =
-        "SELECT device_id, wg_p2p_pubkey, assigned_ip, endpoint_ip, "
+        "SELECT device_id, hostname, wg_p2p_pubkey, assigned_ip, endpoint_ip, "
         "endpoint_port FROM devices WHERE revoked = 0 ORDER BY assigned_ip ASC;";
     if (sqlite3_prepare_v2(db_, sql, -1, &st.stmt, nullptr) != SQLITE_OK) {
         return peers;
@@ -467,11 +642,12 @@ std::vector<PeerRecord> Store::fetch_active_peers_locked() {
     while (sqlite3_step(st.stmt) == SQLITE_ROW) {
         PeerRecord p;
         p.device_id = col_opt_text(st.stmt, 0).value_or("");
-        p.wg_p2p_pubkey = col_opt_text(st.stmt, 1).value_or("");
-        p.assigned_ip = col_opt_text(st.stmt, 2).value_or("");
-        p.endpoint_ip = col_opt_text(st.stmt, 3);
-        if (sqlite3_column_type(st.stmt, 4) != SQLITE_NULL) {
-            p.endpoint_port = sqlite3_column_int(st.stmt, 4);
+        p.hostname = col_opt_text(st.stmt, 1).value_or("");
+        p.wg_p2p_pubkey = col_opt_text(st.stmt, 2).value_or("");
+        p.assigned_ip = col_opt_text(st.stmt, 3).value_or("");
+        p.endpoint_ip = col_opt_text(st.stmt, 4);
+        if (sqlite3_column_type(st.stmt, 5) != SQLITE_NULL) {
+            p.endpoint_port = sqlite3_column_int(st.stmt, 5);
         }
         peers.push_back(std::move(p));
     }
@@ -547,12 +723,22 @@ RegisterResult Store::register_device(
     const std::string &device_id,
     const std::string &wg_pubkey,
     const std::optional<std::string> &endpoint_ip,
-    const std::optional<int> &endpoint_port) {
+    const std::optional<int> &endpoint_port,
+    const std::optional<std::string> &hostname) {
     RegisterResult out;
     if (!is_valid_device_id(device_id)) {
         out.http_status = 422;
         out.error_code = "invalid_device_id";
         out.error_message = "Invalid device_id";
+        return out;
+    }
+    std::string eff_host = hostname.has_value()
+                               ? *hostname
+                               : normalize_hostname_from_device(device_id);
+    if (!is_valid_hostname_label(eff_host)) {
+        out.http_status = 422;
+        out.error_code = "invalid_hostname";
+        out.error_message = "Invalid hostname label";
         return out;
     }
     if (!is_valid_wg_pubkey(wg_pubkey)) {
@@ -584,6 +770,29 @@ RegisterResult Store::register_device(
         out.error_code = "db_error";
         out.error_message = err_msg;
         return out;
+    }
+
+    {
+        StmtGuard hchk;
+        if (sqlite3_prepare_v2(
+                db_,
+                "SELECT device_id FROM devices "
+                "WHERE hostname = ?1 AND device_id != ?2 AND revoked = 0;",
+                -1, &hchk.stmt, nullptr) != SQLITE_OK) {
+            out.error_code = "db_error";
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
+        sqlite3_bind_text(hchk.stmt, 1, eff_host.c_str(),
+                          static_cast<int>(eff_host.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(hchk.stmt, 2, device_id.c_str(),
+                          static_cast<int>(device_id.size()), SQLITE_TRANSIENT);
+        if (sqlite3_step(hchk.stmt) == SQLITE_ROW) {
+            out.http_status = 409;
+            out.error_code = "hostname_conflict";
+            out.error_message = "hostname belongs to another active device";
+            return out;
+        }
     }
 
     // Check existing device_id row first.
@@ -621,19 +830,23 @@ RegisterResult Store::register_device(
             StmtGuard upd;
             if (sqlite3_prepare_v2(
                     db_,
-                    "UPDATE devices SET token_hash = ?1, endpoint_ip = ?2, "
-                    "endpoint_port = ?3, updated_at = ?4 WHERE device_id = ?5;",
+                    "UPDATE devices SET hostname = ?1, token_hash = ?2, "
+                    "endpoint_ip = ?3, endpoint_port = ?4, updated_at = ?5 "
+                    "WHERE device_id = ?6;",
                     -1, &upd.stmt, nullptr) != SQLITE_OK) {
                 out.error_code = "db_error";
                 out.error_message = sqlite3_errmsg(db_);
                 return out;
             }
-            sqlite3_bind_text(upd.stmt, 1, tok_hash.c_str(),
+            sqlite3_bind_text(upd.stmt, 1, eff_host.c_str(),
+                              static_cast<int>(eff_host.size()),
+                              SQLITE_TRANSIENT);
+            sqlite3_bind_text(upd.stmt, 2, tok_hash.c_str(),
                               static_cast<int>(tok_hash.size()),
                               SQLITE_TRANSIENT);
-            bind_optional_endpoint(upd.stmt, 2, 3, endpoint_ip, endpoint_port);
-            sqlite3_bind_int64(upd.stmt, 4, now);
-            sqlite3_bind_text(upd.stmt, 5, device_id.c_str(),
+            bind_optional_endpoint(upd.stmt, 3, 4, endpoint_ip, endpoint_port);
+            sqlite3_bind_int64(upd.stmt, 5, now);
+            sqlite3_bind_text(upd.stmt, 6, device_id.c_str(),
                               static_cast<int>(device_id.size()),
                               SQLITE_TRANSIENT);
             if (sqlite3_step(upd.stmt) != SQLITE_DONE) {
@@ -656,6 +869,7 @@ RegisterResult Store::register_device(
             out.ok = true;
             out.http_status = 200;
             out.device_id = device_id;
+            out.hostname = eff_host;
             out.assigned_ip = cur_ip;
             out.revision = rev;
             out.bearer_token = raw_tok;
@@ -688,8 +902,9 @@ RegisterResult Store::register_device(
     std::unordered_set<std::uint32_t> used_ips;
     {
         StmtGuard st;
-        if (sqlite3_prepare_v2(db_, "SELECT assigned_ip FROM devices;",
-                               -1, &st.stmt, nullptr) != SQLITE_OK) {
+        if (sqlite3_prepare_v2(
+                db_, "SELECT assigned_ip FROM devices WHERE revoked = 0;",
+                -1, &st.stmt, nullptr) != SQLITE_OK) {
             out.error_code = "db_error";
             out.error_message = sqlite3_errmsg(db_);
             return out;
@@ -721,9 +936,10 @@ RegisterResult Store::register_device(
         StmtGuard ins;
         if (sqlite3_prepare_v2(
                 db_,
-                "INSERT INTO devices (device_id, wg_p2p_pubkey, assigned_ip, "
-                "endpoint_ip, endpoint_port, token_hash, revoked, updated_at) "
-                "VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7);",
+                "INSERT INTO devices (device_id, hostname, wg_p2p_pubkey, "
+                "assigned_ip, endpoint_ip, endpoint_port, token_hash, "
+                "revoked, updated_at) "
+                "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8);",
                 -1, &ins.stmt, nullptr) != SQLITE_OK) {
             out.error_code = "db_error";
             out.error_message = sqlite3_errmsg(db_);
@@ -731,14 +947,16 @@ RegisterResult Store::register_device(
         }
         sqlite3_bind_text(ins.stmt, 1, device_id.c_str(),
                           static_cast<int>(device_id.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_text(ins.stmt, 2, wg_pubkey.c_str(),
+        sqlite3_bind_text(ins.stmt, 2, eff_host.c_str(),
+                          static_cast<int>(eff_host.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins.stmt, 3, wg_pubkey.c_str(),
                           static_cast<int>(wg_pubkey.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_text(ins.stmt, 3, chosen_ip.c_str(),
+        sqlite3_bind_text(ins.stmt, 4, chosen_ip.c_str(),
                           static_cast<int>(chosen_ip.size()), SQLITE_TRANSIENT);
-        bind_optional_endpoint(ins.stmt, 4, 5, endpoint_ip, endpoint_port);
-        sqlite3_bind_text(ins.stmt, 6, tok_hash.c_str(),
+        bind_optional_endpoint(ins.stmt, 5, 6, endpoint_ip, endpoint_port);
+        sqlite3_bind_text(ins.stmt, 7, tok_hash.c_str(),
                           static_cast<int>(tok_hash.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_int64(ins.stmt, 7, now);
+        sqlite3_bind_int64(ins.stmt, 8, now);
         if (sqlite3_step(ins.stmt) != SQLITE_DONE) {
             out.error_code = "db_error";
             out.error_message = sqlite3_errmsg(db_);
@@ -762,6 +980,7 @@ RegisterResult Store::register_device(
     out.ok = true;
     out.http_status = 200;
     out.device_id = device_id;
+    out.hostname = eff_host;
     out.assigned_ip = std::move(chosen_ip);
     out.revision = rev;
     out.bearer_token = std::move(raw_tok);
@@ -885,8 +1104,10 @@ RevokeResult Store::revoke_device(const std::string &device_id) {
         StmtGuard upd;
         if (sqlite3_prepare_v2(
                 db_,
-                "UPDATE devices SET revoked = 1, endpoint_ip = NULL, "
-                "endpoint_port = NULL, updated_at = ?1 WHERE device_id = ?2;",
+                "UPDATE devices SET revoked = 1, "
+                "assigned_ip = ('revoked:' || device_id), "
+                "endpoint_ip = NULL, endpoint_port = NULL, "
+                "updated_at = ?1 WHERE device_id = ?2;",
                 -1, &upd.stmt, nullptr) != SQLITE_OK) {
             out.error_message = sqlite3_errmsg(db_);
             return out;

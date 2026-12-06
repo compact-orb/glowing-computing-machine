@@ -49,7 +49,8 @@ struct DepthGuardSax : public nlohmann::json::json_sax_t {
 
 std::optional<nlohmann::json> parse_json_bounded(std::string_view body) {
     DepthGuardSax sax;
-    if (!nlohmann::json::sax_parse(body, &sax, nlohmann::json::input_format_t::json,
+    if (!nlohmann::json::sax_parse(body, &sax,
+                                   nlohmann::json::input_format_t::json,
                                    false)) {
         return std::nullopt;
     }
@@ -64,10 +65,10 @@ std::string_view to_sv(beast::string_view sv) {
     return std::string_view(sv.data(), sv.size());
 }
 
-std::string format_snapshot_frame(const Snapshot &snap) {
+std::string format_snapshot_frame(const Snapshot &snap, const DnsPolicy &dns) {
     return "id: " + std::to_string(snap.revision) + "\n"
            "event: snapshot\n"
-           "data: " + snapshot_to_json(snap).dump() + "\n\n";
+           "data: " + snapshot_to_json(snap, &dns).dump() + "\n\n";
 }
 
 std::optional<std::string_view> extract_bearer_token(
@@ -145,6 +146,16 @@ SseHub::SseHub(asio::io_context &ioc, Store &store, const ServerConfig &cfg)
       poll_timer_(ioc),
       last_seen_revision_(store.current_revision()) {}
 
+std::size_t SseHub::device_client_count(const std::string &device_id) const {
+    std::size_t count = 0;
+    for (const auto &sess : sessions_) {
+        if (sess->device_id() == device_id) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 void SseHub::add_session(const std::shared_ptr<SseSession> &sess) {
     bool was_empty = sessions_.empty();
     sessions_.insert(sess);
@@ -173,7 +184,7 @@ void SseHub::broadcast_snapshot(const Snapshot &snap) {
     if (sessions_.empty()) {
         return;
     }
-    std::string frame = format_snapshot_frame(snap);
+    std::string frame = format_snapshot_frame(snap, cfg_.dns);
     std::vector<std::shared_ptr<SseSession>> targets(sessions_.begin(),
                                                      sessions_.end());
     for (const auto &sess : targets) {
@@ -186,6 +197,10 @@ void SseHub::sync_from_db() {
         last_seen_revision_ = store_.current_revision();
         return;
     }
+    std::int64_t rev = store_.current_revision();
+    if (rev == last_seen_revision_) {
+        return;
+    }
     std::vector<std::shared_ptr<SseSession>> current(sessions_.begin(),
                                                      sessions_.end());
     for (const auto &sess : current) {
@@ -193,12 +208,9 @@ void SseHub::sync_from_db() {
             sess->close();
         }
     }
-    std::int64_t rev = store_.current_revision();
-    if (rev != last_seen_revision_) {
-        last_seen_revision_ = rev;
-        if (!sessions_.empty()) {
-            broadcast_snapshot(store_.get_snapshot());
-        }
+    last_seen_revision_ = rev;
+    if (!sessions_.empty()) {
+        broadcast_snapshot(store_.get_snapshot());
     }
 }
 
@@ -259,7 +271,7 @@ void SseSession::start() {
     if (!closed_) {
         Snapshot snap = store_.get_snapshot();
         if (!last_event_id_.has_value() || *last_event_id_ != snap.revision) {
-            enqueue_frame(format_snapshot_frame(snap));
+            enqueue_frame(format_snapshot_frame(snap, cfg_.dns));
         }
     }
     if (!closed_) {
@@ -347,8 +359,9 @@ void SseSession::do_write() {
             }
             std::size_t done = self->write_queue_.front().size();
             self->write_queue_.pop_front();
-            self->queued_bytes_ =
-                (self->queued_bytes_ >= done) ? (self->queued_bytes_ - done) : 0;
+            self->queued_bytes_ = (self->queued_bytes_ >= done)
+                                      ? (self->queued_bytes_ - done)
+                                      : 0;
             self->do_write();
         });
 }
@@ -432,13 +445,13 @@ void HttpSession::do_read() {
             const auto &hdrs = self->parser_->get();
             const std::string req_id =
                 sanitize_request_id(to_sv(hdrs["X-Request-Id"]));
-            auto edge_it = hdrs.find("X-Edge-Secret");
-            if (edge_it == hdrs.end() ||
-                !constant_time_equal(to_sv(edge_it->value()),
-                                     self->cfg_.edge_secret)) {
+            auto ctrl_it = hdrs.find("X-Control-Secret");
+            if (ctrl_it == hdrs.end() ||
+                !constant_time_equal(to_sv(ctrl_it->value()),
+                                     self->cfg_.control_secret)) {
                 self->cancel_read_timer();
                 self->send_error(http::status::forbidden, "forbidden",
-                                 "Invalid X-Edge-Secret", req_id, false);
+                                 "Invalid X-Control-Secret", req_id, false);
                 return;
             }
 
@@ -543,6 +556,15 @@ void HttpSession::handle_register(const http::request<http::string_body> &req,
                    keep_alive);
         return;
     }
+    std::optional<std::string> req_hostname;
+    if (j.contains("hostname") && !j["hostname"].is_null()) {
+        if (!j["hostname"].is_string()) {
+            send_error(http::status::bad_request, "bad_request",
+                       "hostname must be a string", req_id, keep_alive);
+            return;
+        }
+        req_hostname = j["hostname"].get<std::string>();
+    }
     std::optional<std::string> ep_ip;
     std::optional<int> ep_port;
     if (j.contains("endpoint_ip") && !j["endpoint_ip"].is_null()) {
@@ -565,7 +587,7 @@ void HttpSession::handle_register(const http::request<http::string_body> &req,
 
     RegisterResult res = store_.register_device(
         j["device_id"].get<std::string>(),
-        j["wg_p2p_pubkey"].get<std::string>(), ep_ip, ep_port);
+        j["wg_p2p_pubkey"].get<std::string>(), ep_ip, ep_port, req_hostname);
     if (!res.ok) {
         send_error(static_cast<http::status>(res.http_status), res.error_code,
                    res.error_message, req_id, keep_alive);
@@ -582,9 +604,11 @@ void HttpSession::handle_register(const http::request<http::string_body> &req,
     nlohmann::json resp = {
         {"schema_version", 1},
         {"device_id", res.device_id},
+        {"hostname", res.hostname},
         {"assigned_ip", res.assigned_ip},
         {"bearer_token", res.bearer_token},
         {"revision", res.revision},
+        {"dns", dns_policy_to_json(cfg_.dns)},
         {"peers", std::move(peers_arr)},
     };
     send_json(http::status::ok, resp, req_id, keep_alive);
@@ -709,7 +733,8 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
         last_event_id = parsed;
     }
 
-    if (hub_.client_count() >= cfg_.max_sse_clients) {
+    if (hub_.client_count() >= cfg_.max_sse_clients ||
+        hub_.device_client_count(auth.device_id) >= 2) {
         send_error(http::status::service_unavailable, "too_many_clients",
                    "Maximum SSE client limit reached", req_id, false);
         return;

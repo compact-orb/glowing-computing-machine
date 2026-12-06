@@ -1,0 +1,95 @@
+BINDIR ?= $(PREFIX)/bin
+CONTROL_GROUP ?= www-data
+DESTDIR ?=
+LIBDIR ?= $(PREFIX)/lib/gcm
+LOCALSTATEDIR ?= /var
+NM_CONFDIR ?= $(SYSCONFDIR)/NetworkManager/conf.d
+PREFIX ?= /usr/local
+SYSCONFDIR ?= /etc
+SYSCTL_CONFDIR ?= $(SYSCONFDIR)/sysctl.d
+SYSTEMD_UNITDIR ?= $(PREFIX)/lib/systemd/system
+
+SHELL_LIBS := $(sort $(wildcard lib/*.sh))
+SYSTEMD_UNITS := \
+	systemd/gcm-app@.service \
+	systemd/gcm-control.service \
+	systemd/gcm-reconcile-watchdog.timer \
+	systemd/gcm-reconcile.path \
+	systemd/gcm-reconcile.service \
+	systemd/gcm-sync.service \
+	systemd/gcm-tunnel.service \
+	systemd/gcm-unbound.service
+
+.PHONY: all check clean control-server install install-reload lint test \
+	uninstall
+
+all: control-server
+
+control-server:
+	$(MAKE) -C control-server all
+
+check: lint test
+
+clean:
+	$(MAKE) -C control-server clean
+
+lint:
+	./tests/lint.sh --require-tools
+
+test:
+	$(MAKE) -C control-server test
+	./tests/unit_hashed_cidr.sh
+	./tests/test_windscribe_api.sh
+	./tests/test_p2p_control.sh
+	python3 -m unittest tests/test_control_server.py -v
+
+install: control-server
+	install -d -m 0755 $(DESTDIR)$(BINDIR) $(DESTDIR)$(LIBDIR) \
+		$(DESTDIR)$(SYSTEMD_UNITDIR) $(DESTDIR)$(SYSCTL_CONFDIR) \
+		$(DESTDIR)$(NM_CONFDIR)
+	install -d -m 0750 $(DESTDIR)$(SYSCONFDIR)/gcm \
+		$(DESTDIR)$(SYSCONFDIR)/gcm/apps.d \
+		$(DESTDIR)$(SYSCONFDIR)/gcm-control
+	install -d -m 0700 $(DESTDIR)$(LOCALSTATEDIR)/lib/gcm
+	sed 's|@LIBDIR@|$(LIBDIR)|g' bin/gcm > $(DESTDIR)$(BINDIR)/gcm
+	chmod 0755 $(DESTDIR)$(BINDIR)/gcm
+	install -m 0755 control-server/gcm-control \
+		$(DESTDIR)$(BINDIR)/gcm-control
+	set -e; for f in $(SHELL_LIBS); do \
+		install -m 0644 "$$f" "$(DESTDIR)$(LIBDIR)/$${f##*/}"; \
+	done
+	set -e; for u in $(SYSTEMD_UNITS); do \
+		sed -e 's|@BINDIR@|$(BINDIR)|g' \
+			-e 's|@CONTROL_GROUP@|$(CONTROL_GROUP)|g' \
+			"$$u" > "$(DESTDIR)$(SYSTEMD_UNITDIR)/$${u##*/}"; \
+		chmod 0644 "$(DESTDIR)$(SYSTEMD_UNITDIR)/$${u##*/}"; \
+	done
+	install -m 0644 systemd/90-gcm.conf \
+		$(DESTDIR)$(SYSCTL_CONFDIR)/90-gcm.conf
+	install -m 0644 systemd/90-glowing-computing-machine.conf \
+		$(DESTDIR)$(NM_CONFDIR)/90-glowing-computing-machine.conf
+	@if [ ! -e "$(DESTDIR)$(SYSCONFDIR)/gcm/config.env" ]; then \
+		install -m 0640 examples/config.env.example \
+			"$(DESTDIR)$(SYSCONFDIR)/gcm/config.env"; \
+	fi
+	@if [ ! -e "$(DESTDIR)$(SYSCONFDIR)/gcm/excludes.cidr" ]; then \
+		install -m 0640 examples/excludes.cidr.example \
+			"$(DESTDIR)$(SYSCONFDIR)/gcm/excludes.cidr"; \
+	fi
+	@if [ -z "$(DESTDIR)" ]; then \
+		$(MAKE) install-reload; \
+	fi
+
+install-reload:
+	-sysctl --load $(SYSCTL_CONFDIR)/90-gcm.conf >/dev/null 2>&1
+	-nmcli general reload >/dev/null 2>&1
+	-systemctl daemon-reload >/dev/null 2>&1
+
+uninstall:
+	rm -f $(DESTDIR)$(BINDIR)/gcm $(DESTDIR)$(BINDIR)/gcm-control
+	rm -rf $(DESTDIR)$(LIBDIR)
+	set -e; for u in $(SYSTEMD_UNITS); do \
+		rm -f "$(DESTDIR)$(SYSTEMD_UNITDIR)/$${u##*/}"; \
+	done
+	rm -f $(DESTDIR)$(SYSCTL_CONFDIR)/90-gcm.conf \
+		$(DESTDIR)$(NM_CONFDIR)/90-glowing-computing-machine.conf

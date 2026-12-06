@@ -39,10 +39,7 @@ ws_http_call() {
         --user-agent "${ua}"
         --write-out '%{http_code}'
     )
-    if [[ "${base_url}" != http://127.0.0.1* &&
-        "${base_url}" != http://localhost* ]]; then
-        curl_args+=(--proto "=https" --tlsv1.2)
-    fi
+    curl_tls_args "${base_url}" curl_args
     if [[ "${method}" == "GET" || "${method}" == "DELETE" ]]; then
         curl_args+=(--get)
     fi
@@ -407,7 +404,7 @@ ws_select_node() {
             endpoint_ip: $s[$use],
             port: $port,
             wg_pubkey: $d.wg_pubkey,
-            srv_ipv6: ($s.ipv6 // 0),
+            srv_ipv6: (if ($s.ipv6 // 0) == 1 then 1 else 0 end),
             country_code: $l.country_code,
             city: $d.city,
             net_load: ($s.net_load // 100),
@@ -423,16 +420,19 @@ ws_select_node() {
         die "No eligible Windscribe WireGuard server matched filter;" \
             "check WS_LOCATION, WS_SERVER_OVERRIDE, or WS_P2P_LOCATION."
     fi
-    local sel_ip sel_port sel_pub sel_host
+    local sel_ip sel_port sel_pub sel_host sel_sv6
     sel_host="$(jq -r '.host // empty' "${out_file}")"
     sel_ip="$(jq -r '.endpoint_ip // empty' "${out_file}")"
     sel_port="$(jq -r '.port // empty' "${out_file}")"
     sel_pub="$(jq -r '.wg_pubkey // empty' "${out_file}")"
+    sel_sv6="$(jq -r '.srv_ipv6 // 0' "${out_file}")"
     [[ "${sel_host}" =~ ^[A-Za-z0-9._-]+$ ]] ||
         die "Invalid server host from API: ${sel_host}"
     is_valid_ipv4 "${sel_ip}" || die "Invalid endpoint_ip from API: ${sel_ip}"
     is_valid_port "${sel_port}" || die "Invalid port from API: ${sel_port}"
     is_valid_b64_key "${sel_pub}" || die "Invalid wg_pubkey from API."
+    [[ "${sel_sv6}" =~ ^[01]$ ]] ||
+        die "Invalid srv_ipv6 from API: ${sel_sv6}"
     force_remove "${tmp_dir}"
     gcm_pop_trap
 }

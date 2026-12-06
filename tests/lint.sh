@@ -14,9 +14,6 @@ mapfile -t SHELL_FILES < <(
     find "${REPO_ROOT}/bin" "${REPO_ROOT}/lib" "${REPO_ROOT}/tests" \
         -maxdepth 1 -type f \( -name '*.sh' -o -path '*/bin/gcm' \) | sort
 )
-if [[ -f "${REPO_ROOT}/install.sh" ]]; then
-    SHELL_FILES+=("${REPO_ROOT}/install.sh")
-fi
 
 if ((${#SHELL_FILES[@]} == 0)); then
     printf 'No shell files found to lint.\n' >&2
@@ -42,6 +39,9 @@ EXCLUDED_CMDS = {
 errors = []
 for raw_path in sys.argv[1:]:
     p = pathlib.Path(raw_path)
+    raw = p.read_bytes()
+    if raw.endswith(b"\n\n") or not raw.endswith(b"\n"):
+        errors.append(f"{p}: must end with a single trailing newline")
     lines = p.read_text().splitlines()
     for idx, line in enumerate(lines, 1):
         if "\t" in line:
@@ -110,6 +110,60 @@ for raw_path in sys.argv[1:]:
                     f"{p}:{lineno}: unsorted GNU flags for '{cmd}': "
                     f"{long_flags} (expected {sorted(long_flags)})"
                 )
+
+if errors:
+    for err in errors:
+        print(err, file=sys.stderr)
+    sys.exit(1)
+PY
+
+printf 'Checking systemd alphabetical sections and single newlines...\n'
+python3 - "${REPO_ROOT}" <<'PY'
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+errors = []
+
+check_files = sorted(
+    [root / "Makefile", root / ".gitignore", root / "README.md"]
+    + list((root / "examples").glob("*"))
+    + list((root / "systemd").glob("*"))
+    + list((root / "control-server").glob("Makefile"))
+    + list((root / "control-server" / "src").glob("*.hpp"))
+    + list((root / "control-server" / "src").glob("*.cpp"))
+    + list((root / "control-server" / "tests").glob("*.cpp"))
+    + list((root / "tests").glob("*.py"))
+)
+
+for p in check_files:
+    if not p.is_file():
+        continue
+    raw = p.read_bytes()
+    if raw.endswith(b"\n\n") or not raw.endswith(b"\n"):
+        errors.append(f"{p}: must end with a single trailing newline")
+    if p.parent.name == "systemd" and (
+        p.suffix in {".service", ".path", ".timer"} or p.name.endswith(".conf")
+    ):
+        section = None
+        keys = []
+        for idx, line in enumerate(p.read_text().splitlines(), 1):
+            st = line.strip()
+            if not st or st.startswith("#"):
+                continue
+            if st.startswith("[") and st.endswith("]"):
+                section = st
+                keys = []
+            elif "=" in line:
+                k = line.split("=", 1)[0].strip()
+                if k == "keyfile":
+                    continue
+                if keys and k < keys[-1]:
+                    errors.append(
+                        f"{p}:{idx}: unsorted directive '{k}' after "
+                        f"'{keys[-1]}' in {section}"
+                    )
+                keys.append(k)
 
 if errors:
     for err in errors:

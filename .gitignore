@@ -1,10 +1,7 @@
-control-server/*.o
-control-server/src/*.o
-control-server/src/*.asan.o
+*.asan.o
+*.o
+*.pyc
+__pycache__/
 control-server/gcm-control
 control-server/gcm-control-asan
 control-server/test_store_asan
-tests/__pycache__/
-*.pyc
-concepts_brief.md
-design_draft.md

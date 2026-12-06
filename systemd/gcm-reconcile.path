@@ -1,8 +1,8 @@
 [Unit]
-Description=GCM P2P Peer Snapshot Watcher
-BindsTo=gcm-tunnel.service
-PartOf=gcm-tunnel.service
 After=gcm-tunnel.service
+BindsTo=gcm-tunnel.service
+Description=GCM P2P Peer Snapshot Watcher
+PartOf=gcm-tunnel.service
 
 [Path]
 PathChanged=/run/gcm-sync/peers.json

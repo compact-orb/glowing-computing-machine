@@ -5,11 +5,11 @@ IFS=$'\n\t'
 _init_lib_dir() {
     local script_path repo_lib
     script_path="$(realpath "${BASH_SOURCE[0]}")"
-    repo_lib="$(realpath "${script_path%/*}/../lib")"
-    if [[ -r "${repo_lib}/common.sh" ]]; then
+    repo_lib="$(realpath "${script_path%/*}/../lib" 2>/dev/null || true)"
+    if [[ -n "${repo_lib}" && -r "${repo_lib}/common.sh" ]]; then
         GCM_LIB_DIR="${repo_lib}"
     else
-        GCM_LIB_DIR='/usr/local/lib/gcm'
+        GCM_LIB_DIR='@LIBDIR@'
     fi
 }
 
@@ -28,15 +28,16 @@ export GCM_DRY_RUN=0
 export GCM_VERBOSE=0
 
 _GCM_SUBCOMMANDS_HELP="Subcommands:
-  login       Authenticate with Windscribe and persist auth.env
-  logout      Revoke Windscribe session and remove auth.env
+  app         Manage isolated per-app Windscribe port-forward namespaces
   connect     Start managed Windscribe and P2P systemd units
   disconnect  Stop managed tunnels and restore host routing/DNS
-  reconcile   Reconcile tunnels, routes, and firewall rules idempotently
-  switch      Switch ws-inet exit location in place
+  doctor      Verify routes, firewall rules, DNS, and sync health
+  login       Authenticate with Windscribe and persist auth.env
+  logout      Revoke Windscribe session and remove auth.env
   p2p         Manage P2P enrollment, endpoints, and SSE sync
+  reconcile   Reconcile tunnels, routes, and firewall rules idempotently
   status      Print redacted tunnel and P2P telemetry
-  doctor      Verify routes, firewall rules, DNS, and sync health"
+  switch      Switch ws-inet exit location in place"
 
 _cmd_login() {
     local force_init=0
@@ -104,21 +105,26 @@ main() {
     local subcmd="$1"
     shift
     case "${subcmd}" in
-    login) _cmd_login "$@" ;;
-    logout) _cmd_logout "$@" ;;
+    app)
+        _load_module "netns_wg"
+        _load_module "apps_pf"
+        gcm_cmd_app "$@"
+        ;;
     connect | disconnect | reconcile | switch)
         _load_module "netns_wg"
         "gcm_cmd_${subcmd}" "$@"
         ;;
-    p2p)
-        _load_module "p2p_control"
-        gcm_cmd_p2p "$@"
-        ;;
-    status | doctor)
+    doctor | status)
         _load_module "status_doctor"
         "gcm_cmd_${subcmd}" "$@"
         ;;
     help) cli_show_help ;;
+    login) _cmd_login "$@" ;;
+    logout) _cmd_logout "$@" ;;
+    p2p)
+        _load_module "p2p_control"
+        gcm_cmd_p2p "$@"
+        ;;
     *) die "Unknown subcommand '${subcmd}'; run 'gcm --help' for usage." ;;
     esac
 }

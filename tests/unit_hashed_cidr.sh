@@ -13,6 +13,8 @@ source "${REPO_ROOT}/lib/config.sh"
 source "${REPO_ROOT}/lib/windscribe_api.sh"
 # shellcheck source=../lib/routing_fw.sh
 source "${REPO_ROOT}/lib/routing_fw.sh"
+# shellcheck source=../lib/apps_pf.sh
+source "${REPO_ROOT}/lib/apps_pf.sh"
 
 gcm_init_traps
 
@@ -231,8 +233,7 @@ _assert_fails "cli_parse flag value" bash -c \
 _assert_fails "invalid ipv4 octet" is_valid_ipv4 "192.0.2.256"
 _assert_fails "invalid port 0" is_valid_port "0"
 _assert_fails "invalid port 65536" is_valid_port "65536"
-"${REPO_ROOT}/install.sh" --help >/dev/null
-_assert_fails "install unknown flag" "${REPO_ROOT}/install.sh" --bogus
+"${REPO_ROOT}/bin/gcm" --help >/dev/null
 
 cat >"${cfg_dir}/config.env" <<'EOF'
 WS_P2P_ENABLED=0
@@ -251,5 +252,61 @@ nft_out="$(fw_render_ruleset "10.0.0.2/32" "" "" "443" "198.51.100.1")"
     die "Missing dns_guard chain"
 [[ "${nft_out}" == *"th dport { 53, 853 } counter drop"* ]] ||
     die "Missing DNS leak drop rule"
+
+# P2P-only config, unbound DoT config rendering, & app PF slot validation.
+is_valid_hostname_label "edge-node-01"
+_assert_fails "uppercase hostname" is_valid_hostname_label "BadHost"
+is_valid_dns_domain "mesh.example.net"
+_assert_fails "reject .local domain" is_valid_dns_domain "mesh.local"
+
+cat >"${cfg_dir}/config.env" <<'EOF'
+WS_INET_ENABLED=0
+WS_P2P_ENABLED=0
+DNS_MODE=dot
+DNS_DOMAIN=mesh.example.net
+DNS_UPSTREAMS=1.1.1.1@853#cloudflare-dns.com
+EOF
+config_load "${cfg_dir}"
+GCM_CONFIG_DIR="${cfg_dir}" GCM_DRY_RUN=1 \
+    "${REPO_ROOT}/bin/gcm" --config-dir "${cfg_dir}" \
+    --dry-run reconcile --init >/dev/null
+if GCM_CONFIG_DIR="${cfg_dir}" GCM_DRY_RUN=1 \
+    "${REPO_ROOT}/bin/gcm" --config-dir "${cfg_dir}" \
+    --dry-run switch --location US >/dev/null 2>&1; then
+    die "Should refuse switch when WS_INET_ENABLED=0"
+fi
+
+cat >"${tmp_dir}/peers.json" <<'EOF'
+{"schema_version":1,"revision":2,"dns":{"domain":"srv.internal",
+"upstreams":["9.9.9.9@853#dns.quad9.net"]},"peers":[{"device_id":"box-2",
+"hostname":"box-2",
+"wg_p2p_pubkey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+"assigned_ip":"198.19.240.3","endpoint_ip":null,"endpoint_port":null}]}
+EOF
+ub_conf="$(
+    _unbound_render_conf "srv.internal" "9.9.9.9@853#dns.quad9.net" 0 \
+        "10.255.255.1" "${cfg_dir}" "${tmp_dir}/peers.json"
+)"
+[[ "${ub_conf}" == *'local-zone: "srv.internal." static'* ]] ||
+    die "Missing unbound local-zone"
+[[ "${ub_conf}" == *'box-2.srv.internal. 60 IN A 198.19.240.3'* ]] ||
+    die "Missing unbound peer A record"
+[[ "${ub_conf}" == *'forward-addr: 9.9.9.9@853#dns.quad9.net'* ]] ||
+    die "Missing unbound DoT upstream"
+
+create_directory "${cfg_dir}/apps.d"
+cat >"${cfg_dir}/apps.d/qbittorrent.conf" <<'EOF'
+APP_SLOT=1
+APP_ALLOW_P2P=1
+APP_LOCAL_PORTS=8080,9090
+EOF
+config_load_app "${cfg_dir}/apps.d/qbittorrent.conf"
+h_ip=""
+a_ip=""
+_app_slot_ips "${APP_SLOT}" h_ip a_ip
+_assert_eq "169.254.240.5" "${h_ip}" "app slot host IP"
+_assert_eq "169.254.240.6" "${a_ip}" "app slot app IP"
+GCM_CONFIG_DIR="${cfg_dir}" "${REPO_ROOT}/bin/gcm" \
+    --config-dir "${cfg_dir}" --dry-run app up qbittorrent >/dev/null
 
 printf 'All unit_hashed_cidr.sh tests passed.\n'

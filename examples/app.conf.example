@@ -1,0 +1,16 @@
+# Per-app Windscribe Port-Forward slot (/etc/gcm/apps.d/<name>.conf, 0640)
+# First authenticate this slot with: sudo gcm app login <name>
+
+# Unique slot number 1..63 (derives 169.254.240.<4*slot>/30 host/app veth)
+APP_SLOT=1
+
+# Allow app access to P2P overlay (wg-p2p) in addition to its own ws-pf exit
+APP_ALLOW_P2P=1
+
+# Optional comma-separated TCP ports reachable from localhost and P2P peers
+APP_LOCAL_PORTS=8080
+
+# Optional Windscribe location/port overrides for this app's ws-pf tunnel
+WS_LOCATION=
+WS_PORT=443
+WS_SERVER_OVERRIDE=

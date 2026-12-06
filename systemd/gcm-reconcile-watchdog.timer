@@ -1,13 +1,13 @@
 [Unit]
-Description=GCM Periodic Tunnel and Handshake Reconcile Timer
-BindsTo=gcm-tunnel.service
-PartOf=gcm-tunnel.service
 After=gcm-tunnel.service
+BindsTo=gcm-tunnel.service
+Description=GCM Periodic Tunnel and Handshake Reconcile Timer
+PartOf=gcm-tunnel.service
 
 [Timer]
+AccuracySec=5s
 OnActiveSec=45s
 OnUnitActiveSec=45s
-AccuracySec=5s
 Unit=gcm-reconcile.service
 
 [Install]

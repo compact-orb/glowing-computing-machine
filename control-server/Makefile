@@ -1,7 +1,12 @@
 CXX ?= g++
-CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Werror -pthread \
-	-D_FORTIFY_SOURCE=2 -fstack-protector-strong -fPIE
+CPPFLAGS ?=
+CXXFLAGS ?= -O2 -Wall -Wextra -fstack-protector-strong -fPIE
 LDFLAGS ?= -pie -Wl,-z,relro,-z,now
+WERROR ?= 0
+BASE_CXXFLAGS := -std=c++17 -pthread
+ifneq ($(WERROR),0)
+BASE_CXXFLAGS += -Werror
+endif
 SAN_FLAGS := -std=c++17 -O1 -g -Wall -Wextra -Werror -pthread \
 	-fsanitize=address,undefined -fno-omit-frame-pointer \
 	-fno-sanitize-recover=all
@@ -9,22 +14,23 @@ LDLIBS := -lsqlite3 -lcrypto -lpthread
 
 BIN := gcm-control
 TEST_BIN := test_store_asan
+UNIT_BIN := test_store
 SRCS := src/main.cpp src/store.cpp src/http_session.cpp
 OBJS := $(SRCS:.cpp=.o)
 SAN_OBJS := $(SRCS:.cpp=.asan.o)
 
-.PHONY: all clean test asan-bin
+.PHONY: all asan-bin clean test test-unit
 
 all: $(BIN)
 
 $(BIN): $(OBJS)
-	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 src/%.o: src/%.cpp src/store.hpp src/http_session.hpp
-	$(CXX) $(CXXFLAGS) -c -o $@ $<
+	$(CXX) $(CPPFLAGS) $(BASE_CXXFLAGS) $(CXXFLAGS) -c -o $@ $<
 
 src/%.asan.o: src/%.cpp src/store.hpp src/http_session.hpp
-	$(CXX) $(SAN_FLAGS) -c -o $@ $<
+	$(CXX) $(CPPFLAGS) $(SAN_FLAGS) -c -o $@ $<
 
 asan-bin: $(BIN)-asan
 
@@ -32,10 +38,17 @@ $(BIN)-asan: $(SAN_OBJS)
 	$(CXX) $(SAN_FLAGS) -o $@ $^ $(LDLIBS)
 
 $(TEST_BIN): tests/test_store_asan.cpp src/store.asan.o
-	$(CXX) $(SAN_FLAGS) -Isrc -o $@ $^ $(LDLIBS)
+	$(CXX) $(CPPFLAGS) $(SAN_FLAGS) -Isrc -o $@ $^ $(LDLIBS)
+
+$(UNIT_BIN): tests/test_store_asan.cpp src/store.o
+	$(CXX) $(CPPFLAGS) $(BASE_CXXFLAGS) $(CXXFLAGS) $(LDFLAGS) -Isrc \
+		-o $@ $^ $(LDLIBS)
 
 test: $(TEST_BIN) asan-bin
 	./$(TEST_BIN)
 
+test-unit: $(UNIT_BIN)
+	./$(UNIT_BIN)
+
 clean:
-	rm -f $(OBJS) $(SAN_OBJS) $(BIN) $(BIN)-asan $(TEST_BIN)
+	rm -f $(OBJS) $(SAN_OBJS) $(BIN) $(BIN)-asan $(TEST_BIN) $(UNIT_BIN)

@@ -1,90 +1,126 @@
-# glowing-computing-machine (`gcm`)
+# glowing-computing-machine
 
-Dual-tunnel Linux WireGuard split-tunneler + P2P overlay over Windscribe:
+Dual-tunnel Linux WireGuard split-tunneler + private IPv4 P2P mesh (`wg-p2p`) with `unbound` DoT DNS and per-app port-forward namespaces.
 
-- **`ws-inet`**: Primary Internet WireGuard tunnel with `nftables` (`inet gcm`) kill switch, `systemd-resolved` DNS pinning, `excludes.cidr` split routing (`ip rule pref 300/301`), and automatic stale-handshake (`>= 180s`) recovery.
-- **`ws-p2p` + `wg-p2p` (optional)**: Namespace-isolated (`ns_p2p`) second Windscribe exit for P2P traffic and an inner `wg-p2p` mesh inside `198.18.0.0/15` (`198.19.240.0/24` by default) over Windscribe Ephemeral Port Forwarding.
-- **`control-server/` (`gcm-control`)**: Single-threaded C++17 `Boost.Beast` + `SQLite` WAL `AF_UNIX` daemon deployed on a minimal `e2-micro` VM behind NGINX and Bunny CDN, pushing peer snapshots over `GET /v1/events` SSE.
+## Quick Start (Client)
 
-## Build `control-server` (Debian 12 Container / Host)
+### Install
 
-Build `gcm-control` inside a pinned `debian:12` environment matching the target VM glibc/ABI (`e2-micro` runs the prebuilt binary without local compilers):
+Install from source:
 
 ```bash
-podman run --rm -v "$PWD":/src -w /src/control-server debian:12 bash -c '
-  apt-get update && apt-get install -y --no-install-recommends \
-    g++ make pkg-config libboost-dev libsqlite3-dev libssl-dev nlohmann-json3-dev &&
-  make clean all test
-'
-python3 -m unittest tests/test_control_server.py -v
+make control-server
+sudo make install
 ```
 
-(`docker run` works identically if Docker is used in place of Podman.)
+### Connect via Windscribe
 
-## Control Server Deployment (`e2-micro`)
-
-1. Build `control-server/gcm-control` as non-root first, then run `sudo ./install.sh --server`.
-2. Verify or replace the generated `/etc/gcm-control/edge.secret` (matching Bunny CDN `X-Edge-Secret` Edge Rule) and `/etc/gcm-control/bootstrap.secret` (`0600 root:root`).
-3. If NGINX runs under `nginx` instead of `www-data`, add a systemd drop-in for `gcm-control.service` overriding `Group=nginx`.
-4. Configure external NGINX from [nginx-gcm.conf.example](examples/nginx-gcm.conf.example) with `proxy_buffering off`, `gzip off`, and Bunny CDN edge IP allowlisting.
-5. In Bunny CDN:
-   - Enforce `X-Edge-Secret` Edge Rule matching `/etc/gcm-control/edge.secret`.
-   - On `/v1/*`, disable **Gzip/Brotli compression**, **Response Buffering**, and **Origin Shield** so `GET /v1/events` streams immediately.
-   - Verify `GET /v1/events` holds open cleanly for `>= 5` minutes (`20s` `: ping\n\n` frames confirmed past `320s` against Bunny CDN with caching/compression/Origin Shield disabled; add `--sse-max-age-sec` only if a proxy enforces a shorter cutoff).
-6. Enable and start the control daemon:
-
-```bash
-sudo systemctl enable --now gcm-control.service
-```
-
-### Rotating Secrets, Revoking Peers, & Backups
-
-- **Secret rotation:** Atomically replace `/etc/gcm-control/edge.secret` or `bootstrap.secret`, update Bunny CDN, and run `sudo systemctl restart gcm-control.service` (`systemd` `LoadCredential=` snapshots credentials at unit start; clients reconnect cleanly via `Last-Event-ID`). Sending `SIGHUP` directly still reloads file-based secrets and syncs DB revocations when running `gcm-control` outside `LoadCredential=`.
-- **Revoking a host:** Run `sudo gcm-control --db /var/lib/gcm-control/control.db --revoke <device_id>` (removes active endpoints, blocks bearer/re-registration, and terminates its SSE stream).
-- **SQLite WAL backup:** Periodically snapshot off-box using `sqlite3 /var/lib/gcm-control/control.db ".backup '/var/backups/gcm-control.db'"` so allocated IPs and tokens survive VM replacement.
-
-## Linux Client Setup
-
-1. Install client units and scripts:
-
-```bash
-sudo ./install.sh --client
-# Add --with-netns if WS_P2P_ENABLED=1 in /etc/gcm/config.env
-```
-
-2. Edit `/etc/gcm/config.env` and `/etc/gcm/excludes.cidr`.
-3. Log in interactively to Windscribe (supports password, 2FA, and ASCII CAPTCHA) and bring up `ws-inet`:
+1. Authenticate once:
 
 ```bash
 sudo gcm login --username <user>
+```
+
+2. Start the primary tunnel (`ws-inet`), kill switch (`nftables`), and `unbound` DoT DNS:
+
+```bash
 sudo gcm connect
-```
-
-4. Enroll this device in `wg-p2p`, then publish a Windscribe Ephemeral Port Forward from the Windscribe web portal:
-
-```bash
-sudo gcm p2p register --cdn-url https://p2p-ctl.example.com \
-  --device-id laptop-01 \
-  --bootstrap-secret-file /path/to/bootstrap.secret \
-  --edge-secret-file /path/to/edge.secret
-
-sudo gcm p2p set-endpoint --ip <ws_exit_ip> --port <epf_port>
-```
-
-5. Check redacted status or run diagnostics:
-
-```bash
-sudo gcm status --json
+sudo gcm status
 sudo gcm doctor
 ```
 
-## Verification & Sandbox Audits
+3. Join the P2P mesh (`wg-p2p` in `198.18.0.0/15`, with internal hostnames):
 
 ```bash
-./tests/lint.sh --require-tools
-./tests/unit_hashed_cidr.sh
-./tests/test_windscribe_api.sh
-./tests/test_p2p_control.sh
+sudo gcm p2p register \
+  --bootstrap-secret-file /path/to/bootstrap.secret \
+  --control-secret-file /path/to/control.secret \
+  --control-url https://p2p-ctl.example.com \
+  --device-id host-1 \
+  --hostname host-1
+
+# Publish your Windscribe Ephemeral Port Forward (if reachable inbound):
+sudo gcm p2p set-endpoint --ip <ws_exit_ip> --port <epf_port>
+```
+
+Internal hosts resolve under the server's domain (default `gcm.internal`, e.g. `host-1.gcm.internal`) via local `unbound` on `127.0.53.1`.
+
+## P2P-Only Mode (Servers Without Windscribe Exit)
+
+To keep a server's public/WAN default route intact and bring up only `wg-p2p` + internal/DoT DNS:
+
+```bash
+# /etc/gcm/config.env
+WS_INET_ENABLED=0
+WS_P2P_ENABLED=0
+```
+
+Then enroll and connect without `gcm login`:
+
+```bash
+sudo gcm p2p register ...
+sudo gcm connect
+```
+
+## Isolated App Port Forwarding (`qBittorrent`, etc.)
+
+Run apps inside private namespaces (`ns_app_<name>`) that reach only loopback, `wg-p2p`, and their own Windscribe exit (`ws-pf`), blocking host WAN and `ws-inet`.
+
+1. Copy `/etc/gcm/apps.d/qbittorrent.conf` from `examples/app.conf.example` (unique `APP_SLOT` `1..63`, optional `APP_LOCAL_PORTS=8080`).
+2. Authenticate that slot's Windscribe account:
+
+```bash
+sudo gcm app login qbittorrent --username <alt_user>
+sudo systemctl enable --now gcm-app@qbittorrent.service
+```
+
+3. Attach your service unit via a systemd drop-in:
+
+```ini
+[Unit]
+After=gcm-app@qbittorrent.service
+BindsTo=gcm-app@qbittorrent.service
+
+[Service]
+BindReadOnlyPaths=/run/gcm/apps/qbittorrent.resolv.conf:/etc/resolv.conf
+NetworkNamespacePath=/run/netns/ns_app_qbittorrent
+```
+
+Exposed `APP_LOCAL_PORTS` are reachable via `127.0.0.1:<port>` locally and `<P2P_ASSIGNED_IP>:<port>` over `wg-p2p`.
+
+## Control Server Setup
+
+`gcm-control` runs over `AF_UNIX` (`/run/gcm-control/control.sock`) directly behind NGINX HTTPS (see `examples/nginx-gcm.conf.example`). An upstream CDN or reverse proxy is optional.
+
+1. Place `0600` secrets at `/etc/gcm-control/control.secret` and `/etc/gcm-control/bootstrap.secret`.
+2. If NGINX runs as `nginx` instead of `www-data`, add a `gcm-control.service` drop-in setting `Group=nginx`.
+3. Enable TLS 1.3 in NGINX and proxy `/v1/events` (`proxy_buffering off`, `gzip off`, `proxy_cache off`, `proxy_read_timeout 300s`) and `/v1/` to `/run/gcm-control/control.sock`.
+4. If placing NGINX behind a CDN or reverse proxy, disable response buffering, compression, caching, and origin shielding on `/v1/events`, forward or inject `X-Control-Secret`, and restrict origin traffic with `set_real_ip_from` / `allow` CIDRs.
+5. Enable the daemon and back up its SQLite WAL state periodically:
+
+```bash
+sudo systemctl enable --now gcm-control.service
+sqlite3 /var/lib/gcm-control/control.db ".backup '/var/backups/gcm-control.db'"
+```
+
+- Revoke a peer: `sudo gcm-control --db /var/lib/gcm-control/control.db --revoke <device_id>`
+- Rotate secrets: update the secret file(s) (and reverse-proxy/CDN header if injected there), then reload/restart `gcm-control.service` (`LoadCredential=` snapshots credentials at unit start).
+
+## Configuration Reference
+
+- `/etc/gcm/config.env` (`0640`): `ALLOW_LAN_BYPASS`, `DNS_DOMAIN`, `DNS_MODE` (`dot` | `robert`), `DNS_UPSTREAMS`, `HANDSHAKE_*`, `MARK_*`, `P2P_SUBNET`, `TABLE_*`, `WS_INET_ENABLED`, `WS_LOCATION`, `WS_P2P_ENABLED`, `WS_P2P_LOCATION`, `WS_PORT`, `WS_PROTOCOL`, `WS_SERVER_OVERRIDE`.
+- `/etc/gcm/excludes.cidr` (`0640`): IPv4/IPv6 CIDRs routed through `main` (`pref 300/301`).
+- `/etc/gcm/apps.d/<name>.conf` (`0640`): `APP_SLOT`, `APP_ALLOW_P2P`, `APP_LOCAL_PORTS`, `WS_LOCATION`, `WS_PORT`, `WS_SERVER_OVERRIDE`.
+- `gcm-control` CLI flags: `--bootstrap-secret-file`, `--control-secret-file`, `--db`, `--dns-domain`, `--dns-upstream`, `-h`/`--help`, `--max-sse-clients`, `--max-sse-queue-bytes`, `--ping-interval-sec`, `--rate-limit-burst`, `--rate-limit-rps`, `--revoke`, `--socket`, `--sse-max-age-sec`, `--subnet`.
+
+## Building & Testing
+
+```bash
+make check    # runs ./tests/lint.sh --require-tools, ASan/UBSan C++ tests, unit/mock suites, and unittest
+```
+
+For end-to-end Linux netns verification on a root host with kernel WireGuard support:
+
+```bash
 sudo ./tests/test_client_e2e_netns.sh
-systemd-analyze security gcm-sync.service gcm-control.service gcm-tunnel.service gcm-reconcile.service
 ```

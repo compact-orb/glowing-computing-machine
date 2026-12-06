@@ -73,6 +73,18 @@ void test_validators_and_crypto() {
     CHECK(!gcm::is_valid_device_id("../etc/passwd"));
     CHECK(!gcm::is_valid_device_id(std::string(65, 'a')));
 
+    CHECK(gcm::is_valid_hostname_label("node-01"));
+    CHECK(!gcm::is_valid_hostname_label("-bad"));
+    CHECK(!gcm::is_valid_hostname_label("BadNode"));
+    CHECK(gcm::normalize_hostname_from_device("Laptop_01.Home") ==
+          "laptop-01-home");
+    CHECK(gcm::is_valid_dns_domain("gcm.internal"));
+    CHECK(!gcm::is_valid_dns_domain("home.local"));
+    CHECK(gcm::is_valid_dns_upstream("1.1.1.1@853#cloudflare-dns.com"));
+    CHECK(gcm::is_valid_dns_upstream(
+        "[2606:4700:4700::1111]@853#cloudflare-dns.com"));
+    CHECK(!gcm::is_valid_dns_upstream("1.1.1.1"));
+
     std::string pub = make_wg_pubkey(1);
     CHECK(gcm::is_valid_wg_pubkey(pub));
     std::string non_canon_pub = pub;
@@ -151,6 +163,13 @@ void test_store_ipam_and_lifecycle() {
                                              std::nullopt, std::nullopt);
         CHECK(!bad_key.ok && bad_key.http_status == 409);
 
+        // Duplicate active hostname -> 409 hostname_conflict.
+        auto dup_host = store.register_device(
+            "dev-dup", make_wg_pubkey(50), std::nullopt, std::nullopt,
+            std::string("dev-2"));
+        CHECK(!dup_host.ok && dup_host.http_status == 409 &&
+              dup_host.error_code == "hostname_conflict");
+
         // Endpoint updates & validation.
         auto mismatch = store.update_endpoint(
             "dev-1", std::string("dev-2"), std::string("198.51.100.20"), 443);
@@ -200,7 +219,7 @@ void test_store_ipam_and_lifecycle() {
         CHECK(snap.revision > 0);
     }
 
-    // Deleting a row directly reclaims its IP slot.
+    // Revoking dev-1 and deleting dev-3 reclaim their IP slots.
     {
         sqlite3 *raw_db = nullptr;
         CHECK(sqlite3_open(db_path.c_str(), &raw_db) == SQLITE_OK);
@@ -213,7 +232,10 @@ void test_store_ipam_and_lifecycle() {
         CHECK(reclaimed.open(db_path, subnet, &err));
         auto res6 = reclaimed.register_device("dev-6", make_wg_pubkey(6),
                                               std::nullopt, std::nullopt);
-        CHECK(res6.ok && res6.assigned_ip == "198.19.241.4");
+        CHECK(res6.ok && res6.assigned_ip == "198.19.241.2");
+        auto res7 = reclaimed.register_device("dev-7", make_wg_pubkey(7),
+                                              std::nullopt, std::nullopt);
+        CHECK(res7.ok && res7.assigned_ip == "198.19.241.4");
     }
 
     cleanup_db(db_path);

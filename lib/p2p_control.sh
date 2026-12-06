@@ -56,12 +56,14 @@ _p2p_is_valid_device_id() {
 _p2p_write_env() {
     local cfg_dir="${1:?missing config dir}"
     local content
-    printf -v content \
-        'CDN_URL=%s\nP2P_DEVICE_ID=%s\nP2P_ASSIGNED_IP=%s\n%s\n%s\n%s\n' \
-        "${CDN_URL}" "${P2P_DEVICE_ID}" "${P2P_ASSIGNED_IP}" \
-        "P2P_LISTEN_PORT=${P2P_LISTEN_PORT}" \
+    printf -v content '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+        "CONTROL_URL=${CONTROL_URL}" \
+        "P2P_ASSIGNED_IP=${P2P_ASSIGNED_IP}" \
+        "P2P_DEVICE_ID=${P2P_DEVICE_ID}" \
         "P2P_ENDPOINT_IP=${P2P_ENDPOINT_IP}" \
-        "P2P_ENDPOINT_PORT=${P2P_ENDPOINT_PORT}"
+        "P2P_ENDPOINT_PORT=${P2P_ENDPOINT_PORT}" \
+        "P2P_HOSTNAME=${P2P_HOSTNAME}" \
+        "P2P_LISTEN_PORT=${P2P_LISTEN_PORT}"
     write_file_atomic "${cfg_dir}/p2p.env" "0640" "${content}"
 }
 
@@ -108,7 +110,11 @@ _p2p_parse_req_id() {
 
 _p2p_curl_common_args() {
     local -n _out_args="$1"
+    local _p2p_url="${2:-}"
     _out_args=()
+    if [[ -n "${_p2p_url}" ]]; then
+        curl_tls_args "${_p2p_url}" _out_args
+    fi
     if [[ -n "${WS_CURL_CA_FILE:-}" ]]; then
         _out_args+=(--cacert "${WS_CURL_CA_FILE}")
     fi
@@ -133,7 +139,7 @@ _p2p_die_http_error() {
 
 _p2p_http_post() {
     local url="${1:?missing url}"
-    local edge_secret="${2:?missing edge secret}"
+    local control_secret="${2:?missing control secret}"
     local bearer="${3:?missing bearer}"
     local payload="${4:?missing payload}"
     local out_body="${5:?missing body file}"
@@ -142,18 +148,18 @@ _p2p_http_post() {
 
     [[ "${url}" =~ ^https?://[^[:space:]\"\\]+$ ]] ||
         die "Invalid URL '${url}'."
-    local edge_esc bearer_esc rid_esc
-    curl_config_escape "${edge_secret}" edge_esc
+    local ctrl_esc bearer_esc rid_esc
+    curl_config_escape "${control_secret}" ctrl_esc
     curl_config_escape "${bearer}" bearer_esc
     curl_config_escape "${req_id}" rid_esc
 
     local -a extra_args=()
-    _p2p_curl_common_args extra_args
+    _p2p_curl_common_args extra_args "${url}"
 
     curl \
         --config <(
             printf 'url = "%s"\n' "${url}"
-            printf 'header = "X-Edge-Secret: %s"\n' "${edge_esc}"
+            printf 'header = "X-Control-Secret: %s"\n' "${ctrl_esc}"
             printf 'header = "Authorization: Bearer %s"\n' "${bearer_esc}"
             printf 'header = "X-Request-Id: %s"\n' "${rid_esc}"
             printf 'header = "Content-Type: application/json"\n'
@@ -189,11 +195,28 @@ _p2p_validate_and_filter_snapshot() {
             {
                 schema_version: 1,
                 revision: .revision,
+                dns: (.dns // null),
                 peers: [.peers[] | select((.wg_p2p_pubkey // "") != $own)]
             }
         ' <<<"${raw_json}" 2>/dev/null
     )" || return 1
     [[ -n "${filtered}" ]] || return 1
+
+    local dns_dom
+    dns_dom="$(jq -r '.dns.domain // empty' <<<"${filtered}" 2>/dev/null)" ||
+        return 1
+    if [[ -n "${dns_dom}" ]]; then
+        is_valid_dns_domain "${dns_dom}" || return 1
+    fi
+    local ups_lines up_entry
+    ups_lines="$(
+        jq -r '(.dns.upstreams // [])[]? // empty' <<<"${filtered}" \
+            2>/dev/null
+    )" || return 1
+    while IFS= read -r up_entry; do
+        [[ -n "${up_entry}" ]] || continue
+        _validate_dns_upstream_entry "${up_entry}" || return 1
+    done <<<"${ups_lines}"
 
     local peer_count rows
     peer_count="$(jq -r '.peers | length' <<<"${filtered}" 2>/dev/null)" ||
@@ -204,6 +227,7 @@ _p2p_validate_and_filter_snapshot() {
                 .peers[] |
                 [
                     (.device_id // ""),
+                    (.hostname // ""),
                     (.wg_p2p_pubkey // ""),
                     (.assigned_ip // ""),
                     (.endpoint_ip // ""),
@@ -217,10 +241,13 @@ _p2p_validate_and_filter_snapshot() {
             ' <<<"${filtered}" 2>/dev/null
         )" || return 1
 
-        local did pub aip ep_ip ep_port
-        while IFS='|' read -r did pub aip ep_ip ep_port; do
-            [[ -n "${did}${pub}${aip}${ep_ip}${ep_port}" ]] || continue
+        local did phost pub aip ep_ip ep_port
+        while IFS='|' read -r did phost pub aip ep_ip ep_port; do
+            [[ -n "${did}${phost}${pub}${aip}${ep_ip}${ep_port}" ]] || continue
             _p2p_is_valid_device_id "${did}" || return 1
+            if [[ -n "${phost}" ]]; then
+                is_valid_hostname_label "${phost}" || return 1
+            fi
             is_valid_b64_key "${pub}" || return 1
             [[ "${aip}" != */* ]] || return 1
             is_valid_ipv4 "${aip}" || return 1
@@ -274,39 +301,50 @@ _p2p_seed_sync_dirs() {
 p2p_register_device() {
     local cfg_dir="${1:?missing config dir}"
     local state_dir="${2:?missing state dir}"
-    local cdn_url="${3:?missing cdn url}"
+    local control_url="${3:?missing control url}"
     local device_id="${4:?missing device id}"
     local bootstrap_file="${5:?missing bootstrap secret file}"
-    local edge_file="${6:-}"
+    local control_file="${6:-}"
+    local req_hostname="${7:-}"
 
-    cdn_url="${cdn_url%/}"
-    [[ "${cdn_url}" =~ ^https?://[^[:space:]\"\\]+$ ]] ||
-        die "Invalid --cdn-url '${cdn_url}'; expected an http:// or https://" \
-            "URL."
+    control_url="${control_url%/}"
+    [[ "${control_url}" =~ ^https?://[^[:space:]\"\\]+$ ]] ||
+        die "Invalid --control-url '${control_url}'; expected" \
+            "http:// or https:// URL."
     _p2p_is_valid_device_id "${device_id}" ||
         die "Invalid --device-id '${device_id}'; use 1..64 characters" \
             "matching [A-Za-z0-9._-]."
 
-    if [[ "${GCM_P2P_REQUIRE_INET:-1}" == "1" ]] &&
+    config_load "${cfg_dir}"
+    config_load_p2p "${cfg_dir}"
+
+    if [[ -z "${req_hostname}" ]]; then
+        _sanitize_host_label req_hostname
+        req_hostname="${req_hostname,,}"
+        req_hostname="${req_hostname//_/-}"
+    fi
+    is_valid_hostname_label "${req_hostname}" ||
+        die "Invalid --hostname '${req_hostname}'; use 1..63 lowercase" \
+            "[a-z0-9-] characters."
+
+    if ((WS_INET_ENABLED == 1)) &&
+        [[ "${GCM_P2P_REQUIRE_INET:-1}" == "1" ]] &&
         ((${GCM_DRY_RUN:-0} == 0)); then
         if ! ip link show dev ws-inet >/dev/null 2>&1; then
             die "ws-inet is not active; run 'gcm connect' first."
         fi
     fi
 
-    if [[ -z "${edge_file}" ]]; then
-        edge_file="${cfg_dir}/edge.secret"
+    if [[ -z "${control_file}" ]]; then
+        control_file="${cfg_dir}/control.secret"
     fi
-    local bootstrap_secret edge_secret
+    local bootstrap_secret control_secret
     _p2p_read_secret_file "${bootstrap_file}" bootstrap_secret
-    _p2p_read_secret_file "${edge_file}" edge_secret
-
-    config_load "${cfg_dir}"
-    config_load_p2p "${cfg_dir}"
+    _p2p_read_secret_file "${control_file}" control_secret
 
     if ((${GCM_DRY_RUN:-0} == 1)); then
-        log_info "Dry-run: would register ${device_id} at" \
-            "${cdn_url}/v1/register"
+        log_info "Dry-run: would register ${device_id} (${req_hostname}) at" \
+            "${control_url}/v1/register"
         return 0
     fi
 
@@ -331,12 +369,14 @@ p2p_register_device() {
     payload="$(
         jq -n -c \
             --arg did "${device_id}" \
+            --arg hname "${req_hostname}" \
             --arg pub "${wg_pub}" \
             --argjson eip "${ep_ip_json}" \
             --argjson eport "${ep_port_json}" \
             '{
                 schema_version: 1,
                 device_id: $did,
+                hostname: $hname,
                 wg_p2p_pubkey: $pub,
                 endpoint_ip: $eip,
                 endpoint_port: $eport
@@ -349,10 +389,11 @@ p2p_register_device() {
     hdr_file="${tmp_dir}/register.hdr"
     generate_uuid req_id
 
-    _p2p_http_post "${cdn_url}/v1/register" "${edge_secret}" \
+    _p2p_http_post "${control_url}/v1/register" "${control_secret}" \
         "${bootstrap_secret}" "${payload}" "${resp_file}" "${hdr_file}" \
         "${req_id}" ||
-        die "POST ${cdn_url}/v1/register failed; check connectivity and URL."
+        die "POST ${control_url}/v1/register failed;" \
+            "check connectivity and URL."
 
     local http_code srv_req_id
     _p2p_parse_http_code "${hdr_file}" http_code
@@ -376,20 +417,21 @@ p2p_register_device() {
 
     local raw_snap filtered_snap
     raw_snap="$(
-        jq -c '{schema_version: 1, revision: .revision, peers: .peers}' \
-            "${resp_file}"
+        jq -c '{schema_version: 1, revision: .revision,
+            dns: (.dns // null), peers: .peers}' "${resp_file}"
     )"
     filtered_snap="$(
         _p2p_validate_and_filter_snapshot "${raw_snap}" "${wg_pub}" \
             "${P2P_SUBNET}"
     )" || die "Registration peer snapshot failed validation."
 
-    write_secret_file "${cfg_dir}/edge.secret" "0600" "${edge_secret}"
+    write_secret_file "${cfg_dir}/control.secret" "0600" "${control_secret}"
     write_secret_file "${cfg_dir}/p2p.token" "0600" "${bearer_tok}"
 
-    CDN_URL="${cdn_url}"
-    P2P_DEVICE_ID="${device_id}"
+    CONTROL_URL="${control_url}"
     P2P_ASSIGNED_IP="${assigned_ip}"
+    P2P_DEVICE_ID="${device_id}"
+    P2P_HOSTNAME="${req_hostname}"
     _p2p_write_env "${cfg_dir}"
 
     write_file_atomic "${state_dir}/peers.json" "0644" "${filtered_snap}"$'\n'
@@ -417,7 +459,7 @@ p2p_set_endpoint() {
 
     config_load "${cfg_dir}"
     config_load_p2p "${cfg_dir}"
-    [[ -n "${P2P_DEVICE_ID}" && -n "${CDN_URL}" ]] ||
+    [[ -n "${P2P_DEVICE_ID}" && -n "${CONTROL_URL}" ]] ||
         die "Device not registered; run 'gcm p2p register' first."
 
     if [[ "${ep_ip}" == "none" ]]; then
@@ -451,13 +493,13 @@ p2p_set_endpoint() {
     is_valid_port "${listen_port}" ||
         die "Invalid --listen-port '${listen_port}'; must be in 1..65535."
 
-    local edge_secret bearer_tok
-    _p2p_read_secret_file "${cfg_dir}/edge.secret" edge_secret
+    local control_secret bearer_tok
+    _p2p_read_secret_file "${cfg_dir}/control.secret" control_secret
     _p2p_read_secret_file "${cfg_dir}/p2p.token" bearer_tok
 
     if ((${GCM_DRY_RUN:-0} == 1)); then
         log_info "Dry-run: would set wg-p2p ListenPort=${listen_port} and" \
-            "POST ${ep_ip}:${ep_port} to ${CDN_URL}/v1/endpoint"
+            "POST ${ep_ip}:${ep_port} to ${CONTROL_URL}/v1/endpoint"
         return 0
     fi
 
@@ -481,9 +523,9 @@ p2p_set_endpoint() {
     hdr_file="${tmp_dir}/endpoint.hdr"
     generate_uuid req_id
 
-    _p2p_http_post "${CDN_URL%/}/v1/endpoint" "${edge_secret}" "${bearer_tok}" \
-        "${payload}" "${resp_file}" "${hdr_file}" "${req_id}" ||
-        die "POST ${CDN_URL%/}/v1/endpoint failed; check connectivity."
+    _p2p_http_post "${CONTROL_URL%/}/v1/endpoint" "${control_secret}" \
+        "${bearer_tok}" "${payload}" "${resp_file}" "${hdr_file}" "${req_id}" ||
+        die "POST ${CONTROL_URL%/}/v1/endpoint failed; check connectivity."
 
     local http_code srv_req_id rev
     _p2p_parse_http_code "${hdr_file}" http_code
@@ -540,15 +582,15 @@ p2p_sync_loop() {
     local state_dir="${GCM_SYNC_STATE_DIR:-${def_state}}"
     local run_dir="${GCM_SYNC_RUN_DIR:-${RUNTIME_DIRECTORY:-/run/gcm-sync}}"
 
-    local edge_p tok_p cfg_env_p p2p_env_p pub_p
-    _p2p_resolve_sync_cred "edge_secret" "${cfg_dir}/edge.secret" edge_p
+    local ctrl_p tok_p cfg_env_p p2p_env_p pub_p
+    _p2p_resolve_sync_cred "control_secret" "${cfg_dir}/control.secret" ctrl_p
     _p2p_resolve_sync_cred "p2p_token" "${cfg_dir}/p2p.token" tok_p
     _p2p_resolve_sync_cred "config_env" "${cfg_dir}/config.env" cfg_env_p
     _p2p_resolve_sync_cred "p2p_env" "${cfg_dir}/p2p.env" p2p_env_p
     _p2p_resolve_sync_cred "wg_p2p_pub" "${cfg_dir}/wg_p2p.pub" pub_p
 
-    local edge_secret bearer_tok own_pub
-    _p2p_read_secret_file "${edge_p}" edge_secret
+    local control_secret bearer_tok own_pub
+    _p2p_read_secret_file "${ctrl_p}" control_secret
     _p2p_read_secret_file "${tok_p}" bearer_tok
     own_pub="$(<"${pub_p}")"
     own_pub="${own_pub//[$'\r\n ']/}"
@@ -559,14 +601,14 @@ p2p_sync_loop() {
     _validate_p2p_subnet "${P2P_SUBNET}" ||
         die "Invalid P2P_SUBNET in config.env: ${P2P_SUBNET}"
 
-    CDN_URL=""
+    CONTROL_URL=""
     P2P_DEVICE_ID=""
     P2P_ASSIGNED_IP=""
     P2P_LISTEN_PORT=""
     P2P_ENDPOINT_IP=""
     P2P_ENDPOINT_PORT=""
     parse_env_allowlist "${p2p_env_p}" "${_GCM_P2P_KEYS_RE}"
-    [[ -n "${CDN_URL}" ]] || die "Missing CDN_URL in p2p.env."
+    [[ -n "${CONTROL_URL}" ]] || die "Missing CONTROL_URL in p2p.env."
 
     create_directory "${state_dir}" "${run_dir}"
 
@@ -590,14 +632,14 @@ p2p_sync_loop() {
     fi
 
     local delay_sec=2
-    local events_url="${CDN_URL%/}/v1/events"
+    local events_url="${CONTROL_URL%/}/v1/events"
     [[ "${events_url}" =~ ^https?://[^[:space:]\"\\]+$ ]] ||
-        die "Invalid CDN_URL '${CDN_URL}'."
-    local edge_esc bearer_esc
-    curl_config_escape "${edge_secret}" edge_esc
+        die "Invalid CONTROL_URL '${CONTROL_URL}'."
+    local ctrl_esc bearer_esc
+    curl_config_escape "${control_secret}" ctrl_esc
     curl_config_escape "${bearer_tok}" bearer_esc
     local -a extra_args=()
-    _p2p_curl_common_args extra_args
+    _p2p_curl_common_args extra_args "${events_url}"
 
     while true; do
         local tmp_dir fifo hdr_file req_id rid_esc
@@ -610,7 +652,7 @@ p2p_sync_loop() {
 
         local -a curl_cfg=(
             "url = \"${events_url}\""
-            "header = \"X-Edge-Secret: ${edge_esc}\""
+            "header = \"X-Control-Secret: ${ctrl_esc}\""
             "header = \"Authorization: Bearer ${bearer_esc}\""
             "header = \"X-Request-Id: ${rid_esc}\""
             "header = \"Accept: text/event-stream\""
@@ -631,6 +673,7 @@ p2p_sync_loop() {
             --speed-limit 1 \
             --speed-time 45 >"${fifo}" &
         curl_pid="$!"
+        [[ "${curl_pid}" =~ ^[0-9]+$ ]] || die "Invalid curl PID '${curl_pid}'."
         gcm_push_trap "kill ${curl_pid} 2>/dev/null || true"
 
         local sse_fd
@@ -742,24 +785,28 @@ _p2p_usage() {
 }
 
 _p2p_cmd_register() {
-    local bootstrap_file="" cdn_url="" device_id="" edge_file=""
+    local bootstrap_file="" control_url="" device_id="" control_file=""
+    local p2p_hostname=""
     cli_reset
     cli_set_help "Usage: gcm p2p register [options]"
     cli_define_option "bootstrap_file" "-b|--bootstrap-secret-file" \
         "Path to bootstrap secret file" 1
-    cli_define_option "cdn_url" "-u|--cdn-url" \
+    cli_define_option "control_url" "-u|--control-url" \
         "Control-plane base URL" 1
     cli_define_option "device_id" "-d|--device-id" \
         "Unique P2P device identifier" 1
-    cli_define_option "edge_file" "-e|--edge-secret-file" \
-        "Path to edge secret file" 0 ""
+    cli_define_option "control_file" "-e|--control-secret-file" \
+        "Path to control secret file" 0 ""
+    cli_define_option "p2p_hostname" "-H|--hostname" \
+        "Internal P2P DNS hostname label" 0 ""
     cli_parse "$@"
 
     ((${GCM_DRY_RUN:-0} == 1)) || require_root
     require_commands curl jq openssl wg ip
     with_flock "${GCM_STATE_DIR}/state.lock" \
         p2p_register_device "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
-        "${cdn_url}" "${device_id}" "${bootstrap_file}" "${edge_file}"
+        "${control_url}" "${device_id}" "${bootstrap_file}" "${control_file}" \
+        "${p2p_hostname}"
 }
 
 _p2p_cmd_set_endpoint() {
@@ -789,7 +836,7 @@ _p2p_cmd_sync() {
     cli_reset
     cli_set_help "Usage: gcm p2p sync [options]"
     cli_parse "$@"
-    require_commands curl jq
+    require_commands curl jq openssl
     p2p_sync_loop "${GCM_CONFIG_DIR}"
 }
 

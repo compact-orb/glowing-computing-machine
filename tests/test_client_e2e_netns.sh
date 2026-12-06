@@ -97,16 +97,30 @@ create_directory "${TMP_DIR}/srv" "${TMP_DIR}/cfg" "${TMP_DIR}/st" \
     "${TMP_DIR}/bin" /run/gcm-sync /var/lib/gcm-sync
 set_permissions 0755 "${TMP_DIR}" "${TMP_DIR}/srv" "${TMP_DIR}/bin"
 
-# Mock resolvectl logger inside PATH so D-Bus resolved is not touched.
+# Mock resolvectl and systemctl loggers inside PATH for isolated E2E tests.
 cat >"${TMP_DIR}/bin/resolvectl" <<SH
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "${TMP_DIR}/resolvectl.log"
 SH
-set_permissions 0755 "${TMP_DIR}/bin/resolvectl"
+cat >"${TMP_DIR}/bin/systemctl" <<SH
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${TMP_DIR}/systemctl.log"
+if [[ "\$*" == *"systemd-resolved"* ]]; then
+    exit 1
+fi
+exit 0
+SH
+set_permissions 0755 "${TMP_DIR}/bin/resolvectl" "${TMP_DIR}/bin/systemctl"
+
+# Generate self-signed TLS 1.3 cert for mock Windscribe API inside NS_SRV.
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+    -keyout "${TMP_DIR}/srv.key" -out "${TMP_DIR}/srv.crt" \
+    -subj "/CN=172.30.0.1" -addext "subjectAltName=IP:172.30.0.1" \
+    >/dev/null 2>&1
 
 # Serve tailored Windscribe mock API inside NS_SRV pointing to local WG ports.
 cat >"${TMP_DIR}/srv_api.py" <<PY
-import hashlib, json
+import hashlib, json, ssl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -184,7 +198,12 @@ class H(BaseHTTPRequestHandler):
             ]}})
         self._send({"errorCode": 404})
 
-ThreadingHTTPServer(("172.30.0.1", 18080), H).serve_forever()
+srv = ThreadingHTTPServer(("172.30.0.1", 18080), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+ctx.load_cert_chain("${TMP_DIR}/srv.crt", "${TMP_DIR}/srv.key")
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+srv.serve_forever()
 PY
 
 nsenter --net="/run/netns/${NS_SRV}" -- \
@@ -209,7 +228,7 @@ cat >"${TMP_DIR}/cfg/excludes.cidr" <<'EOF'
 EOF
 
 cat >"${TMP_DIR}/cfg/p2p.env" <<'EOF'
-CDN_URL=https://mock-cdn.invalid
+CONTROL_URL=https://mock-ctrl.invalid
 P2P_DEVICE_ID=e2e-cli
 P2P_ASSIGNED_IP=198.19.240.2
 P2P_LISTEN_PORT=51830
@@ -220,7 +239,8 @@ EOF
     wg pubkey <"${TMP_DIR}/cfg/wg_p2p.key" >"${TMP_DIR}/cfg/wg_p2p.pub"
 )
 
-export WS_API_BASE="http://172.30.0.1:18080"
+export WS_API_BASE="https://172.30.0.1:18080"
+export WS_CURL_CA_FILE="${TMP_DIR}/srv.crt"
 export GCM_FORCE_STDIN=1
 export PATH="${TMP_DIR}/bin:${PATH}"
 
@@ -351,7 +371,8 @@ nsenter --net="/run/netns/${NS_CLI}" -- bash -euo pipefail -c '
         .ws_p2p.up == true and .firewall.api_ips_count == 0" \
         <<< "${st_j2}" > /dev/null
     [[ "${st_j2}" != *"e2e-sess"* ]]
-    "'"${REPO_ROOT}"'/bin/gcm" --config-dir "'"${TMP_DIR}"'/cfg" \
+    GCM_SKIP_RESOLVECTL=1 "'"${REPO_ROOT}"'/bin/gcm" \
+        --config-dir "'"${TMP_DIR}"'/cfg" \
         --state-dir "'"${TMP_DIR}"'/st" doctor > /dev/null
 '
 
@@ -407,12 +428,14 @@ IFS=: read -r wsp2p_ifindex_after _ < <(
 # WgConfigs/init when ws-inet handshake exceeds HANDSHAKE_STALE_SEC.
 sleep 11
 calls_before="$(nsenter --net="/run/netns/${NS_SRV}" -- \
-    curl --silent http://172.30.0.1:18080/calls | jq '.init_calls | length')"
+    curl --cacert "${TMP_DIR}/srv.crt" --silent \
+    https://172.30.0.1:18080/calls | jq '.init_calls | length')"
 nsenter --net="/run/netns/${NS_CLI}" -- \
     "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
     --state-dir "${TMP_DIR}/st" reconcile --delta
 calls_after="$(nsenter --net="/run/netns/${NS_SRV}" -- \
-    curl --silent http://172.30.0.1:18080/calls | jq '.init_calls | length')"
+    curl --cacert "${TMP_DIR}/srv.crt" --silent \
+    https://172.30.0.1:18080/calls | jq '.init_calls | length')"
 ((calls_after > calls_before))
 
 # 6. Verify ExecStop disconnect --system and WS_P2P_ENABLED=0 mode!
@@ -437,6 +460,54 @@ nsenter --net="/run/netns/${NS_CLI}" -- \
 _assert_no_p2p_ns
 nsenter --net="/run/netns/${NS_CLI}" -- ip link show dev wg-p2p >/dev/null
 nsenter --net="/run/netns/${NS_CLI}" -- \
+    "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
+    --state-dir "${TMP_DIR}/st" disconnect --system
+
+# 7. Verify WS_INET_ENABLED=0 (P2P-only) + Unbound DoT config + hostnames!
+cat >"${TMP_DIR}/cfg/config.env" <<'EOF'
+ALLOW_LAN_BYPASS=1
+DNS_DOMAIN=gcm.internal
+DNS_MODE=dot
+DNS_UPSTREAMS=9.9.9.9@853#dns.quad9.net,2620:fe::fe@853#dns.quad9.net
+HANDSHAKE_STALE_SEC=10
+HANDSHAKE_WAIT_SEC=10
+P2P_SUBNET=198.19.240.0/24
+WS_INET_ENABLED=0
+WS_LOCATION=Primary
+WS_P2P_ENABLED=1
+WS_P2P_LOCATION=P2P
+EOF
+cat >"${TMP_DIR}/cfg/p2p.env" <<'EOF'
+CONTROL_URL=https://mock-ctrl.invalid
+P2P_ASSIGNED_IP=198.19.240.2
+P2P_DEVICE_ID=e2e-cli
+P2P_HOSTNAME=alpha
+P2P_LISTEN_PORT=51830
+EOF
+cat >"${TMP_DIR}/peers_dns.json" <<JSON
+{"schema_version":1,"revision":4,
+ "dns":{"domain":"gcm.internal",
+        "upstreams":["9.9.9.9@853#dns.quad9.net",
+                     "2620:fe::fe@853#dns.quad9.net"]},
+ "peers":[
+  {"device_id":"p1","hostname":"beta","wg_p2p_pubkey":"${PEER_K1}",
+   "assigned_ip":"198.19.240.3","endpoint_ip":null,"endpoint_port":null}
+]}
+JSON
+copy_file "${TMP_DIR}/peers_dns.json" /run/gcm-sync/peers.json
+GCM_SKIP_RESOLVECTL=1 nsenter --net="/run/netns/${NS_CLI}" -- \
+    "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
+    --state-dir "${TMP_DIR}/st" reconcile --init
+! ip -n "${NS_CLI}" link show dev ws-inet 2>/dev/null
+nsenter --net="/run/netns/${NS_CLI}" -- ip link show dev wg-p2p >/dev/null
+grep -Fq 'alpha.gcm.internal. 60 IN A 198.19.240.2' /run/gcm/unbound.conf
+grep -Fq 'beta.gcm.internal. 60 IN A 198.19.240.3' /run/gcm/unbound.conf
+grep -Fq 'forward-addr: 9.9.9.9@853#dns.quad9.net' /run/gcm/unbound.conf
+! grep -Fq '2620:fe::fe' /run/gcm/unbound.conf
+if command -v unbound-checkconf >/dev/null 2>&1; then
+    unbound-checkconf /run/gcm/unbound.conf >/dev/null
+fi
+GCM_SKIP_RESOLVECTL=1 nsenter --net="/run/netns/${NS_CLI}" -- \
     "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
     --state-dir "${TMP_DIR}/st" disconnect --system
 

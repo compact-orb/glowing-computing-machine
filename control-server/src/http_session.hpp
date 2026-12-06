@@ -22,8 +22,9 @@ namespace http = beast::http;
 using stream_protocol = asio::local::stream_protocol;
 
 struct ServerConfig {
-    std::string edge_secret;
+    std::string control_secret;
     std::string bootstrap_secret;
+    DnsPolicy dns;
     std::size_t max_sse_clients = 128;
     std::size_t max_sse_queue_bytes = 256 * 1024;
     int ping_interval_sec = 20;
@@ -67,6 +68,7 @@ public:
     SseHub(asio::io_context &ioc, Store &store, const ServerConfig &cfg);
 
     std::size_t client_count() const { return sessions_.size(); }
+    std::size_t device_client_count(const std::string &device_id) const;
     void add_session(const std::shared_ptr<SseSession> &sess);
     void remove_session(SseSession *sess);
 
@@ -88,7 +90,8 @@ class SseSession : public std::enable_shared_from_this<SseSession> {
 public:
     SseSession(stream_protocol::socket socket, SseHub &hub, Store &store,
                const ServerConfig &cfg, std::string device_id,
-               std::string request_id, std::optional<std::int64_t> last_event_id);
+               std::string request_id,
+               std::optional<std::int64_t> last_event_id);
 
     void start();
     void enqueue_frame(std::string frame);

@@ -4,6 +4,14 @@
 [[ -n "${_GCM_ROUTING_FW_LOADED:-}" ]] && return 0
 readonly _GCM_ROUTING_FW_LOADED=1
 
+if [[ -z "${GCM_LIB_DIR:-}" ]]; then
+    _gcm_rfw_self="$(realpath "${BASH_SOURCE[0]}")"
+    GCM_LIB_DIR="${_gcm_rfw_self%/*}"
+    unset _gcm_rfw_self
+fi
+# shellcheck source=../lib/unbound_dns.sh
+source "${GCM_LIB_DIR}/unbound_dns.sh"
+
 readonly GCM_NFT_TABLE="inet gcm"
 # Rule priorities: 50=DNS/10.255.255/24, 100-101=P2P, 200=main non-default,
 # 300-301=excludes, 500-501=fwmark bypass, 600=catchall.
@@ -17,11 +25,6 @@ _run_ip() {
 _run_nft() {
     log_debug "nft $*"
     nft "$@"
-}
-
-_run_resolvectl() {
-    log_debug "resolvectl $*"
-    resolvectl "$@"
 }
 
 _api_host_and_port() {
@@ -70,27 +73,6 @@ fw_resolve_api_ips() {
     if [[ -r "${state_dir}/tunnels.json" ]]; then
         jq -r '.api_ips[]? // empty' "${state_dir}/tunnels.json" 2>/dev/null
     fi
-}
-
-_split_custom_dns() {
-    local -n out_v4="$1"
-    local -n out_v6="$2"
-    out_v4=()
-    out_v6=()
-    [[ "${DNS_MODE}" == "custom" && -n "${DNS_CUSTOM_IPS}" ]] || return 0
-    local normalized="${DNS_CUSTOM_IPS//,/ }"
-    local -a tokens=()
-    IFS=' ' read -r -a tokens <<<"${normalized}"
-    local ip _u
-    for ip in "${tokens[@]}"; do
-        [[ -n "${ip}" ]] || continue
-        if [[ "${ip}" == *:* ]]; then
-            ipv6_expand_bytes "${ip}" _u || continue
-            out_v6+=("${ip}")
-        elif is_valid_ipv4 "${ip}"; then
-            out_v4+=("${ip}")
-        fi
-    done
 }
 
 _join_nft_elements() {
@@ -157,7 +139,13 @@ fw_render_ruleset() {
     done
 
     local -a dns4=() dns6=()
-    _split_custom_dns dns4 dns6
+    local peers_f=""
+    if [[ -r /run/gcm-sync/peers.json ]]; then
+        peers_f="/run/gcm-sync/peers.json"
+    elif [[ -r /var/lib/gcm-sync/peers.json ]]; then
+        peers_f="/var/lib/gcm-sync/peers.json"
+    fi
+    dns_upstream_ips dns4 dns6 "${peers_f}"
 
     local ex4_str ex6_str api_str d4_str d6_str
     _join_nft_elements ex4_str "${GCM_EXCLUDES_V4[@]}"
@@ -174,10 +162,10 @@ fw_render_ruleset() {
         "flush set ${GCM_NFT_TABLE} excludes_v4" \
         "${s_ex6} { type ipv6_addr; flags interval; }" \
         "flush set ${GCM_NFT_TABLE} excludes_v6" \
-        "add set ${GCM_NFT_TABLE} dns_custom_v4 { type ipv4_addr; }" \
-        "flush set ${GCM_NFT_TABLE} dns_custom_v4" \
-        "add set ${GCM_NFT_TABLE} dns_custom_v6 { type ipv6_addr; }" \
-        "flush set ${GCM_NFT_TABLE} dns_custom_v6" \
+        "add set ${GCM_NFT_TABLE} dns_upstreams_v4 { type ipv4_addr; }" \
+        "flush set ${GCM_NFT_TABLE} dns_upstreams_v4" \
+        "add set ${GCM_NFT_TABLE} dns_upstreams_v6 { type ipv6_addr; }" \
+        "flush set ${GCM_NFT_TABLE} dns_upstreams_v6" \
         "add set ${GCM_NFT_TABLE} api_ips { type ipv4_addr; }" \
         "flush set ${GCM_NFT_TABLE} api_ips"
     [[ -n "${ex4_str}" ]] &&
@@ -185,10 +173,10 @@ fw_render_ruleset() {
     [[ -n "${ex6_str}" ]] &&
         printf 'add element %s excludes_v6 %s\n' "${GCM_NFT_TABLE}" "${ex6_str}"
     [[ -n "${d4_str}" ]] &&
-        printf 'add element %s dns_custom_v4 %s\n' \
+        printf 'add element %s dns_upstreams_v4 %s\n' \
             "${GCM_NFT_TABLE}" "${d4_str}"
     [[ -n "${d6_str}" ]] &&
-        printf 'add element %s dns_custom_v6 %s\n' \
+        printf 'add element %s dns_upstreams_v6 %s\n' \
             "${GCM_NFT_TABLE}" "${d6_str}"
     [[ -n "${api_str}" ]] &&
         printf 'add element %s api_ips %s\n' "${GCM_NFT_TABLE}" "${api_str}"
@@ -203,6 +191,12 @@ fw_render_ruleset() {
     _nft_add_chain forward \
         "type filter hook forward priority -10; policy accept;"
 
+    _nft_rule forward \
+        "iifname \"wg-p2p\" oifname \"vp_*\" ip saddr ${P2P_SUBNET}" \
+        "counter accept"
+    _nft_rule forward \
+        "iifname \"vp_*\" oifname \"wg-p2p\" ip daddr ${P2P_SUBNET}" \
+        "counter accept"
     _nft_rule forward 'iifname { "ws-inet", "wg-p2p" } counter drop'
     _nft_rule forward 'oifname { "ws-inet", "wg-p2p" } counter drop'
 
@@ -230,21 +224,23 @@ fw_render_ruleset() {
         "meta mark set ct mark"
 
     # Block non-loopback :53/:853 before conntrack established/related so
-    # pre-existing flows or ws-inet routes to physical resolvers cannot leak.
+    # pre-existing flows or direct plaintext queries cannot leak.
     _nft_rule dns_guard 'oifname "lo" counter accept'
-    if [[ "${DNS_MODE}" == "custom" ]]; then
-        _nft_rule dns_guard \
-            'ip daddr @dns_custom_v4 meta l4proto { tcp, udp }' \
-            'th dport { 53, 853 } counter accept'
-        if [[ -n "${ws_inet_v6}" ]]; then
+    if [[ "${DNS_MODE}" == "dot" ]]; then
+        if ((${#dns4[@]} > 0)); then
             _nft_rule dns_guard \
-                'ip6 daddr @dns_custom_v6 meta l4proto { tcp, udp }' \
-                'th dport { 53, 853 } counter accept'
+                'oifname "ws-inet" ip daddr @dns_upstreams_v4' \
+                'tcp dport 853 counter accept'
+        fi
+        if [[ -n "${ws_inet_v6}" ]] && ((${#dns6[@]} > 0)); then
+            _nft_rule dns_guard \
+                'oifname "ws-inet" ip6 daddr @dns_upstreams_v6' \
+                'tcp dport 853 counter accept'
         fi
     else
         _nft_rule dns_guard \
             'oifname "ws-inet" ip daddr 10.255.255.0/24' \
-            'meta l4proto { tcp, udp } th dport { 53, 853 } counter accept'
+            'meta l4proto { tcp, udp } th dport 53 counter accept'
     fi
     _nft_rule dns_guard \
         'meta l4proto { tcp, udp } th dport { 53, 853 } counter drop'
@@ -258,6 +254,12 @@ fw_render_ruleset() {
     rfc1918_v4+=" 169.254.0.0/16, 224.0.0.0/4 }"
 
     _nft_rule input 'iifname "lo" counter accept'
+    _nft_rule input \
+        'iifname "vp_*" ip saddr 169.254.240.0/22' \
+        'ct state established,related counter accept'
+    _nft_rule input \
+        "iifname \"vp_*\" ip saddr 169.254.240.0/22" \
+        "ip daddr ${P2P_SUBNET} counter accept"
     _nft_rule input 'iifname "ws-inet" ip saddr 10.255.255.0/24 counter accept'
     _nft_rule input \
         "iifname \"ws-inet\" ip saddr ${rfc1918_v4} counter drop"
@@ -283,6 +285,13 @@ fw_render_ruleset() {
     _nft_rule input \
         'iifname != "ws-inet" ip6 saddr @excludes_v6 counter accept'
 
+    _nft_rule input \
+        'iifname != "ws-inet" ip daddr 224.0.0.251 udp dport 5353' \
+        'counter accept'
+    _nft_rule input \
+        'iifname != "ws-inet" ip6 daddr ff02::fb udp dport 5353' \
+        'counter accept'
+
     if ((ALLOW_LAN_BYPASS == 1)); then
         _nft_rule input \
             'iifname != "ws-inet" ip saddr 10.255.255.0/24 counter drop'
@@ -294,6 +303,7 @@ fw_render_ruleset() {
     fi
 
     _nft_rule output 'oifname "lo" counter accept'
+    _nft_rule output 'oifname "vp_*" ip daddr 169.254.240.0/22 counter accept'
     _nft_rule output \
         'oifname "ws-inet" ip daddr 10.255.255.0/24 counter accept'
     _nft_rule output \
@@ -305,8 +315,6 @@ fw_render_ruleset() {
     else
         _nft_rule output \
             'meta nfproto ipv4 ct state established,related counter accept'
-        _nft_rule output \
-            'meta nfproto ipv6 ip6 daddr != ::1 counter drop'
     fi
     _nft_rule output \
         "ip daddr ${P2P_SUBNET} oifname != \"wg-p2p\" counter drop"
@@ -329,20 +337,29 @@ fw_render_ruleset() {
         'meta l4proto udp meta mark & 0xfff00 == 0x51800 counter accept'
     _nft_rule output \
         "ip daddr @api_ips tcp dport ${api_port} counter accept"
-    if [[ "${DNS_MODE}" == "custom" ]]; then
-        _nft_rule output \
-            'ip daddr @dns_custom_v4 meta l4proto { tcp, udp }' \
-            'th dport { 53, 853 } counter accept'
-        if [[ -n "${ws_inet_v6}" ]]; then
+    if [[ "${DNS_MODE}" == "dot" ]]; then
+        if ((${#dns4[@]} > 0)); then
             _nft_rule output \
-                'ip6 daddr @dns_custom_v6 meta l4proto { tcp, udp }' \
-                'th dport { 53, 853 } counter accept'
+                'oifname "ws-inet" ip daddr @dns_upstreams_v4' \
+                'tcp dport 853 counter accept'
+        fi
+        if [[ -n "${ws_inet_v6}" ]] && ((${#dns6[@]} > 0)); then
+            _nft_rule output \
+                'oifname "ws-inet" ip6 daddr @dns_upstreams_v6' \
+                'tcp dport 853 counter accept'
         fi
     fi
     _nft_rule output \
         'oifname != "ws-inet" ip daddr @excludes_v4 counter accept'
     _nft_rule output \
         'oifname != "ws-inet" ip6 daddr @excludes_v6 counter accept'
+
+    _nft_rule output \
+        'oifname != "ws-inet" ip daddr 224.0.0.251 udp dport 5353' \
+        'counter accept'
+    _nft_rule output \
+        'oifname != "ws-inet" ip6 daddr ff02::fb udp dport 5353' \
+        'counter accept'
 
     if ((ALLOW_LAN_BYPASS == 1)); then
         _nft_rule output \
@@ -429,36 +446,65 @@ rules_install() {
         _run_ip -4 route flush table "${TABLE_P2P}" 2>/dev/null || true
     fi
 
-    local batch=""
+    local batch_v4="" batch_v6=""
     _clear_gcm_rules
 
-    batch+="-4 rule add to 10.255.255.0/24 lookup ${TABLE_INET} pref 50"$'\n'
-    batch+="-4 rule add to ${P2P_SUBNET} lookup ${TABLE_P2P} pref 100"$'\n'
-    batch+="-4 rule add to ${P2P_SUBNET} blackhole pref 101"$'\n'
-    batch+="-4 rule add suppress_prefixlength 0 lookup main pref 200"$'\n'
-    batch+="-6 rule add suppress_prefixlength 0 lookup main pref 200"$'\n'
+    batch_v4+="rule add to 10.255.255.0/24 lookup ${TABLE_INET} pref 50"$'\n'
+    batch_v4+="rule add to ${P2P_SUBNET} lookup ${TABLE_P2P} pref 100"$'\n'
+    batch_v4+="rule add to ${P2P_SUBNET} blackhole pref 101"$'\n'
+    batch_v4+="rule add suppress_prefixlength 0 lookup main pref 200"$'\n'
+    batch_v6+="rule add suppress_prefixlength 0 lookup main pref 200"$'\n'
 
     local cidr
     for cidr in "${GCM_EXCLUDES_V4[@]}"; do
-        batch+="-4 rule add to ${cidr} lookup main pref 300"$'\n'
-        batch+="-4 rule add to ${cidr} blackhole pref 301"$'\n'
+        batch_v4+="rule add to ${cidr} lookup main pref 300"$'\n'
+        batch_v4+="rule add to ${cidr} blackhole pref 301"$'\n'
     done
     for cidr in "${GCM_EXCLUDES_V6[@]}"; do
-        batch+="-6 rule add to ${cidr} lookup main pref 300"$'\n'
-        batch+="-6 rule add to ${cidr} blackhole pref 301"$'\n'
+        batch_v6+="rule add to ${cidr} lookup main pref 300"$'\n'
+        batch_v6+="rule add to ${cidr} blackhole pref 301"$'\n'
     done
 
     if ((has_ws_p2p == 1)); then
-        batch+="-4 rule add fwmark ${MARK_P2P} lookup main pref 500"$'\n'
+        batch_v4+="rule add fwmark ${MARK_P2P} lookup main pref 500"$'\n'
     fi
-    batch+="-4 rule add fwmark ${MARK_INET} lookup main pref 501"$'\n'
-    batch+="-4 rule add not fwmark ${MARK_INET} lookup ${TABLE_INET}"
-    batch+=" pref 600"$'\n'
+    batch_v4+="rule add fwmark ${MARK_INET} lookup main pref 501"$'\n'
+    batch_v4+="rule add not fwmark ${MARK_INET} lookup ${TABLE_INET}"
+    batch_v4+=" pref 600"$'\n'
     # Keep IPv6 catchall so blackhole default catches leaks on v4-only.
-    batch+="-6 rule add not fwmark ${MARK_INET} lookup ${TABLE_INET}"
-    batch+=" pref 600"$'\n'
+    batch_v6+="rule add not fwmark ${MARK_INET} lookup ${TABLE_INET}"
+    batch_v6+=" pref 600"$'\n'
 
-    _run_ip -batch - <<<"${batch}"
+    _run_ip -4 -batch - <<<"${batch_v4}"
+    _run_ip -6 -batch - <<<"${batch_v6}"
+}
+
+rules_install_p2p_only() {
+    local has_ws_p2p="${1:-0}"
+    local has_wg_p2p="${2:-0}"
+
+    if ((GCM_DRY_RUN == 1)); then
+        log_info "Dry-run: would install P2P-only ip rules"
+        return 0
+    fi
+
+    _run_ip -4 route flush table "${TABLE_INET}" 2>/dev/null || true
+    _run_ip -6 route flush table "${TABLE_INET}" 2>/dev/null || true
+    if ((has_wg_p2p == 1)); then
+        _run_ip -4 route replace "${P2P_SUBNET}" dev wg-p2p \
+            table "${TABLE_P2P}"
+    else
+        _run_ip -4 route flush table "${TABLE_P2P}" 2>/dev/null || true
+    fi
+
+    local batch_v4=""
+    _clear_gcm_rules
+    batch_v4+="rule add to ${P2P_SUBNET} lookup ${TABLE_P2P} pref 100"$'\n'
+    batch_v4+="rule add to ${P2P_SUBNET} blackhole pref 101"$'\n'
+    if ((has_ws_p2p == 1)); then
+        batch_v4+="rule add fwmark ${MARK_P2P} lookup main pref 500"$'\n'
+    fi
+    _run_ip -4 -batch - <<<"${batch_v4}"
 }
 
 rules_teardown() {
@@ -472,35 +518,12 @@ rules_teardown() {
 dns_apply() {
     local iface="${1:?missing iface}"
     local robert_dns="${2:-10.255.255.1}"
-
-    if ((GCM_DRY_RUN == 1)); then
-        log_info "Dry-run: would configure resolvectl on ${iface}"
-        return 0
-    fi
-    if ((${GCM_SKIP_RESOLVECTL:-0} == 1)); then
-        return 0
-    fi
-
-    local -a dns_servers=()
-    if [[ "${DNS_MODE}" == "custom" ]]; then
-        local -a d4=() d6=()
-        _split_custom_dns d4 d6
-        dns_servers=("${d4[@]}" "${d6[@]}")
-        _run_resolvectl dns "${iface}" "${dns_servers[@]}"
-        _run_resolvectl domain "${iface}" "~."
-        _run_resolvectl dnssec "${iface}" "${DNS_DNSSEC}"
-        _run_resolvectl dnsovertls "${iface}" "${DNS_DOT}"
-    else
-        _run_resolvectl dns "${iface}" "${robert_dns}"
-        _run_resolvectl domain "${iface}" "~."
-        _run_resolvectl dnssec "${iface}" no
-        _run_resolvectl dnsovertls "${iface}" no
-    fi
+    local has_v6="${3:-0}"
+    local peers_f="${4:-}"
+    unbound_dns_apply "${iface}" "${robert_dns}" "${has_v6}" "${peers_f}"
 }
 
 dns_revert() {
     local iface="${1:?missing iface}"
-    ((GCM_DRY_RUN == 1)) && return 0
-    ((${GCM_SKIP_RESOLVECTL:-0} == 1)) && return 0
-    _run_resolvectl revert "${iface}" 2>/dev/null || true
+    unbound_dns_revert "${iface}"
 }

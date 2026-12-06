@@ -71,13 +71,10 @@ _wg_get_iface_mtu() {
     if [[ -n "${_gm_ns}" ]]; then
         _gm_info="$(_ns_ip "${_gm_ns}" link show dev "${_gm_iface}" \
             2>/dev/null || true)"
-    elif [[ -r "/sys/class/net/${_gm_iface}/mtu" ]]; then
-        _gm_mtu="$(<"/sys/class/net/${_gm_iface}/mtu")"
     else
         _gm_info="$(_run_ip link show dev "${_gm_iface}" 2>/dev/null || true)"
     fi
-    if [[ -z "${_gm_mtu}" &&
-        "${_gm_info}" =~ [[:space:]]mtu[[:space:]]+([0-9]+) ]]; then
+    if [[ "${_gm_info}" =~ [[:space:]]mtu[[:space:]]+([0-9]+) ]]; then
         _gm_mtu="${BASH_REMATCH[1]}"
     fi
     if [[ -n "${_gm_out}" ]]; then
@@ -94,11 +91,6 @@ wg_compute_outer_mtu() {
     IFS= read -r route_line < <(
         _run_ip route get "${endpoint_ip}" mark "${mark}" 2>/dev/null || true
     ) || true
-    if [[ -z "${route_line}" ]]; then
-        IFS= read -r route_line < <(
-            _run_ip route get "${endpoint_ip}" 2>/dev/null || true
-        ) || true
-    fi
     local dev_re='[[:space:]]dev[[:space:]]+([^[:space:]]+)'
     if [[ "${route_line}" =~ (^|[[:space:]])mtu[[:space:]]+([0-9]+) ]]; then
         wan_mtu="${BASH_REMATCH[2]}"
@@ -298,6 +290,7 @@ _configure_ws_inet_dev() {
     is_valid_ipv4 "${ep_ip}" || die "Invalid endpoint_ip from API: ${ep_ip}"
     is_valid_port "${ep_port}" || die "Invalid port from API: ${ep_port}"
     is_valid_b64_key "${peer_key}" || die "Invalid wg_pubkey from API."
+    [[ "${srv_v6}" =~ ^[01]$ ]] || die "Invalid srv_ipv6 from API: ${srv_v6}"
     if [[ "${robert_dns}" == *:* ]]; then
         local _u
         ipv6_expand_bytes "${robert_dns}" _u ||
@@ -436,7 +429,11 @@ _setup_wg_p2p_overlay() {
         _ns_ip "${GCM_P2P_NS}" link add "${GCM_IF_P2P}" type wireguard
         _ns_ip "${GCM_P2P_NS}" link set "${GCM_IF_P2P}" netns "$$"
     else
-        inner_mtu="$(wg_compute_inner_mtu "${GCM_IF_INET}")"
+        if ((WS_INET_ENABLED == 1)); then
+            inner_mtu="$(wg_compute_inner_mtu "${GCM_IF_INET}")"
+        else
+            inner_mtu="$(wg_compute_outer_mtu "1.1.1.1" 0)"
+        fi
         if ! _run_ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
             _run_ip link add "${GCM_IF_P2P}" type wireguard
         fi
@@ -582,20 +579,82 @@ _write_tunnels_state_json() {
     tunnels_state_write "${state_dir}" "${meta_json}"
 }
 
+_reconcile_init_p2p_only() {
+    local cfg_dir="$1"
+    local state_dir="$2"
+
+    local tmp_dir p_c4="" p_ep="" p_port="" p_key="" p_v4="" p_mtu=""
+    local has_ws_p2p=0 has_wg_p2p=0
+    gcm_mktemp_dir tmp_dir
+
+    if ((WS_P2P_ENABLED == 1)); then
+        config_load_auth "${cfg_dir}"
+        [[ -n "${SESSION_AUTH_HASH}" ]] ||
+            die "WS_P2P_ENABLED=1 requires Windscribe auth; run 'gcm login'."
+        [[ -r "${cfg_dir}/wg_p2p_transport.key" ]] ||
+            die "Missing ${cfg_dir}/wg_p2p_transport.key; re-run 'gcm login'."
+        local node_p2p="${tmp_dir}/node_p2p.json"
+        local init_p2p="${tmp_dir}/init_p2p.json"
+        ws_select_node "${SESSION_AUTH_HASH}" "${WS_P2P_LOCATION}" "" 1 \
+            "${WS_IS_PREMIUM:-0}" "${WS_PORT}" "${node_p2p}"
+        ws_wg_init "${SESSION_AUTH_HASH}" \
+            "$(<"${cfg_dir}/wg_p2p_transport.pub")" "${DEVICE_ID_P2P}" 0 \
+            "${init_p2p}"
+        local p2p_line
+        p2p_line="$(_configure_ws_p2p_dev "${cfg_dir}" "${node_p2p}" \
+            "${init_p2p}")"
+        IFS='|' read -r p_ep p_port p_key p_v4 p_c4 p_mtu <<<"${p2p_line}"
+        has_ws_p2p=1
+    fi
+
+    local peers_f=""
+    peers_f="$(_find_peers_json || true)"
+    config_load_p2p "${cfg_dir}"
+    if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
+        is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
+        if wg_check_p2p_collision "${P2P_SUBNET}" "${p_c4}"; then
+            _setup_wg_p2p_overlay "${cfg_dir}" "${peers_f}"
+            has_wg_p2p=1
+        else
+            log_warn "Disabling wg-p2p (fail-closed) due to P2P_SUBNET" \
+                "collision."
+            _run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
+        fi
+    fi
+
+    fw_teardown
+    rules_install_p2p_only "${has_ws_p2p}" "${has_wg_p2p}"
+    if ((has_ws_p2p == 1)); then
+        if ! wg_wait_handshake "${GCM_IF_WSP2P}" "${HANDSHAKE_WAIT_SEC}" \
+            "${GCM_P2P_NS}" "${p_key}"; then
+            die "Timed out waiting for ws-p2p handshake."
+        fi
+    fi
+    if ((has_wg_p2p == 1)); then
+        dns_apply "${GCM_IF_P2P}" "10.255.255.1" 0 "${peers_f}"
+    fi
+    force_remove "${tmp_dir}"
+    gcm_pop_trap
+}
+
 _reconcile_init_impl() {
     local cfg_dir="${GCM_CONFIG_DIR}"
     local state_dir="${GCM_STATE_DIR}"
 
     config_load "${cfg_dir}"
-    config_load_auth "${cfg_dir}"
-    [[ -n "${SESSION_AUTH_HASH}" ]] || die "Not logged in; run 'gcm login'."
-    [[ -r "${cfg_dir}/wg_inet.key" ]] ||
-        die "Missing ${cfg_dir}/wg_inet.key; run 'gcm login'."
-
     if ((GCM_DRY_RUN == 1)); then
         log_info "Dry-run: would reconcile --init from ${cfg_dir}"
         return 0
     fi
+    if ((WS_INET_ENABLED == 0)); then
+        _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}"
+        return 0
+    fi
+
+    config_load_auth "${cfg_dir}"
+    [[ -n "${SESSION_AUTH_HASH}" ]] || die "Not logged in; run 'gcm login'."
+    [[ -r "${cfg_dir}/wg_inet.key" ]] ||
+        die "Missing ${cfg_dir}/wg_inet.key; run 'gcm login'."
 
     local tmp_dir api_port host
     gcm_mktemp_dir tmp_dir
@@ -636,13 +695,12 @@ _reconcile_init_impl() {
         has_ws_p2p=1
     fi
 
-    local has_wg_p2p=0 wg_p2p_ip=""
+    local has_wg_p2p=0 wg_p2p_ip="" peers_f=""
+    peers_f="$(_find_peers_json || true)"
     config_load_p2p "${cfg_dir}"
     if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
         is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
         if wg_check_p2p_collision "${P2P_SUBNET}" "${i_c4}" "${p_c4}"; then
-            local peers_f
-            peers_f="$(_find_peers_json || true)"
             _setup_wg_p2p_overlay "${cfg_dir}" "${peers_f}"
             wg_p2p_ip="${P2P_ASSIGNED_IP}/32"
             has_wg_p2p=1
@@ -659,7 +717,7 @@ _reconcile_init_impl() {
     fw_apply_ruleset "${i_v4}" "${i_v6}" "${wg_p2p_ip}" \
         "${api_port}" "${api_ips[@]}"
     rules_install "${has_ws_p2p}" "${has_wg_p2p}" "${has_v6}"
-    dns_apply "${GCM_IF_INET}" "${i_dns}"
+    dns_apply "${GCM_IF_INET}" "${i_dns}" "${has_v6}" "${peers_f}"
 
     if ! wg_wait_handshake "${GCM_IF_INET}" "${HANDSHAKE_WAIT_SEC}" "" \
         "${i_key}"; then
@@ -703,6 +761,8 @@ _reconcile_inet_only_impl() {
     local state_dir="${GCM_STATE_DIR}"
 
     config_load "${cfg_dir}"
+    ((WS_INET_ENABLED == 1)) ||
+        die "WS_INET_ENABLED=0 (P2P-only mode); cannot switch ws-inet."
     if [[ -n "${GCM_SWITCH_LOCATION:-}" || -n "${GCM_SWITCH_SERVER:-}" ]]; then
         [[ -n "${GCM_SWITCH_LOCATION:-}" ]] &&
             WS_LOCATION="${GCM_SWITCH_LOCATION}"
@@ -792,10 +852,12 @@ _reconcile_inet_only_impl() {
     fi
     [[ -n "${i_v6}" ]] && has_v6=1
 
+    local peers_f=""
+    peers_f="$(_find_peers_json || true)"
     fw_apply_ruleset "${i_v4}" "${i_v6}" "${wg_p2p_v4}" \
         "${api_port}" "${api_ips[@]}"
     rules_install "${has_ws_p2p}" "${has_wg_p2p}" "${has_v6}"
-    dns_apply "${GCM_IF_INET}" "${i_dns}"
+    dns_apply "${GCM_IF_INET}" "${i_dns}" "${has_v6}" "${peers_f}"
 
     if ! wg_wait_handshake "${GCM_IF_INET}" "${HANDSHAKE_WAIT_SEC}" "" \
         "${i_key}"; then
@@ -823,6 +885,32 @@ _reconcile_delta_impl() {
     config_load "${cfg_dir}"
     if ((GCM_DRY_RUN == 1)); then
         log_info "Dry-run: would reconcile --delta"
+        return 0
+    fi
+
+    if ((WS_INET_ENABLED == 0)); then
+        if ((WS_P2P_ENABLED == 1)); then
+            if ! _ns_ip "${GCM_P2P_NS}" link show \
+                dev "${GCM_IF_WSP2P}" >/dev/null 2>&1 ||
+                wg_has_stale_handshake "${HANDSHAKE_STALE_SEC}" \
+                    "${GCM_IF_WSP2P}" "${GCM_P2P_NS}"; then
+                _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}"
+                return 0
+            fi
+        fi
+        config_load_p2p "${cfg_dir}"
+        local peers_f=""
+        peers_f="$(_find_peers_json || true)"
+        if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
+            is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
+            if ! _run_ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
+                _setup_wg_p2p_overlay "${cfg_dir}" "${peers_f}"
+            else
+                wg_apply_peers "${GCM_IF_P2P}" "${cfg_dir}/wg_p2p.key" \
+                    "${P2P_LISTEN_PORT:-0}" "${peers_f}"
+            fi
+            dns_apply "${GCM_IF_P2P}" "10.255.255.1" 0 "${peers_f}"
+        fi
         return 0
     fi
 
@@ -900,6 +988,14 @@ _reconcile_delta_impl() {
         if [[ -n "${cur_p2p_mtu}" && "${cur_p2p_mtu}" != "${inner_mtu}" ]]; then
             _run_ip link set "${GCM_IF_P2P}" mtu "${inner_mtu}"
         fi
+        local cur_dns="10.255.255.1" has_v6=0
+        if [[ -n "${prev_json}" ]]; then
+            cur_dns="$(jq -r '.ws_inet.dns // "10.255.255.1"' \
+                <<<"${prev_json}")"
+            [[ -n "$(jq -r '.ws_inet.ipv6 // empty' <<<"${prev_json}")" ]] &&
+                has_v6=1
+        fi
+        dns_apply "${GCM_IF_INET}" "${cur_dns}" "${has_v6}" "${peers_f}"
     fi
 }
 
@@ -912,6 +1008,8 @@ _teardown_system_impl() {
         return 0
     fi
     dns_revert "${GCM_IF_INET}"
+    dns_revert "${GCM_IF_P2P}"
+    force_remove "${GCM_UNBOUND_CONF}"
     rules_teardown
     fw_teardown
     _run_ip link del "${GCM_IF_INET}" 2>/dev/null || true
