@@ -92,9 +92,16 @@ Exposed `APP_LOCAL_PORTS` are reachable via `127.0.0.1:<port>` locally and `<P2P
 
 `gcm-control` runs over `AF_UNIX` (`/run/gcm-control/control.sock`) directly behind NGINX HTTPS (see `examples/nginx-gcm.conf.example`). An upstream CDN or reverse proxy is optional.
 
-1. Place `0600` secrets at `/etc/gcm-control/control.secret` and `/etc/gcm-control/bootstrap.secret`.
+1. Generate `0600` secrets at `/etc/gcm-control/bootstrap.secret` and `/etc/gcm-control/control.secret`:
+
+```bash
+sudo install --directory --mode=0700 /etc/gcm-control
+sudo sh -c 'umask 077 && openssl rand -hex 32 > /etc/gcm-control/bootstrap.secret'
+sudo sh -c 'umask 077 && openssl rand -hex 32 > /etc/gcm-control/control.secret'
+```
+
 2. If NGINX runs as `nginx` instead of `www-data`, add a `gcm-control.service` drop-in setting `Group=nginx`.
-3. Enable TLS 1.3 in NGINX and proxy `/v1/events` (`proxy_buffering off`, `gzip off`, `proxy_cache off`, `proxy_read_timeout 300s`) and `/v1/` to `/run/gcm-control/control.sock`.
+3. Enable TLS 1.3 in NGINX 1.30+ and proxy `/v1/` to `http://unix:/run/gcm-control/control.sock` (see `examples/nginx-gcm.conf.example`).
 4. If placing NGINX behind a CDN or reverse proxy, disable response buffering, compression, caching, and origin shielding on `/v1/events`, forward or inject `X-Control-Secret`, and restrict origin traffic with `set_real_ip_from` / `allow` CIDRs.
 5. Enable the daemon and back up its SQLite WAL state periodically:
 
