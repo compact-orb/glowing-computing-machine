@@ -100,7 +100,8 @@ goodpass
 9421
 EOF
 config_load_auth "${cfg_a}"
-_assert_eq "sess-user_captcha" "${SESSION_AUTH_HASH}" "captcha login hash"
+_assert_eq "1001:3:1700000000:sess-user_captcha" \
+    "${SESSION_AUTH_HASH}" "captcha login hash"
 _assert_eq "1" "${WS_IS_PREMIUM}" "captcha is_premium"
 _assert_eq "cHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcGs=" \
     "$(<"${cfg_a}/wg_inet.psk")" "wg_inet.psk persisted"
@@ -114,7 +115,8 @@ goodpass
 123456
 EOF
 config_load_auth "${cfg_b}"
-_assert_eq "sess-user_2fa" "${SESSION_AUTH_HASH}" "2FA login hash"
+_assert_eq "1001:3:1700000000:sess-user_2fa" \
+    "${SESSION_AUTH_HASH}" "2FA login hash"
 
 # 4. Test Node Selection over >150KB inventory (fd omitted, nullable ip3).
 node_p2p="${tmp_dir}/node_p2p.json"
@@ -129,6 +131,13 @@ node_nop2p="${tmp_dir}/node_nop2p.json"
 ws_select_node "${SESSION_AUTH_HASH}" "MIA" "" 0 0 "" "${node_nop2p}"
 _assert_eq "us-mia-nop2p.windscribe.com" \
     "$(jq -r '.host' "${node_nop2p}")" "Free/non-P2P node filter"
+
+loc_all="$(ws_list_locations "${cfg_b}" 0)"
+[[ "${loc_all}" == *"Ashburn"* && "${loc_all}" == *"Miami"* ]] ||
+    die "ws_list_locations should list both P2P and non-P2P datacenters"
+loc_p2p="$(ws_list_locations "${cfg_b}" 1)"
+[[ "${loc_p2p}" == *"Ashburn"* && "${loc_p2p}" != *"Miami"* ]] ||
+    die "ws_list_locations --p2p should filter out non-P2P datacenters"
 
 # 5. Test WgConfigs/init 1310 single retry and 1313 -> force_init=1 flow.
 pub_test="$(<"${cfg_a}/wg_inet.pub")"

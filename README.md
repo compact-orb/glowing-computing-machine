@@ -19,6 +19,7 @@ sudo make install
 
 ```bash
 sudo gcm login --username <user>
+sudo gcm locations            # list valid WS_LOCATION / WS_P2P_LOCATION values
 ```
 
 2. Start the primary tunnel (`ws-inet`), kill switch (`nftables`), and `unbound` DoT DNS:
@@ -115,7 +116,7 @@ sqlite3 /var/lib/gcm-control/control.db ".backup '/var/backups/gcm-control.db'"
 
 ## Configuration Reference
 
-- `/etc/gcm/config.env` (`0640`): `ALLOW_LAN_BYPASS`, `DNS_DOMAIN`, `DNS_MODE` (`dot` | `robert`), `DNS_UPSTREAMS`, `HANDSHAKE_*`, `MARK_*`, `P2P_SUBNET`, `TABLE_*`, `WS_INET_ENABLED`, `WS_LOCATION`, `WS_P2P_ENABLED`, `WS_P2P_LOCATION`, `WS_PORT`, `WS_PROTOCOL`, `WS_SERVER_OVERRIDE`.
+- `/etc/gcm/config.env` (`0640`): `ALLOW_LAN_BYPASS`, `HANDSHAKE_*`, `MARK_*`, `P2P_SUBNET`, `TABLE_*`, `WS_INET_ENABLED`, `WS_LOCATION`, `WS_P2P_ENABLED`, `WS_P2P_LOCATION`, `WS_PORT`, `WS_PROTOCOL`, `WS_SERVER_OVERRIDE` (internal DNS domain and DoT upstreams are pushed by `gcm-control`).
 - `/etc/gcm/excludes.cidr` (`0640`): IPv4/IPv6 CIDRs routed through `main` (`pref 300/301`).
 - `/etc/gcm/apps.d/<name>.conf` (`0640`): `APP_SLOT`, `APP_ALLOW_P2P`, `APP_LOCAL_PORTS`, `WS_LOCATION`, `WS_PORT`, `WS_SERVER_OVERRIDE`.
 - `gcm-control` CLI flags: `--bootstrap-secret-file`, `--control-secret-file`, `--db`, `--dns-domain`, `--dns-upstream`, `-h`/`--help`, `--max-sse-clients`, `--max-sse-queue-bytes`, `--ping-interval-sec`, `--rate-limit-burst`, `--rate-limit-rps`, `--revoke`, `--socket`, `--sse-max-age-sec`, `--subnet`.

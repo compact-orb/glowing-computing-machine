@@ -200,7 +200,10 @@ class DaemonFixture:
 
         conn = UnixHTTPConnection(self.sock_path, timeout=5.0)
         try:
-            conn.request(method, path, body=raw_body, headers=hdrs)
+            try:
+                conn.request(method, path, body=raw_body, headers=hdrs)
+            except BrokenPipeError:
+                pass
             resp = conn.getresponse()
             resp_headers = {k.lower(): v for k, v in resp.getheaders()}
             payload = resp.read().decode("utf-8")

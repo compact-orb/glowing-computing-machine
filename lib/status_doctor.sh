@@ -147,11 +147,14 @@ _collect_status_json() {
             fi
         done < <(resolvectl status "${_dns_if}" 2>/dev/null || true)
     fi
+    local peers_f="" dns_mode="" _dns_dom="" _dns_ups=""
+    peers_f="$(find_peers_json || true)"
+    _dns_effective_policy "${peers_f}" dns_mode _dns_dom _dns_ups
     dns_j="$(
         jq --null-input \
             --argjson stub "${stub_ok}" \
             --arg res "${res_status}" \
-            --arg mode "${DNS_MODE}" \
+            --arg mode "${dns_mode}" \
             '{
               mode: $mode,
               resolv_conf_stub_127_0_0_53: ($stub == 1),

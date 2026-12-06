@@ -146,7 +146,7 @@ def make_handler(state: MockState):
                             200,
                             {"errorCode": 1341, "errorMessage": "Bad 2FA"},
                         )
-                sess = f"sess-{user}"
+                sess = f"1001:3:1700000000:sess-{user}"
                 state.active_sessions[sess] = 1
                 return self._send_json(
                     200, {"data": {"session_auth_hash": sess, "is_premium": 1}}

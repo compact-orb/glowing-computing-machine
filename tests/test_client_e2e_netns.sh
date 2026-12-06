@@ -216,7 +216,6 @@ cat >"${TMP_DIR}/cfg/config.env" <<'EOF'
 WS_LOCATION=Primary
 WS_P2P_ENABLED=1
 WS_P2P_LOCATION=P2P
-DNS_MODE=robert
 P2P_SUBNET=198.19.240.0/24
 HANDSHAKE_STALE_SEC=10
 HANDSHAKE_WAIT_SEC=10
@@ -466,9 +465,6 @@ nsenter --net="/run/netns/${NS_CLI}" -- \
 # 7. Verify WS_INET_ENABLED=0 (P2P-only) + Unbound DoT config + hostnames!
 cat >"${TMP_DIR}/cfg/config.env" <<'EOF'
 ALLOW_LAN_BYPASS=1
-DNS_DOMAIN=gcm.internal
-DNS_MODE=dot
-DNS_UPSTREAMS=9.9.9.9@853#dns.quad9.net,2620:fe::fe@853#dns.quad9.net
 HANDSHAKE_STALE_SEC=10
 HANDSHAKE_WAIT_SEC=10
 P2P_SUBNET=198.19.240.0/24

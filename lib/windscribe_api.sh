@@ -24,8 +24,7 @@ ws_http_call() {
     base_url="$(_ws_api_base)"
     [[ "${base_url}" != *[$'\r\n"']* ]] || die "Invalid WS_API_BASE."
     [[ "${endpoint}" != *[$'\r\n"']* ]] || die "Invalid API endpoint."
-    [[ "${auth_token}" =~ ^[A-Za-z0-9._~+/=-]+$ ]] ||
-        die "Invalid auth token format."
+    is_valid_ws_token "${auth_token}" || die "Invalid auth token format."
     local ua="Windscribe/${WS_APP_VER} (${WS_PLATFORM})"
 
     local -a curl_args=(
@@ -314,6 +313,22 @@ ws_wg_init() {
     done
 }
 
+_ws_check_api_json() {
+    local f="$1"
+    local ec
+    ec="$(jq -r '.errorCode // 0' "${f}" 2>/dev/null || printf 'bad')"
+    [[ "${ec}" != "bad" ]] || die "Invalid JSON returned from ${f##*/}"
+    if [[ "${ec}" == "701" ]]; then
+        die "Windscribe session expired (701);" \
+            "run 'gcm login' to re-authenticate."
+    fi
+    if [[ "${ec}" != "0" ]]; then
+        local em
+        em="$(jq -r '.errorMessage // "error"' "${f}")"
+        die "Inventory fetch failed on ${f##*/} (${ec}): ${em}"
+    fi
+}
+
 ws_select_node() {
     local session_hash="${1:?missing session hash}"
     local location_filter="${2:-}"
@@ -345,20 +360,7 @@ ws_select_node() {
 
     local f
     for f in "${pmap_f}" "${locs_f}" "${srvs_f}"; do
-        local ec
-        ec="$(jq -r '.errorCode // 0' "${f}" 2>/dev/null || printf 'bad')"
-        if [[ "${ec}" == "bad" ]]; then
-            die "Invalid JSON returned from ${f##*/}"
-        fi
-        if [[ "${ec}" == "701" ]]; then
-            die "Windscribe session expired (701);" \
-                "run 'gcm login' to re-authenticate."
-        fi
-        if [[ "${ec}" != "0" ]]; then
-            local em
-            em="$(jq -r '.errorMessage // "error"' "${f}")"
-            die "Inventory fetch failed on ${f##*/} (${ec}): ${em}"
-        fi
+        _ws_check_api_json "${f}"
     done
 
     jq \
@@ -451,6 +453,66 @@ ws_myip() {
     force_remove "${tmp_dir}"
     gcm_pop_trap
     printf '%s\n' "${ip}"
+}
+
+ws_list_locations() {
+    local cfg_dir="${1:?missing config dir}"
+    local req_p2p="${2:-0}"
+
+    config_load_auth "${cfg_dir}"
+    [[ -n "${SESSION_AUTH_HASH}" ]] || die "Not logged in; run 'gcm login'."
+
+    if ((${GCM_DRY_RUN:-0} == 1)); then
+        log_info "Dry-run: would query Windscribe Inventory/locations"
+        return 0
+    fi
+
+    local tmp_dir locs_f rc=0 hc=""
+    gcm_mktemp_dir tmp_dir
+    locs_f="${tmp_dir}/locations.json"
+    hc="$(ws_http_call GET "Inventory/locations" "${SESSION_AUTH_HASH}" \
+        "${locs_f}")" || rc=$?
+    ((rc == 0)) ||
+        die "Inventory/locations failed (curl exit ${rc}, HTTP ${hc:-000})."
+    _ws_check_api_json "${locs_f}"
+
+    jq -r \
+        --argjson req_p2p "${req_p2p}" \
+        --argjson is_prem "${WS_IS_PREMIUM:-0}" '
+        [
+          $ARGS.named as $a |
+          .data.locations[] as $l |
+          $l.datacenters[] as $d |
+          select(
+            ($d.status == 1) and
+            ($a.req_p2p == 0 or ($d.p2p // 0) != 0) and
+            ($a.is_prem == 1 or ($d.premium // 0) == 0) and
+            (($d.wg_pubkey // "") != "")
+          ) |
+          {
+            cc: ($l.country_code // "-"),
+            sn: ($l.short_name // "-"),
+            name: ($l.name // "-"),
+            city: ($d.city // "-"),
+            iata: ($d.iata // "-"),
+            p2p: (if ($d.p2p // 0) != 0 then "yes" else "no" end),
+            pro: (if ($d.premium // 0) != 0 then "yes" else "no" end)
+          }
+        ]
+        | sort_by(.cc, .name, .city)
+        | .[]
+        | [.cc, .sn, .name, .city, .iata, .p2p, .pro]
+        | @tsv
+    ' "${locs_f}" | awk -F '\t' '
+        BEGIN {
+            fmt = "%-4s %-7s %-18s %-20s %-5s %-4s %s\n"
+            printf fmt, "CC", "SHORT", "NAME", "CITY", "IATA", "P2P", "PRO"
+        }
+        { printf fmt, $1, $2, $3, $4, $5, $6, $7 }
+    '
+
+    force_remove "${tmp_dir}"
+    gcm_pop_trap
 }
 
 ws_login_interactive() {
@@ -573,7 +635,7 @@ ws_login_interactive() {
     config_load_auth "${config_dir}"
     SESSION_AUTH_HASH="$(jq -r '.data.session_auth_hash // empty' "${sess_f}")"
     WS_IS_PREMIUM="$(jq -r '.data.is_premium // 0' "${sess_f}")"
-    [[ "${SESSION_AUTH_HASH}" =~ ^[A-Za-z0-9._~+/=-]+$ ]] ||
+    is_valid_ws_token "${SESSION_AUTH_HASH}" ||
         die "Invalid or empty session_auth_hash from Windscribe Session."
     [[ "${WS_IS_PREMIUM}" =~ ^[01]$ ]] ||
         die "Invalid is_premium value from Windscribe Session."

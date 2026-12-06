@@ -4,11 +4,11 @@
 [[ -n "${_GCM_CONFIG_LOADED:-}" ]] && return 0
 readonly _GCM_CONFIG_LOADED=1
 
-_GCM_CONFIG_KEYS_RE='^(ALLOW_LAN_BYPASS|DNS_DOMAIN|DNS_MODE|DNS_UPSTREAMS|'
-_GCM_CONFIG_KEYS_RE+='HANDSHAKE_STALE_SEC|HANDSHAKE_WAIT_SEC|MARK_API|'
-_GCM_CONFIG_KEYS_RE+='MARK_INET|MARK_P2P|P2P_SUBNET|TABLE_INET|TABLE_P2P|'
-_GCM_CONFIG_KEYS_RE+='WS_INET_ENABLED|WS_LOCATION|WS_P2P_ENABLED|'
-_GCM_CONFIG_KEYS_RE+='WS_P2P_LOCATION|WS_PORT|WS_PROTOCOL|WS_SERVER_OVERRIDE)$'
+_GCM_CONFIG_KEYS_RE='^(ALLOW_LAN_BYPASS|HANDSHAKE_STALE_SEC|'
+_GCM_CONFIG_KEYS_RE+='HANDSHAKE_WAIT_SEC|MARK_API|MARK_INET|MARK_P2P|'
+_GCM_CONFIG_KEYS_RE+='P2P_SUBNET|TABLE_INET|TABLE_P2P|WS_INET_ENABLED|'
+_GCM_CONFIG_KEYS_RE+='WS_LOCATION|WS_P2P_ENABLED|WS_P2P_LOCATION|WS_PORT|'
+_GCM_CONFIG_KEYS_RE+='WS_PROTOCOL|WS_SERVER_OVERRIDE)$'
 readonly _GCM_CONFIG_KEYS_RE
 
 _GCM_APP_KEYS_RE='^(APP_ALLOW_P2P|APP_LOCAL_PORTS|APP_SLOT|'
@@ -29,9 +29,6 @@ declare -a GCM_EXCLUDES_V6=()
 
 config_set_defaults() {
     ALLOW_LAN_BYPASS="${ALLOW_LAN_BYPASS:-1}"
-    DNS_DOMAIN="${DNS_DOMAIN:-gcm.internal}"
-    DNS_MODE="${DNS_MODE:-dot}"
-    DNS_UPSTREAMS="${DNS_UPSTREAMS:-1.1.1.1@853#cloudflare-dns.com,9.9.9.9@853#dns.quad9.net}" # gcm-lint: long-line
     HANDSHAKE_STALE_SEC="${HANDSHAKE_STALE_SEC:-180}"
     HANDSHAKE_WAIT_SEC="${HANDSHAKE_WAIT_SEC:-15}"
     MARK_API="${MARK_API:-0x51804}"
@@ -193,19 +190,6 @@ config_validate() {
         die "Invalid WS_P2P_ENABLED '${WS_P2P_ENABLED}'; must be 0 or 1."
     [[ "${ALLOW_LAN_BYPASS}" =~ ^[01]$ ]] ||
         die "Invalid ALLOW_LAN_BYPASS '${ALLOW_LAN_BYPASS}'; must be 0 or 1."
-    [[ "${DNS_MODE}" =~ ^(dot|robert)$ ]] ||
-        die "Invalid DNS_MODE '${DNS_MODE}'; must be 'dot' or 'robert'."
-    if ((WS_INET_ENABLED == 0)) && [[ "${DNS_MODE}" == "robert" ]]; then
-        die "DNS_MODE=robert requires WS_INET_ENABLED=1."
-    fi
-    is_valid_dns_domain "${DNS_DOMAIN}" ||
-        die "Invalid DNS_DOMAIN '${DNS_DOMAIN}'; expected non-.local" \
-            "DNS name."
-    if [[ "${DNS_MODE}" == "dot" ]]; then
-        _validate_dns_upstreams "${DNS_UPSTREAMS}" ||
-            die "Invalid DNS_UPSTREAMS '${DNS_UPSTREAMS}'; expected" \
-                "ip@853#sni entries."
-    fi
     _validate_p2p_subnet "${P2P_SUBNET}" ||
         die "Invalid P2P_SUBNET '${P2P_SUBNET}'; must sit in" \
             "198.18.0.0/15 with prefix /15../29."
@@ -278,9 +262,6 @@ config_load_excludes() {
 config_load() {
     local config_dir="${1:?missing config dir}"
     ALLOW_LAN_BYPASS=""
-    DNS_DOMAIN=""
-    DNS_MODE=""
-    DNS_UPSTREAMS=""
     HANDSHAKE_STALE_SEC=""
     HANDSHAKE_WAIT_SEC=""
     MARK_API=""
@@ -355,8 +336,8 @@ config_load_auth() {
     DEVICE_ID_P2P=""
     WS_IS_PREMIUM="0"
     parse_env_allowlist "${config_dir}/auth.env" "${_GCM_AUTH_KEYS_RE}"
-    if [[ -n "${SESSION_AUTH_HASH}" &&
-        ! "${SESSION_AUTH_HASH}" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then
+    if [[ -n "${SESSION_AUTH_HASH}" ]] &&
+        ! is_valid_ws_token "${SESSION_AUTH_HASH}"; then
         die "Invalid SESSION_AUTH_HASH in ${config_dir}/auth.env"
     fi
     [[ "${WS_IS_PREMIUM:-0}" =~ ^[01]$ ]] ||
@@ -423,7 +404,7 @@ config_ensure_device_ids() {
 
 config_write_auth_env() {
     local config_dir="${1:?missing config dir}"
-    [[ "${SESSION_AUTH_HASH}" =~ ^[A-Za-z0-9._~+/=-]+$ ]] ||
+    is_valid_ws_token "${SESSION_AUTH_HASH}" ||
         die "Refusing to persist invalid SESSION_AUTH_HASH."
     [[ "${WS_IS_PREMIUM:-0}" =~ ^[01]$ ]] ||
         die "Refusing to persist invalid WS_IS_PREMIUM."

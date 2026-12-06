@@ -272,6 +272,9 @@ nft_out="$(fw_render_ruleset "10.0.0.2/32" "" "" "443" "198.51.100.1")"
     die "Missing DNS leak drop rule"
 
 # P2P-only config, unbound DoT config rendering, & app PF slot validation.
+is_valid_ws_token "123456:3:1700000000:abcDEF_+/=-" ||
+    die "Should accept colon-delimited Windscribe session token"
+_assert_fails "reject space in token" is_valid_ws_token "123:abc def"
 is_valid_hostname_label "edge-node-01"
 _assert_fails "uppercase hostname" is_valid_hostname_label "BadHost"
 is_valid_dns_domain "mesh.example.net"
@@ -281,8 +284,12 @@ cat >"${cfg_dir}/config.env" <<'EOF'
 WS_INET_ENABLED=0
 WS_P2P_ENABLED=0
 DNS_MODE=dot
-DNS_DOMAIN=mesh.example.net
-DNS_UPSTREAMS=1.1.1.1@853#cloudflare-dns.com
+EOF
+_assert_fails "reject removed DNS_MODE in config.env" config_load "${cfg_dir}"
+
+cat >"${cfg_dir}/config.env" <<'EOF'
+WS_INET_ENABLED=0
+WS_P2P_ENABLED=0
 EOF
 config_load "${cfg_dir}"
 GCM_CONFIG_DIR="${cfg_dir}" GCM_DRY_RUN=1 \
@@ -294,6 +301,13 @@ if GCM_CONFIG_DIR="${cfg_dir}" GCM_DRY_RUN=1 \
     die "Should refuse switch when WS_INET_ENABLED=0"
 fi
 
+eff_mode=""
+eff_dom=""
+eff_ups=""
+_dns_effective_policy "" eff_mode eff_dom eff_ups
+_assert_eq "robert" "${eff_mode}" "unenrolled dns fallback mode"
+_assert_eq "gcm.internal" "${eff_dom}" "unenrolled dns domain"
+
 cat >"${tmp_dir}/peers.json" <<'EOF'
 {"schema_version":1,"revision":2,"dns":{"domain":"srv.internal",
 "upstreams":["9.9.9.9@853#dns.quad9.net"]},"peers":[{"device_id":"box-2",
@@ -301,8 +315,21 @@ cat >"${tmp_dir}/peers.json" <<'EOF'
 "wg_p2p_pubkey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
 "assigned_ip":"198.19.240.3","endpoint_ip":null,"endpoint_port":null}]}
 EOF
+_dns_effective_policy "${tmp_dir}/peers.json" eff_mode eff_dom eff_ups
+_assert_eq "dot" "${eff_mode}" "enrolled dns policy mode"
+_assert_eq "srv.internal" "${eff_dom}" "enrolled dns policy domain"
+_assert_eq "9.9.9.9@853#dns.quad9.net" "${eff_ups}" "enrolled dns upstreams"
+_test_policy_shadow() {
+    local mode="" domain="" upstreams=""
+    _dns_effective_policy "${tmp_dir}/peers.json" mode domain upstreams
+    _assert_eq "dot" "${mode}" "shadow-safe policy mode"
+    _assert_eq "srv.internal" "${domain}" "shadow-safe policy domain"
+    _assert_eq "9.9.9.9@853#dns.quad9.net" "${upstreams}" \
+        "shadow-safe policy upstreams"
+}
+_test_policy_shadow
 ub_conf="$(
-    _unbound_render_conf "srv.internal" "9.9.9.9@853#dns.quad9.net" 0 \
+    _unbound_render_conf "${eff_mode}" "${eff_dom}" "${eff_ups}" 0 \
         "10.255.255.1" "${cfg_dir}" "${tmp_dir}/peers.json"
 )"
 [[ "${ub_conf}" == *'local-zone: "srv.internal." static'* ]] ||

@@ -139,8 +139,9 @@ fw_render_ruleset() {
     done
 
     local -a dns4=() dns6=()
-    local peers_f=""
+    local peers_f="" dns_mode="" _dns_dom="" _dns_ups=""
     peers_f="$(find_peers_json || true)"
+    _dns_effective_policy "${peers_f}" dns_mode _dns_dom _dns_ups
     dns_upstream_ips dns4 dns6 "${peers_f}"
 
     local ex4_str ex6_str api_str d4_str d6_str
@@ -222,7 +223,7 @@ fw_render_ruleset() {
     # Block non-loopback :53/:853 before conntrack established/related so
     # pre-existing flows or direct plaintext queries cannot leak.
     _nft_rule dns_guard 'oifname "lo" counter accept'
-    if [[ "${DNS_MODE}" == "dot" ]]; then
+    if [[ "${dns_mode}" == "dot" ]]; then
         if ((${#dns4[@]} > 0)); then
             _nft_rule dns_guard \
                 'oifname "ws-inet" ip daddr @dns_upstreams_v4' \

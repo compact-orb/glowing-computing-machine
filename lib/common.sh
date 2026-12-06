@@ -566,6 +566,11 @@ is_valid_b64_key() {
     [[ "${key}" =~ ^[A-Za-z0-9+/]{43}=$ ]]
 }
 
+is_valid_ws_token() {
+    local tok="${1:-}"
+    [[ -n "${tok}" && "${tok}" =~ ^[A-Za-z0-9:._~+/=-]+$ ]]
+}
+
 is_valid_hostname_label() {
     local lbl="${1:-}"
     [[ "${lbl}" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]

@@ -8,35 +8,40 @@ readonly GCM_UNBOUND_ADDR="127.0.53.1"
 readonly GCM_UNBOUND_CONF="/run/gcm/unbound.conf"
 
 _dns_effective_policy() {
-    local peers_f="${1:-}"
-    local out_dom="${2:?missing dom var}"
-    local out_ups="${3:?missing ups var}"
-    local dom="${DNS_DOMAIN:-gcm.internal}"
-    local ups="${DNS_UPSTREAMS:-}"
+    local _dep_peers="${1:-}"
+    local _dep_out_mode="${2:?missing mode var}"
+    local _dep_out_dom="${3:?missing dom var}"
+    local _dep_out_ups="${4:?missing ups var}"
+    local _dep_mode="robert"
+    local _dep_dom="gcm.internal"
+    local _dep_ups=""
 
-    if [[ -n "${peers_f}" && -r "${peers_f}" ]]; then
-        local srv_dom srv_ups
-        srv_dom="$(
-            jq -r '.dns.domain // empty' "${peers_f}" 2>/dev/null || true
+    if [[ -n "${_dep_peers}" && -r "${_dep_peers}" ]]; then
+        local _dep_srv_dom _dep_srv_ups
+        _dep_srv_dom="$(
+            jq -r '.dns.domain // empty' "${_dep_peers}" 2>/dev/null || true
         )"
-        srv_ups="$(
-            jq -r '(.dns.upstreams // []) | join(",")' "${peers_f}" \
+        _dep_srv_ups="$(
+            jq -r '(.dns.upstreams // []) | join(",")' "${_dep_peers}" \
                 2>/dev/null || true
         )"
-        if [[ -n "${srv_dom}" ]]; then
-            is_valid_dns_domain "${srv_dom}" ||
-                die "Invalid .dns.domain '${srv_dom}' in ${peers_f}"
-            dom="${srv_dom}"
+        if [[ -n "${_dep_srv_dom}" ]]; then
+            is_valid_dns_domain "${_dep_srv_dom}" ||
+                die "Invalid .dns.domain '${_dep_srv_dom}' in ${_dep_peers}"
+            _dep_dom="${_dep_srv_dom}"
         fi
-        if [[ -n "${srv_ups}" ]]; then
-            _validate_dns_upstreams "${srv_ups}" ||
-                die "Invalid .dns.upstreams '${srv_ups}' in ${peers_f}"
-            ups="${srv_ups}"
+        if [[ -n "${_dep_srv_ups}" ]]; then
+            _validate_dns_upstreams "${_dep_srv_ups}" ||
+                die "Invalid .dns.upstreams '${_dep_srv_ups}' in" \
+                    "${_dep_peers}"
+            _dep_mode="dot"
+            _dep_ups="${_dep_srv_ups}"
         fi
     fi
 
-    printf -v "${out_dom}" '%s' "${dom}"
-    printf -v "${out_ups}" '%s' "${ups}"
+    printf -v "${_dep_out_mode}" '%s' "${_dep_mode}"
+    printf -v "${_dep_out_dom}" '%s' "${_dep_dom}"
+    printf -v "${_dep_out_ups}" '%s' "${_dep_ups}"
 }
 
 dns_upstream_ips() {
@@ -46,10 +51,9 @@ dns_upstream_ips() {
     out_v4=()
     out_v6=()
 
-    [[ "${DNS_MODE:-dot}" == "dot" ]] || return 0
-    local _dom="" raw_ups=""
-    _dns_effective_policy "${peers_f}" _dom raw_ups
-    [[ -n "${raw_ups}" ]] || return 0
+    local _mode="" _dom="" raw_ups=""
+    _dns_effective_policy "${peers_f}" _mode _dom raw_ups
+    [[ "${_mode}" == "dot" && -n "${raw_ups}" ]] || return 0
 
     local normalized="${raw_ups//,/ }"
     local -a entries=()
@@ -71,12 +75,13 @@ dns_upstream_ips() {
 }
 
 _unbound_render_conf() {
-    local domain="$1"
-    local upstreams_csv="$2"
-    local has_v6="${3:-0}"
-    local robert_dns="${4:-10.255.255.1}"
-    local cfg_dir="${5:-${GCM_CONFIG_DIR:-/etc/gcm}}"
-    local peers_f="${6:-}"
+    local mode="$1"
+    local domain="$2"
+    local upstreams_csv="$3"
+    local has_v6="${4:-0}"
+    local robert_dns="${5:-10.255.255.1}"
+    local cfg_dir="${6:-${GCM_CONFIG_DIR:-/etc/gcm}}"
+    local peers_f="${7:-}"
 
     local do_ip6="no"
     ((has_v6 == 1)) && do_ip6="yes"
@@ -136,7 +141,7 @@ _unbound_render_conf() {
     fi
 
     printf '%s\n' 'forward-zone:' '    name: "."'
-    if [[ "${DNS_MODE:-dot}" == "robert" ]]; then
+    if [[ "${mode}" != "dot" || -z "${upstreams_csv}" ]]; then
         printf '%s\n' \
             '    forward-tls-upstream: no' \
             "    forward-addr: ${robert_dns}@53"
@@ -171,13 +176,14 @@ unbound_dns_apply() {
         return 0
     fi
 
-    local domain="" upstreams=""
-    _dns_effective_policy "${peers_f}" domain upstreams
+    local mode="" domain="" upstreams=""
+    _dns_effective_policy "${peers_f}" mode domain upstreams
 
     local conf_body
     conf_body="$(
-        _unbound_render_conf "${domain}" "${upstreams}" "${has_v6}" \
-            "${robert_dns}" "${GCM_CONFIG_DIR:-/etc/gcm}" "${peers_f}"
+        _unbound_render_conf "${mode}" "${domain}" "${upstreams}" \
+            "${has_v6}" "${robert_dns}" "${GCM_CONFIG_DIR:-/etc/gcm}" \
+            "${peers_f}"
     )"
     local changed=1
     if [[ -r "${GCM_UNBOUND_CONF}" ]] &&
