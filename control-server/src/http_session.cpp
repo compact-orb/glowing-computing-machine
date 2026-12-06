@@ -144,7 +144,7 @@ SseHub::SseHub(asio::io_context &ioc, Store &store, const ServerConfig &cfg)
     : store_(store),
       cfg_(cfg),
       poll_timer_(ioc),
-      last_seen_revision_(store.current_revision()) {}
+      last_seen_revision_(store.current_revision().value_or(0)) {}
 
 std::size_t SseHub::device_client_count(const std::string &device_id) const {
     std::size_t count = 0;
@@ -160,7 +160,9 @@ void SseHub::add_session(const std::shared_ptr<SseSession> &sess) {
     bool was_empty = sessions_.empty();
     sessions_.insert(sess);
     if (was_empty) {
-        last_seen_revision_ = store_.current_revision();
+        if (auto rev = store_.current_revision(); rev.has_value()) {
+            last_seen_revision_ = *rev;
+        }
         arm_poll_timer();
     }
 }
@@ -193,24 +195,34 @@ void SseHub::broadcast_snapshot(const Snapshot &snap) {
 }
 
 void SseHub::sync_from_db() {
-    if (sessions_.empty()) {
-        last_seen_revision_ = store_.current_revision();
+    auto rev = store_.current_revision();
+    if (!rev.has_value()) {
         return;
     }
-    std::int64_t rev = store_.current_revision();
-    if (rev == last_seen_revision_) {
+    if (sessions_.empty()) {
+        last_seen_revision_ = *rev;
+        return;
+    }
+    if (*rev == last_seen_revision_) {
         return;
     }
     std::vector<std::shared_ptr<SseSession>> current(sessions_.begin(),
                                                      sessions_.end());
     for (const auto &sess : current) {
-        if (store_.is_device_revoked(sess->device_id())) {
+        auto revoked = store_.is_device_revoked(sess->device_id());
+        if (revoked.has_value() && *revoked) {
             sess->close();
         }
     }
-    last_seen_revision_ = rev;
     if (!sessions_.empty()) {
-        broadcast_snapshot(store_.get_snapshot());
+        auto snap = store_.get_snapshot();
+        if (!snap.has_value()) {
+            return;
+        }
+        last_seen_revision_ = *rev;
+        broadcast_snapshot(*snap);
+    } else {
+        last_seen_revision_ = *rev;
     }
 }
 
@@ -269,9 +281,13 @@ void SseSession::start() {
     enqueue_frame(std::move(hdr));
 
     if (!closed_) {
-        Snapshot snap = store_.get_snapshot();
-        if (!last_event_id_.has_value() || *last_event_id_ != snap.revision) {
-            enqueue_frame(format_snapshot_frame(snap, cfg_.dns));
+        auto snap = store_.get_snapshot();
+        if (!snap.has_value()) {
+            close();
+            return;
+        }
+        if (!last_event_id_.has_value() || *last_event_id_ != snap->revision) {
+            enqueue_frame(format_snapshot_frame(*snap, cfg_.dns));
         }
     }
     if (!closed_) {
@@ -318,7 +334,8 @@ void SseSession::schedule_ping() {
             if (ec || self->closed_) {
                 return;
             }
-            if (self->store_.is_device_revoked(self->device_id_)) {
+            auto revoked = self->store_.is_device_revoked(self->device_id_);
+            if (revoked.has_value() && *revoked) {
                 self->close();
                 return;
             }
@@ -394,13 +411,17 @@ void HttpSession::start() {
 }
 
 void HttpSession::arm_read_timer() {
+    const std::uint64_t gen = ++read_gen_;
     read_timer_.expires_after(std::chrono::seconds(kHttpReadTimeoutSec));
     read_timer_.async_wait(
-        [weak = weak_from_this()](const beast::error_code &ec) {
+        [weak = weak_from_this(), gen](const beast::error_code &ec) {
             if (ec) {
                 return;
             }
             if (auto self = weak.lock()) {
+                if (self->read_gen_ != gen) {
+                    return;
+                }
                 beast::error_code sec;
                 self->socket_.shutdown(stream_protocol::socket::shutdown_both,
                                        sec);
@@ -410,6 +431,7 @@ void HttpSession::arm_read_timer() {
 }
 
 void HttpSession::cancel_read_timer() {
+    ++read_gen_;
     read_timer_.cancel();
 }
 
@@ -480,9 +502,11 @@ void HttpSession::do_read() {
                         return;
                     }
                     if (bec) {
-                        if (bec.category() ==
-                            http::make_error_code(http::error::bad_method)
-                                .category()) {
+                        if (bec != http::error::end_of_stream &&
+                            bec != http::error::partial_message &&
+                            bec.category() ==
+                                http::make_error_code(http::error::bad_method)
+                                    .category()) {
                             self->send_error(http::status::bad_request,
                                              "bad_request",
                                              "Malformed HTTP request", req_id,
@@ -695,7 +719,9 @@ void HttpSession::handle_endpoint(const http::request<http::string_body> &req,
         return;
     }
 
-    hub_.broadcast_snapshot(store_.get_snapshot());
+    if (auto snap = store_.get_snapshot(); snap.has_value()) {
+        hub_.broadcast_snapshot(*snap);
+    }
 
     nlohmann::json resp = {
         {"schema_version", 1},

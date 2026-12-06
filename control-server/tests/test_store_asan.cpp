@@ -123,7 +123,7 @@ void test_store_ipam_and_lifecycle() {
     {
         gcm::Store store;
         CHECK(store.open(db_path, subnet, &err));
-        CHECK(store.current_revision() == 0);
+        CHECK(store.current_revision().value_or(-1) == 0);
 
         // Usable hosts in 198.19.241.0/29 are .2..6 (5 hosts; .1 reserved).
         std::string tok1;
@@ -197,7 +197,7 @@ void test_store_ipam_and_lifecycle() {
 
         auto rev = store.revoke_device("dev-1");
         CHECK(rev.ok && rev.found);
-        CHECK(store.is_device_revoked("dev-1"));
+        CHECK(store.is_device_revoked("dev-1").value_or(false));
         CHECK(!store.authenticate_token(tok1).ok);
 
         auto rereg_rev = store.register_device("dev-1", make_wg_pubkey(1),
@@ -205,18 +205,20 @@ void test_store_ipam_and_lifecycle() {
         CHECK(!rereg_rev.ok && rereg_rev.http_status == 403);
 
         auto snap = store.get_snapshot();
-        CHECK(snap.revision == rev.revision);
-        CHECK(snap.peers.size() == 4);
+        CHECK(snap.has_value());
+        CHECK(snap->revision == rev.revision);
+        CHECK(snap->peers.size() == 4);
     }
 
     // Reopen existing DB verifies SQLite WAL persistence.
     {
         gcm::Store reopened;
         CHECK(reopened.open(db_path, subnet, &err));
-        CHECK(reopened.is_device_revoked("dev-1"));
+        CHECK(reopened.is_device_revoked("dev-1").value_or(false));
         auto snap = reopened.get_snapshot();
-        CHECK(snap.peers.size() == 4);
-        CHECK(snap.revision > 0);
+        CHECK(snap.has_value());
+        CHECK(snap->peers.size() == 4);
+        CHECK(snap->revision > 0);
     }
 
     // Revoking dev-1 and deleting dev-3 reclaim their IP slots.

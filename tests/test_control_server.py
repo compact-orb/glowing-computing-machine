@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration test suite for control-server gcm-control daemon (stdlib only)."""
+"""Integration test suite for control-server gcm-control daemon."""
 
 from __future__ import annotations
 
@@ -54,9 +54,13 @@ class UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
-def read_sse_event(fp, timeout_sec: float = 4.0) -> Tuple[Optional[int], Optional[str], Optional[dict], bool]:
+def read_sse_event(
+    fp, timeout_sec: float = 4.0
+) -> Tuple[Optional[int], Optional[str], Optional[dict], bool]:
     """Read next SSE frame or comment from an open HTTP stream socket."""
-    sock = fp.raw._sock if hasattr(fp, "raw") else None
+    sock = getattr(fp, "_sock", None) or getattr(
+        getattr(fp, "raw", None), "_sock", None
+    )
     if sock is not None:
         sock.settimeout(timeout_sec)
 
@@ -74,7 +78,9 @@ def read_sse_event(fp, timeout_sec: float = 4.0) -> Tuple[Optional[int], Optiona
             if saw_comment and not data_lines and event_name is None:
                 return None, None, None, True
             if data_lines or event_name is not None or event_id is not None:
-                payload = json.loads("\n".join(data_lines)) if data_lines else None
+                payload = (
+                    json.loads("\n".join(data_lines)) if data_lines else None
+                )
                 return event_id, event_name, payload, False
             continue
         if line.startswith(":"):
@@ -98,7 +104,9 @@ class DaemonFixture:
         self.boot_file = self.dir / "bootstrap.secret"
         self.control_secret = "control-secret-value-123"
         self.boot_secret = "boot-secret-value-456"
-        self.control_file.write_text(self.control_secret + "\n", encoding="utf-8")
+        self.control_file.write_text(
+            self.control_secret + "\n", encoding="utf-8"
+        )
         self.boot_file.write_text(self.boot_secret + "\n", encoding="utf-8")
         self.bin_path = resolve_binary()
         self.extra_args = extra_args or []
@@ -520,7 +528,7 @@ class TestControlServer(unittest.TestCase):
         self.assertEqual(ev_id, r2["revision"])
         self.assertEqual(len(snap["peers"]), 2)
 
-        # Connect dev-b SSE with matching Last-Event-ID -> skips snapshot, gets ping.
+        # Connect dev-b SSE with matching Last-Event-ID -> gets ping.
         st, _, sock_b, fp_b = self.fix.open_sse(
             r2["bearer_token"], last_event_id=str(ev_id)
         )
@@ -562,7 +570,9 @@ class TestControlServer(unittest.TestCase):
             r2["bearer_token"], last_event_id="0"
         )
         self.assertEqual(st, 200)
-        id_b2, name_b2, data_b2, ping_b2 = read_sse_event(fp_b2, timeout_sec=3.0)
+        id_b2, name_b2, data_b2, ping_b2 = read_sse_event(
+            fp_b2, timeout_sec=3.0
+        )
         self.assertFalse(ping_b2)
         self.assertEqual(name_b2, "snapshot")
         self.assertEqual(id_b2, ep["revision"])
@@ -598,7 +608,7 @@ class TestControlServer(unittest.TestCase):
         peers_s = {p["device_id"]: p for p in data_s["peers"]}
         self.assertEqual(peers_s["dev-b"]["endpoint_ip"], "198.51.100.56")
 
-        # Local --revoke drops dev-a's SSE stream and pushes updated peers to dev-b.
+        # Local --revoke drops dev-a's SSE stream and notifies dev-b.
         rev_res = subprocess.run(
             [self.fix.bin_path, "--db", self.fix.db_path, "--revoke", "dev-a"],
             check=True,
@@ -675,7 +685,10 @@ class TestControlServer(unittest.TestCase):
             st, _, reg = self.fix.request(
                 "POST",
                 "/v1/register",
-                body={"device_id": f"peer-{i:02d}", "wg_p2p_pubkey": make_pubkey(i)},
+                body={
+                    "device_id": f"peer-{i:02d}",
+                    "wg_p2p_pubkey": make_pubkey(i),
+                },
                 bearer=self.fix.boot_secret,
             )
             self.assertEqual(st, 200)
@@ -683,7 +696,7 @@ class TestControlServer(unittest.TestCase):
 
         st, _, slow_sock, slow_fp = self.fix.open_sse(toks[0], rcvbuf=4096)
         self.assertEqual(st, 200)
-        # Do NOT drain slow_fp; flood snapshots until kernel buf + 8 KiB queue overflow.
+        # Do not drain slow_fp; flood snapshots until queue overflows.
         for n in range(500):
             self.fix.request(
                 "POST",
@@ -745,7 +758,9 @@ class TestControlServer(unittest.TestCase):
         self.assertEqual(err["error"], "bad_request")
 
         # 405 Method Not Allowed & 404 Unknown Endpoint.
-        st, _, _ = self.fix.request("GET", "/v1/register", bearer=self.fix.boot_secret)
+        st, _, _ = self.fix.request(
+            "GET", "/v1/register", bearer=self.fix.boot_secret
+        )
         self.assertEqual(st, 405)
         st, _, _ = self.fix.request("GET", "/v1/endpoint", bearer="invalid")
         self.assertEqual(st, 405)
@@ -803,7 +818,7 @@ class TestControlServer(unittest.TestCase):
             sock.close()
         self.assertTrue(
             resp.startswith(b"HTTP/1.1 413"),
-            f"Expected HTTP 413 for oversized chunked body, got: {resp[:120]!r}",
+            f"Expected HTTP 413 for chunked overflow, got: {resp[:120]!r}",
         )
         self.fix.stop()
 

@@ -61,17 +61,25 @@ def make_handler(state: MockState):
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length).decode()
-            params = {k: v[0] for k, v in parse_qs(raw, keep_blank_values=True).items()}
+            params = {
+                k: v[0]
+                for k, v in parse_qs(raw, keep_blank_values=True).items()
+            }
             path = urlparse(self.path).path
             state.calls.append(("POST", path, dict(params)))
 
             err = self._check_headers(expect_form=True)
             if err:
-                return self._send_json(400, {"errorCode": 500, "errorMessage": err})
+                return self._send_json(
+                    400, {"errorCode": 500, "errorMessage": err}
+                )
             if not params.get("platform") or not params.get("app_version"):
                 return self._send_json(
                     200,
-                    {"errorCode": 500, "errorMessage": "Missing platform/app_version"},
+                    {
+                        "errorCode": 500,
+                        "errorMessage": "Missing platform/app_version",
+                    },
                 )
 
             if path == "/AuthToken/login":
@@ -81,9 +89,13 @@ def make_handler(state: MockState):
                     )
                 user = params.get("username", "")
                 if user == "user_502":
-                    return self._send_json(200, {"errorCode": 502, "errorMessage": "Bad user"})
+                    return self._send_json(
+                        200, {"errorCode": 502, "errorMessage": "Bad user"}
+                    )
                 if user == "user_707":
-                    return self._send_json(200, {"errorCode": 707, "errorMessage": "Rate limit"})
+                    return self._send_json(
+                        200, {"errorCode": 707, "errorMessage": "Rate limit"}
+                    )
                 state.token_seq += 1
                 tok = f"tok_{user}_{state.token_seq}"
                 state.issued_tokens.add(tok)
@@ -101,21 +113,39 @@ def make_handler(state: MockState):
                 sig = params.get("secure_token_sig", "")
                 exp_sig = hashlib.sha256((tok + SIG_TOKEN).encode()).hexdigest()
                 if sig != exp_sig or tok not in state.issued_tokens:
-                    return self._send_json(200, {"errorCode": 708, "errorMessage": "Bad sig"})
+                    return self._send_json(
+                        200, {"errorCode": 708, "errorMessage": "Bad sig"}
+                    )
                 state.issued_tokens.discard(tok)
                 user = params.get("username", "")
                 if user == "user_702" or params.get("password") == "wrongpass":
-                    return self._send_json(200, {"errorCode": 702, "errorMessage": "Bad creds"})
+                    return self._send_json(
+                        200, {"errorCode": 702, "errorMessage": "Bad creds"}
+                    )
                 if user == "user_706":
-                    return self._send_json(200, {"errorCode": 706, "errorMessage": "Banned account"})
-                if user == "user_captcha" and params.get("captcha_solution") != "9421":
-                    return self._send_json(200, {"errorCode": 702, "errorMessage": "Bad captcha"})
+                    return self._send_json(
+                        200,
+                        {"errorCode": 706, "errorMessage": "Banned account"},
+                    )
+                if (
+                    user == "user_captcha"
+                    and params.get("captcha_solution") != "9421"
+                ):
+                    return self._send_json(
+                        200, {"errorCode": 702, "errorMessage": "Bad captcha"}
+                    )
                 if user == "user_2fa":
                     c2fa = params.get("2fa_code", "")
                     if not c2fa:
-                        return self._send_json(200, {"errorCode": 1340, "errorMessage": "Need 2FA"})
+                        return self._send_json(
+                            200,
+                            {"errorCode": 1340, "errorMessage": "Need 2FA"},
+                        )
                     if c2fa != "123456":
-                        return self._send_json(200, {"errorCode": 1341, "errorMessage": "Bad 2FA"})
+                        return self._send_json(
+                            200,
+                            {"errorCode": 1341, "errorMessage": "Bad 2FA"},
+                        )
                 sess = f"sess-{user}"
                 state.active_sessions[sess] = 1
                 return self._send_json(
@@ -125,16 +155,26 @@ def make_handler(state: MockState):
             if path == "/WgConfigs/init":
                 sess = self._bearer()
                 if sess not in state.active_sessions:
-                    return self._send_json(200, {"errorCode": 701, "errorMessage": "Bad session"})
+                    return self._send_json(
+                        200, {"errorCode": 701, "errorMessage": "Bad session"}
+                    )
                 dev = params.get("device_id", "")
                 pub = params.get("wg_pubkey", "")
                 if dev == "retry-1310" and dev not in state.retry_1310_seen:
                     state.retry_1310_seen.add(dev)
-                    return self._send_json(200, {"errorCode": 1310, "errorMessage": "Retry"})
+                    return self._send_json(
+                        200, {"errorCode": 1310, "errorMessage": "Retry"}
+                    )
                 force = params.get("force_init", "0") == "1"
-                if dev not in state.used_slots and len(state.used_slots) >= state.slot_limit:
+                if (
+                    dev not in state.used_slots
+                    and len(state.used_slots) >= state.slot_limit
+                ):
                     if not force:
-                        return self._send_json(200, {"errorCode": 1313, "errorMessage": "Key limit"})
+                        return self._send_json(
+                            200,
+                            {"errorCode": 1313, "errorMessage": "Key limit"},
+                        )
                     state.used_slots.clear()
                 state.used_slots.add(dev)
                 return self._send_json(
@@ -142,7 +182,10 @@ def make_handler(state: MockState):
                     {
                         "data": {
                             "config": {
-                                "PresharedKey": "cHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcGs=",
+                                "PresharedKey": (
+                                    "cHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcH"
+                                    "NrcGs="
+                                ),
                                 "AllowedIPs": "0.0.0.0/0",
                                 "AllowedIPsV6": "::/0",
                                 "HashedCIDR": ["100.64.0.0/10"],
@@ -154,7 +197,9 @@ def make_handler(state: MockState):
                     },
                 )
 
-            return self._send_json(404, {"errorCode": 404, "errorMessage": "Not found"})
+            return self._send_json(
+                404, {"errorCode": 404, "errorMessage": "Not found"}
+            )
 
         def do_GET(self):
             parsed = urlparse(self.path)
@@ -164,17 +209,23 @@ def make_handler(state: MockState):
 
             err = self._check_headers(expect_form=False)
             if err:
-                return self._send_json(400, {"errorCode": 500, "errorMessage": err})
+                return self._send_json(
+                    400, {"errorCode": 500, "errorMessage": err}
+                )
 
             if path == "/MyIp":
                 if self._bearer() != "0":
-                    return self._send_json(200, {"errorCode": 500, "errorMessage": "Need Bearer 0"})
+                    return self._send_json(
+                        200, {"errorCode": 500, "errorMessage": "Need Bearer 0"}
+                    )
                 return self._send_json(
                     200, {"data": {"user_ip": "203.0.113.55", "our_ip": 1}}
                 )
 
             if self._bearer() not in state.active_sessions:
-                return self._send_json(200, {"errorCode": 701, "errorMessage": "Bad session"})
+                return self._send_json(
+                    200, {"errorCode": 701, "errorMessage": "Bad session"}
+                )
 
             if path == "/PortMap":
                 return self._send_json(
@@ -182,8 +233,16 @@ def make_handler(state: MockState):
                     {
                         "data": {
                             "portmap": [
-                                {"heading": "IKEv2", "use": "ip", "ports": ["500"]},
-                                {"heading": "WireGuard", "use": "ip3", "ports": ["443", "53"]},
+                                {
+                                    "heading": "IKEv2",
+                                    "use": "ip",
+                                    "ports": ["500"],
+                                },
+                                {
+                                    "heading": "WireGuard",
+                                    "use": "ip3",
+                                    "ports": ["443", "53"],
+                                },
                             ]
                         }
                     },
@@ -205,7 +264,10 @@ def make_handler(state: MockState):
                                 "status": 1,
                                 "p2p": 1,
                                 "premium": 1,
-                                "wg_pubkey": "f/HLeQf1Bp6MpVZIbpQzjg8/Zb5kQB6hpwtbIsBgCHE=",
+                                "wg_pubkey": (
+                                    "f/HLeQf1Bp6MpVZIbpQzjg8/Zb5kQB6hpwtbIsBg"
+                                    "CHE="
+                                ),
                                 "wg_endpoint": "ash.example.net",
                                 "ovpn_x509": "ash",
                                 "link_speed": 10000,
@@ -218,7 +280,10 @@ def make_handler(state: MockState):
                                 "status": 1,
                                 "p2p": 0,
                                 "premium": 0,
-                                "wg_pubkey": "v8yTgxOMZjdZkCUoBVMUOiDBYgaNzQ9OfXc+uz2GUDc=",
+                                "wg_pubkey": (
+                                    "v8yTgxOMZjdZkCUoBVMUOiDBYgaNzQ9OfXc+uz2G"
+                                    "UDc="
+                                ),
                                 "wg_endpoint": "mia.example.net",
                                 "ovpn_x509": "mia",
                                 "link_speed": 10000,
@@ -318,20 +383,26 @@ def make_handler(state: MockState):
                         )
                 return self._send_json(200, {"data": {"servers": srvs}})
 
-            return self._send_json(404, {"errorCode": 404, "errorMessage": "Not found"})
+            return self._send_json(
+                404, {"errorCode": 404, "errorMessage": "Not found"}
+            )
 
         def do_DELETE(self):
             parsed = urlparse(self.path)
             path = parsed.path
             err = self._check_headers(expect_form=False)
             if err:
-                return self._send_json(400, {"errorCode": 500, "errorMessage": err})
+                return self._send_json(
+                    400, {"errorCode": 500, "errorMessage": err}
+                )
             if path == "/Session":
                 sess = self._bearer()
                 state.deleted_sessions.append(sess)
                 state.active_sessions.pop(sess, None)
                 return self._send_json(200, {"data": {"success": 1}})
-            return self._send_json(404, {"errorCode": 404, "errorMessage": "Not found"})
+            return self._send_json(
+                404, {"errorCode": 404, "errorMessage": "Not found"}
+            )
 
     return Handler
 

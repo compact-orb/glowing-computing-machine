@@ -447,14 +447,6 @@ _setup_wg_p2p_overlay() {
         "${P2P_LISTEN_PORT:-0}" "${p2p_json}"
 }
 
-_find_peers_json() {
-    if [[ -r /run/gcm-sync/peers.json ]]; then
-        printf '/run/gcm-sync/peers.json\n'
-    elif [[ -r /var/lib/gcm-sync/peers.json ]]; then
-        printf '/var/lib/gcm-sync/peers.json\n'
-    fi
-}
-
 _GCM_RECOVER_SET_RESOLVE=0
 _GCM_RECOVER_ACTIVE=0
 _GCM_RECOVER_PREV_V4=""
@@ -476,8 +468,10 @@ _recover_cleanup() {
             rules_install "${_GCM_RECOVER_HAS_WSP2P}" \
                 "${_GCM_RECOVER_HAS_WGP2P}" "${_GCM_RECOVER_HAS_V6}" \
                 2>/dev/null || true
+            local rec_peers=""
+            rec_peers="$(find_peers_json || true)"
             dns_apply "${GCM_IF_INET}" "${_GCM_RECOVER_PREV_DNS}" \
-                2>/dev/null || true
+                "${_GCM_RECOVER_HAS_V6}" "${rec_peers}" 2>/dev/null || true
         else
             dns_revert "${GCM_IF_INET}" || true
             rules_teardown || true
@@ -579,36 +573,43 @@ _write_tunnels_state_json() {
     tunnels_state_write "${state_dir}" "${meta_json}"
 }
 
+_init_ws_p2p_transport() {
+    local cfg_dir="$1"
+    local tmp_dir="$2"
+    local _out_line="$3"
+    [[ -n "${SESSION_AUTH_HASH}" ]] ||
+        die "WS_P2P_ENABLED=1 requires Windscribe auth; run 'gcm login'."
+    [[ -r "${cfg_dir}/wg_p2p_transport.key" ]] ||
+        die "Missing ${cfg_dir}/wg_p2p_transport.key; re-run 'gcm login'."
+    local node_p2p="${tmp_dir}/node_p2p.json"
+    local init_p2p="${tmp_dir}/init_p2p.json"
+    ws_select_node "${SESSION_AUTH_HASH}" "${WS_P2P_LOCATION}" "" 1 \
+        "${WS_IS_PREMIUM:-0}" "${WS_PORT}" "${node_p2p}"
+    ws_wg_init "${SESSION_AUTH_HASH}" \
+        "$(<"${cfg_dir}/wg_p2p_transport.pub")" "${DEVICE_ID_P2P}" 0 \
+        "${init_p2p}"
+    local line
+    line="$(_configure_ws_p2p_dev "${cfg_dir}" "${node_p2p}" "${init_p2p}")"
+    printf -v "${_out_line}" '%s' "${line}"
+}
+
 _reconcile_init_p2p_only() {
     local cfg_dir="$1"
     local state_dir="$2"
 
     local tmp_dir p_c4="" p_ep="" p_port="" p_key="" p_v4="" p_mtu=""
-    local has_ws_p2p=0 has_wg_p2p=0
+    local has_ws_p2p=0 has_wg_p2p=0 p2p_line=""
     gcm_mktemp_dir tmp_dir
 
     if ((WS_P2P_ENABLED == 1)); then
         config_load_auth "${cfg_dir}"
-        [[ -n "${SESSION_AUTH_HASH}" ]] ||
-            die "WS_P2P_ENABLED=1 requires Windscribe auth; run 'gcm login'."
-        [[ -r "${cfg_dir}/wg_p2p_transport.key" ]] ||
-            die "Missing ${cfg_dir}/wg_p2p_transport.key; re-run 'gcm login'."
-        local node_p2p="${tmp_dir}/node_p2p.json"
-        local init_p2p="${tmp_dir}/init_p2p.json"
-        ws_select_node "${SESSION_AUTH_HASH}" "${WS_P2P_LOCATION}" "" 1 \
-            "${WS_IS_PREMIUM:-0}" "${WS_PORT}" "${node_p2p}"
-        ws_wg_init "${SESSION_AUTH_HASH}" \
-            "$(<"${cfg_dir}/wg_p2p_transport.pub")" "${DEVICE_ID_P2P}" 0 \
-            "${init_p2p}"
-        local p2p_line
-        p2p_line="$(_configure_ws_p2p_dev "${cfg_dir}" "${node_p2p}" \
-            "${init_p2p}")"
+        _init_ws_p2p_transport "${cfg_dir}" "${tmp_dir}" p2p_line
         IFS='|' read -r p_ep p_port p_key p_v4 p_c4 p_mtu <<<"${p2p_line}"
         has_ws_p2p=1
     fi
 
     local peers_f=""
-    peers_f="$(_find_peers_json || true)"
+    peers_f="$(find_peers_json || true)"
     config_load_p2p "${cfg_dir}"
     if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
         is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
@@ -678,25 +679,15 @@ _reconcile_init_impl() {
         <<<"${inet_line}"
 
     local has_ws_p2p=0 p_c4="" p_ep="" p_port="" p_key="" p_v4="" p_mtu=""
+    local p2p_line=""
     if ((WS_P2P_ENABLED == 1)); then
-        [[ -r "${cfg_dir}/wg_p2p_transport.key" ]] ||
-            die "Missing ${cfg_dir}/wg_p2p_transport.key; re-run 'gcm login'."
-        local node_p2p="${tmp_dir}/node_p2p.json"
-        local init_p2p="${tmp_dir}/init_p2p.json"
-        ws_select_node "${SESSION_AUTH_HASH}" "${WS_P2P_LOCATION}" "" 1 \
-            "${WS_IS_PREMIUM:-0}" "${WS_PORT}" "${node_p2p}"
-        ws_wg_init "${SESSION_AUTH_HASH}" \
-            "$(<"${cfg_dir}/wg_p2p_transport.pub")" "${DEVICE_ID_P2P}" 0 \
-            "${init_p2p}"
-        local p2p_line
-        p2p_line="$(_configure_ws_p2p_dev "${cfg_dir}" "${node_p2p}" \
-            "${init_p2p}")"
+        _init_ws_p2p_transport "${cfg_dir}" "${tmp_dir}" p2p_line
         IFS='|' read -r p_ep p_port p_key p_v4 p_c4 p_mtu <<<"${p2p_line}"
         has_ws_p2p=1
     fi
 
     local has_wg_p2p=0 wg_p2p_ip="" peers_f=""
-    peers_f="$(_find_peers_json || true)"
+    peers_f="$(find_peers_json || true)"
     config_load_p2p "${cfg_dir}"
     if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
         is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
@@ -853,7 +844,7 @@ _reconcile_inet_only_impl() {
     [[ -n "${i_v6}" ]] && has_v6=1
 
     local peers_f=""
-    peers_f="$(_find_peers_json || true)"
+    peers_f="$(find_peers_json || true)"
     fw_apply_ruleset "${i_v4}" "${i_v6}" "${wg_p2p_v4}" \
         "${api_port}" "${api_ips[@]}"
     rules_install "${has_ws_p2p}" "${has_wg_p2p}" "${has_v6}"
@@ -900,11 +891,12 @@ _reconcile_delta_impl() {
         fi
         config_load_p2p "${cfg_dir}"
         local peers_f=""
-        peers_f="$(_find_peers_json || true)"
+        peers_f="$(find_peers_json || true)"
         if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
             is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
             if ! _run_ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
-                _setup_wg_p2p_overlay "${cfg_dir}" "${peers_f}"
+                _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}"
+                return 0
             else
                 wg_apply_peers "${GCM_IF_P2P}" "${cfg_dir}/wg_p2p.key" \
                     "${P2P_LISTEN_PORT:-0}" "${peers_f}"
@@ -923,9 +915,13 @@ _reconcile_delta_impl() {
     if wg_has_stale_handshake "${HANDSHAKE_STALE_SEC}" "${GCM_IF_INET}"; then
         stale_inet=1
     fi
-    if ((WS_P2P_ENABLED == 1)) && wg_has_stale_handshake \
-        "${HANDSHAKE_STALE_SEC}" "${GCM_IF_WSP2P}" "${GCM_P2P_NS}"; then
-        stale_p2p=1
+    if ((WS_P2P_ENABLED == 1)); then
+        if ! _ns_ip "${GCM_P2P_NS}" link show \
+            dev "${GCM_IF_WSP2P}" >/dev/null 2>&1 ||
+            wg_has_stale_handshake "${HANDSHAKE_STALE_SEC}" \
+                "${GCM_IF_WSP2P}" "${GCM_P2P_NS}"; then
+            stale_p2p=1
+        fi
     fi
 
     if ((stale_p2p == 1)); then
@@ -972,10 +968,13 @@ _reconcile_delta_impl() {
 
     config_load_p2p "${cfg_dir}"
     if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
-        is_valid_ipv4 "${P2P_ASSIGNED_IP}" &&
-        _run_ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
+        is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
+        if ! _run_ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
+            _reconcile_init_impl
+            return 0
+        fi
         local peers_f inner_mtu cur_p2p_mtu=""
-        peers_f="$(_find_peers_json || true)"
+        peers_f="$(find_peers_json || true)"
         wg_apply_peers "${GCM_IF_P2P}" "${cfg_dir}/wg_p2p.key" \
             "${P2P_LISTEN_PORT:-0}" "${peers_f}"
         if ((WS_P2P_ENABLED == 1)); then

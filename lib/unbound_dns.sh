@@ -61,9 +61,6 @@ dns_upstream_ips() {
         ip="${hp%%@*}"
         ip="${ip#[}"
         ip="${ip%]}"
-        if [[ "${ip}" =~ ^(.+):[0-9]+$ ]] && [[ "${ip}" != *:*:* ]]; then
-            ip="${BASH_REMATCH[1]}"
-        fi
         if [[ "${ip}" == *:* ]]; then
             ipv6_expand_bytes "${ip}" _u || continue
             out_v6+=("${ip}")

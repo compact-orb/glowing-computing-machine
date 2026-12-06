@@ -124,15 +124,15 @@ public:
 
     RevokeResult revoke_device(const std::string &device_id);
 
-    std::int64_t current_revision();
-    Snapshot get_snapshot();
-    bool is_device_revoked(const std::string &device_id);
+    std::optional<std::int64_t> current_revision();
+    std::optional<Snapshot> get_snapshot();
+    std::optional<bool> is_device_revoked(const std::string &device_id);
 
 private:
     bool exec_sql(const char *sql, std::string *err_msg);
-    std::int64_t read_revision_locked();
+    std::optional<std::int64_t> read_revision_locked();
     bool bump_revision_locked(std::int64_t *new_rev, std::string *err_msg);
-    std::vector<PeerRecord> fetch_active_peers_locked();
+    std::optional<std::vector<PeerRecord>> fetch_active_peers_locked();
 
     sqlite3 *db_ = nullptr;
     SubnetRange subnet_{};

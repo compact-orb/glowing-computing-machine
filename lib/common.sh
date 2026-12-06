@@ -667,6 +667,14 @@ is_valid_cidr() {
     is_valid_ipv4 "${addr}"
 }
 
+find_peers_json() {
+    if [[ -r /run/gcm-sync/peers.json ]]; then
+        printf '/run/gcm-sync/peers.json\n'
+    elif [[ -r /var/lib/gcm-sync/peers.json ]]; then
+        printf '/var/lib/gcm-sync/peers.json\n'
+    fi
+}
+
 with_flock() {
     local lock_file="${1:?missing lock path}"
     shift

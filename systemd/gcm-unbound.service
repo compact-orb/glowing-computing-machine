@@ -38,7 +38,8 @@ RestrictSUIDSGID=yes
 RuntimeDirectory=gcm-unbound
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
-SystemCallFilter=~@privileged @resources @mount @swap @reboot @obsolete @debug @module @raw-io @cpu-emulation
+SystemCallFilter=~@privileged @resources @mount @swap @reboot @obsolete \
+    @debug @module @raw-io @cpu-emulation
 TemporaryFileSystem=/etc/unbound
 Type=simple
 UMask=0027

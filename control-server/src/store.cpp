@@ -10,6 +10,7 @@
 #include <charconv>
 #include <ctime>
 #include <unordered_set>
+#include <utility>
 
 namespace gcm {
 
@@ -582,8 +583,9 @@ INSERT OR IGNORE INTO meta (key, value) VALUES ('revision', '0');
                       "NOT NULL DEFAULT '';", &init_err)) {
             return fail_open(std::move(init_err));
         }
-        if (!exec_sql("UPDATE devices SET assigned_ip = ('revoked:' || device_id) "
-                      "WHERE revoked != 0 AND assigned_ip NOT LIKE 'revoked:%';",
+        if (!exec_sql("UPDATE devices SET assigned_ip = "
+                      "('revoked:' || device_id) WHERE revoked != 0 AND "
+                      "assigned_ip NOT LIKE 'revoked:%';",
                       &init_err)) {
             return fail_open(std::move(init_err));
         }
@@ -605,18 +607,18 @@ INSERT OR IGNORE INTO meta (key, value) VALUES ('revision', '0');
     return true;
 }
 
-std::int64_t Store::read_revision_locked() {
+std::optional<std::int64_t> Store::read_revision_locked() {
     StmtGuard st;
     if (sqlite3_prepare_v2(
             db_,
             "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'revision';",
             -1, &st.stmt, nullptr) != SQLITE_OK) {
-        return 0;
+        return std::nullopt;
     }
     if (sqlite3_step(st.stmt) == SQLITE_ROW) {
         return sqlite3_column_int64(st.stmt, 0);
     }
-    return 0;
+    return std::nullopt;
 }
 
 bool Store::bump_revision_locked(std::int64_t *new_rev, std::string *err_msg) {
@@ -626,20 +628,29 @@ bool Store::bump_revision_locked(std::int64_t *new_rev, std::string *err_msg) {
             err_msg)) {
         return false;
     }
-    *new_rev = read_revision_locked();
+    auto rev = read_revision_locked();
+    if (!rev.has_value()) {
+        if (err_msg != nullptr) {
+            *err_msg = "Failed to read meta.revision";
+        }
+        return false;
+    }
+    *new_rev = *rev;
     return true;
 }
 
-std::vector<PeerRecord> Store::fetch_active_peers_locked() {
+std::optional<std::vector<PeerRecord>> Store::fetch_active_peers_locked() {
     std::vector<PeerRecord> peers;
     StmtGuard st;
     const char *sql =
         "SELECT device_id, hostname, wg_p2p_pubkey, assigned_ip, endpoint_ip, "
-        "endpoint_port FROM devices WHERE revoked = 0 ORDER BY assigned_ip ASC;";
+        "endpoint_port FROM devices WHERE revoked = 0 "
+        "ORDER BY assigned_ip ASC;";
     if (sqlite3_prepare_v2(db_, sql, -1, &st.stmt, nullptr) != SQLITE_OK) {
-        return peers;
+        return std::nullopt;
     }
-    while (sqlite3_step(st.stmt) == SQLITE_ROW) {
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(st.stmt)) == SQLITE_ROW) {
         PeerRecord p;
         p.device_id = col_opt_text(st.stmt, 0).value_or("");
         p.hostname = col_opt_text(st.stmt, 1).value_or("");
@@ -651,40 +662,49 @@ std::vector<PeerRecord> Store::fetch_active_peers_locked() {
         }
         peers.push_back(std::move(p));
     }
+    if (rc != SQLITE_DONE) {
+        return std::nullopt;
+    }
     return peers;
 }
 
-std::int64_t Store::current_revision() {
+std::optional<std::int64_t> Store::current_revision() {
     return read_revision_locked();
 }
 
-Snapshot Store::get_snapshot() {
+std::optional<Snapshot> Store::get_snapshot() {
     Snapshot snap;
     TxGuard tx(db_);
     if (!tx.begin(nullptr, true)) {
-        return snap;
+        return std::nullopt;
     }
-    snap.revision = read_revision_locked();
-    snap.peers = fetch_active_peers_locked();
-    if (!tx.commit(nullptr)) {
-        return {};
+    auto rev = read_revision_locked();
+    auto peers = fetch_active_peers_locked();
+    if (!rev.has_value() || !peers.has_value() || !tx.commit(nullptr)) {
+        return std::nullopt;
     }
+    snap.revision = *rev;
+    snap.peers = std::move(*peers);
     return snap;
 }
 
-bool Store::is_device_revoked(const std::string &device_id) {
+std::optional<bool> Store::is_device_revoked(const std::string &device_id) {
     StmtGuard st;
     if (sqlite3_prepare_v2(
             db_, "SELECT revoked FROM devices WHERE device_id = ?1;",
             -1, &st.stmt, nullptr) != SQLITE_OK) {
-        return true;
+        return std::nullopt;
     }
     sqlite3_bind_text(st.stmt, 1, device_id.c_str(),
                       static_cast<int>(device_id.size()), SQLITE_TRANSIENT);
-    if (sqlite3_step(st.stmt) != SQLITE_ROW) {
+    int rc = sqlite3_step(st.stmt);
+    if (rc == SQLITE_ROW) {
+        return sqlite3_column_int(st.stmt, 0) != 0;
+    }
+    if (rc == SQLITE_DONE) {
         return true;
     }
-    return sqlite3_column_int(st.stmt, 0) != 0;
+    return std::nullopt;
 }
 
 AuthResult Store::authenticate_token(std::string_view bearer_token) {
@@ -861,9 +881,10 @@ RegisterResult Store::register_device(
                 return out;
             }
             auto peers = fetch_active_peers_locked();
-            if (!tx.commit(&err_msg)) {
+            if (!peers.has_value() || !tx.commit(&err_msg)) {
                 out.error_code = "db_error";
-                out.error_message = err_msg;
+                out.error_message = peers.has_value() ? err_msg
+                                                      : sqlite3_errmsg(db_);
                 return out;
             }
             out.ok = true;
@@ -873,7 +894,7 @@ RegisterResult Store::register_device(
             out.assigned_ip = cur_ip;
             out.revision = rev;
             out.bearer_token = raw_tok;
-            out.peers = std::move(peers);
+            out.peers = std::move(*peers);
             return out;
         }
     }
@@ -971,9 +992,10 @@ RegisterResult Store::register_device(
         return out;
     }
     auto peers = fetch_active_peers_locked();
-    if (!tx.commit(&err_msg)) {
+    if (!peers.has_value() || !tx.commit(&err_msg)) {
         out.error_code = "db_error";
-        out.error_message = err_msg;
+        out.error_message = peers.has_value() ? err_msg
+                                              : sqlite3_errmsg(db_);
         return out;
     }
 
@@ -984,7 +1006,7 @@ RegisterResult Store::register_device(
     out.assigned_ip = std::move(chosen_ip);
     out.revision = rev;
     out.bearer_token = std::move(raw_tok);
-    out.peers = std::move(peers);
+    out.peers = std::move(*peers);
     return out;
 }
 

@@ -453,10 +453,6 @@ ws_myip() {
     printf '%s\n' "${ip}"
 }
 
-_ensure_local_wg_key() {
-    ensure_wg_keypair "$@"
-}
-
 ws_login_interactive() {
     local config_dir="${1:?missing config dir}"
     local state_dir="${2:?missing state dir}"
@@ -485,7 +481,10 @@ ws_login_interactive() {
             die "AuthToken/login failed (curl exit ${rc}, HTTP ${hc:-000})."
 
         local ec
-        ec="$(jq -r '.errorCode // 0' "${auth_f}")"
+        ec="$(jq -r '.errorCode // 0' "${auth_f}" 2>/dev/null ||
+            printf 'parse_err')"
+        [[ "${ec}" != "parse_err" ]] ||
+            die "AuthToken/login returned non-JSON HTTP ${hc:-000}."
         if [[ "${ec}" == "502" ]]; then
             die "Windscribe rejected username (502); verify your username."
         elif [[ "${ec}" == "707" ]]; then
@@ -534,7 +533,10 @@ ws_login_interactive() {
             rc=$?
         ((rc == 0)) ||
             die "Session login failed (curl exit ${rc}, HTTP ${hc:-000})."
-        ec="$(jq -r '.errorCode // 0' "${sess_f}")"
+        ec="$(jq -r '.errorCode // 0' "${sess_f}" 2>/dev/null ||
+            printf 'parse_err')"
+        [[ "${ec}" != "parse_err" ]] ||
+            die "Session login returned non-JSON HTTP ${hc:-000}."
         if [[ "${ec}" == "0" ]]; then
             break
         fi
@@ -596,13 +598,13 @@ ws_login_interactive() {
         write_file_atomic "${config_dir}/${slot}.psk" "0600" "${psk}"$'\n'
     }
 
-    _ensure_local_wg_key "${config_dir}/wg_inet.key" \
+    ensure_wg_keypair "${config_dir}/wg_inet.key" \
         "${config_dir}/wg_inet.pub"
     _ws_init_and_save_psk "wg_inet" "${DEVICE_ID_INET}" \
         "${tmp_dir}/wg_init.json"
 
     if ((WS_P2P_ENABLED == 1)); then
-        _ensure_local_wg_key "${config_dir}/wg_p2p_transport.key" \
+        ensure_wg_keypair "${config_dir}/wg_p2p_transport.key" \
             "${config_dir}/wg_p2p_transport.pub"
         _ws_init_and_save_psk "wg_p2p_transport" "${DEVICE_ID_P2P}" \
             "${tmp_dir}/wg_p2p_init.json"

@@ -194,7 +194,7 @@ _print_status_human() {
     jq -r '
         "ws-inet: " + (if .ws_inet_enabled then
             "up=\(.ws_inet.up) mtu=\(.ws_inet.mtu) host=\(.ws_inet.host // "-")"
-            else "disabled (p2p-only)" end), # gcm-lint: long-line
+            else "disabled (p2p-only)" end),
         "ws-p2p:  " + (if .ws_p2p then
             "up=\(.ws_p2p.up) mtu=\(.ws_p2p.mtu)"
             else "disabled" end),
@@ -234,9 +234,11 @@ gcm_cmd_doctor() {
     local payload rc=0
     payload="$(_collect_status_json)"
 
-    local inet_en inet_up wgp2p_up fw_ok api_cnt rule_cnt p600 stub_ok ws_dns
+    local inet_en inet_up wsp2p_up wgp2p_up fw_ok api_cnt rule_cnt p600
+    local stub_ok ws_dns
     inet_en="$(jq -r '.ws_inet_enabled' <<<"${payload}")"
     inet_up="$(jq -r '.ws_inet.up' <<<"${payload}")"
+    wsp2p_up="$(jq -r '.ws_p2p.up // false' <<<"${payload}")"
     wgp2p_up="$(jq -r '.wg_p2p.up' <<<"${payload}")"
     fw_ok="$(jq -r '.firewall.table_present' <<<"${payload}")"
     api_cnt="$(jq -r '.firewall.api_ips_count' <<<"${payload}")"
@@ -277,6 +279,11 @@ gcm_cmd_doctor() {
                 "'gcm reconcile --init'."
             rc=1
         }
+        if ((${WS_P2P_ENABLED:-0} == 1)) && [[ "${wsp2p_up}" != "true" ]]; then
+            log_error "ws-p2p is down while WS_P2P_ENABLED=1; run" \
+                "'gcm reconcile --init'."
+            rc=1
+        fi
         ((rule_cnt >= 2)) || {
             log_error "Missing P2P policy routing rules (${rule_cnt});" \
                 "run 'gcm reconcile --init'."

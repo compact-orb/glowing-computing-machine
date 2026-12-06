@@ -38,5 +38,8 @@ TimeoutStopSec=30
 Type=oneshot
 
 [Install]
-Also=gcm-reconcile-watchdog.timer gcm-reconcile.path gcm-sync.service gcm-unbound.service
+Also=gcm-reconcile-watchdog.timer
+Also=gcm-reconcile.path
+Also=gcm-sync.service
+Also=gcm-unbound.service
 WantedBy=multi-user.target

@@ -142,13 +142,31 @@ for p in check_files:
     raw = p.read_bytes()
     if raw.endswith(b"\n\n") or not raw.endswith(b"\n"):
         errors.append(f"{p}: must end with a single trailing newline")
+    check_len = p.parent in {
+        root / "control-server" / "src",
+        root / "examples",
+        root / "tests",
+    } or (
+        p.parent == root / "systemd"
+        and p.suffix in {".service", ".path", ".timer"}
+    )
+    if check_len:
+        for idx, line in enumerate(p.read_text().splitlines(), 1):
+            if len(line) > 80 and not line.rstrip().endswith(
+                "# gcm-lint: long-line"
+            ):
+                errors.append(f"{p}:{idx}: line length {len(line)} > 80")
     if p.parent.name == "systemd" and (
         p.suffix in {".service", ".path", ".timer"} or p.name.endswith(".conf")
     ):
         section = None
         keys = []
+        cont = False
         for idx, line in enumerate(p.read_text().splitlines(), 1):
             st = line.strip()
+            if cont:
+                cont = line.rstrip().endswith("\\")
+                continue
             if not st or st.startswith("#"):
                 continue
             if st.startswith("[") and st.endswith("]"):
@@ -156,6 +174,7 @@ for p in check_files:
                 keys = []
             elif "=" in line:
                 k = line.split("=", 1)[0].strip()
+                cont = line.rstrip().endswith("\\")
                 if k == "keyfile":
                     continue
                 if keys and k < keys[-1]:

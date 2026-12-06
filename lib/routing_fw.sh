@@ -140,11 +140,7 @@ fw_render_ruleset() {
 
     local -a dns4=() dns6=()
     local peers_f=""
-    if [[ -r /run/gcm-sync/peers.json ]]; then
-        peers_f="/run/gcm-sync/peers.json"
-    elif [[ -r /var/lib/gcm-sync/peers.json ]]; then
-        peers_f="/var/lib/gcm-sync/peers.json"
-    fi
+    peers_f="$(find_peers_json || true)"
     dns_upstream_ips dns4 dns6 "${peers_f}"
 
     local ex4_str ex6_str api_str d4_str d6_str
@@ -323,8 +319,6 @@ fw_render_ruleset() {
     _nft_rule output 'oifname "ws-inet" meta nfproto ipv4 counter accept'
     if [[ -n "${ws_inet_v6}" ]]; then
         _nft_rule output 'oifname "ws-inet" meta nfproto ipv6 counter accept'
-        _nft_rule output \
-            'oifname "ws-inet" icmpv6 type { 1, 2, 3, 4 } counter accept'
     fi
     _nft_rule output \
         'meta nfproto ipv4 udp sport 68 udp dport 67 counter accept'
@@ -337,18 +331,6 @@ fw_render_ruleset() {
         'meta l4proto udp meta mark & 0xfff00 == 0x51800 counter accept'
     _nft_rule output \
         "ip daddr @api_ips tcp dport ${api_port} counter accept"
-    if [[ "${DNS_MODE}" == "dot" ]]; then
-        if ((${#dns4[@]} > 0)); then
-            _nft_rule output \
-                'oifname "ws-inet" ip daddr @dns_upstreams_v4' \
-                'tcp dport 853 counter accept'
-        fi
-        if [[ -n "${ws_inet_v6}" ]] && ((${#dns6[@]} > 0)); then
-            _nft_rule output \
-                'oifname "ws-inet" ip6 daddr @dns_upstreams_v6' \
-                'tcp dport 853 counter accept'
-        fi
-    fi
     _nft_rule output \
         'oifname != "ws-inet" ip daddr @excludes_v4 counter accept'
     _nft_rule output \

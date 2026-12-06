@@ -2,6 +2,7 @@
 #include "store.hpp"
 
 #include <cctype>
+#include <chrono>
 #include <csignal>
 #include <cerrno>
 #include <cstring>
@@ -43,10 +44,10 @@ void print_usage(const char *prog) {
               << "  --bootstrap-secret-file <path>   Bootstrap secret file\n"
               << "  --db <path>                      SQLite DB path\n"
               << "  --dns-domain <domain>            Internal P2P DNS suffix\n"
-              << "  --dns-upstream <ip@port#sni>     DoT upstream (repeatable)\n"
+              << "  --dns-upstream <ip@port#sni>     DoT upstream (repeat)\n"
               << "  --control-secret-file <path>     X-Control-Secret file\n"
               << "  -h, --help                       Show this help message\n"
-              << "  --max-sse-clients <N>            Max concurrent SSE streams\n"
+              << "  --max-sse-clients <N>            Max SSE client count\n"
               << "  --max-sse-queue-bytes <N>        Slow-client drop limit\n"
               << "  --ping-interval-sec <N>          SSE ping seconds (0=off)\n"
               << "  --rate-limit-burst <float>       Token bucket burst cap\n"
@@ -54,7 +55,7 @@ void print_usage(const char *prog) {
               << "  --revoke <device_id>             Revoke peer locally\n"
               << "  --socket <path>                  Unix socket path\n"
               << "  --sse-max-age-sec <N>            SSE recycle age (0=off)\n"
-              << "  --subnet <cidr>                  RFC2544 CIDR (198.18/15)\n";
+              << "  --subnet <cidr>                  RFC2544 CIDR\n";
 }
 
 template <typename Fn>

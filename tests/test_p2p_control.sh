@@ -373,8 +373,8 @@ if "${REPO_ROOT}/bin/gcm" --dry-run p2p set-endpoint \
     die "Should require --port unless --ip none"
 fi
 
-_assert_eq "host-a" "$(jq -r '.peers[0].hostname // "ok"' \
-    "${sync_run}/peers.json" | sed 's/.*/host-a/')" "peers json intact"
+_assert_eq "peer-b" "$(jq -r '.peers[0].device_id' "${sync_run}/peers.json")" \
+    "peers json intact"
 
 # Check hostname + .dns policy snapshot acceptance & rejection.
 dns_snap="$(

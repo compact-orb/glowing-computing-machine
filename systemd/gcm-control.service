@@ -5,7 +5,11 @@ Description=GCM Control Plane AF_UNIX Daemon
 [Service]
 AmbientCapabilities=
 CapabilityBoundingSet=
-ExecStart=@BINDIR@/gcm-control --bootstrap-secret-file %d/bootstrap_secret --control-secret-file %d/control_secret --db /var/lib/gcm-control/control.db --socket /run/gcm-control/control.sock
+ExecStart=@BINDIR@/gcm-control \
+    --bootstrap-secret-file %d/bootstrap_secret \
+    --control-secret-file %d/control_secret \
+    --db /var/lib/gcm-control/control.db \
+    --socket /run/gcm-control/control.sock
 Group=@CONTROL_GROUP@
 KeyringMode=private
 LoadCredential=bootstrap_secret:/etc/gcm-control/bootstrap.secret
@@ -38,7 +42,8 @@ StateDirectory=gcm-control
 StateDirectoryMode=0700
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
-SystemCallFilter=~@privileged @resources @mount @swap @reboot @obsolete @debug @module @raw-io @cpu-emulation
+SystemCallFilter=~@privileged @resources @mount @swap @reboot @obsolete \
+    @debug @module @raw-io @cpu-emulation
 Type=simple
 UMask=0027
 User=gcm-control

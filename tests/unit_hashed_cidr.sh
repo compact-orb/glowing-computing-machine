@@ -194,6 +194,24 @@ cat >"${cfg_dir}/config.env" <<'EOF'
 MARK_API=0x99999
 EOF
 _assert_fails "mark outside bitmask domain" config_load "${cfg_dir}"
+if _parse_mark_u32 "0x100051801" _bad_mark 2>/dev/null; then
+    die "Should reject >32-bit hex mark"
+fi
+if _parse_mark_u32 "4294967296" _bad_mark 2>/dev/null; then
+    die "Should reject >32-bit decimal mark"
+fi
+if _validate_dns_upstream_entry "1.1.1.1:853#cloudflare-dns.com"; then
+    die "Should reject ip:port#sni upstream syntax"
+fi
+if _validate_dns_upstream_entry \
+    "[2606:4700:4700::1111]:853#cloudflare-dns.com"; then
+    die "Should reject [ipv6]:port#sni upstream syntax"
+fi
+_validate_dns_upstream_entry "1.1.1.1@853#cloudflare-dns.com" ||
+    die "Should accept canonical IPv4@port#sni"
+_validate_dns_upstream_entry \
+    "2606:4700:4700::1111@853#cloudflare-dns.com" ||
+    die "Should accept canonical IPv6@port#sni"
 
 # Tab-delimited latest-handshakes edge check (ts == 0 vs positive ts).
 hs_lines=$'pubA\t0\npubB\t1700000000'
@@ -205,7 +223,7 @@ while IFS=$'\t' read -r k ts; do
 done <<<"${hs_lines}"
 _assert_eq "pubB:1700000000" "${seen_nonzero}" "wg show tab + 0 ts"
 
-# CLI surface & fluffy-couscous cli_parse checks.
+# CLI surface & cli_parse checks.
 "${REPO_ROOT}/bin/gcm" --help >/dev/null
 "${REPO_ROOT}/bin/gcm" -h >/dev/null
 _assert_fails "unknown global option" "${REPO_ROOT}/bin/gcm" --bogus

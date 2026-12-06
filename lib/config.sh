@@ -109,12 +109,17 @@ parse_env_allowlist() {
 _parse_mark_u32() {
     local _pm_raw="${1:-}"
     local _pm_out="${2:?missing outvar}"
-    if [[ "${_pm_raw}" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
-        printf -v "${_pm_out}" '%u' $((_pm_raw))
+    local _pm_val=0
+    if [[ "${_pm_raw}" =~ ^0[xX][0-9a-fA-F]{1,8}$ ]]; then
+        _pm_val=$((_pm_raw))
+        ((_pm_val <= 0xFFFFFFFF)) || return 1
+        printf -v "${_pm_out}" '%u' "${_pm_val}"
         return 0
     fi
-    if [[ "${_pm_raw}" =~ ^[0-9]+$ ]]; then
-        printf -v "${_pm_out}" '%u' $((10#${_pm_raw}))
+    if [[ "${_pm_raw}" =~ ^[0-9]{1,10}$ ]]; then
+        _pm_val=$((10#${_pm_raw}))
+        ((_pm_val <= 0xFFFFFFFF)) || return 1
+        printf -v "${_pm_out}" '%u' "${_pm_val}"
         return 0
     fi
     return 1
@@ -138,29 +143,15 @@ _validate_p2p_subnet() {
 _validate_dns_upstream_entry() {
     local entry="${1:-}"
     [[ -n "${entry}" && ! "${entry}" =~ [[:space:]\"\;\\] ]] || return 1
+    [[ "${entry}" == *#* && "${entry}" == *@* ]] || return 1
     local hostport="${entry%%#*}"
-    local sni=""
-    if [[ "${entry}" == *#* ]]; then
-        sni="${entry#*#}"
-        [[ -n "${sni}" && "${sni}" =~ ^[A-Za-z0-9.-]+$ ]] || return 1
-    else
-        return 1
-    fi
-    local ip="${hostport}" port="853"
-    if [[ "${hostport}" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
-        ip="${BASH_REMATCH[1]}"
-        port="${BASH_REMATCH[2]}"
-    elif [[ "${hostport}" =~ ^([^:]+):([0-9]+)$ ]]; then
-        ip="${BASH_REMATCH[1]}"
-        port="${BASH_REMATCH[2]}"
-    elif [[ "${hostport}" =~ ^\[([^\]]+)\]$ ]]; then
-        ip="${BASH_REMATCH[1]}"
-    elif [[ "${hostport}" == *@* ]]; then
-        ip="${hostport%%@*}"
-        port="${hostport#*@}"
-        ip="${ip#[}"
-        ip="${ip%]}"
-    fi
+    local sni="${entry#*#}"
+    is_valid_dns_domain "${sni,,}" || return 1
+    [[ "${hostport}" == *@* ]] || return 1
+    local ip="${hostport%%@*}"
+    local port="${hostport#*@}"
+    ip="${ip#[}"
+    ip="${ip%]}"
     is_valid_port "${port}" || return 1
     local _u
     if [[ "${ip}" == *:* ]]; then

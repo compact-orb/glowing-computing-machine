@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -7,6 +8,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 
 #include <boost/asio.hpp>
 #include <boost/beast/core.hpp>
@@ -152,6 +154,7 @@ private:
     const ServerConfig &cfg_;
     TokenBucket &limiter_;
     asio::steady_timer read_timer_;
+    std::uint64_t read_gen_ = 0;
     std::shared_ptr<std::size_t> active_sessions_;
     beast::flat_buffer buffer_;
     std::optional<http::request_parser<http::string_body>> parser_;

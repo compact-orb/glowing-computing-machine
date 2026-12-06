@@ -245,6 +245,22 @@ _app_login() {
         "${username}" "${force_init}"
 }
 
+_GCM_APP_UP_NAME=""
+_GCM_APP_UP_NS=""
+_GCM_APP_UP_COMMITTED=0
+
+_app_up_cleanup() {
+    if ((${_GCM_APP_UP_COMMITTED:-0} == 0)) &&
+        [[ -n "${_GCM_APP_UP_NS:-}" ]]; then
+        ip netns del "${_GCM_APP_UP_NS}" 2>/dev/null || true
+        if [[ -n "${_GCM_APP_UP_NAME:-}" ]]; then
+            force_remove "${GCM_APPS_RUN_DIR}/${_GCM_APP_UP_NAME}.json" \
+                "${GCM_APPS_RUN_DIR}/${_GCM_APP_UP_NAME}.resolv.conf" \
+                "/etc/netns/${_GCM_APP_UP_NS}"
+        fi
+    fi
+}
+
 _app_up() {
     local name="$1"
     _app_validate_name "${name}"
@@ -276,14 +292,9 @@ _app_up() {
         die "App '${name}' not logged in; run 'gcm app login ${name}'."
 
     local ns="ns_app_${name}"
-    local _app_committed=0
-    _app_up_cleanup() {
-        if ((_app_committed == 0)); then
-            ip netns del "${ns}" 2>/dev/null || true
-            force_remove "${GCM_APPS_RUN_DIR}/${name}.json" \
-                "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" "/etc/netns/${ns}"
-        fi
-    }
+    _GCM_APP_UP_NAME="${name}"
+    _GCM_APP_UP_NS="${ns}"
+    _GCM_APP_UP_COMMITTED=0
     gcm_push_trap "_app_up_cleanup"
 
     local tmp_dir
@@ -394,7 +405,7 @@ _app_up() {
     write_file_atomic "${GCM_APPS_RUN_DIR}/${name}.json" "0644" \
         "${state_json}"$'\n'
     _app_sync_root_nft "${cfg_dir}"
-    _app_committed=1
+    _GCM_APP_UP_COMMITTED=1
 
     force_remove "${tmp_dir}"
     gcm_pop_trap
@@ -462,7 +473,7 @@ gcm_cmd_app() {
     case "${action}" in
     down)
         (($# == 1)) || die "Usage: gcm app down <name>"
-        _app_down "$1"
+        with_flock "/run/gcm/apps.lock" _app_down "$1"
         ;;
     login)
         (($# >= 1)) || die "Usage: gcm app login <name> [options]"
@@ -473,7 +484,7 @@ gcm_cmd_app() {
         ;;
     up)
         (($# == 1)) || die "Usage: gcm app up <name>"
-        _app_up "$1"
+        with_flock "/run/gcm/apps.lock" _app_up "$1"
         ;;
     -h | --help | help) _app_usage ;;
     *) die "Unknown app action '${action}'. Run 'gcm app --help'." ;;
