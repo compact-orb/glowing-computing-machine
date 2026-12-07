@@ -580,15 +580,6 @@ void HttpSession::handle_register(const http::request<http::string_body> &req,
                    keep_alive);
         return;
     }
-    std::optional<std::string> req_hostname;
-    if (j.contains("hostname") && !j["hostname"].is_null()) {
-        if (!j["hostname"].is_string()) {
-            send_error(http::status::bad_request, "bad_request",
-                       "hostname must be a string", req_id, keep_alive);
-            return;
-        }
-        req_hostname = j["hostname"].get<std::string>();
-    }
     std::optional<std::string> ep_ip;
     std::optional<int> ep_port;
     if (j.contains("endpoint_ip") && !j["endpoint_ip"].is_null()) {
@@ -611,7 +602,7 @@ void HttpSession::handle_register(const http::request<http::string_body> &req,
 
     RegisterResult res = store_.register_device(
         j["device_id"].get<std::string>(),
-        j["wg_p2p_pubkey"].get<std::string>(), ep_ip, ep_port, req_hostname);
+        j["wg_p2p_pubkey"].get<std::string>(), ep_ip, ep_port);
     if (!res.ok) {
         send_error(static_cast<http::status>(res.http_status), res.error_code,
                    res.error_message, req_id, keep_alive);
@@ -628,7 +619,6 @@ void HttpSession::handle_register(const http::request<http::string_body> &req,
     nlohmann::json resp = {
         {"schema_version", 1},
         {"device_id", res.device_id},
-        {"hostname", res.hostname},
         {"assigned_ip", res.assigned_ip},
         {"bearer_token", res.bearer_token},
         {"revision", res.revision},

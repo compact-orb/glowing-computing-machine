@@ -842,34 +842,34 @@ class TestControlServer(unittest.TestCase):
             "POST",
             "/v1/register",
             body={
-                "device_id": "node-1",
-                "hostname": "alpha",
+                "device_id": "alpha",
                 "wg_p2p_pubkey": make_pubkey(30),
             },
             bearer=self.fix.boot_secret,
         )
         self.assertEqual(st, 200)
-        self.assertEqual(r1["hostname"], "alpha")
+        self.assertEqual(r1["device_id"], "alpha")
+        self.assertNotIn("hostname", r1)
         self.assertEqual(r1["dns"]["domain"], "mesh.example.net")
         self.assertEqual(
             r1["dns"]["upstreams"],
             ["1.1.1.1@853#cloudflare-dns.com", "9.9.9.9@853#dns.quad9.net"],
         )
-        self.assertEqual(r1["peers"][0]["hostname"], "alpha")
+        self.assertEqual(r1["peers"][0]["device_id"], "alpha")
+        self.assertNotIn("hostname", r1["peers"][0])
 
-        # Duplicate hostname for different device_id -> 409 hostname_conflict.
+        # Non-DNS device_id (uppercase/underscore) -> 422 invalid_device_id.
         st, _, err = self.fix.request(
             "POST",
             "/v1/register",
             body={
-                "device_id": "node-2",
-                "hostname": "alpha",
+                "device_id": "Bad_Host",
                 "wg_p2p_pubkey": make_pubkey(31),
             },
             bearer=self.fix.boot_secret,
         )
-        self.assertEqual(st, 409)
-        self.assertEqual(err["error"], "hostname_conflict")
+        self.assertEqual(st, 422)
+        self.assertEqual(err["error"], "invalid_device_id")
         self.fix.stop()
 
 

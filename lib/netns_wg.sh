@@ -583,7 +583,7 @@ _init_ws_p2p_transport() {
         die "Missing ${cfg_dir}/wg_p2p_transport.key; re-run 'gcm login'."
     local node_p2p="${tmp_dir}/node_p2p.json"
     local init_p2p="${tmp_dir}/init_p2p.json"
-    ws_select_node "${SESSION_AUTH_HASH}" "${WS_P2P_LOCATION}" "" 1 \
+    ws_select_node "${SESSION_AUTH_HASH}" "${WS_P2P_LOCATION}" 1 \
         "${WS_IS_PREMIUM:-0}" "${WS_PORT}" "${node_p2p}"
     ws_wg_init "${SESSION_AUTH_HASH}" \
         "$(<"${cfg_dir}/wg_p2p_transport.pub")" "${DEVICE_ID_P2P}" 0 \
@@ -666,9 +666,8 @@ _reconcile_init_impl() {
 
     local node_inet="${tmp_dir}/node_inet.json"
     local init_inet="${tmp_dir}/init_inet.json"
-    ws_select_node "${SESSION_AUTH_HASH}" "${WS_LOCATION}" \
-        "${WS_SERVER_OVERRIDE}" 0 "${WS_IS_PREMIUM:-0}" "${WS_PORT}" \
-        "${node_inet}"
+    ws_select_node "${SESSION_AUTH_HASH}" "${WS_LOCATION}" 0 \
+        "${WS_IS_PREMIUM:-0}" "${WS_PORT}" "${node_inet}"
     ws_wg_init "${SESSION_AUTH_HASH}" "$(<"${cfg_dir}/wg_inet.pub")" \
         "${DEVICE_ID_INET}" 0 "${init_inet}"
 
@@ -754,10 +753,8 @@ _reconcile_inet_only_impl() {
     config_load "${cfg_dir}"
     ((WS_INET_ENABLED == 1)) ||
         die "WS_INET_ENABLED=0 (P2P-only mode); cannot switch ws-inet."
-    if [[ -n "${GCM_SWITCH_LOCATION:-}" || -n "${GCM_SWITCH_SERVER:-}" ]]; then
-        [[ -n "${GCM_SWITCH_LOCATION:-}" ]] &&
-            WS_LOCATION="${GCM_SWITCH_LOCATION}"
-        WS_SERVER_OVERRIDE="${GCM_SWITCH_SERVER:-}"
+    if [[ -n "${GCM_SWITCH_LOCATION:-}" ]]; then
+        WS_LOCATION="${GCM_SWITCH_LOCATION}"
     fi
     config_load_auth "${cfg_dir}"
     [[ -n "${SESSION_AUTH_HASH}" ]] || die "Not logged in; run 'gcm login'."
@@ -798,9 +795,8 @@ _reconcile_inet_only_impl() {
 
     local node_inet="${tmp_dir}/node_inet.json"
     local init_inet="${tmp_dir}/init_inet.json"
-    ws_select_node "${SESSION_AUTH_HASH}" "${WS_LOCATION}" \
-        "${WS_SERVER_OVERRIDE}" 0 "${WS_IS_PREMIUM:-0}" "${WS_PORT}" \
-        "${node_inet}"
+    ws_select_node "${SESSION_AUTH_HASH}" "${WS_LOCATION}" 0 \
+        "${WS_IS_PREMIUM:-0}" "${WS_PORT}" "${node_inet}"
     ws_wg_init "${SESSION_AUTH_HASH}" "$(<"${cfg_dir}/wg_inet.pub")" \
         "${DEVICE_ID_INET}" 0 "${init_inet}"
 
@@ -1048,19 +1044,14 @@ gcm_cmd_reconcile() {
 }
 
 gcm_cmd_switch() {
-    local loc="" srv=""
+    local loc=""
     cli_reset
     cli_set_help "Usage: gcm switch [options]"
     cli_define_option "loc" "-l|--location" \
-        "Target Windscribe location filter" 0 ""
-    cli_define_option "srv" "-s|--server" \
-        "Explicit Windscribe server hostname" 0 ""
+        "Target Windscribe host, IP, nick, city, IATA, or CC" 1
     cli_parse "$@"
     ((GCM_DRY_RUN == 1)) || require_root
-    [[ -n "${loc}" || -n "${srv}" ]] ||
-        die "Specify --location or --server"
-    GCM_SWITCH_LOCATION="${loc}" GCM_SWITCH_SERVER="${srv}" \
-        gcm_cmd_reconcile --inet-only
+    GCM_SWITCH_LOCATION="${loc}" gcm_cmd_reconcile --inet-only
 }
 
 gcm_cmd_connect() {

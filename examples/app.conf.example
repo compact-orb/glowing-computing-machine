@@ -10,7 +10,6 @@ APP_ALLOW_P2P=1
 # Optional comma-separated TCP ports reachable from localhost and P2P peers
 APP_LOCAL_PORTS=8080
 
-# Optional Windscribe location/port overrides for this app's ws-pf tunnel
+# Optional location (HOST/PING_IP/WG_IP/NICK/CITY/IATA/CC) and port overrides
 WS_LOCATION=
 WS_PORT=443
-WS_SERVER_OVERRIDE=

@@ -8,11 +8,11 @@ _GCM_CONFIG_KEYS_RE='^(ALLOW_LAN_BYPASS|HANDSHAKE_STALE_SEC|'
 _GCM_CONFIG_KEYS_RE+='HANDSHAKE_WAIT_SEC|MARK_API|MARK_INET|MARK_P2P|'
 _GCM_CONFIG_KEYS_RE+='P2P_SUBNET|TABLE_INET|TABLE_P2P|WS_INET_ENABLED|'
 _GCM_CONFIG_KEYS_RE+='WS_LOCATION|WS_P2P_ENABLED|WS_P2P_LOCATION|WS_PORT|'
-_GCM_CONFIG_KEYS_RE+='WS_PROTOCOL|WS_SERVER_OVERRIDE)$'
+_GCM_CONFIG_KEYS_RE+='WS_PROTOCOL)$'
 readonly _GCM_CONFIG_KEYS_RE
 
 _GCM_APP_KEYS_RE='^(APP_ALLOW_P2P|APP_LOCAL_PORTS|APP_SLOT|'
-_GCM_APP_KEYS_RE+='WS_LOCATION|WS_PORT|WS_SERVER_OVERRIDE)$'
+_GCM_APP_KEYS_RE+='WS_LOCATION|WS_PORT)$'
 readonly _GCM_APP_KEYS_RE
 
 _GCM_AUTH_KEYS_RE='^(DEVICE_ID_INET|DEVICE_ID_P2P|'
@@ -20,8 +20,7 @@ _GCM_AUTH_KEYS_RE+='SESSION_AUTH_HASH|WS_IS_PREMIUM)$'
 readonly _GCM_AUTH_KEYS_RE
 
 _GCM_P2P_KEYS_RE='^(CONTROL_URL|P2P_ASSIGNED_IP|P2P_DEVICE_ID|'
-_GCM_P2P_KEYS_RE+='P2P_ENDPOINT_IP|P2P_ENDPOINT_PORT|P2P_HOSTNAME|'
-_GCM_P2P_KEYS_RE+='P2P_LISTEN_PORT)$'
+_GCM_P2P_KEYS_RE+='P2P_ENDPOINT_IP|P2P_ENDPOINT_PORT|P2P_LISTEN_PORT)$'
 readonly _GCM_P2P_KEYS_RE
 
 declare -a GCM_EXCLUDES_V4=()
@@ -43,7 +42,6 @@ config_set_defaults() {
     WS_P2P_LOCATION="${WS_P2P_LOCATION:-}"
     WS_PORT="${WS_PORT:-}"
     WS_PROTOCOL="${WS_PROTOCOL:-wireguard}"
-    WS_SERVER_OVERRIDE="${WS_SERVER_OVERRIDE:-}"
 }
 
 _trim_ws() {
@@ -182,10 +180,6 @@ config_validate() {
     if [[ -n "${WS_PORT}" ]] && ! is_valid_port "${WS_PORT}"; then
         die "Invalid WS_PORT '${WS_PORT}'; must be an integer in 1..65535."
     fi
-    if [[ -n "${WS_SERVER_OVERRIDE}" &&
-        ! "${WS_SERVER_OVERRIDE}" =~ ^[A-Za-z0-9.-]+$ ]]; then
-        die "Invalid WS_SERVER_OVERRIDE '${WS_SERVER_OVERRIDE}'."
-    fi
     [[ "${WS_P2P_ENABLED}" =~ ^[01]$ ]] ||
         die "Invalid WS_P2P_ENABLED '${WS_P2P_ENABLED}'; must be 0 or 1."
     [[ "${ALLOW_LAN_BYPASS}" =~ ^[01]$ ]] ||
@@ -276,7 +270,6 @@ config_load() {
     WS_P2P_LOCATION=""
     WS_PORT=""
     WS_PROTOCOL=""
-    WS_SERVER_OVERRIDE=""
 
     config_set_defaults
     parse_env_allowlist "${config_dir}/config.env" "${_GCM_CONFIG_KEYS_RE}"
@@ -292,7 +285,6 @@ config_load_app() {
     APP_SLOT=""
     WS_LOCATION=""
     WS_PORT=""
-    WS_SERVER_OVERRIDE=""
 
     parse_env_allowlist "${app_conf}" "${_GCM_APP_KEYS_RE}"
     [[ "${APP_ALLOW_P2P}" =~ ^[01]$ ]] ||
@@ -300,10 +292,6 @@ config_load_app() {
     [[ "${APP_SLOT}" =~ ^[0-9]+$ ]] &&
         ((10#${APP_SLOT} >= 1 && 10#${APP_SLOT} <= 63)) ||
         die "${app_conf}: APP_SLOT must be an integer in 1..63."
-    if [[ -n "${WS_SERVER_OVERRIDE}" &&
-        ! "${WS_SERVER_OVERRIDE}" =~ ^[A-Za-z0-9.-]+$ ]]; then
-        die "${app_conf}: invalid WS_SERVER_OVERRIDE '${WS_SERVER_OVERRIDE}'."
-    fi
     if [[ -n "${WS_PORT}" ]] && ! is_valid_port "${WS_PORT}"; then
         die "${app_conf}: invalid WS_PORT '${WS_PORT}'."
     fi
@@ -357,36 +345,35 @@ config_load_p2p() {
     # shellcheck disable=SC2034
     P2P_ENDPOINT_PORT=""
     # shellcheck disable=SC2034
-    P2P_HOSTNAME=""
-    # shellcheck disable=SC2034
     P2P_LISTEN_PORT=""
     parse_env_allowlist "${config_dir}/p2p.env" "${_GCM_P2P_KEYS_RE}"
     if [[ -n "${CONTROL_URL}" ]] &&
         [[ ! "${CONTROL_URL}" =~ ^https?://[^[:space:]\"]+$ ]]; then
         die "Invalid CONTROL_URL in ${config_dir}/p2p.env"
     fi
-    if [[ -n "${P2P_HOSTNAME}" ]] &&
-        ! is_valid_hostname_label "${P2P_HOSTNAME}"; then
-        die "Invalid P2P_HOSTNAME in ${config_dir}/p2p.env"
+    if [[ -n "${P2P_DEVICE_ID}" ]] &&
+        ! is_valid_hostname_label "${P2P_DEVICE_ID}"; then
+        die "Invalid P2P_DEVICE_ID in ${config_dir}/p2p.env"
     fi
 }
 
 _sanitize_host_label() {
-    local outvar="${1:?missing outvar}"
-    local raw="${HOSTNAME:-}"
-    if [[ -z "${raw}" && -r /proc/sys/kernel/hostname ]]; then
-        IFS= read -r raw </proc/sys/kernel/hostname || true
+    local _sh_out="${1:?missing outvar}"
+    local _sh_raw="${HOSTNAME:-}"
+    if [[ -z "${_sh_raw}" && -r /proc/sys/kernel/hostname ]]; then
+        IFS= read -r _sh_raw </proc/sys/kernel/hostname || true
     fi
-    raw="${raw:-linux}"
-    raw="${raw%%.*}"
-    raw="${raw,,}"
-    raw="${raw//[^a-z0-9-]/-}"
-    while [[ "${raw}" == *--* ]]; do
-        raw="${raw//--/-}"
+    _sh_raw="${_sh_raw:-linux}"
+    _sh_raw="${_sh_raw%%.*}"
+    _sh_raw="${_sh_raw,,}"
+    _sh_raw="${_sh_raw//[^a-z0-9-]/-}"
+    while [[ "${_sh_raw}" == *--* ]]; do
+        _sh_raw="${_sh_raw//--/-}"
     done
-    raw="${raw#-}"
-    raw="${raw%-}"
-    printf -v "${outvar}" '%s' "${raw:-linux}"
+    _sh_raw="${_sh_raw:0:63}"
+    _sh_raw="${_sh_raw#-}"
+    _sh_raw="${_sh_raw%-}"
+    printf -v "${_sh_out}" '%s' "${_sh_raw:-linux}"
 }
 
 config_ensure_device_ids() {

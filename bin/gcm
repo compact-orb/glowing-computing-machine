@@ -32,7 +32,7 @@ _GCM_SUBCOMMANDS_HELP="Subcommands:
   connect     Start managed Windscribe and P2P systemd units
   disconnect  Stop managed tunnels and restore host routing/DNS
   doctor      Verify routes, firewall rules, DNS, and sync health
-  locations   List available Windscribe WireGuard locations
+  locations   List available Windscribe WireGuard servers and IPs
   login       Authenticate with Windscribe and persist auth.env
   logout      Revoke Windscribe session and remove auth.env
   p2p         Manage P2P enrollment, endpoints, and SSE sync
@@ -41,15 +41,17 @@ _GCM_SUBCOMMANDS_HELP="Subcommands:
   switch      Switch ws-inet exit location in place"
 
 _cmd_locations() {
-    local require_p2p=0
+    local loc_filter="" require_p2p=0
     cli_reset
     cli_set_help "Usage: gcm locations [options]"
+    cli_define_option "loc_filter" "-l|--location" \
+        "Filter by CC, city, nick, host, or IP" 0 ""
     cli_define_flag "require_p2p" "-p|--p2p" \
         "Show only datacenters supporting P2P traffic" 0
     cli_parse "$@"
     ((GCM_DRY_RUN == 1)) || require_root
     require_commands awk curl jq
-    ws_list_locations "${GCM_CONFIG_DIR}" "${require_p2p}"
+    ws_list_locations "${GCM_CONFIG_DIR}" "${require_p2p}" "${loc_filter}"
 }
 
 _cmd_login() {

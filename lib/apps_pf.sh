@@ -278,7 +278,6 @@ _app_up() {
         "${APP_LOCAL_PORTS}"
 
     local app_loc="${WS_LOCATION}" app_port="${WS_PORT}"
-    local app_srv="${WS_SERVER_OVERRIDE}"
     local allow_p2p="${APP_ALLOW_P2P}" slot="${APP_SLOT}"
     local ports_csv="${APP_LOCAL_PORTS}"
 
@@ -301,7 +300,7 @@ _app_up() {
     gcm_mktemp_dir tmp_dir
     local node_f="${tmp_dir}/node.json"
     local init_f="${tmp_dir}/init.json"
-    ws_select_node "${SESSION_AUTH_HASH}" "${app_loc}" "${app_srv}" 1 \
+    ws_select_node "${SESSION_AUTH_HASH}" "${app_loc}" 1 \
         "${WS_IS_PREMIUM:-0}" "${app_port}" "${node_f}"
     ws_wg_init "${SESSION_AUTH_HASH}" "$(<"${app_dir}/wg_inet.pub")" \
         "${DEVICE_ID_INET}" 0 "${init_f}"

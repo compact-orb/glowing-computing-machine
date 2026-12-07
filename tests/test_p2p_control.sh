@@ -271,11 +271,21 @@ _assert_eq "600" "$(stat --format='%a' "${cfg_dir}/control.secret")" \
 _assert_eq "1" "$(jq -r '.peers | length' "${sync_run}/peers.json")" \
     "self filtered from peers.json"
 
-# 2) Test bin/gcm --dry-run p2p set-endpoint and register help unprivileged.
+# 2) Test bin/gcm --dry-run p2p set-endpoint and register defaults/validation.
 GCM_CONFIG_DIR="${cfg_dir}" GCM_STATE_DIR="${state_dir}" \
     "${REPO_ROOT}/bin/gcm" --dry-run p2p set-endpoint \
     --ip 198.51.100.10 --listen-port 22235 --port 11135 >/dev/null
 "${REPO_ROOT}/bin/gcm" p2p register --help >/dev/null
+GCM_CONFIG_DIR="${cfg_dir}" GCM_STATE_DIR="${state_dir}" \
+    "${REPO_ROOT}/bin/gcm" --dry-run p2p register \
+    --bootstrap-secret-file "${boot_in}" --control-secret-file "${edge_in}" \
+    --control-url "${MOCK_URL}" >/dev/null
+if GCM_CONFIG_DIR="${cfg_dir}" GCM_STATE_DIR="${state_dir}" \
+    "${REPO_ROOT}/bin/gcm" --dry-run p2p register \
+    --bootstrap-secret-file "${boot_in}" --control-secret-file "${edge_in}" \
+    --control-url "${MOCK_URL}" --device-id "Bad_Id" >/dev/null 2>&1; then
+    die "Should reject non-DNS-label --device-id"
+fi
 
 # 3) Test set-endpoint valid, invalid, and 'none'.
 ep_out="$(p2p_set_endpoint "${cfg_dir}" "198.51.100.10" "11135" "22235" 2>&1)"
@@ -376,12 +386,12 @@ fi
 _assert_eq "peer-b" "$(jq -r '.peers[0].device_id' "${sync_run}/peers.json")" \
     "peers json intact"
 
-# Check hostname + .dns policy snapshot acceptance & rejection.
+# Check .dns policy snapshot acceptance & rejection.
 dns_snap="$(
     jq -n -c --arg k "${peer_b_pub}" \
         '{schema_version:1,revision:6,dns:{domain:"corp.internal",
         upstreams:["1.1.1.1@853#cloudflare-dns.com"]},
-        peers:[{device_id:"peer-b",hostname:"peer-b",wg_p2p_pubkey:$k,
+        peers:[{device_id:"peer-b",wg_p2p_pubkey:$k,
         assigned_ip:"198.19.240.9",endpoint_ip:null,endpoint_port:null}]}'
 )"
 clean_dns_snap="$(

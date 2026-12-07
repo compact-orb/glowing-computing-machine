@@ -107,7 +107,7 @@ _unbound_render_conf() {
     if [[ -r "${cfg_dir}/p2p.env" ]]; then
         config_load_p2p "${cfg_dir}"
         if is_valid_ipv4 "${P2P_ASSIGNED_IP:-}"; then
-            local self_host="${P2P_HOSTNAME:-${P2P_DEVICE_ID:-}}"
+            local self_host="${P2P_DEVICE_ID:-}"
             if is_valid_hostname_label "${self_host}"; then
                 printf '    local-data: "%s.%s. 60 IN A %s"\n' \
                     "${self_host}" "${domain}" "${P2P_ASSIGNED_IP}"
@@ -121,7 +121,7 @@ _unbound_render_conf() {
             jq -r '
                 .peers[]? |
                 [
-                    (.hostname // .device_id // ""),
+                    (.device_id // ""),
                     (.assigned_ip // "")
                 ] |
                 if any(.[]; test("[|\\r\\n]")) then

@@ -14,7 +14,6 @@ namespace gcm {
 
 struct PeerRecord {
     std::string device_id;
-    std::string hostname;
     std::string wg_p2p_pubkey;
     std::string assigned_ip;
     std::optional<std::string> endpoint_ip;
@@ -40,7 +39,6 @@ struct RegisterResult {
     std::string error_code;
     std::string error_message;
     std::string device_id;
-    std::string hostname;
     std::string assigned_ip;
     std::int64_t revision = 0;
     std::string bearer_token;
@@ -84,10 +82,8 @@ bool is_valid_unicast_ipv4(std::string_view text);
 bool parse_rfc2544_subnet(std::string_view cidr, SubnetRange *out,
                           std::string *err_msg);
 bool is_valid_device_id(std::string_view id);
-bool is_valid_hostname_label(std::string_view label);
 bool is_valid_dns_domain(std::string_view dom);
 bool is_valid_dns_upstream(std::string_view entry);
-std::string normalize_hostname_from_device(std::string_view id);
 bool is_valid_wg_pubkey(std::string_view b64);
 std::string sanitize_request_id(std::string_view raw);
 
@@ -111,8 +107,7 @@ public:
         const std::string &device_id,
         const std::string &wg_pubkey,
         const std::optional<std::string> &endpoint_ip,
-        const std::optional<int> &endpoint_port,
-        const std::optional<std::string> &hostname = std::nullopt);
+        const std::optional<int> &endpoint_port);
 
     AuthResult authenticate_token(std::string_view bearer_token);
 

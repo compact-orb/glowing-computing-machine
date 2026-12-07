@@ -329,22 +329,13 @@ _ws_check_api_json() {
     fi
 }
 
-ws_select_node() {
-    local session_hash="${1:?missing session hash}"
-    local location_filter="${2:-}"
-    local srv_override="${3:-}"
-    local require_p2p="${4:-0}"
-    local is_prem="${5:-0}"
-    local port_override="${6:-}"
-    local out_file="${7:?missing out file}"
-
-    local tmp_dir
-    gcm_mktemp_dir tmp_dir
-    local pmap_f="${tmp_dir}/portmap.json"
-    local locs_f="${tmp_dir}/locs.json"
-    local srvs_f="${tmp_dir}/srvs.json"
-
+_ws_fetch_inventory() {
+    local session_hash="$1"
+    local pmap_f="$2"
+    local locs_f="$3"
+    local srvs_f="$4"
     local rc=0 hc=""
+
     hc="$(ws_http_call GET "PortMap" "${session_hash}" "${pmap_f}" \
         --data-urlencode "version=6")" || rc=$?
     ((rc == 0)) ||
@@ -362,16 +353,31 @@ ws_select_node() {
     for f in "${pmap_f}" "${locs_f}" "${srvs_f}"; do
         _ws_check_api_json "${f}"
     done
+}
+
+ws_select_node() {
+    local session_hash="${1:?missing session hash}"
+    local location_filter="${2:-}"
+    local require_p2p="${3:-0}"
+    local is_prem="${4:-0}"
+    local port_override="${5:-}"
+    local out_file="${6:?missing out file}"
+
+    local tmp_dir
+    gcm_mktemp_dir tmp_dir
+    local pmap_f="${tmp_dir}/portmap.json"
+    local locs_f="${tmp_dir}/locs.json"
+    local srvs_f="${tmp_dir}/srvs.json"
+    _ws_fetch_inventory "${session_hash}" "${pmap_f}" "${locs_f}" "${srvs_f}"
 
     jq \
         --arg loc_f "${location_filter}" \
-        --arg srv_ovr "${srv_override}" \
         --arg port_ovr "${port_override}" \
-        --argjson req_p2p "${require_p2p}" \
         --argjson is_prem "${is_prem}" \
+        --argjson req_p2p "${require_p2p}" \
         --null-input \
-        --slurpfile pmap_a "${pmap_f}" \
         --slurpfile locs_a "${locs_f}" \
+        --slurpfile pmap_a "${pmap_f}" \
         --slurpfile srvs_a "${srvs_f}" '
         ($pmap_a[0].data.portmap[] | select(.heading == "WireGuard")) as $wg |
         ($wg.use // "") as $use |
@@ -392,13 +398,16 @@ ws_select_node() {
               .dc_id == $d.id and
               ((.fd // 0) == 0) and
               ((.[$use] // "") != "") and
-              ($srv_ovr == "" or .host == $srv_ovr) and
-              ($srv_ovr != "" or $lf == "" or
+              ($lf == "" or
+                ((.host // "" | ascii_downcase) == $lf) or
+                ((.ip // "" | ascii_downcase) == $lf) or
+                ((.[$use] // "" | ascii_downcase) == $lf) or
+                (($d.nick // "" | ascii_downcase) == $lf) or
+                (($d.city // "" | ascii_downcase) == $lf) or
+                (($d.iata // "" | ascii_downcase) == $lf) or
                 (($l.country_code // "" | ascii_downcase) == $lf) or
                 (($l.short_name // "" | ascii_downcase) == $lf) or
-                (($l.name // "" | ascii_downcase) == $lf) or
-                (($d.city // "" | ascii_downcase) == $lf) or
-                (($d.iata // "" | ascii_downcase) == $lf))
+                (($l.name // "" | ascii_downcase) == $lf))
             )
           ) as $s |
           {
@@ -420,7 +429,7 @@ ws_select_node() {
 
     if [[ ! -s "${out_file}" ]]; then
         die "No eligible Windscribe WireGuard server matched filter;" \
-            "check WS_LOCATION, WS_SERVER_OVERRIDE, or WS_P2P_LOCATION."
+            "check WS_LOCATION or WS_P2P_LOCATION."
     fi
     local sel_ip sel_port sel_pub sel_host sel_sv6
     sel_host="$(jq -r '.host // empty' "${out_file}")"
@@ -458,6 +467,7 @@ ws_myip() {
 ws_list_locations() {
     local cfg_dir="${1:?missing config dir}"
     local req_p2p="${2:-0}"
+    local loc_filter="${3:-}"
 
     config_load_auth "${cfg_dir}"
     [[ -n "${SESSION_AUTH_HASH}" ]] || die "Not logged in; run 'gcm login'."
@@ -467,48 +477,73 @@ ws_list_locations() {
         return 0
     fi
 
-    local tmp_dir locs_f rc=0 hc=""
+    local tmp_dir pmap_f locs_f srvs_f
     gcm_mktemp_dir tmp_dir
+    pmap_f="${tmp_dir}/portmap.json"
     locs_f="${tmp_dir}/locations.json"
-    hc="$(ws_http_call GET "Inventory/locations" "${SESSION_AUTH_HASH}" \
-        "${locs_f}")" || rc=$?
-    ((rc == 0)) ||
-        die "Inventory/locations failed (curl exit ${rc}, HTTP ${hc:-000})."
-    _ws_check_api_json "${locs_f}"
+    srvs_f="${tmp_dir}/servers.json"
+    _ws_fetch_inventory "${SESSION_AUTH_HASH}" "${pmap_f}" "${locs_f}" \
+        "${srvs_f}"
 
     jq -r \
+        --arg loc_f "${loc_filter}" \
+        --argjson is_prem "${WS_IS_PREMIUM:-0}" \
         --argjson req_p2p "${req_p2p}" \
-        --argjson is_prem "${WS_IS_PREMIUM:-0}" '
+        --null-input \
+        --slurpfile locs_a "${locs_f}" \
+        --slurpfile pmap_a "${pmap_f}" \
+        --slurpfile srvs_a "${srvs_f}" '
+        ($pmap_a[0].data.portmap[] | select(.heading == "WireGuard")) as $wg |
+        ($wg.use // "") as $use |
+        ($loc_f | ascii_downcase) as $lf |
         [
-          $ARGS.named as $a |
-          .data.locations[] as $l |
+          $locs_a[0].data.locations[] as $l |
           $l.datacenters[] as $d |
           select(
             ($d.status == 1) and
-            ($a.req_p2p == 0 or ($d.p2p // 0) != 0) and
-            ($a.is_prem == 1 or ($d.premium // 0) == 0) and
+            ($req_p2p == 0 or ($d.p2p // 0) != 0) and
+            ($is_prem == 1 or ($d.premium // 0) == 0) and
             (($d.wg_pubkey // "") != "")
           ) |
+          ($srvs_a[0].data.servers[] |
+            select(
+              .dc_id == $d.id and
+              ((.fd // 0) == 0) and
+              ((.[$use] // "") != "") and
+              ($lf == "" or
+                ((.host // "" | ascii_downcase) == $lf) or
+                ((.ip // "" | ascii_downcase) == $lf) or
+                ((.[$use] // "" | ascii_downcase) == $lf) or
+                (($d.nick // "" | ascii_downcase) == $lf) or
+                (($d.city // "" | ascii_downcase) == $lf) or
+                (($d.iata // "" | ascii_downcase) == $lf) or
+                (($l.country_code // "" | ascii_downcase) == $lf) or
+                (($l.short_name // "" | ascii_downcase) == $lf) or
+                (($l.name // "" | ascii_downcase) == $lf))
+            )
+          ) as $s |
           {
             cc: ($l.country_code // "-"),
-            sn: ($l.short_name // "-"),
-            name: ($l.name // "-"),
             city: ($d.city // "-"),
-            iata: ($d.iata // "-"),
-            p2p: (if ($d.p2p // 0) != 0 then "yes" else "no" end),
-            pro: (if ($d.premium // 0) != 0 then "yes" else "no" end)
+            nick: ($d.nick // "-"),
+            host: ($s.host // "-"),
+            ping_ip: ($s.ip // "-"),
+            wg_ip: ($s[$use] // "-"),
+            load: ($s.net_load // 100),
+            p2p: (if ($d.p2p // 0) != 0 then "yes" else "no" end)
           }
         ]
-        | sort_by(.cc, .name, .city)
+        | sort_by(.cc, .city, .nick, .load, .host)
         | .[]
-        | [.cc, .sn, .name, .city, .iata, .p2p, .pro]
+        | [.cc, .city, .nick, .host, .ping_ip, .wg_ip, .load, .p2p]
         | @tsv
-    ' "${locs_f}" | awk -F '\t' '
+    ' | awk -F '\t' '
         BEGIN {
-            fmt = "%-4s %-7s %-18s %-20s %-5s %-4s %s\n"
-            printf fmt, "CC", "SHORT", "NAME", "CITY", "IATA", "P2P", "PRO"
+            fmt = "%-4s %-16s %-16s %-28s %-16s %-16s %-5s %s\n"
+            printf fmt, "CC", "CITY", "NICK", "HOST", "PING_IP",
+                "WG_IP", "LOAD", "P2P"
         }
-        { printf fmt, $1, $2, $3, $4, $5, $6, $7 }
+        { printf fmt, $1, $2, $3, $4, $5, $6, $7, $8 }
     '
 
     force_remove "${tmp_dir}"

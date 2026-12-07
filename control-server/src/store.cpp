@@ -253,25 +253,11 @@ bool parse_rfc2544_subnet(std::string_view cidr, SubnetRange *out,
 }
 
 bool is_valid_device_id(std::string_view id) {
-    if (id.empty() || id.size() > 64) {
+    if (id.empty() || id.size() > 63 || id.front() == '-' ||
+        id.back() == '-') {
         return false;
     }
     for (unsigned char c : id) {
-        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                  (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
-        if (!ok) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool is_valid_hostname_label(std::string_view label) {
-    if (label.empty() || label.size() > 63 ||
-        label.front() == '-' || label.back() == '-') {
-        return false;
-    }
-    for (unsigned char c : label) {
         bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
                   c == '-';
         if (!ok) {
@@ -293,7 +279,7 @@ bool is_valid_dns_domain(std::string_view dom) {
             (dot == std::string_view::npos)
                 ? dom.substr(pos)
                 : dom.substr(pos, dot - pos);
-        if (!is_valid_hostname_label(lbl)) {
+        if (!is_valid_device_id(lbl)) {
             return false;
         }
         if (dot == std::string_view::npos) {
@@ -373,34 +359,6 @@ bool is_valid_dns_upstream(std::string_view entry) {
     return parse_ipv4(ip) || ::inet_pton(AF_INET6, ip_str.c_str(), &a6) == 1;
 }
 
-std::string normalize_hostname_from_device(std::string_view id) {
-    std::string out;
-    out.reserve(id.size());
-    for (unsigned char c : id) {
-        if (c >= 'A' && c <= 'Z') {
-            out.push_back(static_cast<char>(c - 'A' + 'a'));
-        } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                   c == '-') {
-            out.push_back(static_cast<char>(c));
-        } else {
-            out.push_back('-');
-        }
-    }
-    while (!out.empty() && out.front() == '-') {
-        out.erase(out.begin());
-    }
-    while (!out.empty() && out.back() == '-') {
-        out.pop_back();
-    }
-    if (out.size() > 63) {
-        out.resize(63);
-        while (!out.empty() && out.back() == '-') {
-            out.pop_back();
-        }
-    }
-    return out;
-}
-
 bool is_valid_wg_pubkey(std::string_view b64) {
     if (b64.size() != 44 || b64[43] != '=') {
         return false;
@@ -449,9 +407,6 @@ std::string sanitize_request_id(std::string_view raw) {
 nlohmann::json peer_to_json(const PeerRecord &p) {
     nlohmann::json obj = {
         {"device_id", p.device_id},
-        {"hostname", p.hostname.empty()
-                         ? normalize_hostname_from_device(p.device_id)
-                         : p.hostname},
         {"wg_p2p_pubkey", p.wg_p2p_pubkey},
         {"assigned_ip", p.assigned_ip},
         {"endpoint_ip", nullptr},
@@ -548,7 +503,6 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 CREATE TABLE IF NOT EXISTS devices (
     device_id TEXT PRIMARY KEY,
-    hostname TEXT NOT NULL DEFAULT '',
     wg_p2p_pubkey TEXT NOT NULL UNIQUE,
     assigned_ip TEXT NOT NULL UNIQUE,
     endpoint_ip TEXT,
@@ -565,30 +519,11 @@ INSERT OR IGNORE INTO meta (key, value) VALUES ('revision', '0');
         return fail_open(std::move(init_err));
     }
 
-    {
-        StmtGuard cols;
-        bool has_hostname = false;
-        if (sqlite3_prepare_v2(db_, "PRAGMA table_info(devices);", -1,
-                               &cols.stmt, nullptr) != SQLITE_OK) {
-            return fail_open(sqlite3_errmsg(db_));
-        }
-        while (sqlite3_step(cols.stmt) == SQLITE_ROW) {
-            if (col_opt_text(cols.stmt, 1).value_or("") == "hostname") {
-                has_hostname = true;
-                break;
-            }
-        }
-        if (!has_hostname &&
-            !exec_sql("ALTER TABLE devices ADD COLUMN hostname TEXT "
-                      "NOT NULL DEFAULT '';", &init_err)) {
-            return fail_open(std::move(init_err));
-        }
-        if (!exec_sql("UPDATE devices SET assigned_ip = "
-                      "('revoked:' || device_id) WHERE revoked != 0 AND "
-                      "assigned_ip NOT LIKE 'revoked:%';",
-                      &init_err)) {
-            return fail_open(std::move(init_err));
-        }
+    if (!exec_sql("UPDATE devices SET assigned_ip = "
+                  "('revoked:' || device_id) WHERE revoked != 0 AND "
+                  "assigned_ip NOT LIKE 'revoked:%';",
+                  &init_err)) {
+        return fail_open(std::move(init_err));
     }
 
     StmtGuard st;
@@ -643,7 +578,7 @@ std::optional<std::vector<PeerRecord>> Store::fetch_active_peers_locked() {
     std::vector<PeerRecord> peers;
     StmtGuard st;
     const char *sql =
-        "SELECT device_id, hostname, wg_p2p_pubkey, assigned_ip, endpoint_ip, "
+        "SELECT device_id, wg_p2p_pubkey, assigned_ip, endpoint_ip, "
         "endpoint_port FROM devices WHERE revoked = 0 "
         "ORDER BY assigned_ip ASC;";
     if (sqlite3_prepare_v2(db_, sql, -1, &st.stmt, nullptr) != SQLITE_OK) {
@@ -653,12 +588,11 @@ std::optional<std::vector<PeerRecord>> Store::fetch_active_peers_locked() {
     while ((rc = sqlite3_step(st.stmt)) == SQLITE_ROW) {
         PeerRecord p;
         p.device_id = col_opt_text(st.stmt, 0).value_or("");
-        p.hostname = col_opt_text(st.stmt, 1).value_or("");
-        p.wg_p2p_pubkey = col_opt_text(st.stmt, 2).value_or("");
-        p.assigned_ip = col_opt_text(st.stmt, 3).value_or("");
-        p.endpoint_ip = col_opt_text(st.stmt, 4);
-        if (sqlite3_column_type(st.stmt, 5) != SQLITE_NULL) {
-            p.endpoint_port = sqlite3_column_int(st.stmt, 5);
+        p.wg_p2p_pubkey = col_opt_text(st.stmt, 1).value_or("");
+        p.assigned_ip = col_opt_text(st.stmt, 2).value_or("");
+        p.endpoint_ip = col_opt_text(st.stmt, 3);
+        if (sqlite3_column_type(st.stmt, 4) != SQLITE_NULL) {
+            p.endpoint_port = sqlite3_column_int(st.stmt, 4);
         }
         peers.push_back(std::move(p));
     }
@@ -743,22 +677,12 @@ RegisterResult Store::register_device(
     const std::string &device_id,
     const std::string &wg_pubkey,
     const std::optional<std::string> &endpoint_ip,
-    const std::optional<int> &endpoint_port,
-    const std::optional<std::string> &hostname) {
+    const std::optional<int> &endpoint_port) {
     RegisterResult out;
     if (!is_valid_device_id(device_id)) {
         out.http_status = 422;
         out.error_code = "invalid_device_id";
         out.error_message = "Invalid device_id";
-        return out;
-    }
-    std::string eff_host = hostname.has_value()
-                               ? *hostname
-                               : normalize_hostname_from_device(device_id);
-    if (!is_valid_hostname_label(eff_host)) {
-        out.http_status = 422;
-        out.error_code = "invalid_hostname";
-        out.error_message = "Invalid hostname label";
         return out;
     }
     if (!is_valid_wg_pubkey(wg_pubkey)) {
@@ -790,29 +714,6 @@ RegisterResult Store::register_device(
         out.error_code = "db_error";
         out.error_message = err_msg;
         return out;
-    }
-
-    {
-        StmtGuard hchk;
-        if (sqlite3_prepare_v2(
-                db_,
-                "SELECT device_id FROM devices "
-                "WHERE hostname = ?1 AND device_id != ?2 AND revoked = 0;",
-                -1, &hchk.stmt, nullptr) != SQLITE_OK) {
-            out.error_code = "db_error";
-            out.error_message = sqlite3_errmsg(db_);
-            return out;
-        }
-        sqlite3_bind_text(hchk.stmt, 1, eff_host.c_str(),
-                          static_cast<int>(eff_host.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_text(hchk.stmt, 2, device_id.c_str(),
-                          static_cast<int>(device_id.size()), SQLITE_TRANSIENT);
-        if (sqlite3_step(hchk.stmt) == SQLITE_ROW) {
-            out.http_status = 409;
-            out.error_code = "hostname_conflict";
-            out.error_message = "hostname belongs to another active device";
-            return out;
-        }
     }
 
     // Check existing device_id row first.
@@ -850,23 +751,20 @@ RegisterResult Store::register_device(
             StmtGuard upd;
             if (sqlite3_prepare_v2(
                     db_,
-                    "UPDATE devices SET hostname = ?1, token_hash = ?2, "
-                    "endpoint_ip = ?3, endpoint_port = ?4, updated_at = ?5 "
-                    "WHERE device_id = ?6;",
+                    "UPDATE devices SET token_hash = ?1, "
+                    "endpoint_ip = ?2, endpoint_port = ?3, updated_at = ?4 "
+                    "WHERE device_id = ?5;",
                     -1, &upd.stmt, nullptr) != SQLITE_OK) {
                 out.error_code = "db_error";
                 out.error_message = sqlite3_errmsg(db_);
                 return out;
             }
-            sqlite3_bind_text(upd.stmt, 1, eff_host.c_str(),
-                              static_cast<int>(eff_host.size()),
-                              SQLITE_TRANSIENT);
-            sqlite3_bind_text(upd.stmt, 2, tok_hash.c_str(),
+            sqlite3_bind_text(upd.stmt, 1, tok_hash.c_str(),
                               static_cast<int>(tok_hash.size()),
                               SQLITE_TRANSIENT);
-            bind_optional_endpoint(upd.stmt, 3, 4, endpoint_ip, endpoint_port);
-            sqlite3_bind_int64(upd.stmt, 5, now);
-            sqlite3_bind_text(upd.stmt, 6, device_id.c_str(),
+            bind_optional_endpoint(upd.stmt, 2, 3, endpoint_ip, endpoint_port);
+            sqlite3_bind_int64(upd.stmt, 4, now);
+            sqlite3_bind_text(upd.stmt, 5, device_id.c_str(),
                               static_cast<int>(device_id.size()),
                               SQLITE_TRANSIENT);
             if (sqlite3_step(upd.stmt) != SQLITE_DONE) {
@@ -890,7 +788,6 @@ RegisterResult Store::register_device(
             out.ok = true;
             out.http_status = 200;
             out.device_id = device_id;
-            out.hostname = eff_host;
             out.assigned_ip = cur_ip;
             out.revision = rev;
             out.bearer_token = raw_tok;
@@ -957,10 +854,10 @@ RegisterResult Store::register_device(
         StmtGuard ins;
         if (sqlite3_prepare_v2(
                 db_,
-                "INSERT INTO devices (device_id, hostname, wg_p2p_pubkey, "
+                "INSERT INTO devices (device_id, wg_p2p_pubkey, "
                 "assigned_ip, endpoint_ip, endpoint_port, token_hash, "
                 "revoked, updated_at) "
-                "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8);",
+                "VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7);",
                 -1, &ins.stmt, nullptr) != SQLITE_OK) {
             out.error_code = "db_error";
             out.error_message = sqlite3_errmsg(db_);
@@ -968,16 +865,14 @@ RegisterResult Store::register_device(
         }
         sqlite3_bind_text(ins.stmt, 1, device_id.c_str(),
                           static_cast<int>(device_id.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_text(ins.stmt, 2, eff_host.c_str(),
-                          static_cast<int>(eff_host.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_text(ins.stmt, 3, wg_pubkey.c_str(),
+        sqlite3_bind_text(ins.stmt, 2, wg_pubkey.c_str(),
                           static_cast<int>(wg_pubkey.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_text(ins.stmt, 4, chosen_ip.c_str(),
+        sqlite3_bind_text(ins.stmt, 3, chosen_ip.c_str(),
                           static_cast<int>(chosen_ip.size()), SQLITE_TRANSIENT);
-        bind_optional_endpoint(ins.stmt, 5, 6, endpoint_ip, endpoint_port);
-        sqlite3_bind_text(ins.stmt, 7, tok_hash.c_str(),
+        bind_optional_endpoint(ins.stmt, 4, 5, endpoint_ip, endpoint_port);
+        sqlite3_bind_text(ins.stmt, 6, tok_hash.c_str(),
                           static_cast<int>(tok_hash.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_int64(ins.stmt, 8, now);
+        sqlite3_bind_int64(ins.stmt, 7, now);
         if (sqlite3_step(ins.stmt) != SQLITE_DONE) {
             out.error_code = "db_error";
             out.error_message = sqlite3_errmsg(db_);
@@ -1002,7 +897,6 @@ RegisterResult Store::register_device(
     out.ok = true;
     out.http_status = 200;
     out.device_id = device_id;
-    out.hostname = eff_host;
     out.assigned_ip = std::move(chosen_ip);
     out.revision = rev;
     out.bearer_token = std::move(raw_tok);

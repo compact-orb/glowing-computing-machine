@@ -48,21 +48,18 @@ _p2p_ip_in_subnet() {
 }
 
 _p2p_is_valid_device_id() {
-    local dev_id="${1:-}"
-    [[ -n "${dev_id}" ]] && ((${#dev_id} <= 64)) &&
-        [[ "${dev_id}" =~ ^[A-Za-z0-9._-]+$ ]]
+    is_valid_hostname_label "${1:-}"
 }
 
 _p2p_write_env() {
     local cfg_dir="${1:?missing config dir}"
     local content
-    printf -v content '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+    printf -v content '%s\n%s\n%s\n%s\n%s\n%s\n' \
         "CONTROL_URL=${CONTROL_URL}" \
         "P2P_ASSIGNED_IP=${P2P_ASSIGNED_IP}" \
         "P2P_DEVICE_ID=${P2P_DEVICE_ID}" \
         "P2P_ENDPOINT_IP=${P2P_ENDPOINT_IP}" \
         "P2P_ENDPOINT_PORT=${P2P_ENDPOINT_PORT}" \
-        "P2P_HOSTNAME=${P2P_HOSTNAME}" \
         "P2P_LISTEN_PORT=${P2P_LISTEN_PORT}"
     write_file_atomic "${cfg_dir}/p2p.env" "0640" "${content}"
 }
@@ -227,7 +224,6 @@ _p2p_validate_and_filter_snapshot() {
                 .peers[] |
                 [
                     (.device_id // ""),
-                    (.hostname // ""),
                     (.wg_p2p_pubkey // ""),
                     (.assigned_ip // ""),
                     (.endpoint_ip // ""),
@@ -241,13 +237,10 @@ _p2p_validate_and_filter_snapshot() {
             ' <<<"${filtered}" 2>/dev/null
         )" || return 1
 
-        local did phost pub aip ep_ip ep_port
-        while IFS='|' read -r did phost pub aip ep_ip ep_port; do
-            [[ -n "${did}${phost}${pub}${aip}${ep_ip}${ep_port}" ]] || continue
+        local did pub aip ep_ip ep_port
+        while IFS='|' read -r did pub aip ep_ip ep_port; do
+            [[ -n "${did}${pub}${aip}${ep_ip}${ep_port}" ]] || continue
             _p2p_is_valid_device_id "${did}" || return 1
-            if [[ -n "${phost}" ]]; then
-                is_valid_hostname_label "${phost}" || return 1
-            fi
             is_valid_b64_key "${pub}" || return 1
             [[ "${aip}" != */* ]] || return 1
             is_valid_ipv4 "${aip}" || return 1
@@ -302,29 +295,23 @@ p2p_register_device() {
     local cfg_dir="${1:?missing config dir}"
     local state_dir="${2:?missing state dir}"
     local control_url="${3:?missing control url}"
-    local device_id="${4:?missing device id}"
+    local device_id="${4:-}"
     local bootstrap_file="${5:?missing bootstrap secret file}"
     local control_file="${6:-}"
-    local req_hostname="${7:-}"
 
     control_url="${control_url%/}"
     [[ "${control_url}" =~ ^https?://[^[:space:]\"\\]+$ ]] ||
         die "Invalid --control-url '${control_url}'; expected" \
             "http:// or https:// URL."
-    _p2p_is_valid_device_id "${device_id}" ||
-        die "Invalid --device-id '${device_id}'; use 1..64 characters" \
-            "matching [A-Za-z0-9._-]."
 
     config_load "${cfg_dir}"
     config_load_p2p "${cfg_dir}"
 
-    if [[ -z "${req_hostname}" ]]; then
-        _sanitize_host_label req_hostname
-        req_hostname="${req_hostname,,}"
-        req_hostname="${req_hostname//_/-}"
+    if [[ -z "${device_id}" ]]; then
+        _sanitize_host_label device_id
     fi
-    is_valid_hostname_label "${req_hostname}" ||
-        die "Invalid --hostname '${req_hostname}'; use 1..63 lowercase" \
+    _p2p_is_valid_device_id "${device_id}" ||
+        die "Invalid --device-id '${device_id}'; use 1..63 lowercase" \
             "[a-z0-9-] characters."
 
     if ((WS_INET_ENABLED == 1)) &&
@@ -343,7 +330,7 @@ p2p_register_device() {
     _p2p_read_secret_file "${control_file}" control_secret
 
     if ((${GCM_DRY_RUN:-0} == 1)); then
-        log_info "Dry-run: would register ${device_id} (${req_hostname}) at" \
+        log_info "Dry-run: would register ${device_id} at" \
             "${control_url}/v1/register"
         return 0
     fi
@@ -369,14 +356,12 @@ p2p_register_device() {
     payload="$(
         jq -n -c \
             --arg did "${device_id}" \
-            --arg hname "${req_hostname}" \
             --arg pub "${wg_pub}" \
             --argjson eip "${ep_ip_json}" \
             --argjson eport "${ep_port_json}" \
             '{
                 schema_version: 1,
                 device_id: $did,
-                hostname: $hname,
                 wg_p2p_pubkey: $pub,
                 endpoint_ip: $eip,
                 endpoint_port: $eport
@@ -431,7 +416,6 @@ p2p_register_device() {
     CONTROL_URL="${control_url}"
     P2P_ASSIGNED_IP="${assigned_ip}"
     P2P_DEVICE_ID="${device_id}"
-    P2P_HOSTNAME="${req_hostname}"
     _p2p_write_env "${cfg_dir}"
 
     write_file_atomic "${state_dir}/peers.json" "0644" "${filtered_snap}"$'\n'
@@ -786,7 +770,6 @@ _p2p_usage() {
 
 _p2p_cmd_register() {
     local bootstrap_file="" control_url="" device_id="" control_file=""
-    local p2p_hostname=""
     cli_reset
     cli_set_help "Usage: gcm p2p register [options]"
     cli_define_option "bootstrap_file" "-b|--bootstrap-secret-file" \
@@ -794,19 +777,16 @@ _p2p_cmd_register() {
     cli_define_option "control_url" "-u|--control-url" \
         "Control-plane base URL" 1
     cli_define_option "device_id" "-d|--device-id" \
-        "Unique P2P device identifier" 1
+        "Unique P2P device ID / DNS label (defaults to local hostname)" 0 ""
     cli_define_option "control_file" "-e|--control-secret-file" \
         "Path to control secret file" 0 ""
-    cli_define_option "p2p_hostname" "-H|--hostname" \
-        "Internal P2P DNS hostname label" 0 ""
     cli_parse "$@"
 
     ((${GCM_DRY_RUN:-0} == 1)) || require_root
     require_commands curl jq openssl wg ip
     with_flock "${GCM_STATE_DIR}/state.lock" \
         p2p_register_device "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
-        "${control_url}" "${device_id}" "${bootstrap_file}" "${control_file}" \
-        "${p2p_hostname}"
+        "${control_url}" "${device_id}" "${bootstrap_file}" "${control_file}"
 }
 
 _p2p_cmd_set_endpoint() {

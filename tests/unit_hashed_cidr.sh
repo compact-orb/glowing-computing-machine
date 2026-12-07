@@ -290,6 +290,14 @@ _assert_fails "reject removed DNS_MODE in config.env" config_load "${cfg_dir}"
 cat >"${cfg_dir}/config.env" <<'EOF'
 WS_INET_ENABLED=0
 WS_P2P_ENABLED=0
+WS_SERVER_OVERRIDE=us-east.windscribe.com
+EOF
+_assert_fails "reject removed WS_SERVER_OVERRIDE in config.env" \
+    config_load "${cfg_dir}"
+
+cat >"${cfg_dir}/config.env" <<'EOF'
+WS_INET_ENABLED=0
+WS_P2P_ENABLED=0
 EOF
 config_load "${cfg_dir}"
 GCM_CONFIG_DIR="${cfg_dir}" GCM_DRY_RUN=1 \
@@ -311,7 +319,6 @@ _assert_eq "gcm.internal" "${eff_dom}" "unenrolled dns domain"
 cat >"${tmp_dir}/peers.json" <<'EOF'
 {"schema_version":1,"revision":2,"dns":{"domain":"srv.internal",
 "upstreams":["9.9.9.9@853#dns.quad9.net"]},"peers":[{"device_id":"box-2",
-"hostname":"box-2",
 "wg_p2p_pubkey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
 "assigned_ip":"198.19.240.3","endpoint_ip":null,"endpoint_port":null}]}
 EOF

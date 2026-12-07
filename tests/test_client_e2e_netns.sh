@@ -476,8 +476,7 @@ EOF
 cat >"${TMP_DIR}/cfg/p2p.env" <<'EOF'
 CONTROL_URL=https://mock-ctrl.invalid
 P2P_ASSIGNED_IP=198.19.240.2
-P2P_DEVICE_ID=e2e-cli
-P2P_HOSTNAME=alpha
+P2P_DEVICE_ID=alpha
 P2P_LISTEN_PORT=51830
 EOF
 cat >"${TMP_DIR}/peers_dns.json" <<JSON
@@ -486,7 +485,7 @@ cat >"${TMP_DIR}/peers_dns.json" <<JSON
         "upstreams":["9.9.9.9@853#dns.quad9.net",
                      "2620:fe::fe@853#dns.quad9.net"]},
  "peers":[
-  {"device_id":"p1","hostname":"beta","wg_p2p_pubkey":"${PEER_K1}",
+  {"device_id":"beta","wg_p2p_pubkey":"${PEER_K1}",
    "assigned_ip":"198.19.240.3","endpoint_ip":null,"endpoint_port":null}
 ]}
 JSON

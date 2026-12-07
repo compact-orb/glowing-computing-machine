@@ -19,7 +19,7 @@ sudo make install
 
 ```bash
 sudo gcm login --username <user>
-sudo gcm locations            # list valid WS_LOCATION / WS_P2P_LOCATION values
+sudo gcm locations [-l <filter>] [-p]  # list servers (HOST, PING_IP, WG_IP, NICK)
 ```
 
 2. Start the primary tunnel (`ws-inet`), kill switch (`nftables`), and `unbound` DoT DNS:
@@ -37,14 +37,13 @@ sudo gcm p2p register \
   --bootstrap-secret-file /path/to/bootstrap.secret \
   --control-secret-file /path/to/control.secret \
   --control-url https://p2p-ctl.example.com \
-  --device-id host-1 \
-  --hostname host-1
+  --device-id host-1          # optional DNS label; defaults to local hostname
 
 # Publish your Windscribe Ephemeral Port Forward (if reachable inbound):
 sudo gcm p2p set-endpoint --ip <ws_exit_ip> --port <epf_port>
 ```
 
-Internal hosts resolve under the server's domain (default `gcm.internal`, e.g. `host-1.gcm.internal`) via local `unbound` on `127.0.53.1`.
+Each `--device-id` doubles as its internal DNS hostname (`<device_id>.<domain>`, default `gcm.internal`) resolved by local `unbound` on `127.0.53.1`.
 
 ## P2P-Only Mode (Servers Without Windscribe Exit)
 
@@ -116,9 +115,9 @@ sqlite3 /var/lib/gcm-control/control.db ".backup '/var/backups/gcm-control.db'"
 
 ## Configuration Reference
 
-- `/etc/gcm/config.env` (`0640`): `ALLOW_LAN_BYPASS`, `HANDSHAKE_*`, `MARK_*`, `P2P_SUBNET`, `TABLE_*`, `WS_INET_ENABLED`, `WS_LOCATION`, `WS_P2P_ENABLED`, `WS_P2P_LOCATION`, `WS_PORT`, `WS_PROTOCOL`, `WS_SERVER_OVERRIDE` (internal DNS domain and DoT upstreams are pushed by `gcm-control`).
+- `/etc/gcm/config.env` (`0640`): `ALLOW_LAN_BYPASS`, `HANDSHAKE_*`, `MARK_*`, `P2P_SUBNET`, `TABLE_*`, `WS_INET_ENABLED`, `WS_LOCATION`, `WS_P2P_ENABLED`, `WS_P2P_LOCATION`, `WS_PORT`, `WS_PROTOCOL` (`WS_LOCATION` / `WS_P2P_LOCATION` match `HOST`, `PING_IP`, `WG_IP`, `NICK`, `CITY`, `IATA`, or `CC`; internal DNS domain and DoT upstreams are pushed by `gcm-control`).
 - `/etc/gcm/excludes.cidr` (`0640`): IPv4/IPv6 CIDRs routed through `main` (`pref 300/301`).
-- `/etc/gcm/apps.d/<name>.conf` (`0640`): `APP_SLOT`, `APP_ALLOW_P2P`, `APP_LOCAL_PORTS`, `WS_LOCATION`, `WS_PORT`, `WS_SERVER_OVERRIDE`.
+- `/etc/gcm/apps.d/<name>.conf` (`0640`): `APP_SLOT`, `APP_ALLOW_P2P`, `APP_LOCAL_PORTS`, `WS_LOCATION`, `WS_PORT`.
 - `gcm-control` CLI flags: `--bootstrap-secret-file`, `--control-secret-file`, `--db`, `--dns-domain`, `--dns-upstream`, `-h`/`--help`, `--max-sse-clients`, `--max-sse-queue-bytes`, `--ping-interval-sec`, `--rate-limit-burst`, `--rate-limit-rps`, `--revoke`, `--socket`, `--sse-max-age-sec`, `--subnet`.
 
 ## Building & Testing

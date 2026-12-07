@@ -120,24 +120,39 @@ _assert_eq "1001:3:1700000000:sess-user_2fa" \
 
 # 4. Test Node Selection over >150KB inventory (fd omitted, nullable ip3).
 node_p2p="${tmp_dir}/node_p2p.json"
-ws_select_node "${SESSION_AUTH_HASH}" "US" "" 1 1 "" "${node_p2p}"
+ws_select_node "${SESSION_AUTH_HASH}" "US" 1 1 "" "${node_p2p}"
 _assert_eq "us-east-good.windscribe.com" \
     "$(jq -r '.host' "${node_p2p}")" "P2P selection skips fd=1 and null ip3"
 _assert_eq "198.51.100.22" \
     "$(jq -r '.endpoint_ip' "${node_p2p}")" "PortMap ip3"
 _assert_eq "443" "$(jq -r '.port' "${node_p2p}")" "PortMap WireGuard port"
 
+for filt in "ash" "us-east-good.windscribe.com" \
+    "198.51.100.20" "198.51.100.22"; do
+    ws_select_node "${SESSION_AUTH_HASH}" "${filt}" 1 1 "" "${node_p2p}"
+    _assert_eq "us-east-good.windscribe.com" \
+        "$(jq -r '.host' "${node_p2p}")" "Exact match (${filt})"
+done
+
 node_nop2p="${tmp_dir}/node_nop2p.json"
-ws_select_node "${SESSION_AUTH_HASH}" "MIA" "" 0 0 "" "${node_nop2p}"
+ws_select_node "${SESSION_AUTH_HASH}" "MIA" 0 0 "" "${node_nop2p}"
 _assert_eq "us-mia-nop2p.windscribe.com" \
     "$(jq -r '.host' "${node_nop2p}")" "Free/non-P2P node filter"
 
 loc_all="$(ws_list_locations "${cfg_b}" 0)"
-[[ "${loc_all}" == *"Ashburn"* && "${loc_all}" == *"Miami"* ]] ||
-    die "ws_list_locations should list both P2P and non-P2P datacenters"
+[[ "${loc_all}" == *"ash"* && "${loc_all}" == *"us-east-good.windscribe.com"* &&
+    "${loc_all}" == *"198.51.100.20"* && "${loc_all}" == *"198.51.100.22"* &&
+    "${loc_all}" == *"Miami"* ]] ||
+    die "ws_list_locations should include nick, host, ping_ip, and wg_ip"
+[[ "${loc_all}" != *"us-east-fd"* && "${loc_all}" != *"nullip3"* ]] ||
+    die "ws_list_locations should skip fd=1 and null ip3 servers"
 loc_p2p="$(ws_list_locations "${cfg_b}" 1)"
 [[ "${loc_p2p}" == *"Ashburn"* && "${loc_p2p}" != *"Miami"* ]] ||
     die "ws_list_locations --p2p should filter out non-P2P datacenters"
+loc_filt="$(ws_list_locations "${cfg_b}" 0 "mia")"
+[[ "${loc_filt}" == *"us-mia-nop2p.windscribe.com"* &&
+    "${loc_filt}" != *"Ashburn"* ]] ||
+    die "ws_list_locations --location should filter servers"
 
 # 5. Test WgConfigs/init 1310 single retry and 1313 -> force_init=1 flow.
 pub_test="$(<"${cfg_a}/wg_inet.pub")"

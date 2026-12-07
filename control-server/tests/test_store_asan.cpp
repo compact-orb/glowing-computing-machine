@@ -68,16 +68,14 @@ void test_validators_and_crypto() {
     CHECK(!gcm::is_valid_unicast_ipv4("01.02.03.04"));
     CHECK(!gcm::is_valid_unicast_ipv4("::1"));
 
-    CHECK(gcm::is_valid_device_id("laptop-01.home_net"));
+    CHECK(gcm::is_valid_device_id("laptop-01"));
+    CHECK(!gcm::is_valid_device_id("laptop-01.home_net"));
+    CHECK(!gcm::is_valid_device_id("-bad"));
+    CHECK(!gcm::is_valid_device_id("BadNode"));
     CHECK(!gcm::is_valid_device_id(""));
     CHECK(!gcm::is_valid_device_id("../etc/passwd"));
-    CHECK(!gcm::is_valid_device_id(std::string(65, 'a')));
+    CHECK(!gcm::is_valid_device_id(std::string(64, 'a')));
 
-    CHECK(gcm::is_valid_hostname_label("node-01"));
-    CHECK(!gcm::is_valid_hostname_label("-bad"));
-    CHECK(!gcm::is_valid_hostname_label("BadNode"));
-    CHECK(gcm::normalize_hostname_from_device("Laptop_01.Home") ==
-          "laptop-01-home");
     CHECK(gcm::is_valid_dns_domain("gcm.internal"));
     CHECK(!gcm::is_valid_dns_domain("home.local"));
     CHECK(gcm::is_valid_dns_upstream("1.1.1.1@853#cloudflare-dns.com"));
@@ -162,13 +160,6 @@ void test_store_ipam_and_lifecycle() {
         auto bad_key = store.register_device("dev-1", make_wg_pubkey(99),
                                              std::nullopt, std::nullopt);
         CHECK(!bad_key.ok && bad_key.http_status == 409);
-
-        // Duplicate active hostname -> 409 hostname_conflict.
-        auto dup_host = store.register_device(
-            "dev-dup", make_wg_pubkey(50), std::nullopt, std::nullopt,
-            std::string("dev-2"));
-        CHECK(!dup_host.ok && dup_host.http_status == 409 &&
-              dup_host.error_code == "hostname_conflict");
 
         // Endpoint updates & validation.
         auto mismatch = store.update_endpoint(
