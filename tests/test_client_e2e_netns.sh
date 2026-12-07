@@ -361,6 +361,9 @@ nsenter --net="/run/netns/${NS_CLI}" -- \
     "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
     --state-dir "${TMP_DIR}/st" reconcile --init
 
+grep -Fqx 'domain ws-inet ~. gcm.internal' "${TMP_DIR}/resolvectl.log"
+grep -Fqx 'default-route ws-inet yes' "${TMP_DIR}/resolvectl.log"
+
 # 1. Verify wg-p2p (0 -> 2 peers via setconf), ip rules, nft counters, doctor.
 nsenter --net="/run/netns/${NS_CLI}" -- bash -euo pipefail -c '
     mapfile -t _peers < <(wg show wg-p2p peers)
@@ -470,9 +473,13 @@ _assert_no_p2p_ns
 cfg_raw="$(<"${TMP_DIR}/cfg/config.env")"
 printf '%s\n' "${cfg_raw/WS_P2P_ENABLED=1/WS_P2P_ENABLED=0}" \
     >"${TMP_DIR}/cfg/config.env"
+: >"${TMP_DIR}/resolvectl.log"
 nsenter --net="/run/netns/${NS_CLI}" -- \
     "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
     --state-dir "${TMP_DIR}/st" reconcile --init
+
+grep -Fqx 'domain ws-inet ~. gcm.internal' "${TMP_DIR}/resolvectl.log"
+grep -Fqx 'default-route ws-inet yes' "${TMP_DIR}/resolvectl.log"
 _assert_no_p2p_ns
 nsenter --net="/run/netns/${NS_CLI}" -- ip link show dev wg-p2p >/dev/null
 nsenter --net="/run/netns/${NS_CLI}" -- \
@@ -509,11 +516,17 @@ cat >"${TMP_DIR}/peers_dns.json" <<JSON
 ]}
 JSON
 copy_file "${TMP_DIR}/peers_dns.json" /run/gcm-sync/peers.json
-GCM_SKIP_RESOLVECTL=1 nsenter --net="/run/netns/${NS_CLI}" -- \
+: >"${TMP_DIR}/resolvectl.log"
+nsenter --net="/run/netns/${NS_CLI}" -- \
     "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
     --state-dir "${TMP_DIR}/st" reconcile --init
+
 ! ip -n "${NS_CLI}" link show dev ws-inet 2>/dev/null
 nsenter --net="/run/netns/${NS_CLI}" -- ip link show dev wg-p2p >/dev/null
+grep -Fqx 'dns wg-p2p 127.0.53.1' "${TMP_DIR}/resolvectl.log"
+grep -Fqx 'domain wg-p2p ~gcm.internal' "${TMP_DIR}/resolvectl.log"
+grep -Fqx 'default-route wg-p2p no' "${TMP_DIR}/resolvectl.log"
+! grep -Fq 'domain wg-p2p ~.' "${TMP_DIR}/resolvectl.log"
 wg_lp="$(nsenter --net="/run/netns/${NS_CLI}" -- wg show wg-p2p listen-port)"
 [[ "${wg_lp}" == "41234" ]]
 ep_calls_j="$(nsenter --net="/run/netns/${NS_SRV}" -- \
@@ -529,7 +542,7 @@ grep -Fq 'forward-addr: 9.9.9.9@853#dns.quad9.net' /run/gcm/unbound.conf
 if command -v unbound-checkconf >/dev/null 2>&1; then
     unbound-checkconf /run/gcm/unbound.conf >/dev/null
 fi
-GCM_SKIP_RESOLVECTL=1 nsenter --net="/run/netns/${NS_CLI}" -- \
+nsenter --net="/run/netns/${NS_CLI}" -- \
     "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
     --state-dir "${TMP_DIR}/st" disconnect --system
 

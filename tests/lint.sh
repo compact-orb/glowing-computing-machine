@@ -136,6 +136,30 @@ check_files = sorted(
     + list((root / "tests").glob("*.py"))
 )
 
+NETNS_UNITS = {
+    "gcm-app@.service",
+    "gcm-reconcile.service",
+    "gcm-tunnel.service",
+}
+MOUNT_NS_DIRECTIVES = {
+    "BindPaths",
+    "BindReadOnlyPaths",
+    "InaccessiblePaths",
+    "MountFlags",
+    "PrivateDevices",
+    "PrivateTmp",
+    "ProtectControlGroups",
+    "ProtectHome",
+    "ProtectKernelLogs",
+    "ProtectKernelModules",
+    "ProtectKernelTunables",
+    "ProtectProc",
+    "ProtectSystem",
+    "ReadOnlyPaths",
+    "ReadWritePaths",
+    "TemporaryFileSystem",
+}
+
 for p in check_files:
     if not p.is_file():
         continue
@@ -175,6 +199,11 @@ for p in check_files:
             elif "=" in line:
                 k = line.split("=", 1)[0].strip()
                 cont = line.rstrip().endswith("\\")
+                if p.name in NETNS_UNITS and k in MOUNT_NS_DIRECTIVES:
+                    errors.append(
+                        f"{p}:{idx}: '{k}' isolates mount ns and drops"
+                        " /run/netns"
+                    )
                 if k == "keyfile":
                     continue
                 if keys and k < keys[-1]:

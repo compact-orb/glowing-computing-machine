@@ -209,7 +209,13 @@ unbound_dns_apply() {
 
     log_debug "resolvectl dns ${iface} ${GCM_UNBOUND_ADDR}"
     resolvectl dns "${iface}" "${GCM_UNBOUND_ADDR}"
-    resolvectl domain "${iface}" "~." "${domain}"
+    if [[ "${iface}" == "wg-p2p" ]]; then
+        resolvectl domain "${iface}" "~${domain}"
+        resolvectl default-route "${iface}" no
+    else
+        resolvectl domain "${iface}" "~." "${domain}"
+        resolvectl default-route "${iface}" yes
+    fi
     resolvectl dnssec "${iface}" no
     resolvectl dnsovertls "${iface}" no
 }
