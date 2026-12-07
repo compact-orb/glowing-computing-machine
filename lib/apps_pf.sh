@@ -241,7 +241,7 @@ _app_login() {
     create_directory "${app_dir}" "${app_state}"
     set_permissions 0700 "${app_dir}" "${app_state}"
 
-    WS_P2P_ENABLED=0 ws_login_interactive "${app_dir}" "${app_state}" \
+    ws_login_interactive "${app_dir}" "${app_state}" \
         "${username}" "${force_init}"
 }
 

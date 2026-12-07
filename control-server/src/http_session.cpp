@@ -65,10 +65,12 @@ std::string_view to_sv(beast::string_view sv) {
     return std::string_view(sv.data(), sv.size());
 }
 
-std::string format_snapshot_frame(const Snapshot &snap, const DnsPolicy &dns) {
+std::string format_snapshot_frame(const Snapshot &snap, const DnsPolicy &dns,
+                                  int p2p_port) {
     return "id: " + std::to_string(snap.revision) + "\n"
            "event: snapshot\n"
-           "data: " + snapshot_to_json(snap, &dns).dump() + "\n\n";
+           "data: " +
+           snapshot_to_json(snap, &dns, p2p_port).dump() + "\n\n";
 }
 
 std::optional<std::string_view> extract_bearer_token(
@@ -186,7 +188,8 @@ void SseHub::broadcast_snapshot(const Snapshot &snap) {
     if (sessions_.empty()) {
         return;
     }
-    std::string frame = format_snapshot_frame(snap, cfg_.dns);
+    std::string frame =
+        format_snapshot_frame(snap, cfg_.dns, cfg_.p2p_port);
     std::vector<std::shared_ptr<SseSession>> targets(sessions_.begin(),
                                                      sessions_.end());
     for (const auto &sess : targets) {
@@ -287,7 +290,8 @@ void SseSession::start() {
             return;
         }
         if (!last_event_id_.has_value() || *last_event_id_ != snap->revision) {
-            enqueue_frame(format_snapshot_frame(*snap, cfg_.dns));
+            enqueue_frame(
+                format_snapshot_frame(*snap, cfg_.dns, cfg_.p2p_port));
         }
     }
     if (!closed_) {
@@ -623,6 +627,8 @@ void HttpSession::handle_register(const http::request<http::string_body> &req,
         {"bearer_token", res.bearer_token},
         {"revision", res.revision},
         {"dns", dns_policy_to_json(cfg_.dns)},
+        {"p2p_port", cfg_.p2p_port > 0 ? nlohmann::json(cfg_.p2p_port)
+                                       : nlohmann::json(nullptr)},
         {"peers", std::move(peers_arr)},
     };
     send_json(http::status::ok, resp, req_id, keep_alive);

@@ -5,9 +5,8 @@ Description=GCM Control Plane AF_UNIX Daemon
 [Service]
 AmbientCapabilities=
 CapabilityBoundingSet=
+EnvironmentFile=-/etc/gcm-control/config.env
 ExecStart=@BINDIR@/gcm-control \
-    --bootstrap-secret-file %d/bootstrap_secret \
-    --control-secret-file %d/control_secret \
     --db /var/lib/gcm-control/control.db \
     --socket /run/gcm-control/control.sock
 Group=@CONTROL_GROUP@

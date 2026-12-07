@@ -210,6 +210,25 @@ void test_store_ipam_and_lifecycle() {
         CHECK(snap.has_value());
         CHECK(snap->peers.size() == 4);
         CHECK(snap->revision > 0);
+        auto j_off = gcm::snapshot_to_json(*snap, nullptr, 0);
+        CHECK(j_off["p2p_port"].is_null());
+        auto j_on = gcm::snapshot_to_json(*snap, nullptr, 41234);
+        CHECK(j_on["p2p_port"] == 41234);
+    }
+
+    // Verify policy_hash keeps fresh DB at rev 0 and bumps on policy changes.
+    {
+        std::string p_db = tmp_dir + "/policy.db";
+        gcm::Store ps;
+        CHECK(ps.open(p_db, subnet, &err));
+        CHECK(ps.current_revision() == 0);
+        CHECK(ps.sync_policy_revision("hash-1", &err));
+        CHECK(ps.current_revision() == 0);
+        CHECK(ps.sync_policy_revision("hash-1", &err));
+        CHECK(ps.current_revision() == 0);
+        CHECK(ps.sync_policy_revision("hash-2", &err));
+        CHECK(ps.current_revision() == 1);
+        cleanup_db(p_db);
     }
 
     // Revoking dev-1 and deleting dev-3 reclaim their IP slots.

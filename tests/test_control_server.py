@@ -95,13 +95,17 @@ def read_sse_event(
 
 
 class DaemonFixture:
-    def __init__(self, extra_args: Optional[list] = None) -> None:
+    def __init__(
+        self,
+        extra_args: Optional[list] = None,
+        extra_env: Optional[dict] = None,
+    ) -> None:
         self.tmpdir = tempfile.TemporaryDirectory(prefix="gcm-ctrl-test-")
         self.dir = Path(self.tmpdir.name)
         self.sock_path = str(self.dir / "control.sock")
         self.db_path = str(self.dir / "control.db")
-        self.control_file = self.dir / "control.secret"
-        self.boot_file = self.dir / "bootstrap.secret"
+        self.control_file = self.dir / "control_secret"
+        self.boot_file = self.dir / "bootstrap_secret"
         self.control_secret = "control-secret-value-123"
         self.boot_secret = "boot-secret-value-456"
         self.control_file.write_text(
@@ -110,6 +114,7 @@ class DaemonFixture:
         self.boot_file.write_text(self.boot_secret + "\n", encoding="utf-8")
         self.bin_path = resolve_binary()
         self.extra_args = extra_args or []
+        self.extra_env = dict(extra_env or {})
         self.proc: Optional[subprocess.Popen] = None
 
     def start(self) -> None:
@@ -119,14 +124,14 @@ class DaemonFixture:
             self.sock_path,
             "--db",
             self.db_path,
-            "--control-secret-file",
-            str(self.control_file),
-            "--bootstrap-secret-file",
-            str(self.boot_file),
             *self.extra_args,
         ]
+        env = os.environ.copy()
+        env["CREDENTIALS_DIRECTORY"] = str(self.dir)
+        env.update(self.extra_env)
         self.proc = subprocess.Popen(
             cmd,
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -582,7 +587,7 @@ class TestControlServer(unittest.TestCase):
 
         # SIGHUP rotates X-Control-Secret while keeping SSE alive.
         new_ctrl = "rotated-control-secret-789"
-        tmp_ctrl = self.fix.dir / "control.secret.tmp"
+        tmp_ctrl = self.fix.dir / "control_secret.tmp"
         tmp_ctrl.write_text(new_ctrl + "\n", encoding="utf-8")
         os.replace(tmp_ctrl, self.fix.control_file)
         self.fix.proc.send_signal(signal.SIGHUP)
@@ -827,14 +832,14 @@ class TestControlServer(unittest.TestCase):
 
     def test_dns_policy_and_hostnames(self) -> None:
         self.fix = DaemonFixture(
-            extra_args=[
-                "--dns-domain",
-                "mesh.example.net",
-                "--dns-upstream",
-                "1.1.1.1@853#cloudflare-dns.com",
-                "--dns-upstream",
-                "9.9.9.9@853#dns.quad9.net",
-            ]
+            extra_env={
+                "DNS_DOMAIN": "mesh.example.net",
+                "DNS_UPSTREAMS": (
+                    "1.1.1.1@853#cloudflare-dns.com,"
+                    "9.9.9.9@853#dns.quad9.net"
+                ),
+                "P2P_PORT": "41234",
+            }
         )
         self.fix.start()
 
@@ -855,6 +860,7 @@ class TestControlServer(unittest.TestCase):
             r1["dns"]["upstreams"],
             ["1.1.1.1@853#cloudflare-dns.com", "9.9.9.9@853#dns.quad9.net"],
         )
+        self.assertEqual(r1["p2p_port"], 41234)
         self.assertEqual(r1["peers"][0]["device_id"], "alpha")
         self.assertNotIn("hostname", r1["peers"][0])
 
@@ -870,6 +876,22 @@ class TestControlServer(unittest.TestCase):
         )
         self.assertEqual(st, 422)
         self.assertEqual(err["error"], "invalid_device_id")
+        self.fix.stop()
+
+        # Changing P2P_PORT bumps revision so SSE replay pushes updated port.
+        self.fix.extra_env["P2P_PORT"] = "45678"
+        self.fix.start()
+        st, _, sock, fp = self.fix.open_sse(
+            r1["bearer_token"], last_event_id=str(r1["revision"])
+        )
+        self.assertEqual(st, 200)
+        eid, ename, edata, is_ping = read_sse_event(fp, timeout_sec=3.0)
+        fp.close()
+        sock.close()
+        self.assertFalse(is_ping)
+        self.assertEqual(ename, "snapshot")
+        self.assertEqual(eid, r1["revision"] + 1)
+        self.assertEqual(edata["p2p_port"], 45678)
         self.fix.stop()
 
 

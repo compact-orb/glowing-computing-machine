@@ -49,6 +49,7 @@ install: control-server
 		$(DESTDIR)$(NM_CONFDIR)
 	install -d -m 0750 $(DESTDIR)$(SYSCONFDIR)/gcm \
 		$(DESTDIR)$(SYSCONFDIR)/gcm/apps.d \
+		$(DESTDIR)$(SYSCONFDIR)/gcm/p2p \
 		$(DESTDIR)$(SYSCONFDIR)/gcm-control
 	install -d -m 0700 $(DESTDIR)$(LOCALSTATEDIR)/lib/gcm
 	sed 's|@LIBDIR@|$(LIBDIR)|g' bin/gcm > $(DESTDIR)$(BINDIR)/gcm

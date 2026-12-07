@@ -27,6 +27,7 @@ struct ServerConfig {
     std::string control_secret;
     std::string bootstrap_secret;
     DnsPolicy dns;
+    int p2p_port = 0;
     std::size_t max_sse_clients = 128;
     std::size_t max_sse_queue_bytes = 256 * 1024;
     int ping_interval_sec = 20;

@@ -90,7 +90,8 @@ std::string sanitize_request_id(std::string_view raw);
 nlohmann::json peer_to_json(const PeerRecord &p);
 nlohmann::json dns_policy_to_json(const DnsPolicy &dns);
 nlohmann::json snapshot_to_json(const Snapshot &s,
-                                const DnsPolicy *dns = nullptr);
+                                const DnsPolicy *dns = nullptr,
+                                int p2p_port = 0);
 
 class Store {
 public:
@@ -122,6 +123,8 @@ public:
     std::optional<std::int64_t> current_revision();
     std::optional<Snapshot> get_snapshot();
     std::optional<bool> is_device_revoked(const std::string &device_id);
+    bool sync_policy_revision(std::string_view policy_hash,
+                              std::string *err_msg);
 
 private:
     bool exec_sql(const char *sql, std::string *err_msg);

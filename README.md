@@ -30,35 +30,37 @@ sudo gcm status
 sudo gcm doctor
 ```
 
-3. Join the P2P mesh (`wg-p2p` in `198.18.0.0/15`, with internal hostnames):
+3. Join the P2P mesh (`wg-p2p` in `198.18.0.0/15`, routed over `ws-inet` or a dedicated `ws-p2p` transport):
+
+Copy `bootstrap.secret` and `control.secret` from the control server (`/etc/gcm-control/{bootstrap,control}.secret`) onto each client and keep both at `/etc/gcm/bootstrap.secret` and `/etc/gcm/control.secret` (`0600` `root:root`), then register:
 
 ```bash
+# If WS_P2P_ENABLED=1 in /etc/gcm/config.env, authenticate P2P separately:
+sudo gcm p2p login --username <user>
+
 sudo gcm p2p register \
-  --bootstrap-secret-file /path/to/bootstrap.secret \
-  --control-secret-file /path/to/control.secret \
   --control-url https://p2p-ctl.example.com \
   --device-id host-1          # optional DNS label; defaults to local hostname
-
-# Publish your Windscribe Ephemeral Port Forward (if reachable inbound):
-sudo gcm p2p set-endpoint --ip <ws_exit_ip> --port <epf_port>
 ```
 
-Each `--device-id` doubles as its internal DNS hostname (`<device_id>.<domain>`, default `gcm.internal`) resolved by local `unbound` on `127.0.53.1`.
+If `P2P_PORT` / `--p2p-port` is set on `gcm-control`, each node automatically binds `wg-p2p` to that port and publishes its Windscribe tunnel exit IP (from `/MyIp`) whenever the tunnel connects or switches. Each `--device-id` doubles as its internal DNS hostname (`<device_id>.<domain>`, default `gcm.internal`) resolved by local `unbound` on `127.0.53.1`.
 
-## P2P-Only Mode (Servers Without Windscribe Exit)
+## P2P-Only Host Traffic Mode (Keep Host WAN Default Route)
 
-To keep a server's public/WAN default route intact and bring up only `wg-p2p` + internal/DoT DNS:
+To keep the host default route intact and route only `wg-p2p` over its own Windscribe exit (`ws-p2p` in `ns_p2p`; native-WAN P2P is forbidden):
 
 ```bash
 # /etc/gcm/config.env
 WS_INET_ENABLED=0
-WS_P2P_ENABLED=0
+WS_P2P_ENABLED=1
+WS_P2P_LOCATION=
 ```
 
-Then enroll and connect without `gcm login`:
+Place `/etc/gcm/{bootstrap,control}.secret` (`0600`), then log in P2P Windscribe auth, enroll, and connect:
 
 ```bash
-sudo gcm p2p register ...
+sudo gcm p2p login --username <user>
+sudo gcm p2p register --control-url https://p2p-ctl.example.com
 sudo gcm connect
 ```
 
@@ -100,10 +102,11 @@ sudo sh -c 'umask 077 && openssl rand -hex 32 > /etc/gcm-control/bootstrap.secre
 sudo sh -c 'umask 077 && openssl rand -hex 32 > /etc/gcm-control/control.secret'
 ```
 
-2. If NGINX runs as `nginx` instead of `www-data`, add a `gcm-control.service` drop-in setting `Group=nginx`.
-3. Enable TLS 1.3 in NGINX 1.30+ and proxy `/v1/` to `http://unix:/run/gcm-control/control.sock` (see `examples/nginx-gcm.conf.example`).
-4. If placing NGINX behind a CDN or reverse proxy, disable response buffering, compression, caching, and origin shielding on `/v1/events`, forward or inject `X-Control-Secret`, and restrict origin traffic with `set_real_ip_from` / `allow` CIDRs.
-5. Enable the daemon and back up its SQLite WAL state periodically:
+2. Optionally configure `/etc/gcm-control/config.env` (`0600`): `DNS_DOMAIN`, `DNS_UPSTREAMS` (comma-separated `ip@port#sni`), `P2P_PORT` (Windscribe Ephemeral Port Forward port), `SUBNET`.
+3. If NGINX runs as `nginx` instead of `www-data`, add it to the `gcm-control` group (`sudo usermod -aG gcm-control nginx`).
+4. Enable TLS 1.3 in NGINX 1.30+ and proxy `/v1/` to `http://unix:/run/gcm-control/control.sock` (see `examples/nginx-gcm.conf.example`).
+5. If placing NGINX behind a CDN or reverse proxy, disable response buffering, compression, caching, and origin shielding on `/v1/events`, forward or inject `X-Control-Secret`, and restrict origin traffic with `set_real_ip_from` / `allow` CIDRs.
+6. Enable the daemon and back up its SQLite WAL state periodically:
 
 ```bash
 sudo systemctl enable --now gcm-control.service
@@ -115,10 +118,12 @@ sqlite3 /var/lib/gcm-control/control.db ".backup '/var/backups/gcm-control.db'"
 
 ## Configuration Reference
 
-- `/etc/gcm/config.env` (`0640`): `ALLOW_LAN_BYPASS`, `HANDSHAKE_*`, `MARK_*`, `P2P_SUBNET`, `TABLE_*`, `WS_INET_ENABLED`, `WS_LOCATION`, `WS_P2P_ENABLED`, `WS_P2P_LOCATION`, `WS_PORT`, `WS_PROTOCOL` (`WS_LOCATION` / `WS_P2P_LOCATION` match `HOST`, `PING_IP`, `WG_IP`, `NICK`, `CITY`, `IATA`, or `CC`; internal DNS domain and DoT upstreams are pushed by `gcm-control`).
+- `/etc/gcm/config.env` (`0640`): `ALLOW_LAN_BYPASS`, `HANDSHAKE_*`, `MARK_*`, `P2P_SUBNET`, `TABLE_*`, `WS_INET_ENABLED`, `WS_LOCATION`, `WS_P2P_ENABLED`, `WS_P2P_LOCATION`, `WS_PORT`, `WS_PROTOCOL` (`WS_LOCATION` / `WS_P2P_LOCATION` match `HOST`, `PING_IP`, `WG_IP`, `NICK`, `CITY`, `IATA`, or `CC`; internal DNS domain, DoT upstreams, and P2P listen port are pushed by `gcm-control`).
+- `/etc/gcm/bootstrap.secret` and `/etc/gcm/control.secret` (`0600`): fixed client secret paths required by `gcm p2p register` / `gcm p2p sync` (copy from control server's `/etc/gcm-control/`).
 - `/etc/gcm/excludes.cidr` (`0640`): IPv4/IPv6 CIDRs routed through `main` (`pref 300/301`).
 - `/etc/gcm/apps.d/<name>.conf` (`0640`): `APP_SLOT`, `APP_ALLOW_P2P`, `APP_LOCAL_PORTS`, `WS_LOCATION`, `WS_PORT`.
-- `gcm-control` CLI flags: `--bootstrap-secret-file`, `--control-secret-file`, `--db`, `--dns-domain`, `--dns-upstream`, `-h`/`--help`, `--max-sse-clients`, `--max-sse-queue-bytes`, `--ping-interval-sec`, `--rate-limit-burst`, `--rate-limit-rps`, `--revoke`, `--socket`, `--sse-max-age-sec`, `--subnet`.
+- `/etc/gcm-control/bootstrap.secret`, `/etc/gcm-control/control.secret`, and `/etc/gcm-control/config.env` (`0600`): server secrets and optional env config (`DNS_DOMAIN`, `DNS_UPSTREAMS`, `P2P_PORT`, `SUBNET`).
+- `gcm-control` CLI flags: `--db`, `--dns-domain`, `--dns-upstream`, `-h`/`--help`, `--max-sse-clients`, `--max-sse-queue-bytes`, `--p2p-port`, `--ping-interval-sec`, `--rate-limit-burst`, `--rate-limit-rps`, `--revoke`, `--socket`, `--sse-max-age-sec`, `--subnet`.
 
 ## Building & Testing
 

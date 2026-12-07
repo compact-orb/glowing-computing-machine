@@ -299,6 +299,13 @@ cat >"${cfg_dir}/config.env" <<'EOF'
 WS_INET_ENABLED=0
 WS_P2P_ENABLED=0
 EOF
+_assert_fails "reject native-IP P2P when both WS tunnels disabled" \
+    config_load "${cfg_dir}"
+
+cat >"${cfg_dir}/config.env" <<'EOF'
+WS_INET_ENABLED=0
+WS_P2P_ENABLED=1
+EOF
 config_load "${cfg_dir}"
 GCM_CONFIG_DIR="${cfg_dir}" GCM_DRY_RUN=1 \
     "${REPO_ROOT}/bin/gcm" --config-dir "${cfg_dir}" \

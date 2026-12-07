@@ -105,6 +105,8 @@ _assert_eq "1001:3:1700000000:sess-user_captcha" \
 _assert_eq "1" "${WS_IS_PREMIUM}" "captcha is_premium"
 _assert_eq "cHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcGs=" \
     "$(<"${cfg_a}/wg_inet.psk")" "wg_inet.psk persisted"
+[[ ! -e "${cfg_a}/wg_p2p_transport.key" ]] ||
+    die "Login should not create wg_p2p_transport.key"
 
 # 3. Test 2FA flow (1340 missing -> 1341 bad -> valid 123456).
 cfg_b="${tmp_dir}/cfg_b"
@@ -153,6 +155,13 @@ loc_filt="$(ws_list_locations "${cfg_b}" 0 "mia")"
 [[ "${loc_filt}" == *"us-mia-nop2p.windscribe.com"* &&
     "${loc_filt}" != *"Ashburn"* ]] ||
     die "ws_list_locations --location should filter servers"
+
+cfg_p2p_only="${tmp_dir}/cfg_p2p_only"
+create_directory "${cfg_p2p_only}/p2p"
+copy_file "${cfg_b}/auth.env" "${cfg_p2p_only}/p2p/auth.env"
+loc_p2p_auth="$(ws_list_locations "${cfg_p2p_only}" 0 "ash")"
+[[ "${loc_p2p_auth}" == *"us-east-good.windscribe.com"* ]] ||
+    die "ws_list_locations should fall back to p2p auth.env"
 
 # 5. Test WgConfigs/init 1310 single retry and 1313 -> force_init=1 flow.
 pub_test="$(<"${cfg_a}/wg_inet.pub")"

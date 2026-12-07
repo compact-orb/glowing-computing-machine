@@ -4,6 +4,7 @@
 #include <cctype>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <cerrno>
 #include <cstring>
 #include <fstream>
@@ -23,12 +24,13 @@ constexpr std::size_t kMaxHttpSessions = 256;
 
 struct CliOptions {
     std::string bootstrap_secret_file;
+    std::string control_secret_file;
     std::string db_path = "/var/lib/gcm-control/control.db";
     std::string dns_domain = "gcm.internal";
     std::vector<std::string> dns_upstreams;
-    std::string control_secret_file;
     std::size_t max_sse_clients = 128;
     std::size_t max_sse_queue_bytes = 256 * 1024;
+    int p2p_port = 0;
     int ping_interval_sec = 20;
     double rate_limit_burst = 100.0;
     double rate_limit_rps = 50.0;
@@ -41,14 +43,13 @@ struct CliOptions {
 
 void print_usage(const char *prog) {
     std::cerr << "Usage: " << prog << " [OPTIONS]\n"
-              << "  --bootstrap-secret-file <path>   Bootstrap secret file\n"
               << "  --db <path>                      SQLite DB path\n"
               << "  --dns-domain <domain>            Internal P2P DNS suffix\n"
               << "  --dns-upstream <ip@port#sni>     DoT upstream (repeat)\n"
-              << "  --control-secret-file <path>     X-Control-Secret file\n"
               << "  -h, --help                       Show this help message\n"
               << "  --max-sse-clients <N>            Max SSE client count\n"
               << "  --max-sse-queue-bytes <N>        Slow-client drop limit\n"
+              << "  --p2p-port <port>                EPF port (0=off)\n"
               << "  --ping-interval-sec <N>          SSE ping seconds (0=off)\n"
               << "  --rate-limit-burst <float>       Token bucket burst cap\n"
               << "  --rate-limit-rps <float>         Token bucket refill RPS\n"
@@ -56,6 +57,26 @@ void print_usage(const char *prog) {
               << "  --socket <path>                  Unix socket path\n"
               << "  --sse-max-age-sec <N>            SSE recycle age (0=off)\n"
               << "  --subnet <cidr>                  RFC2544 CIDR\n";
+}
+
+void resolve_secret_paths(CliOptions *opts) {
+    const char *cred_dir = std::getenv("CREDENTIALS_DIRECTORY");
+    if (cred_dir != nullptr && cred_dir[0] != '\0') {
+        std::string base(cred_dir);
+        opts->bootstrap_secret_file = base + "/bootstrap_secret";
+        opts->control_secret_file = base + "/control_secret";
+    } else {
+        opts->bootstrap_secret_file = "/etc/gcm-control/bootstrap.secret";
+        opts->control_secret_file = "/etc/gcm-control/control.secret";
+    }
+}
+
+std::string compute_policy_hash(const gcm::ServerConfig &cfg) {
+    nlohmann::json pol = {
+        {"dns", gcm::dns_policy_to_json(cfg.dns)},
+        {"p2p_port", cfg.p2p_port},
+    };
+    return gcm::sha256_hex(pol.dump());
 }
 
 template <typename Fn>
@@ -93,7 +114,62 @@ bool parse_double(const std::string &s, double *out) {
     });
 }
 
+bool parse_dns_upstreams_csv(const std::string &csv,
+                             std::vector<std::string> *out, std::string *err) {
+    std::size_t pos = 0;
+    bool added = false;
+    while (pos < csv.size()) {
+        auto comma = csv.find(',', pos);
+        std::string tok = (comma == std::string::npos)
+                              ? csv.substr(pos)
+                              : csv.substr(pos, comma - pos);
+        if (!tok.empty()) {
+            if (!gcm::is_valid_dns_upstream(tok)) {
+                *err = "Invalid DNS upstream '" + tok +
+                       "' (expected ip@port#sni)";
+                return false;
+            }
+            out->push_back(std::move(tok));
+            added = true;
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    if (!added) {
+        *err = "Empty DNS upstream list";
+        return false;
+    }
+    return true;
+}
+
+bool load_env_defaults(CliOptions *opts, std::string *err) {
+    if (const char *dom = std::getenv("DNS_DOMAIN"); dom && dom[0] != '\0') {
+        if (!gcm::is_valid_dns_domain(dom)) {
+            *err = "Invalid DNS_DOMAIN (expected non-.local domain)";
+            return false;
+        }
+        opts->dns_domain = dom;
+    }
+    if (const char *ups = std::getenv("DNS_UPSTREAMS"); ups && ups[0] != '\0') {
+        if (!parse_dns_upstreams_csv(ups, &opts->dns_upstreams, err)) {
+            return false;
+        }
+    }
+    if (const char *pp = std::getenv("P2P_PORT"); pp && pp[0] != '\0') {
+        if (!parse_int(pp, &opts->p2p_port) ||
+            opts->p2p_port < 0 || opts->p2p_port > 65535) {
+            *err = "Invalid P2P_PORT (expected 0..65535)";
+            return false;
+        }
+    }
+    if (const char *sub = std::getenv("SUBNET"); sub && sub[0] != '\0') {
+        opts->subnet_cidr = sub;
+    }
+    return true;
+}
+
 bool parse_args(int argc, char **argv, CliOptions *opts, std::string *err) {
+    bool cli_ups_set = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "-h" || arg == "--help") {
@@ -137,33 +213,19 @@ bool parse_args(int argc, char **argv, CliOptions *opts, std::string *err) {
             opts->dns_domain = v;
         } else if (key == "--dns-upstream") {
             if (!need_val(&v)) return false;
-            std::size_t pos = 0;
-            bool added = false;
-            while (pos < v.size()) {
-                auto comma = v.find(',', pos);
-                std::string tok = (comma == std::string::npos)
-                                      ? v.substr(pos)
-                                      : v.substr(pos, comma - pos);
-                if (!tok.empty()) {
-                    if (!gcm::is_valid_dns_upstream(tok)) {
-                        *err = "Invalid --dns-upstream '" + tok +
-                               "' (expected ip@port#sni)";
-                        return false;
-                    }
-                    opts->dns_upstreams.push_back(std::move(tok));
-                    added = true;
-                }
-                if (comma == std::string::npos) break;
-                pos = comma + 1;
+            if (!cli_ups_set) {
+                opts->dns_upstreams.clear();
+                cli_ups_set = true;
             }
-            if (!added) {
-                *err = "Empty --dns-upstream value";
+            if (!parse_dns_upstreams_csv(v, &opts->dns_upstreams, err)) {
                 return false;
             }
-        } else if (key == "--control-secret-file") {
-            if (!need_val(&opts->control_secret_file)) return false;
-        } else if (key == "--bootstrap-secret-file") {
-            if (!need_val(&opts->bootstrap_secret_file)) return false;
+        } else if (key == "--p2p-port") {
+            if (!need_val(&v) || !parse_int(v, &opts->p2p_port) ||
+                opts->p2p_port < 0 || opts->p2p_port > 65535) {
+                *err = "Invalid --p2p-port (expected 0..65535)";
+                return false;
+            }
         } else if (key == "--subnet") {
             if (!need_val(&opts->subnet_cidr)) return false;
         } else if (key == "--revoke") {
@@ -351,7 +413,8 @@ int main(int argc, char **argv) {
 
     CliOptions opts;
     std::string err;
-    if (!parse_args(argc, argv, &opts, &err)) {
+    if (!load_env_defaults(&opts, &err) ||
+        !parse_args(argc, argv, &opts, &err)) {
         std::cerr << "Error: " << err << "\n";
         print_usage(argv[0]);
         return 1;
@@ -394,6 +457,7 @@ int main(int argc, char **argv) {
     if (!opts.dns_upstreams.empty()) {
         cfg.dns.upstreams = opts.dns_upstreams;
     }
+    cfg.p2p_port = opts.p2p_port;
     cfg.max_sse_clients = opts.max_sse_clients;
     cfg.max_sse_queue_bytes = opts.max_sse_queue_bytes;
     cfg.ping_interval_sec = opts.ping_interval_sec;
@@ -401,8 +465,13 @@ int main(int argc, char **argv) {
     cfg.rate_limit_rps = opts.rate_limit_rps;
     cfg.rate_limit_burst = opts.rate_limit_burst;
 
+    resolve_secret_paths(&opts);
     if (!load_secrets(opts, &cfg, &err)) {
         std::cerr << "Secret error: " << err << "\n";
+        return 1;
+    }
+    if (!store.sync_policy_revision(compute_policy_hash(cfg), &err)) {
+        std::cerr << "Database error: " << err << "\n";
         return 1;
     }
 

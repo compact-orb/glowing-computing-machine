@@ -15,12 +15,10 @@ _GCM_APP_KEYS_RE='^(APP_ALLOW_P2P|APP_LOCAL_PORTS|APP_SLOT|'
 _GCM_APP_KEYS_RE+='WS_LOCATION|WS_PORT)$'
 readonly _GCM_APP_KEYS_RE
 
-_GCM_AUTH_KEYS_RE='^(DEVICE_ID_INET|DEVICE_ID_P2P|'
-_GCM_AUTH_KEYS_RE+='SESSION_AUTH_HASH|WS_IS_PREMIUM)$'
+_GCM_AUTH_KEYS_RE='^(DEVICE_ID_INET|SESSION_AUTH_HASH|WS_IS_PREMIUM)$'
 readonly _GCM_AUTH_KEYS_RE
 
-_GCM_P2P_KEYS_RE='^(CONTROL_URL|P2P_ASSIGNED_IP|P2P_DEVICE_ID|'
-_GCM_P2P_KEYS_RE+='P2P_ENDPOINT_IP|P2P_ENDPOINT_PORT|P2P_LISTEN_PORT)$'
+_GCM_P2P_KEYS_RE='^(CONTROL_URL|P2P_ASSIGNED_IP|P2P_DEVICE_ID)$'
 readonly _GCM_P2P_KEYS_RE
 
 declare -a GCM_EXCLUDES_V4=()
@@ -182,6 +180,10 @@ config_validate() {
     fi
     [[ "${WS_P2P_ENABLED}" =~ ^[01]$ ]] ||
         die "Invalid WS_P2P_ENABLED '${WS_P2P_ENABLED}'; must be 0 or 1."
+    if ((WS_INET_ENABLED == 0 && WS_P2P_ENABLED == 0)); then
+        die "At least one of WS_INET_ENABLED or WS_P2P_ENABLED must be 1;" \
+            "P2P traffic must never use the native public IP."
+    fi
     [[ "${ALLOW_LAN_BYPASS}" =~ ^[01]$ ]] ||
         die "Invalid ALLOW_LAN_BYPASS '${ALLOW_LAN_BYPASS}'; must be 0 or 1."
     _validate_p2p_subnet "${P2P_SUBNET}" ||
@@ -321,7 +323,6 @@ config_load_auth() {
     local config_dir="${1:?missing config dir}"
     SESSION_AUTH_HASH=""
     DEVICE_ID_INET=""
-    DEVICE_ID_P2P=""
     WS_IS_PREMIUM="0"
     parse_env_allowlist "${config_dir}/auth.env" "${_GCM_AUTH_KEYS_RE}"
     if [[ -n "${SESSION_AUTH_HASH}" ]] &&
@@ -340,12 +341,6 @@ config_load_p2p() {
     P2P_DEVICE_ID=""
     # shellcheck disable=SC2034
     P2P_ASSIGNED_IP=""
-    # shellcheck disable=SC2034
-    P2P_ENDPOINT_IP=""
-    # shellcheck disable=SC2034
-    P2P_ENDPOINT_PORT=""
-    # shellcheck disable=SC2034
-    P2P_LISTEN_PORT=""
     parse_env_allowlist "${config_dir}/p2p.env" "${_GCM_P2P_KEYS_RE}"
     if [[ -n "${CONTROL_URL}" ]] &&
         [[ ! "${CONTROL_URL}" =~ ^https?://[^[:space:]\"]+$ ]]; then
@@ -377,15 +372,11 @@ _sanitize_host_label() {
 }
 
 config_ensure_device_ids() {
-    local suffix_a suffix_b host_tag
+    local suffix host_tag
     _sanitize_host_label host_tag
     if [[ -z "${DEVICE_ID_INET:-}" ]]; then
-        generate_uuid suffix_a
-        DEVICE_ID_INET="gcm-${host_tag}-inet-${suffix_a:0:8}"
-    fi
-    if [[ -z "${DEVICE_ID_P2P:-}" ]]; then
-        generate_uuid suffix_b
-        DEVICE_ID_P2P="gcm-${host_tag}-p2p-${suffix_b:0:8}"
+        generate_uuid suffix
+        DEVICE_ID_INET="gcm-${host_tag}-${suffix:0:8}"
     fi
 }
 
@@ -395,14 +386,12 @@ config_write_auth_env() {
         die "Refusing to persist invalid SESSION_AUTH_HASH."
     [[ "${WS_IS_PREMIUM:-0}" =~ ^[01]$ ]] ||
         die "Refusing to persist invalid WS_IS_PREMIUM."
-    [[ "${DEVICE_ID_INET}" =~ ^[A-Za-z0-9._-]+$ &&
-        "${DEVICE_ID_P2P}" =~ ^[A-Za-z0-9._-]+$ ]] ||
-        die "Refusing to persist invalid device identifiers."
+    [[ "${DEVICE_ID_INET}" =~ ^[A-Za-z0-9._-]+$ ]] ||
+        die "Refusing to persist invalid device identifier."
     local content
     printf -v content \
-        'SESSION_AUTH_HASH=%s\nDEVICE_ID_INET=%s\nDEVICE_ID_P2P=%s\n%s\n' \
-        "${SESSION_AUTH_HASH}" "${DEVICE_ID_INET}" \
-        "${DEVICE_ID_P2P}" "WS_IS_PREMIUM=${WS_IS_PREMIUM:-0}"
+        'SESSION_AUTH_HASH=%s\nDEVICE_ID_INET=%s\nWS_IS_PREMIUM=%s\n' \
+        "${SESSION_AUTH_HASH}" "${DEVICE_ID_INET}" "${WS_IS_PREMIUM:-0}"
     write_secret_file "${config_dir}/auth.env" "0600" "${content}"
 }
 

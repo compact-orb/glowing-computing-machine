@@ -426,7 +426,8 @@ nlohmann::json dns_policy_to_json(const DnsPolicy &dns) {
     };
 }
 
-nlohmann::json snapshot_to_json(const Snapshot &s, const DnsPolicy *dns) {
+nlohmann::json snapshot_to_json(const Snapshot &s, const DnsPolicy *dns,
+                                int p2p_port) {
     nlohmann::json arr = nlohmann::json::array();
     for (const auto &p : s.peers) {
         arr.push_back(peer_to_json(p));
@@ -438,6 +439,11 @@ nlohmann::json snapshot_to_json(const Snapshot &s, const DnsPolicy *dns) {
     };
     if (dns != nullptr) {
         j["dns"] = dns_policy_to_json(*dns);
+    }
+    if (p2p_port > 0) {
+        j["p2p_port"] = p2p_port;
+    } else {
+        j["p2p_port"] = nullptr;
     }
     return j;
 }
@@ -1047,6 +1053,59 @@ RevokeResult Store::revoke_device(const std::string &device_id) {
     out.found = true;
     out.revision = rev;
     return out;
+}
+
+bool Store::sync_policy_revision(std::string_view policy_hash,
+                                 std::string *err_msg) {
+    TxGuard tx(db_);
+    if (!tx.begin(err_msg)) {
+        return false;
+    }
+    std::optional<std::string> prev_hash;
+    {
+        StmtGuard st;
+        if (sqlite3_prepare_v2(
+                db_, "SELECT value FROM meta WHERE key = 'policy_hash';", -1,
+                &st.stmt, nullptr) != SQLITE_OK) {
+            if (err_msg) *err_msg = sqlite3_errmsg(db_);
+            return false;
+        }
+        int step = sqlite3_step(st.stmt);
+        if (step == SQLITE_ROW) {
+            prev_hash = col_opt_text(st.stmt, 0).value_or("");
+        } else if (step != SQLITE_DONE) {
+            if (err_msg) *err_msg = sqlite3_errmsg(db_);
+            return false;
+        }
+    }
+    if (prev_hash.has_value() && *prev_hash == policy_hash) {
+        return tx.commit(err_msg);
+    }
+    const char *sql =
+        prev_hash.has_value()
+            ? "UPDATE meta SET value = ?1 WHERE key = 'policy_hash';"
+            : "INSERT INTO meta (key, value) VALUES ('policy_hash', ?1);";
+    {
+        StmtGuard st;
+        if (sqlite3_prepare_v2(db_, sql, -1, &st.stmt, nullptr) != SQLITE_OK) {
+            if (err_msg) *err_msg = sqlite3_errmsg(db_);
+            return false;
+        }
+        sqlite3_bind_text(st.stmt, 1, policy_hash.data(),
+                          static_cast<int>(policy_hash.size()),
+                          SQLITE_TRANSIENT);
+        if (sqlite3_step(st.stmt) != SQLITE_DONE) {
+            if (err_msg) *err_msg = sqlite3_errmsg(db_);
+            return false;
+        }
+    }
+    if (prev_hash.has_value()) {
+        std::int64_t new_rev = 0;
+        if (!bump_revision_locked(&new_rev, err_msg)) {
+            return false;
+        }
+    }
+    return tx.commit(err_msg);
 }
 
 } // namespace gcm

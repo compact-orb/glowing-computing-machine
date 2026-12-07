@@ -70,7 +70,11 @@ ws_http_call() {
         curl_config_escape "${kv}" kv_esc
         escaped_kv+=("${kv_esc}")
     done
-    curl \
+    local -a ns_prefix=()
+    if [[ -n "${WS_NETNS:-}" ]]; then
+        ns_prefix=(nsenter --net="/run/netns/${WS_NETNS}" --)
+    fi
+    "${ns_prefix[@]}" curl \
         --config <(
             printf 'header = "Authorization: Bearer %s"\n' "${auth_esc}"
             for kv_esc in "${escaped_kv[@]}"; do
@@ -469,8 +473,15 @@ ws_list_locations() {
     local req_p2p="${2:-0}"
     local loc_filter="${3:-}"
 
-    config_load_auth "${cfg_dir}"
-    [[ -n "${SESSION_AUTH_HASH}" ]] || die "Not logged in; run 'gcm login'."
+    if [[ -r "${cfg_dir}/auth.env" ]]; then
+        config_load_auth "${cfg_dir}"
+    elif [[ -r "${cfg_dir}/p2p/auth.env" ]]; then
+        config_load_auth "${cfg_dir}/p2p"
+    else
+        die "Not logged in; run 'gcm login' or 'gcm p2p login'."
+    fi
+    [[ -n "${SESSION_AUTH_HASH}" ]] ||
+        die "Not logged in; run 'gcm login' or 'gcm p2p login'."
 
     if ((${GCM_DRY_RUN:-0} == 1)); then
         log_info "Dry-run: would query Windscribe Inventory/locations"
@@ -700,13 +711,6 @@ ws_login_interactive() {
     _ws_init_and_save_psk "wg_inet" "${DEVICE_ID_INET}" \
         "${tmp_dir}/wg_init.json"
 
-    if ((WS_P2P_ENABLED == 1)); then
-        ensure_wg_keypair "${config_dir}/wg_p2p_transport.key" \
-            "${config_dir}/wg_p2p_transport.pub"
-        _ws_init_and_save_psk "wg_p2p_transport" "${DEVICE_ID_P2P}" \
-            "${tmp_dir}/wg_p2p_init.json"
-    fi
-
     config_write_auth_env "${config_dir}"
     create_directory "${state_dir}"
     force_remove "${tmp_dir}"
@@ -742,9 +746,7 @@ ws_logout_session() {
     if ((purge_keys == 1)); then
         force_remove \
             "${config_dir}/wg_inet.key" "${config_dir}/wg_inet.psk" \
-            "${config_dir}/wg_inet.pub" "${config_dir}/wg_p2p_transport.key" \
-            "${config_dir}/wg_p2p_transport.psk" \
-            "${config_dir}/wg_p2p_transport.pub"
+            "${config_dir}/wg_inet.pub"
     fi
     log_info "Windscribe session cleared from ${config_dir}."
 }

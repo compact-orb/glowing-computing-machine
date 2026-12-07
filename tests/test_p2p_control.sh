@@ -66,10 +66,9 @@ EOF
 
 ctrl_sec="mock-ctrl-secret-999"
 boot_sec="mock-boot-secret-888"
-edge_in="${tmp_dir}/ctrl.in"
-boot_in="${tmp_dir}/boot.in"
-printf '%s\n' "${ctrl_sec}" >"${edge_in}"
-printf '%s\n' "${boot_sec}" >"${boot_in}"
+printf '%s\n' "${ctrl_sec}" >"${cfg_dir}/control.secret"
+printf '%s\n' "${boot_sec}" >"${cfg_dir}/bootstrap.secret"
+set_permissions 0600 "${cfg_dir}/control.secret" "${cfg_dir}/bootstrap.secret"
 
 peer_b_pub="$(wg genkey | wg pubkey)"
 port_file="${tmp_dir}/mock.port"
@@ -256,7 +255,7 @@ export GCM_SYNC_RUN_DIR="${sync_run}"
 # 1) Test registration & own-pubkey filtering & secret hygiene.
 reg_out="$(
     p2p_register_device "${cfg_dir}" "${state_dir}" "${MOCK_URL}" \
-        "host-a" "${boot_in}" "${edge_in}" 2>&1
+        "host-a" 2>&1
 )"
 [[ "${reg_out}" != *"${ctrl_sec}"* ]] || die "Control secret leaked in output"
 [[ "${reg_out}" != *"${boot_sec}"* ]] || die "Bootstrap secret leaked"
@@ -271,37 +270,28 @@ _assert_eq "600" "$(stat --format='%a' "${cfg_dir}/control.secret")" \
 _assert_eq "1" "$(jq -r '.peers | length' "${sync_run}/peers.json")" \
     "self filtered from peers.json"
 
-# 2) Test bin/gcm --dry-run p2p set-endpoint and register defaults/validation.
-GCM_CONFIG_DIR="${cfg_dir}" GCM_STATE_DIR="${state_dir}" \
-    "${REPO_ROOT}/bin/gcm" --dry-run p2p set-endpoint \
-    --ip 198.51.100.10 --listen-port 22235 --port 11135 >/dev/null
+# 2) Test bin/gcm p2p CLI surface and register validation unprivileged.
+"${REPO_ROOT}/bin/gcm" p2p login --help >/dev/null
 "${REPO_ROOT}/bin/gcm" p2p register --help >/dev/null
 GCM_CONFIG_DIR="${cfg_dir}" GCM_STATE_DIR="${state_dir}" \
     "${REPO_ROOT}/bin/gcm" --dry-run p2p register \
-    --bootstrap-secret-file "${boot_in}" --control-secret-file "${edge_in}" \
     --control-url "${MOCK_URL}" >/dev/null
 if GCM_CONFIG_DIR="${cfg_dir}" GCM_STATE_DIR="${state_dir}" \
     "${REPO_ROOT}/bin/gcm" --dry-run p2p register \
-    --bootstrap-secret-file "${boot_in}" --control-secret-file "${edge_in}" \
     --control-url "${MOCK_URL}" --device-id "Bad_Id" >/dev/null 2>&1; then
     die "Should reject non-DNS-label --device-id"
 fi
 
-# 3) Test set-endpoint valid, invalid, and 'none'.
-ep_out="$(p2p_set_endpoint "${cfg_dir}" "198.51.100.10" "11135" "22235" 2>&1)"
-[[ "${ep_out}" != *"devtok-secret-123"* ]] || die "Token leaked on endpoint"
-config_load_p2p "${cfg_dir}"
-_assert_eq "198.51.100.10" "${P2P_ENDPOINT_IP}" "P2P_ENDPOINT_IP"
-_assert_eq "11135" "${P2P_ENDPOINT_PORT}" "P2P_ENDPOINT_PORT"
-_assert_eq "22235" "${P2P_LISTEN_PORT}" "P2P_LISTEN_PORT"
+# 3) Test internal p2p_publish_endpoint valid & invalid inputs.
+pub_out="$(p2p_publish_endpoint "${cfg_dir}" "198.51.100.10" "11135" 2>&1)"
+[[ "${pub_out}" != *"devtok-secret-123"* ]] || die "Token leaked on endpoint"
 
-if (p2p_set_endpoint "${cfg_dir}" "127.0.0.1" "11135" "" 2>/dev/null); then
+if (p2p_publish_endpoint "${cfg_dir}" "127.0.0.1" "11135" 2>/dev/null); then
     die "Should reject non-unicast 127.0.0.1"
 fi
-
-p2p_set_endpoint "${cfg_dir}" "none" "" "" >/dev/null
-config_load_p2p "${cfg_dir}"
-_assert_eq "" "${P2P_ENDPOINT_IP}" "cleared P2P_ENDPOINT_IP"
+if (p2p_publish_endpoint "${cfg_dir}" "198.51.100.10" "70000" 2>/dev/null); then
+    die "Should reject out-of-range port"
+fi
 
 # 4) Test p2p_sync_loop via CREDENTIALS_DIRECTORY.
 cred_dir="${tmp_dir}/creds"
@@ -378,19 +368,18 @@ fi
 if "${REPO_ROOT}/bin/gcm" p2p bogus >/dev/null 2>&1; then
     die "Should reject unknown gcm p2p action"
 fi
-if "${REPO_ROOT}/bin/gcm" --dry-run p2p set-endpoint \
-    --ip 198.51.100.10 >/dev/null 2>&1; then
-    die "Should require --port unless --ip none"
+if "${REPO_ROOT}/bin/gcm" p2p set-endpoint >/dev/null 2>&1; then
+    die "Should reject removed gcm p2p set-endpoint action"
 fi
 
 _assert_eq "peer-b" "$(jq -r '.peers[0].device_id' "${sync_run}/peers.json")" \
     "peers json intact"
 
-# Check .dns policy snapshot acceptance & rejection.
+# Check .dns and .p2p_port policy snapshot acceptance & rejection.
 dns_snap="$(
     jq -n -c --arg k "${peer_b_pub}" \
         '{schema_version:1,revision:6,dns:{domain:"corp.internal",
-        upstreams:["1.1.1.1@853#cloudflare-dns.com"]},
+        upstreams:["1.1.1.1@853#cloudflare-dns.com"]},p2p_port:41234,
         peers:[{device_id:"peer-b",wg_p2p_pubkey:$k,
         assigned_ip:"198.19.240.9",endpoint_ip:null,endpoint_port:null}]}'
 )"
@@ -399,6 +388,16 @@ clean_dns_snap="$(
 )"
 _assert_eq "corp.internal" "$(jq -r '.dns.domain' <<<"${clean_dns_snap}")" \
     "snapshot dns.domain preserved"
+_assert_eq "41234" "$(jq -r '.p2p_port' <<<"${clean_dns_snap}")" \
+    "snapshot p2p_port preserved"
+
+bad_port_snap="$(
+    jq -n -c '{schema_version:1,revision:6,p2p_port:99999,peers:[]}'
+)"
+if _p2p_validate_and_filter_snapshot "${bad_port_snap}" "" \
+    "198.19.240.0/24" >/dev/null 2>&1; then
+    die "Should reject out-of-range p2p_port in snapshot"
+fi
 
 bad_dns_snap="$(
     jq -n -c --arg k "${peer_b_pub}" \

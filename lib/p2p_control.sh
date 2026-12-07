@@ -54,13 +54,10 @@ _p2p_is_valid_device_id() {
 _p2p_write_env() {
     local cfg_dir="${1:?missing config dir}"
     local content
-    printf -v content '%s\n%s\n%s\n%s\n%s\n%s\n' \
+    printf -v content '%s\n%s\n%s\n' \
         "CONTROL_URL=${CONTROL_URL}" \
         "P2P_ASSIGNED_IP=${P2P_ASSIGNED_IP}" \
-        "P2P_DEVICE_ID=${P2P_DEVICE_ID}" \
-        "P2P_ENDPOINT_IP=${P2P_ENDPOINT_IP}" \
-        "P2P_ENDPOINT_PORT=${P2P_ENDPOINT_PORT}" \
-        "P2P_LISTEN_PORT=${P2P_LISTEN_PORT}"
+        "P2P_DEVICE_ID=${P2P_DEVICE_ID}"
     write_file_atomic "${cfg_dir}/p2p.env" "0640" "${content}"
 }
 
@@ -193,11 +190,24 @@ _p2p_validate_and_filter_snapshot() {
                 schema_version: 1,
                 revision: .revision,
                 dns: (.dns // null),
+                p2p_port: (.p2p_port // null),
                 peers: [.peers[] | select((.wg_p2p_pubkey // "") != $own)]
             }
         ' <<<"${raw_json}" 2>/dev/null
     )" || return 1
     [[ -n "${filtered}" ]] || return 1
+
+    local p2p_port_val
+    p2p_port_val="$(
+        jq -r 'if .p2p_port == null then empty
+               elif (.p2p_port | type) == "number" and
+                    (.p2p_port | floor) == .p2p_port then
+                   (.p2p_port | tostring)
+               else "bad" end' <<<"${filtered}" 2>/dev/null
+    )" || return 1
+    if [[ -n "${p2p_port_val}" ]]; then
+        is_valid_port "${p2p_port_val}" || return 1
+    fi
 
     local dns_dom
     dns_dom="$(jq -r '.dns.domain // empty' <<<"${filtered}" 2>/dev/null)" ||
@@ -296,8 +306,6 @@ p2p_register_device() {
     local state_dir="${2:?missing state dir}"
     local control_url="${3:?missing control url}"
     local device_id="${4:-}"
-    local bootstrap_file="${5:?missing bootstrap secret file}"
-    local control_file="${6:-}"
 
     control_url="${control_url%/}"
     [[ "${control_url}" =~ ^https?://[^[:space:]\"\\]+$ ]] ||
@@ -322,12 +330,9 @@ p2p_register_device() {
         fi
     fi
 
-    if [[ -z "${control_file}" ]]; then
-        control_file="${cfg_dir}/control.secret"
-    fi
     local bootstrap_secret control_secret
-    _p2p_read_secret_file "${bootstrap_file}" bootstrap_secret
-    _p2p_read_secret_file "${control_file}" control_secret
+    _p2p_read_secret_file "${cfg_dir}/bootstrap.secret" bootstrap_secret
+    _p2p_read_secret_file "${cfg_dir}/control.secret" control_secret
 
     if ((${GCM_DRY_RUN:-0} == 1)); then
         log_info "Dry-run: would register ${device_id} at" \
@@ -345,26 +350,17 @@ p2p_register_device() {
     is_valid_b64_key "${wg_pub}" ||
         die "Invalid WireGuard public key in '${pub_file}'."
 
-    local ep_ip_json="null" ep_port_json="null"
-    if _p2p_is_valid_unicast_ipv4 "${P2P_ENDPOINT_IP:-}" &&
-        is_valid_port "${P2P_ENDPOINT_PORT:-}"; then
-        ep_ip_json="\"${P2P_ENDPOINT_IP}\""
-        ep_port_json="${P2P_ENDPOINT_PORT}"
-    fi
-
     local payload
     payload="$(
         jq -n -c \
             --arg did "${device_id}" \
             --arg pub "${wg_pub}" \
-            --argjson eip "${ep_ip_json}" \
-            --argjson eport "${ep_port_json}" \
             '{
                 schema_version: 1,
                 device_id: $did,
                 wg_p2p_pubkey: $pub,
-                endpoint_ip: $eip,
-                endpoint_port: $eport
+                endpoint_ip: null,
+                endpoint_port: null
             }'
     )"
 
@@ -403,14 +399,14 @@ p2p_register_device() {
     local raw_snap filtered_snap
     raw_snap="$(
         jq -c '{schema_version: 1, revision: .revision,
-            dns: (.dns // null), peers: .peers}' "${resp_file}"
+            dns: (.dns // null), p2p_port: (.p2p_port // null),
+            peers: .peers}' "${resp_file}"
     )"
     filtered_snap="$(
         _p2p_validate_and_filter_snapshot "${raw_snap}" "${wg_pub}" \
             "${P2P_SUBNET}"
     )" || die "Registration peer snapshot failed validation."
 
-    write_secret_file "${cfg_dir}/control.secret" "0600" "${control_secret}"
     write_secret_file "${cfg_dir}/p2p.token" "0600" "${bearer_tok}"
 
     CONTROL_URL="${control_url}"
@@ -435,55 +431,34 @@ p2p_register_device() {
         "req=${srv_req_id})"
 }
 
-p2p_set_endpoint() {
+p2p_publish_endpoint() {
     local cfg_dir="${1:?missing config dir}"
     local ep_ip="${2:?missing endpoint ip}"
-    local ep_port="${3:-}"
-    local listen_port="${4:-}"
+    local ep_port="${3:?missing endpoint port}"
 
-    config_load "${cfg_dir}"
+    _p2p_is_valid_unicast_ipv4 "${ep_ip}" || {
+        log_warn "Skipping P2P endpoint publish: invalid IP '${ep_ip}'."
+        return 1
+    }
+    is_valid_port "${ep_port}" || {
+        log_warn "Skipping P2P endpoint publish: invalid port '${ep_port}'."
+        return 1
+    }
+
     config_load_p2p "${cfg_dir}"
-    [[ -n "${P2P_DEVICE_ID}" && -n "${CONTROL_URL}" ]] ||
-        die "Device not registered; run 'gcm p2p register' first."
-
-    if [[ "${ep_ip}" == "none" ]]; then
-        [[ -z "${ep_port}" ]] ||
-            die "--port cannot be used with '--ip none'."
-        if [[ -n "${listen_port}" ]]; then
-            is_valid_port "${listen_port}" ||
-                die "Invalid --listen-port '${listen_port}';" \
-                    "must be in 1..65535."
-        fi
-        if ((${GCM_DRY_RUN:-0} == 1)); then
-            log_info "Dry-run: would clear local P2P endpoint"
-            return 0
-        fi
-        P2P_ENDPOINT_IP=""
-        P2P_ENDPOINT_PORT=""
-        P2P_LISTEN_PORT="${listen_port}"
-        _p2p_write_env "${cfg_dir}"
-        if ip link show dev wg-p2p >/dev/null 2>&1; then
-            wg set wg-p2p listen-port "${listen_port:-0}"
-        fi
-        log_info "Cleared local P2P endpoint settings."
-        return 0
+    if [[ -z "${P2P_DEVICE_ID}" || -z "${CONTROL_URL}" ]] ||
+        [[ ! -r "${cfg_dir}/control.secret" ]] ||
+        [[ ! -r "${cfg_dir}/p2p.token" ]]; then
+        return 1
     fi
-
-    _p2p_is_valid_unicast_ipv4 "${ep_ip}" ||
-        die "Invalid unicast IPv4 address for --ip '${ep_ip}'."
-    is_valid_port "${ep_port}" ||
-        die "Invalid --port '${ep_port}'; must be an integer in 1..65535."
-    [[ -n "${listen_port}" ]] || listen_port="${ep_port}"
-    is_valid_port "${listen_port}" ||
-        die "Invalid --listen-port '${listen_port}'; must be in 1..65535."
 
     local control_secret bearer_tok
     _p2p_read_secret_file "${cfg_dir}/control.secret" control_secret
     _p2p_read_secret_file "${cfg_dir}/p2p.token" bearer_tok
 
     if ((${GCM_DRY_RUN:-0} == 1)); then
-        log_info "Dry-run: would set wg-p2p ListenPort=${listen_port} and" \
-            "POST ${ep_ip}:${ep_port} to ${CONTROL_URL}/v1/endpoint"
+        log_info "Dry-run: would POST ${ep_ip}:${ep_port} to" \
+            "${CONTROL_URL}/v1/endpoint"
         return 0
     fi
 
@@ -507,32 +482,31 @@ p2p_set_endpoint() {
     hdr_file="${tmp_dir}/endpoint.hdr"
     generate_uuid req_id
 
-    _p2p_http_post "${CONTROL_URL%/}/v1/endpoint" "${control_secret}" \
-        "${bearer_tok}" "${payload}" "${resp_file}" "${hdr_file}" "${req_id}" ||
-        die "POST ${CONTROL_URL%/}/v1/endpoint failed; check connectivity."
+    local ep_url="${CONTROL_URL%/}/v1/endpoint"
+    if ! _p2p_http_post "${ep_url}" "${control_secret}" "${bearer_tok}" \
+        "${payload}" "${resp_file}" "${hdr_file}" "${req_id}"; then
+        log_warn "POST ${ep_url} failed; will retry."
+        force_remove "${tmp_dir}"
+        gcm_pop_trap
+        return 1
+    fi
 
     local http_code srv_req_id rev
     _p2p_parse_http_code "${hdr_file}" http_code
     _p2p_parse_req_id "${hdr_file}" "${req_id}" srv_req_id
     if [[ "${http_code}" != "200" ]]; then
-        _p2p_die_http_error "Endpoint update" "${http_code}" "${srv_req_id}" \
-            "${resp_file}"
+        log_warn "Endpoint update returned HTTP ${http_code}" \
+            "(req=${srv_req_id})."
+        force_remove "${tmp_dir}"
+        gcm_pop_trap
+        return 1
     fi
     rev="$(jq -r '.revision // 0' "${resp_file}" 2>/dev/null || printf '0')"
-
-    if ip link show dev wg-p2p >/dev/null 2>&1; then
-        wg set wg-p2p listen-port "${listen_port}"
-    fi
-
-    P2P_ENDPOINT_IP="${ep_ip}"
-    P2P_ENDPOINT_PORT="${ep_port}"
-    P2P_LISTEN_PORT="${listen_port}"
-    _p2p_write_env "${cfg_dir}"
     force_remove "${tmp_dir}"
     gcm_pop_trap
 
-    log_info "Updated endpoint ${ep_ip}:${ep_port} (listen=${listen_port}," \
-        "rev=${rev}, req=${srv_req_id})"
+    log_info "Published P2P endpoint ${ep_ip}:${ep_port}" \
+        "(rev=${rev}, req=${srv_req_id})"
 }
 
 _p2p_resolve_sync_cred() {
@@ -588,9 +562,6 @@ p2p_sync_loop() {
     CONTROL_URL=""
     P2P_DEVICE_ID=""
     P2P_ASSIGNED_IP=""
-    P2P_LISTEN_PORT=""
-    P2P_ENDPOINT_IP=""
-    P2P_ENDPOINT_PORT=""
     parse_env_allowlist "${p2p_env_p}" "${_GCM_P2P_KEYS_RE}"
     [[ -n "${CONTROL_URL}" ]] || die "Missing CONTROL_URL in p2p.env."
 
@@ -763,53 +734,62 @@ _p2p_usage() {
         'Usage: gcm p2p <action> [options]' \
         '' \
         'Actions:' \
+        '  login         Authenticate Windscribe account for ws-p2p' \
+        '  logout        Revoke ws-p2p Windscribe session' \
         '  register      Enroll wg-p2p key and get bearer token' \
-        '  set-endpoint  Update ListenPort and publish P2P endpoint' \
         '  sync          Stream /v1/events SSE snapshots to peers.json'
 }
 
-_p2p_cmd_register() {
-    local bootstrap_file="" control_url="" device_id="" control_file=""
+_p2p_cmd_login() {
+    local force_init=0 username=""
     cli_reset
-    cli_set_help "Usage: gcm p2p register [options]"
-    cli_define_option "bootstrap_file" "-b|--bootstrap-secret-file" \
-        "Path to bootstrap secret file" 1
+    cli_set_help "Usage: gcm p2p login [options]"
+    cli_define_flag "force_init" "-f|--force-init" \
+        "Force replacement of existing P2P WireGuard key slot" 0
+    cli_define_option "username" "-u|--username" \
+        "Windscribe account username" 0 ""
+    cli_parse "$@"
+
+    ((${GCM_DRY_RUN:-0} == 1)) || require_root
+    require_commands curl jq openssl base64 wg
+    local p2p_cfg="${GCM_CONFIG_DIR}/p2p"
+    local p2p_st="${GCM_STATE_DIR}/p2p"
+    if ((${GCM_DRY_RUN:-0} == 0)); then
+        create_directory "${p2p_cfg}" "${p2p_st}"
+        set_permissions 0700 "${p2p_cfg}" "${p2p_st}"
+    fi
+    ws_login_interactive "${p2p_cfg}" "${p2p_st}" "${username}" "${force_init}"
+}
+
+_p2p_cmd_logout() {
+    local purge_keys=0
+    cli_reset
+    cli_set_help "Usage: gcm p2p logout [options]"
+    cli_define_flag "purge_keys" "-p|--purge-keys" \
+        "Remove P2P WireGuard keys in addition to auth.env" 0
+    cli_parse "$@"
+
+    ((${GCM_DRY_RUN:-0} == 1)) || require_root
+    require_commands curl jq
+    ws_logout_session "${GCM_CONFIG_DIR}/p2p" "${purge_keys}"
+}
+
+_p2p_cmd_register() {
+    local control_url="" device_id=""
+    cli_reset
+    cli_set_help "Usage: gcm p2p register [options]" \
+        "Reads /etc/gcm/{bootstrap,control}.secret (0600)."
     cli_define_option "control_url" "-u|--control-url" \
         "Control-plane base URL" 1
     cli_define_option "device_id" "-d|--device-id" \
         "Unique P2P device ID / DNS label (defaults to local hostname)" 0 ""
-    cli_define_option "control_file" "-e|--control-secret-file" \
-        "Path to control secret file" 0 ""
     cli_parse "$@"
 
     ((${GCM_DRY_RUN:-0} == 1)) || require_root
     require_commands curl jq openssl wg ip
     with_flock "${GCM_STATE_DIR}/state.lock" \
         p2p_register_device "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
-        "${control_url}" "${device_id}" "${bootstrap_file}" "${control_file}"
-}
-
-_p2p_cmd_set_endpoint() {
-    local ep_ip="" ep_port="" listen_port=""
-    cli_reset
-    cli_set_help "Usage: gcm p2p set-endpoint [options]"
-    cli_define_option "ep_ip" "-i|--ip" \
-        "Public unicast IPv4 endpoint or 'none' to clear" 1
-    cli_define_option "listen_port" "-l|--listen-port" \
-        "Local WireGuard listen port (1..65535)" 0 ""
-    cli_define_option "ep_port" "-p|--port" \
-        "Public endpoint port (1..65535; needed unless --ip none)" 0 ""
-    cli_parse "$@"
-
-    if [[ "${ep_ip}" != "none" ]]; then
-        [[ -n "${ep_port}" ]] || die "Missing --port for --ip '${ep_ip}'."
-    fi
-
-    ((${GCM_DRY_RUN:-0} == 1)) || require_root
-    require_commands curl jq wg ip
-    with_flock "${GCM_STATE_DIR}/state.lock" \
-        p2p_set_endpoint "${GCM_CONFIG_DIR}" "${ep_ip}" \
-        "${ep_port}" "${listen_port}"
+        "${control_url}" "${device_id}"
 }
 
 _p2p_cmd_sync() {
@@ -828,8 +808,9 @@ gcm_cmd_p2p() {
     local action="$1"
     shift
     case "${action}" in
+    login) _p2p_cmd_login "$@" ;;
+    logout) _p2p_cmd_logout "$@" ;;
     register) _p2p_cmd_register "$@" ;;
-    set-endpoint) _p2p_cmd_set_endpoint "$@" ;;
     sync) _p2p_cmd_sync "$@" ;;
     -h | --help | help) _p2p_usage ;;
     *) die "Unknown p2p action '${action}'. Run 'gcm p2p --help'." ;;

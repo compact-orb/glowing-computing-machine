@@ -127,6 +127,7 @@ from urllib.parse import parse_qs, urlparse
 SIG_TOKEN = "if_you_copy_this_you_might_die_a_painful_death"
 PSK = "cHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcGs="
 INIT_CALLS = []
+EP_CALLS = []
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -140,9 +141,15 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(b)
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0"))
-        p = {k: v[0] for k, v in parse_qs(self.rfile.read(n).decode(),
-                                          keep_blank_values=True).items()}
+        raw = self.rfile.read(n).decode()
         path = urlparse(self.path).path
+        if path == "/v1/endpoint":
+            j = json.loads(raw)
+            EP_CALLS.append({"device_id": j.get("device_id"),
+                             "ip": j.get("endpoint_ip"),
+                             "port": j.get("endpoint_port")})
+            return self._send({"schema_version": 1, "revision": 5})
+        p = {k: v[0] for k, v in parse_qs(raw, keep_blank_values=True).items()}
         if path == "/AuthToken/login":
             return self._send({"data": {"token": "tok1"}})
         if path == "/Session":
@@ -160,7 +167,9 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/calls":
-            return self._send({"init_calls": INIT_CALLS})
+            return self._send({"init_calls": INIT_CALLS, "ep_calls": EP_CALLS})
+        if path == "/MyIp":
+            return self._send({"data": {"user_ip": "198.51.100.77"}})
         if path == "/PortMap":
             return self._send({"data": {"portmap": [
                 {"heading": "WireGuard", "use": "ip3", "ports": ["51820"]}
@@ -230,7 +239,6 @@ cat >"${TMP_DIR}/cfg/p2p.env" <<'EOF'
 CONTROL_URL=https://mock-ctrl.invalid
 P2P_DEVICE_ID=e2e-cli
 P2P_ASSIGNED_IP=198.19.240.2
-P2P_LISTEN_PORT=51830
 EOF
 (
     umask 077
@@ -248,11 +256,16 @@ nsenter --net="/run/netns/${NS_CLI}" -- \
     --state-dir "${TMP_DIR}/st" login --username testuser <<'EOF'
 testpass
 EOF
+nsenter --net="/run/netns/${NS_CLI}" -- \
+    "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
+    --state-dir "${TMP_DIR}/st" p2p login --username testp2p <<'EOF'
+testpass
+EOF
 
 INET_PUB="$(<"${TMP_DIR}/cfg/wg_inet.pub")"
-P2P_PUB="$(<"${TMP_DIR}/cfg/wg_p2p_transport.pub")"
+P2P_PUB="$(<"${TMP_DIR}/cfg/p2p/wg_inet.pub")"
 PSK_PATH="${TMP_DIR}/cfg/wg_inet.psk"
-P2P_PSK_PATH="${TMP_DIR}/cfg/wg_p2p_transport.psk"
+P2P_PSK_PATH="${TMP_DIR}/cfg/p2p/wg_inet.psk"
 INET_IP="$(derive_hashed_ip "${INET_PUB}" "100.64.0.0/10")"
 P2P_TR_IP="$(derive_hashed_ip "${P2P_PUB}" "100.64.0.0/10")"
 
@@ -266,6 +279,9 @@ ip -n "${NS_SRV_SW}" link set lo up
 ip -n "${NS_SRV}" sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 ||
     nsenter --net="/run/netns/${NS_SRV}" -- \
         sysctl -w net.ipv4.ip_forward=1 >/dev/null
+ip -n "${NS_SRV_P2P}" sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 ||
+    nsenter --net="/run/netns/${NS_SRV_P2P}" -- \
+        sysctl -w net.ipv4.ip_forward=1 >/dev/null
 
 ip link add veth_sp2p_r type veth peer name veth_sp2p_n
 ip link set veth_sp2p_r netns "${NS_SRV}"
@@ -275,6 +291,7 @@ ip -n "${NS_SRV_P2P}" addr add 172.30.11.2/24 dev veth_sp2p_n
 ip -n "${NS_SRV}" link set veth_sp2p_r up
 ip -n "${NS_SRV_P2P}" link set veth_sp2p_n up
 ip -n "${NS_SRV_P2P}" route add default via 172.30.11.1
+ip -n "${NS_SRV}" route add "${P2P_TR_IP}" via 172.30.11.2
 
 ip link add veth_ssw_r type veth peer name veth_ssw_n
 ip link set veth_ssw_r netns "${NS_SRV}"
@@ -462,7 +479,7 @@ nsenter --net="/run/netns/${NS_CLI}" -- \
     "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
     --state-dir "${TMP_DIR}/st" disconnect --system
 
-# 7. Verify WS_INET_ENABLED=0 (P2P-only) + Unbound DoT config + hostnames!
+# 7. Verify WS_INET_ENABLED=0 (P2P-only) + Unbound DoT + MyIp + EPF port!
 cat >"${TMP_DIR}/cfg/config.env" <<'EOF'
 ALLOW_LAN_BYPASS=1
 HANDSHAKE_STALE_SEC=10
@@ -474,13 +491,15 @@ WS_P2P_ENABLED=1
 WS_P2P_LOCATION=P2P
 EOF
 cat >"${TMP_DIR}/cfg/p2p.env" <<'EOF'
-CONTROL_URL=https://mock-ctrl.invalid
+CONTROL_URL=https://172.30.0.1:18080
 P2P_ASSIGNED_IP=198.19.240.2
 P2P_DEVICE_ID=alpha
-P2P_LISTEN_PORT=51830
 EOF
+printf 'e2e-ctrl-secret\n' >"${TMP_DIR}/cfg/control.secret"
+printf 'e2e-bearer-tok\n' >"${TMP_DIR}/cfg/p2p.token"
+set_permissions 0600 "${TMP_DIR}/cfg/control.secret" "${TMP_DIR}/cfg/p2p.token"
 cat >"${TMP_DIR}/peers_dns.json" <<JSON
-{"schema_version":1,"revision":4,
+{"schema_version":1,"revision":4,"p2p_port":41234,
  "dns":{"domain":"gcm.internal",
         "upstreams":["9.9.9.9@853#dns.quad9.net",
                      "2620:fe::fe@853#dns.quad9.net"]},
@@ -495,6 +514,14 @@ GCM_SKIP_RESOLVECTL=1 nsenter --net="/run/netns/${NS_CLI}" -- \
     --state-dir "${TMP_DIR}/st" reconcile --init
 ! ip -n "${NS_CLI}" link show dev ws-inet 2>/dev/null
 nsenter --net="/run/netns/${NS_CLI}" -- ip link show dev wg-p2p >/dev/null
+wg_lp="$(nsenter --net="/run/netns/${NS_CLI}" -- wg show wg-p2p listen-port)"
+[[ "${wg_lp}" == "41234" ]]
+ep_calls_j="$(nsenter --net="/run/netns/${NS_SRV}" -- \
+    curl --cacert "${TMP_DIR}/srv.crt" --silent \
+    https://172.30.0.1:18080/calls)"
+jq --exit-status \
+    '.ep_calls[-1] | .device_id == "alpha" and .ip == "198.51.100.77" and
+     .port == 41234' <<<"${ep_calls_j}" >/dev/null
 grep -Fq 'alpha.gcm.internal. 60 IN A 198.19.240.2' /run/gcm/unbound.conf
 grep -Fq 'beta.gcm.internal. 60 IN A 198.19.240.3' /run/gcm/unbound.conf
 grep -Fq 'forward-addr: 9.9.9.9@853#dns.quad9.net' /run/gcm/unbound.conf
