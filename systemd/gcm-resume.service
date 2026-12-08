@@ -1,0 +1,30 @@
+[Unit]
+After=sleep.target
+Description=GCM Post-Resume Tunnel and Endpoint Reconciler
+Requisite=gcm-tunnel.service
+
+[Service]
+AmbientCapabilities=
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN
+Environment=GCM_FORCE_REFRESH=1
+ExecStart=@BINDIR@/gcm reconcile --delta
+KeyringMode=private
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=net
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RuntimeDirectory=gcm netns
+RuntimeDirectoryPreserve=yes
+StateDirectory=gcm
+StateDirectoryMode=0700
+SystemCallArchitectures=native
+TimeoutStartSec=120
+Type=oneshot
+
+[Install]
+WantedBy=sleep.target

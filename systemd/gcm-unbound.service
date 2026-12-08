@@ -1,6 +1,5 @@
 [Unit]
 After=network-online.target
-BindsTo=gcm-tunnel.service
 ConditionPathExists=/run/gcm/unbound.conf
 Description=GCM Local Unbound DoT and Internal P2P DNS Resolver
 PartOf=gcm-tunnel.service
@@ -43,6 +42,3 @@ SystemCallFilter=~@privileged @resources @mount @swap @reboot @obsolete \
 TemporaryFileSystem=/etc/unbound
 Type=simple
 UMask=0027
-
-[Install]
-WantedBy=gcm-tunnel.service

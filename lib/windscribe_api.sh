@@ -571,6 +571,11 @@ ws_login_interactive() {
         _ws_tty_prompt "Windscribe username: " 0 username
     fi
     [[ -n "${username}" ]] || die "Username cannot be empty."
+    if ((GCM_DRY_RUN == 1)); then
+        log_info "Dry-run: would authenticate '${username}' into" \
+            "${config_dir}."
+        return 0
+    fi
     local password=""
     _ws_tty_prompt "Windscribe password: " 1 password
     [[ -n "${password}" ]] || die "Password cannot be empty."
@@ -686,13 +691,6 @@ ws_login_interactive() {
     [[ "${WS_IS_PREMIUM}" =~ ^[01]$ ]] ||
         die "Invalid is_premium value from Windscribe Session."
     config_ensure_device_ids
-
-    if ((GCM_DRY_RUN == 1)); then
-        log_info "Dry-run login succeeded (is_premium=${WS_IS_PREMIUM})."
-        force_remove "${tmp_dir}"
-        gcm_pop_trap
-        return 0
-    fi
 
     _ws_init_and_save_psk() {
         local slot="$1" dev_id="$2" init_json="$3"

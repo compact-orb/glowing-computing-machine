@@ -5,6 +5,7 @@
 readonly _GCM_COMMON_LOADED=1
 
 declare -a _GCM_CLEANUP_STACK=()
+declare -gA _GCM_HELD_LOCKS=()
 _GCM_TRAP_OWNER_PID=""
 
 # === Logging ===
@@ -126,9 +127,10 @@ gcm_pop_trap() {
 
 gcm_mktemp_dir() {
     local _mk_out="${1:-}"
-    local _mk_base="/dev/shm"
-    if [[ ! -d "${_mk_base}" || ! -w "${_mk_base}" ]]; then
-        _mk_base="${TMPDIR:-/tmp}"
+    local _mk_base="${TMPDIR:-/tmp}"
+    if [[ "${_mk_base}" != /* || ! -d "${_mk_base}" ||
+        ! -w "${_mk_base}" ]]; then
+        _mk_base="/tmp"
     fi
     local _mk_dir
     _mk_dir="$(
@@ -451,26 +453,32 @@ write_file_atomic() {
     fi
     create_directory "${parent}"
     log_debug "Writing ${dest} (mode ${mode})"
-    local tmp
+    local tmp _wf_q
     tmp="$(
         umask 077
         mktemp "${dest}.tmp.XXXXXX"
     )"
+    printf -v _wf_q '%q' "${tmp}"
+    gcm_push_trap "force_remove ${_wf_q}"
     if ((has_content == 1)); then
         if ! printf '%s' "${content}" >"${tmp}"; then
+            gcm_pop_trap
             force_remove "${tmp}"
             return 1
         fi
     elif ! cat >"${tmp}"; then
+        gcm_pop_trap
         force_remove "${tmp}"
         return 1
     fi
     if ! set_permissions "${mode}" "${tmp}"; then
+        gcm_pop_trap
         force_remove "${tmp}"
         return 1
     fi
     sync -- "${tmp}"
     mv --force -- "${tmp}" "${dest}"
+    gcm_pop_trap
 }
 
 write_secret_file() {
@@ -687,15 +695,21 @@ with_flock() {
         "$@"
         return $?
     fi
+    if [[ -n "${_GCM_HELD_LOCKS[${lock_file}]:-}" ]]; then
+        "$@"
+        return $?
+    fi
     if [[ "${lock_file}" == */* ]]; then
         local lock_dir="${lock_file%/*}"
-        [[ -d "${lock_dir:-/}" ]] || install_directory 0700 "${lock_dir:-/}"
+        [[ -d "${lock_dir:-/}" ]] || install_directory 0755 "${lock_dir:-/}"
     fi
     local lock_fd
     exec {lock_fd}>"${lock_file}"
     flock "${lock_fd}"
-    local rc=0
-    "$@" || rc=$?
+    _GCM_HELD_LOCKS["${lock_file}"]=1
+    "$@"
+    local rc=$?
+    unset "_GCM_HELD_LOCKS[${lock_file}]"
     flock -u "${lock_fd}" || true
     exec {lock_fd}>&-
     return "${rc}"

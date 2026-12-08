@@ -188,6 +188,9 @@ void test_store_ipam_and_lifecycle() {
 
         auto rev = store.revoke_device("dev-1");
         CHECK(rev.ok && rev.found);
+        auto rev_again = store.revoke_device("dev-1");
+        CHECK(rev_again.ok && rev_again.found &&
+              rev_again.revision == rev.revision);
         CHECK(store.is_device_revoked("dev-1").value_or(false));
         CHECK(!store.authenticate_token(tok1).ok);
 
@@ -199,6 +202,24 @@ void test_store_ipam_and_lifecycle() {
         CHECK(snap.has_value());
         CHECK(snap->revision == rev.revision);
         CHECK(snap->peers.size() == 4);
+
+        // Clearing endpoints when p2p_port transitions to 0.
+        auto ep2 = store.update_endpoint(
+            "dev-2", std::string("dev-2"), std::string("198.51.100.21"), 51820);
+        CHECK(ep2.ok);
+        CHECK(store.sync_policy_revision("hash-clear-ep", &err, true));
+        auto snap_cleared = store.get_snapshot();
+        CHECK(snap_cleared.has_value());
+        for (const auto &p : snap_cleared->peers) {
+            CHECK(!p.endpoint_ip.has_value());
+            CHECK(!p.endpoint_port.has_value());
+        }
+
+        // Open with create_if_missing=false rejects missing DB path.
+        gcm::Store missing;
+        std::string miss_path = tmp_dir + "/missing.db";
+        CHECK(!missing.open(miss_path, subnet, &err, 5000, false));
+        CHECK(::access(miss_path.c_str(), F_OK) != 0);
     }
 
     // Reopen existing DB verifies SQLite WAL persistence.

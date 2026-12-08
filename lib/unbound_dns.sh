@@ -6,6 +6,7 @@ readonly _GCM_UNBOUND_DNS_LOADED=1
 
 readonly GCM_UNBOUND_ADDR="127.0.53.1"
 readonly GCM_UNBOUND_CONF="/run/gcm/unbound.conf"
+readonly GCM_UPLINK_LINKS_FILE="/run/gcm/uplink_dns_links"
 
 _dns_effective_policy() {
     local _dep_peers="${1:-}"
@@ -140,15 +141,18 @@ _unbound_render_conf() {
         done <<<"${rows}"
     fi
 
-    printf '%s\n' 'forward-zone:' '    name: "."'
     if [[ "${mode}" != "dot" || -z "${upstreams_csv}" ]]; then
-        printf '%s\n' \
-            '    forward-tls-upstream: no' \
-            "    forward-addr: ${robert_dns}@53"
+        if ((${WS_INET_ENABLED:-1} == 1)); then
+            printf '%s\n' \
+                'forward-zone:' \
+                '    name: "."' \
+                '    forward-tls-upstream: no' \
+                "    forward-addr: ${robert_dns}@53"
+        fi
     else
-        printf '    forward-tls-upstream: yes\n'
         local normalized="${upstreams_csv//,/ }"
         local -a specs=()
+        local -a addrs=()
         IFS=' ' read -r -a specs <<<"${normalized}"
         local spec hp ip
         for spec in "${specs[@]}"; do
@@ -160,8 +164,74 @@ _unbound_render_conf() {
             if ((has_v6 == 0)) && [[ "${ip}" == *:* ]]; then
                 continue
             fi
-            printf '    forward-addr: %s\n' "${spec}"
+            addrs+=("${spec}")
         done
+        if ((${#addrs[@]} > 0)); then
+            printf '%s\n' \
+                'forward-zone:' \
+                '    name: "."' \
+                '    forward-tls-upstream: yes'
+            for spec in "${addrs[@]}"; do
+                printf '    forward-addr: %s\n' "${spec}"
+            done
+        elif ((${WS_INET_ENABLED:-1} == 1)); then
+            printf '%s\n' \
+                'forward-zone:' \
+                '    name: "."' \
+                '    forward-tls-upstream: no' \
+                "    forward-addr: ${robert_dns}@53"
+        fi
+    fi
+}
+
+dns_require_resolved() {
+    ((${GCM_DRY_RUN:-0} == 1)) && return 0
+    ((${GCM_SKIP_RESOLVECTL:-0} == 1)) && return 0
+    require_commands resolvectl systemctl
+    systemctl is-active --quiet systemd-resolved.service 2>/dev/null ||
+        die "systemd-resolved.service is inactive; enable it before gcm."
+    if ! grep -Eq '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.53\b' \
+        /etc/resolv.conf 2>/dev/null; then
+        die "/etc/resolv.conf must point to 127.0.0.53" \
+            "(systemd-resolved stub)."
+    fi
+}
+
+_unbound_wait_listen() {
+    local i
+    for ((i = 0; i < 30; i++)); do
+        if ss --listening --numeric --udp 2>/dev/null |
+            grep -F "${GCM_UNBOUND_ADDR}:53" >/dev/null; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+
+_dns_set_uplinks_default_route() {
+    local allow="$1"
+    if [[ "${allow}" == "no" ]]; then
+        local -a uplinks=()
+        mapfile -t uplinks < <(
+            ip -o link show up 2>/dev/null | awk -F': ' '{print $2}' |
+                awk -F'@' '{print $1}' |
+                grep -Ev '^(lo|ws-inet|ws-p2p|wg-p2p|vp_.*)$' || true
+        )
+        local body="" u
+        for u in "${uplinks[@]}"; do
+            resolvectl default-route "${u}" no 2>/dev/null || true
+            body+="${u}"$'\n'
+        done
+        create_directory /run/gcm
+        write_file_atomic "${GCM_UPLINK_LINKS_FILE}" "0644" "${body}"
+    elif [[ -r "${GCM_UPLINK_LINKS_FILE}" ]]; then
+        local u=""
+        while IFS= read -r u || [[ -n "${u}" ]]; do
+            [[ -n "${u}" ]] || continue
+            resolvectl default-route "${u}" yes 2>/dev/null || true
+        done <"${GCM_UPLINK_LINKS_FILE}"
+        force_remove "${GCM_UPLINK_LINKS_FILE}"
     fi
 }
 
@@ -192,6 +262,15 @@ unbound_dns_apply() {
     fi
     if ((changed == 1)); then
         create_directory /run/gcm
+        if command -v unbound-checkconf >/dev/null 2>&1; then
+            local chk_dir chk_f
+            gcm_mktemp_dir chk_dir
+            chk_f="${chk_dir}/unbound.conf"
+            printf '%s\n' "${conf_body}" >"${chk_f}"
+            unbound-checkconf "${chk_f}" >/dev/null
+            force_remove "${chk_dir}"
+            gcm_pop_trap
+        fi
         write_file_atomic "${GCM_UNBOUND_CONF}" "0644" "${conf_body}"$'\n'
     fi
 
@@ -199,12 +278,18 @@ unbound_dns_apply() {
         return 0
     fi
 
-    if ((changed == 1)) && command -v unbound-checkconf >/dev/null 2>&1; then
-        unbound-checkconf "${GCM_UNBOUND_CONF}" >/dev/null
+    local was_active=0
+    if systemctl is-active --quiet gcm-unbound.service 2>/dev/null; then
+        was_active=1
     fi
-    if ((changed == 1)) ||
-        ! systemctl is-active --quiet gcm-unbound.service 2>/dev/null; then
-        systemctl reload-or-restart gcm-unbound.service
+    if ((changed == 1 || was_active == 0)); then
+        if ((was_active == 1)); then
+            systemctl reload-or-restart gcm-unbound.service
+        else
+            systemctl start gcm-unbound.service
+        fi
+        _unbound_wait_listen ||
+            log_warn "gcm-unbound.service did not bind ${GCM_UNBOUND_ADDR}:53."
     fi
 
     log_debug "resolvectl dns ${iface} ${GCM_UNBOUND_ADDR}"
@@ -213,6 +298,7 @@ unbound_dns_apply() {
         resolvectl domain "${iface}" "~${domain}"
         resolvectl default-route "${iface}" no
     else
+        _dns_set_uplinks_default_route "no"
         resolvectl domain "${iface}" "~." "${domain}"
         resolvectl default-route "${iface}" yes
     fi
@@ -225,4 +311,7 @@ unbound_dns_revert() {
     ((GCM_DRY_RUN == 1)) && return 0
     ((${GCM_SKIP_RESOLVECTL:-0} == 1)) && return 0
     resolvectl revert "${iface}" 2>/dev/null || true
+    if [[ "${iface}" != "wg-p2p" ]]; then
+        _dns_set_uplinks_default_route "yes"
+    fi
 }

@@ -5,7 +5,7 @@
 readonly _GCM_CONFIG_LOADED=1
 
 _GCM_CONFIG_KEYS_RE='^(ALLOW_LAN_BYPASS|HANDSHAKE_STALE_SEC|'
-_GCM_CONFIG_KEYS_RE+='HANDSHAKE_WAIT_SEC|MARK_API|MARK_INET|MARK_P2P|'
+_GCM_CONFIG_KEYS_RE+='HANDSHAKE_WAIT_SEC|MARK_INET|MARK_P2P|'
 _GCM_CONFIG_KEYS_RE+='P2P_SUBNET|TABLE_INET|TABLE_P2P|WS_INET_ENABLED|'
 _GCM_CONFIG_KEYS_RE+='WS_LOCATION|WS_P2P_ENABLED|WS_P2P_LOCATION|WS_PORT|'
 _GCM_CONFIG_KEYS_RE+='WS_PROTOCOL)$'
@@ -28,7 +28,6 @@ config_set_defaults() {
     ALLOW_LAN_BYPASS="${ALLOW_LAN_BYPASS:-1}"
     HANDSHAKE_STALE_SEC="${HANDSHAKE_STALE_SEC:-180}"
     HANDSHAKE_WAIT_SEC="${HANDSHAKE_WAIT_SEC:-15}"
-    MARK_API="${MARK_API:-0x51804}"
     MARK_INET="${MARK_INET:-0x51801}"
     MARK_P2P="${MARK_P2P:-0x51802}"
     P2P_SUBNET="${P2P_SUBNET:-198.19.240.0/24}"
@@ -89,6 +88,10 @@ parse_env_allowlist() {
         local key="${trimmed%%=*}"
         local raw_val="${trimmed#*=}"
         _trim_ws "${key}" key
+        if [[ "${key}" == "MARK_API" ]]; then
+            log_warn "${file_path}:${lineno}: deprecated key '${key}' ignored"
+            continue
+        fi
         if [[ ! "${key}" =~ ${allowed_re} ]]; then
             die "${file_path}:${lineno}: disallowed key '${key}'"
         fi
@@ -197,13 +200,11 @@ config_validate() {
         ((10#${HANDSHAKE_WAIT_SEC} >= 1)) ||
         die "Invalid HANDSHAKE_WAIT_SEC '${HANDSHAKE_WAIT_SEC}'; must be >= 1."
 
-    local m_inet m_p2p m_api
+    local m_inet m_p2p
     _parse_mark_u32 "${MARK_INET}" m_inet ||
         die "Invalid MARK_INET '${MARK_INET}'; must be a valid uint32."
     _parse_mark_u32 "${MARK_P2P}" m_p2p ||
         die "Invalid MARK_P2P '${MARK_P2P}'; must be a valid uint32."
-    _parse_mark_u32 "${MARK_API}" m_api ||
-        die "Invalid MARK_API '${MARK_API}'; must be a valid uint32."
 
     # All GCM fwmarks share the 0x51800/0xfff00 domain matched in nftables.
     local mask=0xfff00 domain=0x51800
@@ -211,10 +212,12 @@ config_validate() {
         die "MARK_INET '${MARK_INET}' must sit under 0x51800/0xfff00."
     (((m_p2p & mask) == domain)) ||
         die "MARK_P2P '${MARK_P2P}' must sit under 0x51800/0xfff00."
-    (((m_api & mask) == domain)) ||
-        die "MARK_API '${MARK_API}' must sit under 0x51800/0xfff00."
-    if ((m_inet == m_p2p || m_inet == m_api || m_p2p == m_api)); then
-        die "MARK_INET, MARK_P2P, and MARK_API must be distinct."
+    if ((m_inet >= 0x51811 && m_inet <= 0x5184f)) ||
+        ((m_p2p >= 0x51811 && m_p2p <= 0x5184f)); then
+        die "MARK_INET and MARK_P2P cannot overlap app slots 0x51811..0x5184f."
+    fi
+    if ((m_inet == m_p2p)); then
+        die "MARK_INET and MARK_P2P must be distinct."
     fi
 
     [[ "${TABLE_INET}" =~ ^[0-9]+$ ]] &&
@@ -247,9 +250,23 @@ config_load_excludes() {
         if ! is_valid_cidr "${line}"; then
             die "${file_path}:${lineno}: invalid CIDR '${line}'"
         fi
+        local ex_prefix="${line#*/}"
+        if ((10#${ex_prefix} == 0)); then
+            die "${file_path}:${lineno}: default-route CIDR '${line}' forbidden"
+        fi
         if [[ "${line}" == *:* ]]; then
             GCM_EXCLUDES_V6+=("${line}")
         else
+            local ex_addr="${line%/*}" ex_ip=0 ex_hmask=0 ex_start=0 ex_end=0
+            ipv4_to_int "${ex_addr}" ex_ip
+            ex_hmask="$(ipv4_host_mask "${ex_prefix}")"
+            ex_start=$((ex_ip & ((~ex_hmask) & 0xFFFFFFFF)))
+            ex_end=$((ex_ip | ex_hmask))
+            # Forbid overlapping Windscribe internal DNS 10.255.255.0/24.
+            if ((ex_start <= 0x0AFFFFFF && ex_end >= 0x0AFFFF00)); then
+                die "${file_path}:${lineno}: CIDR '${line}' overlaps" \
+                    "10.255.255.0/24"
+            fi
             GCM_EXCLUDES_V4+=("${line}")
         fi
     done <"${file_path}"
@@ -260,7 +277,6 @@ config_load() {
     ALLOW_LAN_BYPASS=""
     HANDSHAKE_STALE_SEC=""
     HANDSHAKE_WAIT_SEC=""
-    MARK_API=""
     MARK_INET=""
     MARK_P2P=""
     P2P_SUBNET=""

@@ -219,6 +219,7 @@ gcm_cmd_status() {
     cli_define_flag "as_json" "-j|--json" \
         "Emit machine-readable JSON telemetry" 0
     cli_parse "$@"
+    ((${GCM_DRY_RUN:-0} == 1)) || require_root
     require_commands jq ip
     local payload
     payload="$(_collect_status_json)"
@@ -233,6 +234,7 @@ gcm_cmd_doctor() {
     cli_reset
     cli_set_help "Usage: gcm doctor [options]"
     cli_parse "$@"
+    ((${GCM_DRY_RUN:-0} == 1)) || require_root
     require_commands jq ip
     local payload rc=0
     payload="$(_collect_status_json)"

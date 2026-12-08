@@ -1,25 +1,29 @@
 BINDIR ?= $(PREFIX)/bin
-CONTROL_GROUP ?= www-data
+CONTROL_GROUP ?= gcm-control
 DESTDIR ?=
 LIBDIR ?= $(PREFIX)/lib/gcm
 LOCALSTATEDIR ?= /var
 NM_CONFDIR ?= $(SYSCONFDIR)/NetworkManager/conf.d
-NM_DISPATCHERDIR ?= $(PREFIX)/lib/NetworkManager/dispatcher.d
+NM_DISPATCHERDIR ?= /usr/lib/NetworkManager/dispatcher.d
 PREFIX ?= /usr/local
 SYSCONFDIR ?= /etc
 SYSCTL_CONFDIR ?= $(SYSCONFDIR)/sysctl.d
 SYSTEMD_UNITDIR ?= $(PREFIX)/lib/systemd/system
+SYSUSERSDIR ?= /usr/lib/sysusers.d
 
 SHELL_LIBS := $(sort $(wildcard lib/*.sh))
 SYSTEMD_UNITS := \
 	systemd/gcm-app@.service \
+	systemd/gcm-boot-killswitch.service \
 	systemd/gcm-control.service \
 	systemd/gcm-reconcile-watchdog.timer \
 	systemd/gcm-reconcile.path \
 	systemd/gcm-reconcile.service \
+	systemd/gcm-resume.service \
 	systemd/gcm-sync.service \
 	systemd/gcm-tunnel.service \
-	systemd/gcm-unbound.service
+	systemd/gcm-unbound.service \
+	systemd/gcm-watchdog.service
 
 .PHONY: all check clean control-server install install-reload lint test \
 	uninstall
@@ -47,7 +51,9 @@ test:
 install: control-server
 	install -d -m 0755 $(DESTDIR)$(BINDIR) $(DESTDIR)$(LIBDIR) \
 		$(DESTDIR)$(SYSTEMD_UNITDIR) $(DESTDIR)$(SYSCTL_CONFDIR) \
-		$(DESTDIR)$(NM_CONFDIR) $(DESTDIR)$(NM_DISPATCHERDIR)
+		$(DESTDIR)$(NM_CONFDIR) $(DESTDIR)$(NM_DISPATCHERDIR) \
+		$(DESTDIR)$(SYSUSERSDIR) \
+		$(DESTDIR)$(SYSTEMD_UNITDIR)/systemd-resolved.service.d
 	install -d -m 0750 $(DESTDIR)$(SYSCONFDIR)/gcm \
 		$(DESTDIR)$(SYSCONFDIR)/gcm/apps.d \
 		$(DESTDIR)$(SYSCONFDIR)/gcm/p2p \
@@ -72,6 +78,10 @@ install: control-server
 		$(DESTDIR)$(NM_CONFDIR)/90-glowing-computing-machine.conf
 	install -m 0755 systemd/90-gcm-dispatcher.sh \
 		$(DESTDIR)$(NM_DISPATCHERDIR)/90-gcm
+	install -m 0644 systemd/gcm-control.sysusers \
+		$(DESTDIR)$(SYSUSERSDIR)/gcm-control.conf
+	install -m 0644 systemd/90-gcm-resolved.conf \
+		$(DESTDIR)$(SYSTEMD_UNITDIR)/systemd-resolved.service.d/90-gcm-resolved.conf
 	@if [ ! -e "$(DESTDIR)$(SYSCONFDIR)/gcm/config.env" ]; then \
 		install -m 0640 examples/config.env.example \
 			"$(DESTDIR)$(SYSCONFDIR)/gcm/config.env"; \
@@ -85,6 +95,7 @@ install: control-server
 	fi
 
 install-reload:
+	-systemd-sysusers >/dev/null 2>&1
 	-sysctl --load $(SYSCTL_CONFDIR)/90-gcm.conf >/dev/null 2>&1
 	-nmcli general reload >/dev/null 2>&1
 	-systemctl daemon-reload >/dev/null 2>&1
@@ -97,4 +108,6 @@ uninstall:
 	done
 	rm -f $(DESTDIR)$(SYSCTL_CONFDIR)/90-gcm.conf \
 		$(DESTDIR)$(NM_CONFDIR)/90-glowing-computing-machine.conf \
-		$(DESTDIR)$(NM_DISPATCHERDIR)/90-gcm
+		$(DESTDIR)$(NM_DISPATCHERDIR)/90-gcm \
+		$(DESTDIR)$(SYSUSERSDIR)/gcm-control.conf \
+		$(DESTDIR)$(SYSTEMD_UNITDIR)/systemd-resolved.service.d/90-gcm-resolved.conf

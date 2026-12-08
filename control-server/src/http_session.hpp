@@ -24,6 +24,13 @@ namespace http = beast::http;
 using stream_protocol = asio::local::stream_protocol;
 
 struct ServerConfig {
+    ServerConfig() = default;
+    ~ServerConfig();
+    ServerConfig(const ServerConfig &) = default;
+    ServerConfig &operator=(const ServerConfig &) = default;
+    ServerConfig(ServerConfig &&) noexcept = default;
+    ServerConfig &operator=(ServerConfig &&) noexcept = default;
+
     std::string control_secret;
     std::string bootstrap_secret;
     DnsPolicy dns;
@@ -129,6 +136,7 @@ public:
     ~HttpSession();
 
     void start();
+    void close();
 
 private:
     void arm_read_timer();

@@ -22,6 +22,7 @@ RestrictSUIDSGID=yes
 RuntimeDirectory=gcm netns
 RuntimeDirectoryPreserve=yes
 StateDirectory=gcm
+StateDirectoryMode=0700
 SystemCallArchitectures=native
 TimeoutStartSec=90
 TimeoutStopSec=30

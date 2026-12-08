@@ -191,9 +191,29 @@ _assert_fails "duplicate fwmark" config_load "${cfg_dir}"
 
 # Mark outside 0x51800/0xfff00 domain check.
 cat >"${cfg_dir}/config.env" <<'EOF'
-MARK_API=0x99999
+MARK_INET=0x99999
 EOF
 _assert_fails "mark outside bitmask domain" config_load "${cfg_dir}"
+cat >"${cfg_dir}/config.env" <<'EOF'
+MARK_INET=0x51811
+EOF
+_assert_fails "mark overlapping app slot range" config_load "${cfg_dir}"
+cat >"${cfg_dir}/config.env" <<'EOF'
+MARK_API=0x51804
+WS_LOCATION=US
+EOF
+config_load "${cfg_dir}"
+_assert_eq "US" "${WS_LOCATION}" "deprecated MARK_API warns and loads"
+cat >"${cfg_dir}/excludes.cidr" <<'EOF'
+0.0.0.0/0
+EOF
+_assert_fails "default route /0 exclude forbidden" config_load "${cfg_dir}"
+cat >"${cfg_dir}/excludes.cidr" <<'EOF'
+10.0.0.0/8
+EOF
+_assert_fails "10.255.255.0/24 overlap exclude forbidden" \
+    config_load "${cfg_dir}"
+: >"${cfg_dir}/excludes.cidr"
 if _parse_mark_u32 "0x100051801" _bad_mark 2>/dev/null; then
     die "Should reject >32-bit hex mark"
 fi
@@ -367,5 +387,48 @@ _assert_eq "169.254.240.5" "${h_ip}" "app slot host IP"
 _assert_eq "169.254.240.6" "${a_ip}" "app slot app IP"
 GCM_CONFIG_DIR="${cfg_dir}" "${REPO_ROOT}/bin/gcm" \
     --config-dir "${cfg_dir}" --dry-run app up qbittorrent >/dev/null
+
+# F-45: slot and port collisions across apps.d and GCM_APPS_RUN_DIR.
+apps_run_d="${tmp_dir}/apps_run"
+mkdir --parents -- "${apps_run_d}"
+cat >"${cfg_dir}/apps.d/other.conf" <<'EOF'
+APP_SLOT=1
+APP_LOCAL_PORTS=1080
+EOF
+_assert_fails "reject duplicate APP_SLOT across apps.d" \
+    _app_check_unique_slot "${cfg_dir}" "other" 1 "1080"
+cat >"${cfg_dir}/apps.d/other.conf" <<'EOF'
+APP_SLOT=2
+APP_LOCAL_PORTS=8080
+EOF
+_assert_fails "reject duplicate APP_LOCAL_PORTS across apps.d" \
+    _app_check_unique_slot "${cfg_dir}" "other" 2 "8080"
+rm -f -- "${cfg_dir}/apps.d/other.conf"
+printf '{"vp_if":"vp_2","ports":"1080"}\n' \
+    >"${apps_run_d}/stale.json"
+_assert_fails "reject duplicate vp_slot in GCM_APPS_RUN_DIR" bash -c '
+    export GCM_APPS_RUN_DIR="$2"
+    source "$1/lib/common.sh"
+    source "$1/lib/config.sh"
+    source "$1/lib/apps_pf.sh"
+    _app_check_unique_slot "$3" "other" 2 "3000"
+' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
+_assert_fails "reject duplicate port in GCM_APPS_RUN_DIR" bash -c '
+    export GCM_APPS_RUN_DIR="$2"
+    source "$1/lib/common.sh"
+    source "$1/lib/config.sh"
+    source "$1/lib/apps_pf.sh"
+    _app_check_unique_slot "$3" "other" 3 "1080"
+' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
+
+# F-19: DoT with only IPv6 upstreams when has_v6=0 falls back to Robert @53.
+ub_v6only="$(
+    WS_INET_ENABLED=1 _unbound_render_conf "dot" "gcm.internal" \
+        "2620:fe::fe@853#dns.quad9.net" 0 "10.255.255.1" "${cfg_dir}" ""
+)"
+[[ "${ub_v6only}" == *"forward-tls-upstream: no"* ]] ||
+    die "F-19 expected TLS disabled on IPv4-only fallback"
+[[ "${ub_v6only}" == *"forward-addr: 10.255.255.1@53"* ]] ||
+    die "F-19 expected 10.255.255.1@53 fallback"
 
 printf 'All unit_hashed_cidr.sh tests passed.\n'

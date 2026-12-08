@@ -1,0 +1,22 @@
+# control-server
+
+## Overview
+Houses the C++17 P2P mesh control-plane server (`gcm-control`) and its hardened build and sanitizer test matrix (`control-server/Makefile`). Operators run `gcm-control` behind TLS-terminating NGINX over an `AF_UNIX` socket (`/run/gcm-control/control.sock`) to authenticate nodes, allocate RFC 2544 mesh IPs, push DNS/EPF port policy, and stream live peer snapshots via Server-Sent Events (SSE).
+
+## Subdirectories & Boundaries
+- [src](./src/EGM.md) - Core C++17 single-threaded HTTP/1.1 + SSE server (`main.cpp`, `http_session.{hpp,cpp}`) and SQLite WAL IPAM store (`store.{hpp,cpp}`).
+
+## Local Interface & Build Boundary
+- `control-server/Makefile` respects overridable `CXX` (`?= g++`), `CXXFLAGS`, and `LDFLAGS` and exposes:
+  - `all`: compiles hardened `gcm-control` (`-std=c++17 -O2 -Wall -Wextra -fstack-protector-strong -fPIE -pthread`, optional `WERROR=1`, `-pie -Wl,-z,relro,-z,now`, linking `-lsqlite3 -lcrypto -lpthread`).
+  - `asan-bin`: compiles `gcm-control-asan` with `-std=c++17 -O1 -g -Wall -Wextra -Werror -pthread -fno-omit-frame-pointer` plus `-fsanitize=address,undefined -fno-sanitize-recover=all`.
+  - `test`: builds `test_store_asan` (against `store.asan.o`) and `gcm-control-asan`, then runs `./test_store_asan` under ASan/UBSan.
+  - `test-unit`: builds non-sanitized `test_store` and runs `./test_store` without sanitizer runtime instrumentation (used by Gentoo ebuild `src_test` where Portage sandboxes/LDFLAGS disallow ASan).
+  - `clean`: removes `.o`, `.asan.o`, daemon, and test binaries.
+
+## Invariants
+- WAL state stays bounded (`PRAGMA journal_size_limit=1048576`) and truncates on clean `Store` teardown; `SseHub::sync_from_db()` reads a single snapshot per poll/notify pass.
+- `CREDENTIALS_DIRECTORY` snapshots prevent hot-reloading secrets on `SIGHUP` (operators must `systemctl restart gcm-control.service`), whereas `--revoke` refuses to create missing DBs (`create_if_missing = false`) or run as `root` on non-root-owned DBs.
+
+## Verification
+- Run: `make -C control-server test`

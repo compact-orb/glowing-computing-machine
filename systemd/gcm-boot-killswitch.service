@@ -1,0 +1,35 @@
+[Unit]
+After=local-fs.target
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
+DefaultDependencies=no
+Description=GCM Early-Boot Fail-Closed Kill Switch
+Wants=network-pre.target
+
+[Service]
+AmbientCapabilities=
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN
+ExecStart=@BINDIR@/gcm reconcile --boot-lock
+ExecStop=@BINDIR@/gcm disconnect --system
+KeyringMode=private
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+ProtectClock=yes
+ProtectHostname=yes
+RemainAfterExit=yes
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+RestrictNamespaces=net
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RuntimeDirectory=gcm
+RuntimeDirectoryPreserve=yes
+StateDirectory=gcm
+StateDirectoryMode=0700
+SystemCallArchitectures=native
+TimeoutStartSec=30
+TimeoutStopSec=30
+Type=oneshot
+
+[Install]
+WantedBy=multi-user.target

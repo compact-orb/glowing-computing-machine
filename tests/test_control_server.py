@@ -144,7 +144,14 @@ class DaemonFixture:
                     f"{err.decode()}"
                 )
             if os.path.exists(self.sock_path):
-                return
+                probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    probe.connect(self.sock_path)
+                    return
+                except OSError:
+                    pass
+                finally:
+                    probe.close()
             time.sleep(0.02)
         raise TimeoutError("Timed out waiting for control socket")
 
@@ -585,7 +592,7 @@ class TestControlServer(unittest.TestCase):
         self.assertEqual(name_b2, "snapshot")
         self.assertEqual(id_b2, ep["revision"])
 
-        # SIGHUP rotates X-Control-Secret while keeping SSE alive.
+        # Under CREDENTIALS_DIRECTORY, SIGHUP keeps snapshot & logs warning.
         new_ctrl = "rotated-control-secret-789"
         tmp_ctrl = self.fix.dir / "control_secret.tmp"
         tmp_ctrl.write_text(new_ctrl + "\n", encoding="utf-8")
@@ -598,10 +605,9 @@ class TestControlServer(unittest.TestCase):
             "/v1/endpoint",
             body={"endpoint_ip": "198.51.100.56", "endpoint_port": 11136},
             bearer=r2["bearer_token"],
-            control_secret=self.fix.control_secret,
+            control_secret=new_ctrl,
         )
         self.assertEqual(st, 403)
-        self.fix.control_secret = new_ctrl
         st, _, ep2 = self.fix.request(
             "POST",
             "/v1/endpoint",
@@ -893,6 +899,102 @@ class TestControlServer(unittest.TestCase):
         self.assertEqual(eid, r1["revision"] + 1)
         self.assertEqual(edata["p2p_port"], 45678)
         self.fix.stop()
+
+    def test_sse_connected_and_revoke(self) -> None:
+        self.fix = DaemonFixture(extra_env={"P2P_PORT": "41234"})
+        self.fix.start()
+        st, _, r1 = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={
+                "device_id": "node-a",
+                "wg_p2p_pubkey": make_pubkey(41),
+                "endpoint_ip": "198.51.100.11",
+                "endpoint_port": 41234,
+            },
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 200)
+
+        # Matching Last-Event-ID immediately flushes ': connected' ping/comment.
+        st, _, sock, fp = self.fix.open_sse(
+            r1["bearer_token"], last_event_id=str(r1["revision"])
+        )
+        self.assertEqual(st, 200)
+        _, _, _, is_ping = read_sse_event(fp, timeout_sec=2.0)
+        fp.close()
+        sock.close()
+        self.assertTrue(is_ping)
+        self.fix.stop()
+
+        # Starting with P2P_PORT=0 clears endpoints and bumps revision.
+        self.fix.extra_env["P2P_PORT"] = "0"
+        self.fix.start()
+        st, _, sock, fp = self.fix.open_sse(r1["bearer_token"])
+        self.assertEqual(st, 200)
+        _, _, edata, _ = read_sse_event(fp, timeout_sec=2.0)
+        fp.close()
+        sock.close()
+        self.assertIsNone(edata["p2p_port"])
+        self.assertIsNone(edata["peers"][0]["endpoint_ip"])
+        self.fix.stop()
+
+        # --revoke refuses missing DB without creating it.
+        missing_db = str(self.fix.dir / "does_not_exist.db")
+        rc_miss = subprocess.run(
+            [self.fix.bin_path, "--db", missing_db, "--revoke", "node-a"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(rc_miss.returncode, 0)
+        self.assertFalse(os.path.exists(missing_db))
+
+        # Idempotent --revoke keeps the same revision on repeat call.
+        r_one = subprocess.run(
+            [self.fix.bin_path, "--db", self.fix.db_path, "--revoke", "node-a"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        rev1 = json.loads(r_one.stdout)["revision"]
+        r_two = subprocess.run(
+            [self.fix.bin_path, "--db", self.fix.db_path, "--revoke", "node-a"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        rev2 = json.loads(r_two.stdout)["revision"]
+        self.assertEqual(rev1, rev2)
+
+    def test_sighup_skips_reload_with_credentials_directory(self) -> None:
+        self.fix = DaemonFixture()
+        cred_dir = str(self.fix.dir / "creds")
+        os.makedirs(cred_dir, exist_ok=True)
+        with open(os.path.join(cred_dir, "bootstrap_secret"), "w") as f:
+            f.write(self.fix.boot_secret + "\n")
+        with open(os.path.join(cred_dir, "control_secret"), "w") as f:
+            f.write(self.fix.control_secret + "\n")
+        self.fix.extra_env["CREDENTIALS_DIRECTORY"] = cred_dir
+        self.fix.start()
+        self.assertIsNotNone(self.fix.proc)
+        os.kill(self.fix.proc.pid, signal.SIGHUP)
+        time.sleep(0.2)
+        st, _, _ = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": "cred-node", "wg_p2p_pubkey": make_pubkey(42)},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 200)
+        self.fix.proc.send_signal(signal.SIGTERM)
+        rc = self.fix.proc.wait(timeout=5.0)
+        self.fix.proc.stdout.close()
+        err_text = self.fix.proc.stderr.read().decode("utf-8", errors="replace")
+        self.fix.proc.stderr.close()
+        self.fix.proc = None
+        self.assertEqual(rc, 0)
+        self.assertIn("CREDENTIALS_DIRECTORY", err_text)
 
 
 if __name__ == "__main__":

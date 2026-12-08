@@ -139,8 +139,11 @@ check_files = sorted(
 
 NETNS_UNITS = {
     "gcm-app@.service",
+    "gcm-boot-killswitch.service",
     "gcm-reconcile.service",
+    "gcm-resume.service",
     "gcm-tunnel.service",
+    "gcm-watchdog.service",
 }
 MOUNT_NS_DIRECTIVES = {
     "BindPaths",

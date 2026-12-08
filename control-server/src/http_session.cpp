@@ -4,6 +4,8 @@
 #include <cctype>
 #include <charconv>
 #include <limits>
+#include <openssl/crypto.h>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -142,6 +144,15 @@ bool parse_nonneg_int64(std::string_view sv, std::int64_t *out) {
 
 } // namespace
 
+ServerConfig::~ServerConfig() {
+    if (!control_secret.empty()) {
+        OPENSSL_cleanse(control_secret.data(), control_secret.size());
+    }
+    if (!bootstrap_secret.empty()) {
+        OPENSSL_cleanse(bootstrap_secret.data(), bootstrap_secret.size());
+    }
+}
+
 SseHub::SseHub(asio::io_context &ioc, Store &store, const ServerConfig &cfg)
     : store_(store),
       cfg_(cfg),
@@ -209,23 +220,27 @@ void SseHub::sync_from_db() {
     if (*rev == last_seen_revision_) {
         return;
     }
+    // shortcut: single-threaded io_context(1) SQLite read; add worker pool
+    // if active mesh scale grows beyond ~500 devices.
+    auto snap = store_.get_snapshot();
+    if (!snap.has_value()) {
+        return;
+    }
+    std::unordered_set<std::string> active_ids;
+    active_ids.reserve(snap->peers.size());
+    for (const auto &peer : snap->peers) {
+        active_ids.insert(peer.device_id);
+    }
     std::vector<std::shared_ptr<SseSession>> current(sessions_.begin(),
                                                      sessions_.end());
     for (const auto &sess : current) {
-        auto revoked = store_.is_device_revoked(sess->device_id());
-        if (revoked.has_value() && *revoked) {
+        if (active_ids.find(sess->device_id()) == active_ids.end()) {
             sess->close();
         }
     }
+    last_seen_revision_ = snap->revision;
     if (!sessions_.empty()) {
-        auto snap = store_.get_snapshot();
-        if (!snap.has_value()) {
-            return;
-        }
-        last_seen_revision_ = *rev;
         broadcast_snapshot(*snap);
-    } else {
-        last_seen_revision_ = *rev;
     }
 }
 
@@ -292,6 +307,8 @@ void SseSession::start() {
         if (!last_event_id_.has_value() || *last_event_id_ != snap->revision) {
             enqueue_frame(
                 format_snapshot_frame(*snap, cfg_.dns, cfg_.p2p_port));
+        } else {
+            enqueue_frame(": connected\n\n");
         }
     }
     if (!closed_) {
@@ -414,6 +431,13 @@ void HttpSession::start() {
     do_read();
 }
 
+void HttpSession::close() {
+    cancel_read_timer();
+    beast::error_code sec;
+    socket_.shutdown(stream_protocol::socket::shutdown_both, sec);
+    socket_.close(sec);
+}
+
 void HttpSession::arm_read_timer() {
     const std::uint64_t gen = ++read_gen_;
     read_timer_.expires_after(std::chrono::seconds(kHttpReadTimeoutSec));
@@ -464,6 +488,11 @@ void HttpSession::do_read() {
                     self->send_error(http::status::bad_request, "bad_request",
                                      "Malformed HTTP request",
                                      sanitize_request_id(""), false);
+                } else {
+                    beast::error_code sec;
+                    self->socket_.shutdown(
+                        stream_protocol::socket::shutdown_both, sec);
+                    self->socket_.close(sec);
                 }
                 return;
             }
@@ -515,6 +544,11 @@ void HttpSession::do_read() {
                                              "bad_request",
                                              "Malformed HTTP request", req_id,
                                              false);
+                        } else {
+                            beast::error_code sec;
+                            self->socket_.shutdown(
+                                stream_protocol::socket::shutdown_both, sec);
+                            self->socket_.close(sec);
                         }
                         return;
                     }

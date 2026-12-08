@@ -4,7 +4,7 @@
 [[ -n "${_GCM_APPS_PF_LOADED:-}" ]] && return 0
 readonly _GCM_APPS_PF_LOADED=1
 
-readonly GCM_APPS_RUN_DIR="/run/gcm/apps"
+readonly GCM_APPS_RUN_DIR="${GCM_APPS_RUN_DIR:-/run/gcm/apps}"
 readonly GCM_APPS_NFT_TABLE="inet gcm_apps"
 
 _app_validate_name() {
@@ -28,6 +28,28 @@ _app_fwmark() {
     printf -v "${out_mark}" '0x%x' $((0x51810 + 10#${slot}))
 }
 
+_app_check_collision_entry() {
+    local src="$1" app_n="$2" target_name="$3" target_slot="$4"
+    local prev_slot="$5" prev_ports="$6"
+    local -n _used_map="$7"
+
+    [[ "${app_n}" == "${target_name}" ]] && return 0
+    if [[ -n "${prev_slot}" ]] &&
+        ((10#${prev_slot} == 10#${target_slot})); then
+        die "Duplicate APP_SLOT=${target_slot} in ${src}"
+    fi
+    if [[ -n "${prev_ports}" ]]; then
+        local -a plist=()
+        local p
+        IFS=',' read -r -a plist <<<"${prev_ports}"
+        for p in "${plist[@]}"; do
+            if [[ -n "${_used_map[${p}]:-}" ]]; then
+                die "Duplicate APP_LOCAL_PORTS=${p} in ${src}"
+            fi
+        done
+    fi
+}
+
 _app_check_unique_slot() {
     local cfg_dir="$1"
     local target_name="$2"
@@ -39,6 +61,7 @@ _app_check_unique_slot() {
         local -a tlist=()
         IFS=',' read -r -a tlist <<<"${target_ports}"
         for p in "${tlist[@]}"; do
+            # shellcheck disable=SC2034
             [[ -n "${p}" ]] && used_ports["${p}"]=1
         done
     fi
@@ -48,26 +71,28 @@ _app_check_unique_slot() {
         [[ -e "${f}" ]] || continue
         app_n="${f##*/}"
         app_n="${app_n%.conf}"
-        [[ "${app_n}" == "${target_name}" ]] && continue
         prev_info="$(
             config_load_app "${f}" >/dev/null
             printf '%s|%s' "${APP_SLOT:-}" "${APP_LOCAL_PORTS:-}"
         )"
         IFS='|' read -r prev_slot prev_ports <<<"${prev_info}"
-        if [[ -n "${prev_slot}" ]] &&
-            ((10#${prev_slot} == 10#${target_slot})); then
-            die "Duplicate APP_SLOT=${target_slot} in ${f}"
-        fi
-        if [[ -n "${prev_ports}" ]]; then
-            local -a plist=()
-            IFS=',' read -r -a plist <<<"${prev_ports}"
-            for p in "${plist[@]}"; do
-                if [[ -n "${used_ports[${p}]:-}" ]]; then
-                    die "Duplicate APP_LOCAL_PORTS=${p} in ${f}"
-                fi
-            done
-        fi
+        _app_check_collision_entry "${f}" "${app_n}" "${target_name}" \
+            "${target_slot}" "${prev_slot}" "${prev_ports}" used_ports
     done
+    if [[ -d "${GCM_APPS_RUN_DIR}" ]]; then
+        local vp_if
+        for f in "${GCM_APPS_RUN_DIR}/"*.json; do
+            [[ -r "${f}" ]] || continue
+            prev_info="$(
+                jq -r '[(.name // ""), (.vp_if // ""), (.ports // "")] |
+                    join("|")' "${f}" 2>/dev/null || true
+            )"
+            IFS='|' read -r app_n vp_if prev_ports <<<"${prev_info}"
+            prev_slot="${vp_if#vp_}"
+            _app_check_collision_entry "${f}" "${app_n}" "${target_name}" \
+                "${target_slot}" "${prev_slot}" "${prev_ports}" used_ports
+        done
+    fi
 }
 
 _app_sync_root_nft() {
@@ -156,8 +181,8 @@ _app_sync_root_nft() {
                 fi
             done
             batch+="add rule ${GCM_APPS_NFT_TABLE} nat_post"
-            batch+=" oifname \"${vp_if}\" ip daddr ${app_ip}"
-            batch+=" masquerade"$'\n'
+            batch+=" oifname \"${vp_if}\" ip saddr != ${P2P_SUBNET}"
+            batch+=" ip daddr ${app_ip} masquerade"$'\n'
         fi
     done
 
@@ -205,6 +230,8 @@ _app_apply_ns_nft() {
         batch+=" counter accept"$'\n'
     fi
 
+    batch+="add rule inet gcm_app output tcp flags syn"
+    batch+=" tcp option maxseg size set rt mtu"$'\n'
     batch+="add rule inet gcm_app output oifname \"lo\" counter accept"$'\n'
     batch+="add rule inet gcm_app output oifname \"ws-pf\" counter accept"$'\n'
     if ((allow_p2p == 1)); then
@@ -238,8 +265,10 @@ _app_login() {
     local st_dir="${GCM_STATE_DIR:-/var/lib/gcm}"
     local app_dir="${cfg_dir}/apps.d/${name}"
     local app_state="${st_dir}/apps/${name}"
-    create_directory "${app_dir}" "${app_state}"
-    set_permissions 0700 "${app_dir}" "${app_state}"
+    if ((${GCM_DRY_RUN:-0} == 0)); then
+        create_directory "${app_dir}" "${app_state}"
+        set_permissions 0700 "${app_dir}" "${app_state}"
+    fi
 
     ws_login_interactive "${app_dir}" "${app_state}" \
         "${username}" "${force_init}"
@@ -247,16 +276,22 @@ _app_login() {
 
 _GCM_APP_UP_NAME=""
 _GCM_APP_UP_NS=""
+_GCM_APP_UP_SLOT=""
 _GCM_APP_UP_COMMITTED=0
 
 _app_up_cleanup() {
-    if ((${_GCM_APP_UP_COMMITTED:-0} == 0)) &&
-        [[ -n "${_GCM_APP_UP_NS:-}" ]]; then
-        ip netns del "${_GCM_APP_UP_NS}" 2>/dev/null || true
-        if [[ -n "${_GCM_APP_UP_NAME:-}" ]]; then
-            force_remove "${GCM_APPS_RUN_DIR}/${_GCM_APP_UP_NAME}.json" \
-                "${GCM_APPS_RUN_DIR}/${_GCM_APP_UP_NAME}.resolv.conf" \
-                "/etc/netns/${_GCM_APP_UP_NS}"
+    if ((${_GCM_APP_UP_COMMITTED:-0} == 0)); then
+        if [[ -n "${_GCM_APP_UP_SLOT:-}" ]]; then
+            ip link del "app_tmp_${_GCM_APP_UP_SLOT}" 2>/dev/null || true
+            ip link del "vp_${_GCM_APP_UP_SLOT}" 2>/dev/null || true
+        fi
+        if [[ -n "${_GCM_APP_UP_NS:-}" ]]; then
+            ip netns del "${_GCM_APP_UP_NS}" 2>/dev/null || true
+            if [[ -n "${_GCM_APP_UP_NAME:-}" ]]; then
+                force_remove "${GCM_APPS_RUN_DIR}/${_GCM_APP_UP_NAME}.json" \
+                    "${GCM_APPS_RUN_DIR}/${_GCM_APP_UP_NAME}.resolv.conf" \
+                    "/etc/netns/${_GCM_APP_UP_NS}"
+            fi
         fi
     fi
 }
@@ -293,6 +328,7 @@ _app_up() {
     local ns="ns_app_${name}"
     _GCM_APP_UP_NAME="${name}"
     _GCM_APP_UP_NS="${ns}"
+    _GCM_APP_UP_SLOT="${slot}"
     _GCM_APP_UP_COMMITTED=0
     gcm_push_trap "_app_up_cleanup"
 
@@ -310,6 +346,8 @@ _app_up() {
     ep_port="$(jq -r '.port // empty' "${node_f}")"
     peer_key="$(jq -r '.wg_pubkey // empty' "${node_f}")"
     ws_dns="$(jq -r '.data.config.DNS // "10.255.255.1"' "${init_f}")"
+    ws_dns="${ws_dns%%,*}"
+    [[ -n "${ws_dns}" ]] || ws_dns="10.255.255.1"
     psk_val="$(jq -r '.data.config.PresharedKey // empty' "${init_f}")"
     cidr_v4="$(jq -r '.data.config.HashedCIDR[0]' "${init_f}")"
 
@@ -352,10 +390,18 @@ _app_up() {
     _ns_ip "${ns}" route replace default dev ws-pf
     _ns_ip "${ns}" route replace blackhole default metric 10000
 
+    local vp_mtu=""
+    if ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
+        _wg_get_iface_mtu "${GCM_IF_P2P}" "" vp_mtu
+    fi
     ip link del "${vp_if}" 2>/dev/null || true
     ip link add "${vp_if}" type veth peer name vp-host netns "${ns}"
     ip addr add "${host_ip}/30" dev "${vp_if}"
-    ip link set "${vp_if}" up
+    if [[ -n "${vp_mtu}" ]]; then
+        ip link set "${vp_if}" mtu "${vp_mtu}" up
+    else
+        ip link set "${vp_if}" up
+    fi
     sysctl -w "net.ipv4.conf.${vp_if}.forwarding=1" >/dev/null
     sysctl -w "net.ipv4.conf.${vp_if}.route_localnet=1" >/dev/null
     if ((allow_p2p == 1)) &&
@@ -364,7 +410,11 @@ _app_up() {
     fi
 
     _ns_ip "${ns}" addr add "${app_ip}/30" dev vp-host
-    _ns_ip "${ns}" link set vp-host up
+    if [[ -n "${vp_mtu}" ]]; then
+        _ns_ip "${ns}" link set vp-host mtu "${vp_mtu}" up
+    else
+        _ns_ip "${ns}" link set vp-host up
+    fi
     if ((allow_p2p == 1)); then
         _ns_ip "${ns}" route replace "${P2P_SUBNET}" via "${host_ip}" \
             dev vp-host
@@ -438,6 +488,64 @@ _app_down() {
     log_info "Stopped app namespace ns_app_${name}."
 }
 
+_app_reconcile_active() {
+    local cfg_dir="${1:-${GCM_CONFIG_DIR:-/etc/gcm}}"
+    [[ -d "${GCM_APPS_RUN_DIR}" ]] || return 0
+    local p2p_mtu=""
+    if ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
+        _wg_get_iface_mtu "${GCM_IF_P2P}" "" p2p_mtu
+    fi
+    local f
+    for f in "${GCM_APPS_RUN_DIR}/"*.json; do
+        [[ -r "${f}" ]] || continue
+        local info name ns vp_if allow_p2p ep ep_ip slot app_mark
+        info="$(
+            jq -r '[(.name // ""), (.ns // ""), (.vp_if // ""),
+                (.allow_p2p // "0"), (.endpoint // "")] | join("|")' \
+                "${f}" 2>/dev/null || true
+        )"
+        IFS='|' read -r name ns vp_if allow_p2p ep <<<"${info}"
+        [[ -n "${name}" && -n "${ns}" && -n "${vp_if}" ]] || continue
+        slot="${vp_if#vp_}"
+        if [[ "${allow_p2p}" == "1" ]] && [[ -n "${p2p_mtu}" ]]; then
+            sysctl -w "net.ipv4.conf.${GCM_IF_P2P}.forwarding=1" >/dev/null \
+                2>&1 || true
+        fi
+        if ! _ns_ip "${ns}" link show dev ws-pf >/dev/null 2>&1 ||
+            wg_has_stale_handshake "${HANDSHAKE_STALE_SEC:-180}" \
+                ws-pf "${ns}"; then
+            log_warn "App '${name}' ws-pf missing or stale; restarting."
+            local rc=0
+            (
+                gcm_init_traps
+                with_flock "/run/gcm/apps.lock" _app_up "${name}"
+            ) &
+            wait "$!" || rc=$?
+            ((rc == 0)) || log_warn "Failed to restart app '${name}'."
+            continue
+        fi
+        ep_ip="${ep%:*}"
+        if is_valid_ipv4 "${ep_ip}" && [[ "${slot}" =~ ^[0-9]+$ ]]; then
+            _app_fwmark "${slot}" app_mark
+            local wan_mtu cur_mtu=""
+            wan_mtu="$(wg_compute_outer_mtu "${ep_ip}" "${app_mark}")"
+            _wg_get_iface_mtu ws-pf "${ns}" cur_mtu
+            if [[ -n "${cur_mtu}" && "${cur_mtu}" != "${wan_mtu}" ]]; then
+                _ns_ip "${ns}" link set ws-pf mtu "${wan_mtu}"
+            fi
+        fi
+        if [[ -n "${p2p_mtu}" ]]; then
+            local cur_vp=""
+            _wg_get_iface_mtu "${vp_if}" "" cur_vp
+            if [[ -n "${cur_vp}" && "${cur_vp}" != "${p2p_mtu}" ]]; then
+                ip link set "${vp_if}" mtu "${p2p_mtu}" 2>/dev/null || true
+                _ns_ip "${ns}" link set vp-host mtu "${p2p_mtu}" \
+                    2>/dev/null || true
+            fi
+        fi
+    done
+}
+
 _app_status() {
     local f
     local found=0
@@ -476,7 +584,7 @@ gcm_cmd_app() {
         ;;
     login)
         (($# >= 1)) || die "Usage: gcm app login <name> [options]"
-        _app_login "$@"
+        with_flock "/run/gcm/apps.lock" _app_login "$@"
         ;;
     status)
         _app_status

@@ -1,0 +1,56 @@
+# glowing-computing-machine Blueprint
+
+## System Overview
+`glowing-computing-machine` (`gcm`) combines a split-tunnel WireGuard client (`ws-inet`), an RFC 2544 peer-to-peer mesh (`wg-p2p` running inside `ws-inet` or isolated `ws-p2p`), a local Unbound DoT/Robert DNS resolver (`gcm-unbound`), per-app WireGuard namespaces (`ns_app_<name>` for inbound port forwarding), and a C++17 `AF_UNIX` control plane (`gcm-control`) that assigns mesh IPs, pushes DNS/port policy, and streams live snapshots over SSE.
+
+In **Full-Tunnel mode** (`WS_INET_ENABLED=1`), host egress and DNS are fail-closed through `ws-inet` and `inet gcm` (`dns_guard` + default-drop `output`), with only `excludes.cidr`, optional RFC 1918/`fe80::/10`/mDNS LAN bypass, `fwmark 0x51800/0xfff00` outer WireGuard traffic, `skuid 0` `@api_ips` recovery flows, and P2P traffic leaving `ws-inet`. In **P2P-Only mode** (`WS_INET_ENABLED=0`, `WS_P2P_ENABLED=1`), host firewall lockdown and `ws-inet` are torn down so host WAN traffic uses the normal default route while `wg-p2p` encapsulates through `ws-p2p` in `ns_p2p` and uses split-DNS (`~<domain>`) only. Across both modes, updates to `/run/gcm-sync/peers.json` written by `gcm-sync.service`'s SSE stream wake `gcm-reconcile.path`, which triggers `gcm-reconcile.service` alongside NetworkManager link events, suspend/resume (`gcm-resume.service`), `systemd-resolved` restarts (`90-gcm-resolved.conf`), and the 45s `gcm-watchdog.service` timer. For zero early-boot leakage before `network-pre.target`, optional `gcm-boot-killswitch.service` arms the `inet gcm` drop-all table early and unlocks cleanly via `sudo gcm disconnect`.
+
+```mermaid
+flowchart TD
+    CLI["bin/gcm (CLI & systemd entrypoint)"]
+    Sysd["systemd/ (11 units + NM dispatcher + sysctl + sysusers + resolved drop-in)"]
+    Libs["lib/ (9 shell modules)"]
+    NetHost["Host Netns (ws-inet, wg-p2p, inet gcm, rules 50..600)"]
+    NetP2P["ns_p2p Netns (ws-p2p + wg-p2p UDP socket)"]
+    NetApp["ns_app_<name> Netns (ws-pf + vp-host + inet gcm_app)"]
+    Unbound["gcm-unbound.service (127.0.53.1:53 <-> systemd-resolved)"]
+    Sync["gcm-sync.service (SSE GET /v1/events -> /run/gcm-sync/peers.json)"]
+    Ctrl["control-server/gcm-control (AF_UNIX HTTP/SSE + SQLite WAL)"]
+    WS["Windscribe HTTPS API & WG Servers"]
+
+    CLI --> Libs
+    Sysd -->|"triggers reconcile / sync / unbound / app"| CLI
+    Libs -->|"ip rule, nft, wg, ip netns"| NetHost
+    Libs -->|"isolates ws-p2p"| NetP2P
+    Libs -->|"isolates ws-pf + veth NAT"| NetApp
+    Libs -->|"renders /run/gcm/unbound.conf + resolvectl"| Unbound
+    Libs -->|"login, WgConfigs, MyIp"| WS
+    Sync -->|"PathChanged trigger"| Sysd
+    Sync -->|"HTTPS via reverse proxy"| Ctrl
+    Libs -->|"POST /v1/register & /v1/endpoint"| Ctrl
+```
+
+## Local Interface & Build Boundary
+- Root [Makefile](./Makefile) builds `control-server` (`all`), enforces `shellcheck`/`shfmt`/unit/python checks (`check`, `lint`, `test`), and installs binaries, libraries, systemd units (`@BINDIR@`, `@LIBDIR@`, `@CONTROL_GROUP@` default `gcm-control`), `sysusers.d` (`/usr/lib/sysusers.d`), `sysctl`, NetworkManager config/dispatcher (`/usr/lib/NetworkManager/dispatcher.d/90-gcm`), `systemd-resolved` drop-in, and initial non-clobbering `/etc/gcm/{config.env,excludes.cidr}` (`install`, `install-reload`, `uninstall`).
+
+## Subdirectories & System Boundaries
+- [bin](./bin/EGM.md) - Sole user/systemd CLI entrypoint (`bin/gcm`), global flags, inline `locations`/`login`/`logout`, and lazy module loading.
+- [lib](./lib/EGM.md) - All 9 client runtime modules (config allowlist, Windscribe REST/HashedCIDR, policy routing/`inet gcm` kill switch, `ns_p2p`, `ns_app_<name>` NAT/FW, Unbound/`resolvectl`, P2P SSE client, `status`/`doctor`).
+- [systemd](./systemd/EGM.md) - Systemd service/path/timer graph, credential snapshots (`LoadCredential=`), host mount-namespace constraint for netns oneshots, sysctl, and NetworkManager integration.
+- [control-server](./control-server/EGM.md) - Standalone C++17 `gcm-control` daemon and ASan/UBSan build matrix, rolling up [src](./control-server/src/EGM.md).
+
+## Global Invariants
+- **No native-WAN P2P**: `WS_INET_ENABLED == 0 && WS_P2P_ENABLED == 0` is rejected; `wg-p2p` always encapsulates over `ws-inet` or `ws-p2p` (via `ns_p2p` while keeping `ws-p2p`'s outer UDP socket in root).
+- **Disjoint fwmark routing & no double-tunneling**: Outer WireGuard links (`MARK_INET`, `MARK_P2P`, per-app `0x51810 + slot`) share `0x51800/0xfff00` for conntrack mark preservation, firewall egress, and `main` table bypass (`pref 500`/`501` in `rules_install`, `pref 500` in `rules_install_p2p_only`), while host catch-all `pref 600` (`not fwmark 0x51800/0xfff00`) routes unmarked host traffic through `ws-inet`. Therefore `ws-pf` (`0x51811..0x5184f`) bypasses `ws-inet` in both modes (`MTU 1420`) rather than double-tunneling. `MARK_API` is deprecated (warned and ignored on load); root recovery traffic to `@api_ips` is permitted directly via `meta skuid 0` while catch-all rules are suspended.
+- **Host mount namespace for netns units**: `gcm-tunnel.service`, `gcm-reconcile.service`, `gcm-watchdog.service`, `gcm-resume.service`, `gcm-boot-killswitch.service`, and `gcm-app@.service` must forbid mount-isolating systemd directives (`tests/lint.sh`) so `/run/netns/*` and `nsenter` mounts persist cleanly across oneshot exits.
+- **Separate Windscribe identities and fixed secret paths**: Host internet (`auth.env`), `ws-p2p` (`/etc/gcm/p2p/auth.env`), and per-app slots (`/etc/gcm/apps.d/<name>/auth.env`) maintain separate logins/keys so multi-tunnel keys never collide. Clients store control secrets at `/etc/gcm/{bootstrap,control}.secret`; `gcm-control` reads them at `/etc/gcm-control/` (`LoadCredential=` snapshots require `systemctl restart gcm-control.service` to rotate, whereas `SIGHUP` logs/skips under `CREDENTIALS_DIRECTORY`).
+- **Fail-closed DNS, firewall, MTU & lock hierarchy**: Non-loopback DNS off `ws-inet` is dropped in Full-Tunnel mode (with temporary boot-time `:53` exception scoped strictly to cached/resolved Windscribe API lookup during `--init` recovery); rollback traps restore prior state (`_teardown_system_impl` + boot kill-switch re-arm on `--init` failure, prior `wg_inet.psk`/peer restore on `--inet-only` failure); outer links clamp `route_mtu - 80 >= 1280` while nested `wg-p2p` and `vp_<slot>` follow `parent_mtu - 80` without up-clamping below 1280; mutations follow the canonical `reconcile.lock -> apps.lock` and `reconcile.lock -> state.lock -> apps.lock` lock order with re-entrant `with_flock`.
+
+## Global Side Effects
+- Mutates WireGuard devices, network namespaces, `veth` bridges, `nftables` tables, policy routing tables, host `src_valid_mark` / per-veth sysctls, Unbound config, and `systemd-resolved` link state.
+- Persists credentials, WireGuard keys, SQLite WAL state (`/var/lib/gcm-control/control.db`), and P2P snapshots across `/etc/gcm*`, `/var/lib/gcm*`, `/run/gcm*`, and `/etc/netns/*`.
+- Performs external HTTPS/TLS 1.3 requests to Windscribe API and `gcm-control` reverse proxies.
+
+## System Verification
+- Run: `make check`
+- Root kernel netns E2E suite: `sudo ./tests/test_client_e2e_netns.sh`

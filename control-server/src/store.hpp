@@ -102,7 +102,8 @@ public:
     Store &operator=(const Store &) = delete;
 
     bool open(const std::string &db_path, const SubnetRange &subnet,
-              std::string *err_msg, int busy_timeout_ms = 5000);
+              std::string *err_msg, int busy_timeout_ms = 5000,
+              bool create_if_missing = true);
 
     RegisterResult register_device(
         const std::string &device_id,
@@ -124,7 +125,8 @@ public:
     std::optional<Snapshot> get_snapshot();
     std::optional<bool> is_device_revoked(const std::string &device_id);
     bool sync_policy_revision(std::string_view policy_hash,
-                              std::string *err_msg);
+                              std::string *err_msg,
+                              bool clear_endpoints = false);
 
 private:
     bool exec_sql(const char *sql, std::string *err_msg);

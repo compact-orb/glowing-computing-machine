@@ -13,6 +13,8 @@ fi
 source "${GCM_LIB_DIR}/routing_fw.sh"
 # shellcheck source=../lib/p2p_control.sh
 source "${GCM_LIB_DIR}/p2p_control.sh"
+# shellcheck source=../lib/apps_pf.sh
+source "${GCM_LIB_DIR}/apps_pf.sh"
 
 readonly GCM_P2P_NS="ns_p2p"
 readonly GCM_IF_INET="ws-inet"
@@ -132,7 +134,6 @@ wg_compute_inner_mtu() {
     _wg_get_iface_mtu "${outer_iface}" "${netns_name}" outer_mtu
     outer_mtu="${outer_mtu:-1420}"
     local mtu=$((outer_mtu - _GCM_WG_OVERHEAD))
-    ((mtu < _GCM_MIN_MTU)) && mtu="${_GCM_MIN_MTU}"
     printf '%d\n' "${mtu}"
 }
 
@@ -162,6 +163,8 @@ wg_apply_peers() {
         printf 'PrivateKey = %s\n' "${priv_key}"
         if is_valid_port "${listen_port}"; then
             printf 'ListenPort = %s\n' "${listen_port}"
+        else
+            printf 'ListenPort = 0\n'
         fi
     } >"${cfg_file}"
 
@@ -226,6 +229,12 @@ _wg_latest_handshakes() {
     fi
 }
 
+_monotonic_sec() {
+    local up _rest
+    IFS='.' read -r up _rest </proc/uptime
+    printf '%s\n' "${up}"
+}
+
 wg_has_stale_handshake() {
     local stale_sec="${1:?missing stale sec}"
     local iface="${2:?missing iface}"
@@ -239,10 +248,7 @@ wg_has_stale_handshake() {
         [[ -z "${expected_peer}" || "${pub}" == "${expected_peer}" ]] ||
             continue
         [[ "${ts}" =~ ^[0-9]+$ ]] || continue
-        if ((ts == 0)); then
-            continue
-        fi
-        if ((now - ts >= stale_sec)); then
+        if ((ts == 0 || now - ts >= stale_sec)); then
             return 0
         fi
     done < <(_wg_latest_handshakes "${iface}" "${netns_name}")
@@ -255,7 +261,7 @@ wg_wait_handshake() {
     local netns_name="${3:-}"
     local expected_peer="${4:-}"
     local now_sec
-    printf -v now_sec '%(%s)T' -1
+    now_sec="$(_monotonic_sec)"
     local deadline=$((now_sec + wait_sec))
     while true; do
         local pub ts
@@ -267,7 +273,7 @@ wg_wait_handshake() {
                 return 0
             fi
         done < <(_wg_latest_handshakes "${iface}" "${netns_name}")
-        printf -v now_sec '%(%s)T' -1
+        now_sec="$(_monotonic_sec)"
         if ((now_sec >= deadline)); then
             return 1
         fi
@@ -435,19 +441,32 @@ _p2p_port_from_peers() {
 _p2p_detect_exit_ip() {
     local state_dir="$1"
     if ((WS_P2P_ENABLED == 1)); then
-        local host port api_ip="" resolved=""
+        local host port resolved="" ip=""
         IFS='|' read -r host port < <(_api_host_and_port)
         if [[ -z "${WS_CURL_RESOLVE:-}" ]] && ! is_valid_ipv4 "${host}"; then
-            resolved="$(fw_resolve_api_ips "${state_dir}" || true)"
-            api_ip="${resolved%%$'\n'*}"
-            [[ -n "${api_ip}" ]] || return 1
-            WS_NETNS="${GCM_P2P_NS}" \
-                WS_CURL_RESOLVE="${host}:${port}:${api_ip}" ws_myip
-        else
-            WS_NETNS="${GCM_P2P_NS}" ws_myip
+            resolved="$(fw_resolve_api_ips "${state_dir}")" || resolved=""
+            while IFS= read -r ip; do
+                [[ -n "${ip}" ]] || continue
+                if (
+                    WS_NETNS="${GCM_P2P_NS}" \
+                        WS_CURL_RESOLVE="${host}:${port}:${ip}" ws_myip
+                ); then
+                    return 0
+                fi
+            done <<<"${resolved}"
+            log_warn "ws_myip failed across resolved API IPs" \
+                "in ${GCM_P2P_NS}."
+            return 1
+        fi
+        if ! (WS_NETNS="${GCM_P2P_NS}" ws_myip); then
+            log_warn "ws_myip failed in ${GCM_P2P_NS}."
+            return 1
         fi
     elif ((WS_INET_ENABLED == 1)); then
-        ws_myip
+        if ! (ws_myip); then
+            log_warn "ws_myip failed on host tunnel."
+            return 1
+        fi
     else
         return 1
     fi
@@ -475,7 +494,9 @@ _p2p_sync_endpoint() {
     fi
 
     local prev_ep=""
-    if [[ -r "${ep_cache}" ]]; then
+    if ((force_refresh == 1)); then
+        force_remove "${ep_cache}"
+    elif [[ -r "${ep_cache}" ]]; then
         IFS= read -r prev_ep <"${ep_cache}" || true
     fi
     if ((force_refresh == 0)) && [[ "${prev_ep}" == *":${p2p_port}" ]]; then
@@ -483,7 +504,7 @@ _p2p_sync_endpoint() {
     fi
 
     local exit_ip=""
-    exit_ip="$(_p2p_detect_exit_ip "${state_dir}" 2>/dev/null || true)"
+    exit_ip="$(_p2p_detect_exit_ip "${state_dir}")" || exit_ip=""
     if ! _p2p_is_valid_unicast_ipv4 "${exit_ip}"; then
         log_warn "Unable to detect P2P tunnel exit IP via Windscribe MyIp;" \
             "will retry."
@@ -529,6 +550,11 @@ _setup_wg_p2p_overlay() {
     listen_port="$(_p2p_port_from_peers "${p2p_json}")"
     wg_apply_peers "${GCM_IF_P2P}" "${cfg_dir}/wg_p2p.key" \
         "${listen_port}" "${p2p_json}"
+    if compgen -G "${GCM_APPS_RUN_DIR:-/run/gcm/apps}/*.json" >/dev/null &&
+        command -v sysctl >/dev/null 2>&1; then
+        sysctl -w "net.ipv4.conf.${GCM_IF_P2P}.forwarding=1" >/dev/null \
+            2>&1 || true
+    fi
 }
 
 _GCM_RECOVER_SET_RESOLVE=0
@@ -541,14 +567,66 @@ _GCM_RECOVER_HAS_WSP2P=0
 _GCM_RECOVER_HAS_WGP2P=0
 _GCM_RECOVER_HAS_V6=0
 _GCM_RECOVER_PREV_DNS="10.255.255.1"
+_GCM_RECOVER_PREV_EP=""
+_GCM_RECOVER_PREV_PORT=""
+_GCM_RECOVER_PREV_KEY=""
+_GCM_RECOVER_PREV_MTU=""
+_GCM_RECOVER_PREV_PSK=""
+
+_recover_restore_ws_inet() {
+    local cfg_dir="${GCM_CONFIG_DIR}"
+    local key="${_GCM_RECOVER_PREV_KEY}"
+    local ep="${_GCM_RECOVER_PREV_EP}"
+    local port="${_GCM_RECOVER_PREV_PORT}"
+    local v4="${_GCM_RECOVER_PREV_V4}"
+    local v6="${_GCM_RECOVER_PREV_V6}"
+    local mtu="${_GCM_RECOVER_PREV_MTU:-1420}"
+    local psk="${_GCM_RECOVER_PREV_PSK}"
+    local psk_file="${cfg_dir}/wg_inet.psk"
+
+    [[ -n "${key}" && -n "${ep}" && -n "${port}" ]] || return 0
+    if [[ -n "${psk}" ]]; then
+        write_file_atomic "${psk_file}" "0600" "${psk}"$'\n'
+    fi
+    [[ -r "${cfg_dir}/wg_inet.key" && -r "${psk_file}" ]] || return 0
+    local allowed="0.0.0.0/0"
+    [[ -n "${v6}" ]] && allowed="0.0.0.0/0, ::/0"
+    local _old_p
+    while IFS= read -r _old_p; do
+        [[ -n "${_old_p}" && "${_old_p}" != "${key}" ]] &&
+            _run_wg set "${GCM_IF_INET}" peer "${_old_p}" remove || true
+    done < <(_run_wg show "${GCM_IF_INET}" peers 2>/dev/null || true)
+    _run_wg set "${GCM_IF_INET}" \
+        fwmark "${MARK_INET}" \
+        private-key "${cfg_dir}/wg_inet.key" \
+        peer "${key}" \
+        preshared-key "${psk_file}" \
+        endpoint "${ep}:${port}" \
+        allowed-ips "${allowed}" \
+        persistent-keepalive 25 2>/dev/null || true
+    _run_ip -4 addr flush dev "${GCM_IF_INET}" 2>/dev/null || true
+    _run_ip -6 addr flush dev "${GCM_IF_INET}" scope global \
+        2>/dev/null || true
+    [[ -n "${v4}" ]] &&
+        _run_ip -4 addr add "${v4}" dev "${GCM_IF_INET}" 2>/dev/null || true
+    [[ -n "${v6}" ]] &&
+        _run_ip -6 addr add "${v6}" dev "${GCM_IF_INET}" 2>/dev/null || true
+    _run_ip link set "${GCM_IF_INET}" mtu "${mtu}" up 2>/dev/null || true
+}
 
 _recover_cleanup() {
     if ((${_GCM_RECOVER_ACTIVE:-0} == 1)); then
         _GCM_RECOVER_ACTIVE=0
         if [[ -n "${_GCM_RECOVER_PREV_V4}" ]]; then
+            _recover_restore_ws_inet
+            local -a cached_api=()
+            mapfile -t cached_api < <(
+                fw_cached_api_ips "${GCM_STATE_DIR}"
+            )
             fw_apply_ruleset "${_GCM_RECOVER_PREV_V4}" \
                 "${_GCM_RECOVER_PREV_V6}" "${_GCM_RECOVER_PREV_WGP2P}" \
-                "${_GCM_RECOVER_API_PORT}" 2>/dev/null || true
+                "${_GCM_RECOVER_API_PORT}" "${cached_api[@]}" \
+                2>/dev/null || true
             rules_install "${_GCM_RECOVER_HAS_WSP2P}" \
                 "${_GCM_RECOVER_HAS_WGP2P}" "${_GCM_RECOVER_HAS_V6}" \
                 2>/dev/null || true
@@ -557,12 +635,15 @@ _recover_cleanup() {
             dns_apply "${GCM_IF_INET}" "${_GCM_RECOVER_PREV_DNS}" \
                 "${_GCM_RECOVER_HAS_V6}" "${rec_peers}" 2>/dev/null || true
         else
-            dns_revert "${GCM_IF_INET}" || true
-            rules_teardown || true
-            fw_teardown || true
+            _teardown_system_impl || true
+            if ((${GCM_DRY_RUN:-0} == 0)) && command -v systemctl >/dev/null \
+                2>&1 && systemctl is-active --quiet \
+                gcm-boot-killswitch.service 2>/dev/null; then
+                fw_apply_boot_lock 2>/dev/null || true
+            fi
         fi
     fi
-    fw_flush_api_ips
+    fw_flush_api_ips 2>/dev/null || true
     if ((${_GCM_RECOVER_SET_RESOLVE:-0} == 1)); then
         unset WS_CURL_RESOLVE
         _GCM_RECOVER_SET_RESOLVE=0
@@ -577,11 +658,6 @@ _recover_begin() {
     local has_wsp2p="${7:-0}" has_wgp2p="${8:-0}"
     local host api_port
     IFS='|' read -r host api_port < <(_api_host_and_port)
-    out_api_ips=()
-    mapfile -t out_api_ips < <(fw_resolve_api_ips "${state_dir}")
-    ((${#out_api_ips[@]} > 0)) ||
-        die "Unable to resolve Windscribe API endpoint (${host});" \
-            "check DNS or cached tunnels.json."
 
     _GCM_RECOVER_PREV_V4="${ws_inet_v4}"
     _GCM_RECOVER_PREV_V6="${ws_inet_v6}"
@@ -593,14 +669,29 @@ _recover_begin() {
     [[ -n "${ws_inet_v6}" ]] && _GCM_RECOVER_HAS_V6=1
     _GCM_RECOVER_PREV_DNS="${prev_dns}"
     _GCM_RECOVER_ACTIVE=1
+    gcm_push_trap "_recover_cleanup"
+
+    out_api_ips=()
+    mapfile -t out_api_ips < <(fw_cached_api_ips "${state_dir}")
+    if ((${#out_api_ips[@]} == 0)); then
+        if ! is_valid_ipv4 "${host}" && _run_nft list chain \
+            "${GCM_NFT_TABLE}" dns_guard >/dev/null 2>&1; then
+            fw_temp_allow_boot_dns
+        fi
+        mapfile -t out_api_ips < <(fw_resolve_api_ips "${state_dir}")
+    fi
+    ((${#out_api_ips[@]} > 0)) ||
+        die "Unable to resolve Windscribe API endpoint (${host});" \
+            "check DNS or cached tunnels.json."
 
     rules_suspend_catchall
     dns_revert "${GCM_IF_INET}"
     if [[ -z "${WS_CURL_RESOLVE:-}" ]] && ! is_valid_ipv4 "${host}"; then
-        export WS_CURL_RESOLVE="${host}:${api_port}:${out_api_ips[0]}"
+        local ips_csv=""
+        printf -v ips_csv '%s,' "${out_api_ips[@]}"
+        export WS_CURL_RESOLVE="${host}:${api_port}:${ips_csv%,}"
         _GCM_RECOVER_SET_RESOLVE=1
     fi
-    gcm_push_trap "_recover_cleanup"
     fw_apply_ruleset "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}" \
         "${api_port}" "${out_api_ips[@]}"
 }
@@ -706,16 +797,23 @@ _init_ws_p2p_transport() {
     printf -v "${_out_line}" '%s' "${line}"
 }
 
+_reconcile_p2p_only_cleanup() {
+    _teardown_system_impl || true
+}
+
 _reconcile_init_p2p_only() {
     local cfg_dir="$1"
     local state_dir="$2"
 
     ((WS_P2P_ENABLED == 1)) ||
         die "WS_P2P_ENABLED=1 is required when WS_INET_ENABLED=0."
+    dns_require_resolved
 
     local tmp_dir p_c4="" p_ep="" p_port="" p_key="" p_v4="" p_mtu=""
     local has_ws_p2p=1 has_wg_p2p=0 p2p_line=""
     gcm_mktemp_dir tmp_dir
+    _clear_gcm_rules 2>/dev/null || true
+    gcm_push_trap "_reconcile_p2p_only_cleanup"
 
     _init_ws_p2p_transport "${cfg_dir}" "${tmp_dir}" p2p_line
     IFS='|' read -r p_ep p_port p_key p_v4 p_c4 p_mtu <<<"${p2p_line}"
@@ -756,6 +854,7 @@ _reconcile_init_p2p_only() {
     fi
     force_remove "${tmp_dir}"
     gcm_pop_trap
+    gcm_pop_trap
 }
 
 _reconcile_init_impl() {
@@ -772,10 +871,17 @@ _reconcile_init_impl() {
         return 0
     fi
 
+    dns_require_resolved
     config_load_auth "${cfg_dir}"
     [[ -n "${SESSION_AUTH_HASH}" ]] || die "Not logged in; run 'gcm login'."
     [[ -r "${cfg_dir}/wg_inet.key" ]] ||
         die "Missing ${cfg_dir}/wg_inet.key; run 'gcm login'."
+
+    _GCM_RECOVER_PREV_EP=""
+    _GCM_RECOVER_PREV_PORT=""
+    _GCM_RECOVER_PREV_KEY=""
+    _GCM_RECOVER_PREV_MTU=""
+    _GCM_RECOVER_PREV_PSK=""
 
     local tmp_dir api_port host
     gcm_mktemp_dir tmp_dir
@@ -878,12 +984,32 @@ _reconcile_inet_only_impl() {
 
     local prev_json="" prev_v4="" prev_v6="" prev_dns="10.255.255.1"
     local prev_c4_p2p="" wg_p2p_v4=""
+    _GCM_RECOVER_PREV_EP=""
+    _GCM_RECOVER_PREV_PORT=""
+    _GCM_RECOVER_PREV_KEY=""
+    _GCM_RECOVER_PREV_MTU=""
+    _GCM_RECOVER_PREV_PSK=""
+    if [[ -r "${cfg_dir}/wg_inet.psk" ]]; then
+        IFS= read -r _GCM_RECOVER_PREV_PSK <"${cfg_dir}/wg_inet.psk" || true
+    fi
     prev_json="$(tunnels_state_read "${state_dir}" || true)"
     if [[ -n "${prev_json}" ]]; then
         prev_v4="$(jq -r '.ws_inet.ipv4 // empty' <<<"${prev_json}")"
         prev_v6="$(jq -r '.ws_inet.ipv6 // empty' <<<"${prev_json}")"
         prev_dns="$(jq -r '.ws_inet.dns // "10.255.255.1"' <<<"${prev_json}")"
         prev_c4_p2p="$(jq -r '.ws_p2p.hashed_v4 // empty' <<<"${prev_json}")"
+        _GCM_RECOVER_PREV_EP="$(
+            jq -r '.ws_inet.endpoint_ip // empty' <<<"${prev_json}"
+        )"
+        _GCM_RECOVER_PREV_PORT="$(
+            jq -r '.ws_inet.port // empty' <<<"${prev_json}"
+        )"
+        _GCM_RECOVER_PREV_KEY="$(
+            jq -r '.ws_inet.wg_pubkey // empty' <<<"${prev_json}"
+        )"
+        _GCM_RECOVER_PREV_MTU="$(
+            jq -r '.ws_inet.mtu // empty' <<<"${prev_json}"
+        )"
     fi
     config_load_p2p "${cfg_dir}"
     [[ -n "${P2P_ASSIGNED_IP}" ]] && wg_p2p_v4="${P2P_ASSIGNED_IP}/32"
@@ -990,6 +1116,7 @@ _reconcile_delta_impl() {
         return 0
     fi
 
+    local force_ep="${GCM_FORCE_REFRESH:-0}"
     if ((WS_INET_ENABLED == 0)); then
         if ((WS_P2P_ENABLED == 1)); then
             if ! _ns_ip "${GCM_P2P_NS}" link show \
@@ -1025,12 +1152,22 @@ _reconcile_delta_impl() {
                 fi
             fi
             dns_apply "${GCM_IF_P2P}" "10.255.255.1" 0 "${peers_f}"
-            _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 0
+            _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" \
+                "${force_ep}"
+        fi
+        if declare -F _app_reconcile_active >/dev/null 2>&1; then
+            _app_reconcile_active "${cfg_dir}"
         fi
         return 0
     fi
 
     if ! _run_ip link show dev "${GCM_IF_INET}" >/dev/null 2>&1; then
+        if [[ -n "${INVOCATION_ID:-}" ]] &&
+            command -v systemctl >/dev/null 2>&1 &&
+            systemctl is-failed --quiet gcm-tunnel.service 2>/dev/null; then
+            systemctl start --no-block gcm-tunnel.service 2>/dev/null || true
+            return 0
+        fi
         _reconcile_init_impl
         return 0
     fi
@@ -1107,9 +1244,18 @@ _reconcile_delta_impl() {
         if [[ -n "${cur_p2p_mtu}" && "${cur_p2p_mtu}" != "${inner_mtu}" ]]; then
             _run_ip link set "${GCM_IF_P2P}" mtu "${inner_mtu}"
         fi
-        _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 0
+        _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" \
+            "${force_ep}"
     fi
+    fw_sync_dns_guard "${has_v6}"
     dns_apply "${GCM_IF_INET}" "${cur_dns}" "${has_v6}" "${peers_f}"
+    if declare -F _app_reconcile_active >/dev/null 2>&1; then
+        _app_reconcile_active "${cfg_dir}"
+    fi
+    if compgen -G "${GCM_APPS_RUN_DIR:-/run/gcm/apps}/*.json" >/dev/null &&
+        declare -F _app_sync_root_nft >/dev/null 2>&1; then
+        _app_sync_root_nft "${cfg_dir}"
+    fi
 }
 
 _teardown_system_impl() {
@@ -1122,6 +1268,9 @@ _teardown_system_impl() {
     fi
     dns_revert "${GCM_IF_INET}"
     dns_revert "${GCM_IF_P2P}"
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl stop gcm-unbound.service 2>/dev/null || true
+    fi
     force_remove "${GCM_UNBOUND_CONF}" "${GCM_STATE_DIR}/p2p_endpoint"
     rules_teardown
     fw_teardown
@@ -1134,9 +1283,11 @@ _teardown_system_impl() {
 }
 
 gcm_cmd_reconcile() {
-    local mode_delta=0 mode_init=0 mode_inet_only=0
+    local mode_boot_lock=0 mode_delta=0 mode_init=0 mode_inet_only=0
     cli_reset
     cli_set_help "Usage: gcm reconcile [options]"
+    cli_define_flag "mode_boot_lock" "-b|--boot-lock" \
+        "Install fail-closed early-boot kill-switch nftables ruleset" 0
     cli_define_flag "mode_delta" "-d|--delta" \
         "Run incremental handshake/MTU/peer reconciliation (default)" 0
     cli_define_flag "mode_inet_only" "-I|--inet-only" \
@@ -1144,13 +1295,21 @@ gcm_cmd_reconcile() {
     cli_define_flag "mode_init" "-i|--init" \
         "Initialize tunnels, namespace, rules, firewall, and DNS" 0
     cli_parse "$@"
-    if ((mode_delta + mode_init + mode_inet_only > 1)); then
-        die "Specify at most one of --delta, --inet-only, or --init"
+    if ((mode_boot_lock + mode_delta + mode_init + mode_inet_only > 1)); then
+        die "Specify at most one of --boot-lock, --delta, --inet-only," \
+            "or --init"
     fi
     local mode="delta"
+    ((mode_boot_lock == 1)) && mode="boot_lock"
     ((mode_init == 1)) && mode="init"
     ((mode_inet_only == 1)) && mode="inet_only"
     ((GCM_DRY_RUN == 1)) || require_root
+    if [[ "${mode}" == "boot_lock" ]]; then
+        require_commands nft flock
+        config_load "${GCM_CONFIG_DIR}"
+        with_flock "${GCM_RECONCILE_LOCK}" fw_apply_boot_lock
+        return 0
+    fi
     require_commands curl jq openssl base64 wg ip nft nsenter flock awk
     case "${mode}" in
     init) with_flock "${GCM_RECONCILE_LOCK}" _reconcile_init_impl ;;
@@ -1187,13 +1346,20 @@ gcm_cmd_connect() {
             "to stop."
         while true; do
             sleep 45
-            gcm_cmd_reconcile --delta || true
+            local rc=0
+            (
+                gcm_init_traps
+                gcm_cmd_reconcile --delta
+            ) &
+            wait "$!" || rc=$?
+            ((rc == 0)) || log_warn "Foreground delta failed; will retry."
         done
     else
         ((GCM_DRY_RUN == 1)) && {
             log_info "Dry-run: would enable and start gcm-tunnel.service"
             return 0
         }
+        log_info "Starting gcm-tunnel.service (may take up to 240s)..."
         systemctl enable --now gcm-tunnel.service
         systemctl start gcm-reconcile.path gcm-reconcile-watchdog.timer \
             2>/dev/null || true
@@ -1219,7 +1385,9 @@ gcm_cmd_disconnect() {
             log_info "Dry-run: would disable and stop gcm-tunnel.service"
             return 0
         }
-        systemctl stop gcm-sync.service 2>/dev/null || true
+        systemctl stop gcm-reconcile-watchdog.timer gcm-sync.service \
+            2>/dev/null || true
         systemctl disable --now gcm-tunnel.service
+        systemctl stop gcm-boot-killswitch.service 2>/dev/null || true
     fi
 }

@@ -1,0 +1,25 @@
+[Unit]
+After=gcm-tunnel.service
+Description=GCM Watchdog Tunnel and Handshake Reconciler
+
+[Service]
+AmbientCapabilities=
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN
+ExecStart=@BINDIR@/gcm reconcile --delta
+KeyringMode=private
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=net
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RuntimeDirectory=gcm netns
+RuntimeDirectoryPreserve=yes
+StateDirectory=gcm
+StateDirectoryMode=0700
+SystemCallArchitectures=native
+TimeoutStartSec=120
+Type=oneshot

@@ -67,7 +67,9 @@ _cmd_login() {
     ((GCM_DRY_RUN == 1)) || require_root
     require_commands curl jq openssl base64 wg
     config_load "${GCM_CONFIG_DIR}"
-    with_flock "${GCM_STATE_DIR}/state.lock" \
+    local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
+    with_flock "${rec_lock}" \
+        with_flock "${GCM_STATE_DIR}/state.lock" \
         ws_login_interactive "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
         "${username}" "${force_init}"
 }
@@ -81,7 +83,9 @@ _cmd_logout() {
     cli_parse "$@"
     ((GCM_DRY_RUN == 1)) || require_root
     require_commands curl jq
-    with_flock "${GCM_STATE_DIR}/state.lock" \
+    local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
+    with_flock "${rec_lock}" \
+        with_flock "${GCM_STATE_DIR}/state.lock" \
         ws_logout_session "${GCM_CONFIG_DIR}" "${purge_keys}"
 }
 
@@ -138,6 +142,7 @@ main() {
     login) _cmd_login "$@" ;;
     logout) _cmd_logout "$@" ;;
     p2p)
+        _load_module "apps_pf"
         _load_module "p2p_control"
         gcm_cmd_p2p "$@"
         ;;

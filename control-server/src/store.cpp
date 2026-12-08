@@ -156,7 +156,9 @@ std::string random_hex_token(std::size_t num_bytes) {
     if (RAND_bytes(buf.data(), static_cast<int>(buf.size())) != 1) {
         return {};
     }
-    return to_hex(buf.data(), buf.size());
+    std::string hex = to_hex(buf.data(), buf.size());
+    OPENSSL_cleanse(buf.data(), buf.size());
+    return hex;
 }
 
 bool constant_time_equal(std::string_view a, std::string_view b) {
@@ -450,6 +452,8 @@ nlohmann::json snapshot_to_json(const Snapshot &s, const DnsPolicy *dns,
 
 Store::~Store() {
     if (db_ != nullptr) {
+        sqlite3_wal_checkpoint_v2(db_, nullptr, SQLITE_CHECKPOINT_TRUNCATE,
+                                  nullptr, nullptr);
         sqlite3_close(db_);
         db_ = nullptr;
     }
@@ -469,15 +473,18 @@ bool Store::exec_sql(const char *sql, std::string *err_msg) {
 }
 
 bool Store::open(const std::string &db_path, const SubnetRange &subnet,
-                 std::string *err_msg, int busy_timeout_ms) {
+                 std::string *err_msg, int busy_timeout_ms,
+                 bool create_if_missing) {
     if (db_ != nullptr) {
         sqlite3_close(db_);
         db_ = nullptr;
     }
     subnet_ = subnet;
-    int rc = sqlite3_open_v2(
-        db_path.c_str(), &db_,
-        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+    int flags = SQLITE_OPEN_READWRITE;
+    if (create_if_missing) {
+        flags |= SQLITE_OPEN_CREATE;
+    }
+    int rc = sqlite3_open_v2(db_path.c_str(), &db_, flags, nullptr);
     if (rc != SQLITE_OK) {
         if (err_msg) {
             *err_msg = db_ ? sqlite3_errmsg(db_) : "sqlite3_open_v2 failed";
@@ -503,6 +510,7 @@ bool Store::open(const std::string &db_path, const SubnetRange &subnet,
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 PRAGMA foreign_keys=ON;
+PRAGMA journal_size_limit=1048576;
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -1005,6 +1013,7 @@ RevokeResult Store::revoke_device(const std::string &device_id) {
         return out;
     }
 
+    int already_revoked = 0;
     {
         StmtGuard st;
         if (sqlite3_prepare_v2(
@@ -1019,6 +1028,18 @@ RevokeResult Store::revoke_device(const std::string &device_id) {
             out.error_message = "Device not found: " + device_id;
             return out;
         }
+        already_revoked = sqlite3_column_int(st.stmt, 0);
+    }
+    if (already_revoked != 0) {
+        std::int64_t cur_rev = read_revision_locked().value_or(0);
+        if (!tx.commit(&err_msg)) {
+            out.error_message = err_msg;
+            return out;
+        }
+        out.ok = true;
+        out.found = true;
+        out.revision = cur_rev;
+        return out;
     }
 
     std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
@@ -1056,7 +1077,7 @@ RevokeResult Store::revoke_device(const std::string &device_id) {
 }
 
 bool Store::sync_policy_revision(std::string_view policy_hash,
-                                 std::string *err_msg) {
+                                 std::string *err_msg, bool clear_endpoints) {
     TxGuard tx(db_);
     if (!tx.begin(err_msg)) {
         return false;
@@ -1078,14 +1099,26 @@ bool Store::sync_policy_revision(std::string_view policy_hash,
             return false;
         }
     }
-    if (prev_hash.has_value() && *prev_hash == policy_hash) {
+    int cleared_rows = 0;
+    if (clear_endpoints) {
+        if (!exec_sql("UPDATE devices SET endpoint_ip = NULL, "
+                      "endpoint_port = NULL WHERE revoked = 0 AND "
+                      "(endpoint_ip IS NOT NULL OR endpoint_port IS NOT NULL);",
+                      err_msg)) {
+            return false;
+        }
+        cleared_rows = sqlite3_changes(db_);
+    }
+    const bool policy_changed =
+        !prev_hash.has_value() || *prev_hash != policy_hash;
+    if (!policy_changed && cleared_rows == 0) {
         return tx.commit(err_msg);
     }
-    const char *sql =
-        prev_hash.has_value()
-            ? "UPDATE meta SET value = ?1 WHERE key = 'policy_hash';"
-            : "INSERT INTO meta (key, value) VALUES ('policy_hash', ?1);";
-    {
+    if (policy_changed) {
+        const char *sql =
+            prev_hash.has_value()
+                ? "UPDATE meta SET value = ?1 WHERE key = 'policy_hash';"
+                : "INSERT INTO meta (key, value) VALUES ('policy_hash', ?1);";
         StmtGuard st;
         if (sqlite3_prepare_v2(db_, sql, -1, &st.stmt, nullptr) != SQLITE_OK) {
             if (err_msg) *err_msg = sqlite3_errmsg(db_);
@@ -1099,7 +1132,7 @@ bool Store::sync_policy_revision(std::string_view policy_hash,
             return false;
         }
     }
-    if (prev_hash.has_value()) {
+    if (prev_hash.has_value() && (policy_changed || cleared_rows > 0)) {
         std::int64_t new_rev = 0;
         if (!bump_revision_locked(&new_rev, err_msg)) {
             return false;

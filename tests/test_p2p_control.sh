@@ -174,7 +174,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
         req_id = self.headers.get("X-Request-Id", "sse")
         log_req({"path": self.path, "call": call_n, "last_event_id": last_id})
 
-        if call_n >= 2:
+        if call_n == 2:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store, no-cache")
+            self.send_header("Connection", "close")
+            self.send_header("X-Request-Id", req_id)
+            self.end_headers()
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+            snap2 = {
+                "schema_version": 1,
+                "revision": 2,
+                "peers": [
+                    {
+                        "device_id": "peer-b",
+                        "wg_p2p_pubkey": PEER_B_PUB,
+                        "assigned_ip": "198.19.240.3",
+                        "endpoint_ip": "198.51.100.55",
+                        "endpoint_port": 11135,
+                    }
+                ],
+            }
+            frame2 = (f"id: 2\nevent: snapshot\n"
+                      f"data: {json.dumps(snap2)}\n\n").encode("utf-8")
+            self.wfile.write(frame2)
+            self.wfile.flush()
+            time.sleep(0.15)
+            return
+
+        if call_n >= 3:
             self._send_json(403, {"schema_version": 1, "error": "revoked",
                                   "message": "revoked"}, req_id)
             return
@@ -306,8 +335,8 @@ CREDENTIALS_DIRECTORY="${cred_dir}" p2p_sync_loop "${cfg_dir}" \
     >"${tmp_dir}/sync.log" 2>&1 &
 sync_pid="$!"
 
-# Wait for reconnect (call 2 triggers 403 auth_error after rev=3 applied).
-for ((_i = 0; _i < 80; _i++)); do
+# Wait for reconnect (call 2 tests rollback rev=2, call 3 triggers 403).
+for ((_i = 0; _i < 100; _i++)); do
     if [[ -r "${sync_run}/state.json" ]]; then
         cur_st="$(jq -r '.status' "${sync_run}/state.json" 2>/dev/null || true)"
         [[ "${cur_st}" == "auth_error" ]] && break
@@ -319,12 +348,12 @@ _assert_eq "auth_error" "$(jq -r '.status' "${sync_run}/state.json")" \
     "sync final status"
 _assert_eq "403" "$(jq -r '.http_code' "${sync_run}/state.json")" \
     "sync http_code"
-_assert_eq "3" "$(jq -r '.revision' "${sync_run}/peers.json")" \
-    "rogue rev=4 rejected, rev=3 kept"
-_assert_eq "198.51.100.44" \
+_assert_eq "2" "$(jq -r '.revision' "${sync_run}/peers.json")" \
+    "rollback rev=2 accepted after rogue rev=4 rejected"
+_assert_eq "198.51.100.55" \
     "$(jq -r '.peers[0].endpoint_ip' "${sync_run}/peers.json")" \
-    "synced peer endpoint"
-_assert_eq "3" "$(<"${sync_state}/last_event_id")" "last_event_id cursor"
+    "synced rollback peer endpoint"
+_assert_eq "2" "$(<"${sync_state}/last_event_id")" "last_event_id cursor"
 
 last_hdr="$(
     jq -r 'select(.path == "/v1/events" and .call == 2) | .last_event_id' \
@@ -332,8 +361,9 @@ last_hdr="$(
 )"
 _assert_eq "3" "${last_hdr}" "reconnect sent Last-Event-ID: 3"
 
-kill "${sync_pid}" 2>/dev/null || true
-wait "${sync_pid}" 2>/dev/null || true
+sync_rc=0
+wait "${sync_pid}" || sync_rc=$?
+_assert_eq "78" "${sync_rc}" "sync exits 78 on HTTP 403"
 sync_pid=""
 
 # 5) Security & validation negative checks.
@@ -425,15 +455,25 @@ disp_script="${REPO_ROOT}/systemd/90-gcm-dispatcher.sh"
             [[ "${TEST_GCM_ACTIVE:-0}" == "1" ]]
             return
             ;;
+        show)
+            if [[ -n "${TEST_GCM_STATE:-}" ]]; then
+                printf '%s\n' "${TEST_GCM_STATE}"
+            elif [[ "${TEST_GCM_ACTIVE:-0}" == "1" ]]; then
+                printf 'active\n'
+            else
+                printf 'inactive\n'
+            fi
+            return 0
+            ;;
         esac
         return 0
     }
     export -f systemctl
     _run_disp() {
-        local en="$1" act="$2" iface="$3" action="$4"
+        local en="$1" act="$2" iface="$3" action="$4" st="${5:-}"
         TEST_DISP_LOG="${disp_log}" TEST_GCM_ENABLED="${en}" \
-            TEST_GCM_ACTIVE="${act}" bash "${disp_script}" \
-            "${iface}" "${action}"
+            TEST_GCM_ACTIVE="${act}" TEST_GCM_STATE="${st}" \
+            bash "${disp_script}" "${iface}" "${action}"
     }
 
     : >"${disp_log}"
@@ -444,6 +484,7 @@ disp_script="${REPO_ROOT}/systemd/90-gcm-dispatcher.sh"
     _run_disp 1 1 wlan0 pre-up
     _run_disp 0 0 wlan0 up
     _run_disp 1 0 wlan0 down
+    _run_disp 1 0 wlan0 up activating
     if grep -Fq "start " "${disp_log}"; then
         die "Dispatcher unexpectedly started unit: $(<"${disp_log}")"
     fi
@@ -456,8 +497,12 @@ disp_script="${REPO_ROOT}/systemd/90-gcm-dispatcher.sh"
     : >"${disp_log}"
     _run_disp 1 1 eth0 down
     _run_disp 1 1 wlan0 up
+    _run_disp 1 1 wlan0 dhcp6-change
+    _run_disp 1 1 wlan0 connectivity-change
     n_rec="$(grep -cFx "start --no-block gcm-reconcile.service" "${disp_log}")"
-    _assert_eq "2" "${n_rec}" "dispatcher reconcile starts"
+    _assert_eq "1" "${n_rec}" "dispatcher reconcile starts on down"
+    n_res="$(grep -cFx "start --no-block gcm-resume.service" "${disp_log}")"
+    _assert_eq "3" "${n_res}" "dispatcher resume starts on link changes"
 )
 
 printf 'All test_p2p_control.sh tests passed.\n'

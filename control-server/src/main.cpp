@@ -358,6 +358,12 @@ public:
         retry_timer_.cancel();
         gcm::beast::error_code ec;
         acceptor_.close(ec);
+        for (const auto &wp : sessions_) {
+            if (auto s = wp.lock()) {
+                s->close();
+            }
+        }
+        sessions_.clear();
     }
 
 private:
@@ -386,10 +392,17 @@ private:
                     gcm::beast::error_code sec;
                     sock.close(sec);
                 } else {
-                    std::make_shared<gcm::HttpSession>(
+                    sessions_.erase(
+                        std::remove_if(sessions_.begin(), sessions_.end(),
+                                       [](const auto &wp) {
+                                           return wp.expired();
+                                       }),
+                        sessions_.end());
+                    auto sess = std::make_shared<gcm::HttpSession>(
                         std::move(sock), store_, hub_, cfg_, limiter_,
-                        active_sessions_)
-                        ->start();
+                        active_sessions_);
+                    sessions_.push_back(sess);
+                    sess->start();
                 }
                 do_accept();
             });
@@ -402,6 +415,7 @@ private:
     gcm::TokenBucket &limiter_;
     gcm::asio::steady_timer retry_timer_;
     std::shared_ptr<std::size_t> active_sessions_;
+    std::vector<std::weak_ptr<gcm::HttpSession>> sessions_;
     bool stopping_ = false;
 };
 
@@ -430,9 +444,27 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    const int busy_ms = opts.revoke_device_id.has_value() ? 5000 : 250;
+    if (opts.revoke_device_id.has_value() && ::geteuid() == 0) {
+        struct stat st{};
+        std::string check_path = opts.db_path;
+        if (::stat(check_path.c_str(), &st) != 0) {
+            auto slash = opts.db_path.rfind('/');
+            check_path = (slash == std::string::npos)
+                             ? "."
+                             : (slash == 0 ? "/"
+                                           : opts.db_path.substr(0, slash));
+        }
+        if (::stat(check_path.c_str(), &st) == 0 && st.st_uid != 0) {
+            std::cerr << "Refusing --revoke as root on DB owned by uid "
+                      << st.st_uid << "; run as owning user\n";
+            return 1;
+        }
+    }
+
+    const int busy_ms = 5000;
+    const bool create_db = !opts.revoke_device_id.has_value();
     gcm::Store store;
-    if (!store.open(opts.db_path, subnet, &err, busy_ms)) {
+    if (!store.open(opts.db_path, subnet, &err, busy_ms, create_db)) {
         std::cerr << "Database error: " << err << "\n";
         return 1;
     }
@@ -470,7 +502,8 @@ int main(int argc, char **argv) {
         std::cerr << "Secret error: " << err << "\n";
         return 1;
     }
-    if (!store.sync_policy_revision(compute_policy_hash(cfg), &err)) {
+    if (!store.sync_policy_revision(compute_policy_hash(cfg), &err,
+                                    cfg.p2p_port == 0)) {
         std::cerr << "Database error: " << err << "\n";
         return 1;
     }
@@ -482,6 +515,9 @@ int main(int argc, char **argv) {
     }
 
     gcm::asio::io_context ioc(1);
+    gcm::asio::signal_set sighup_sig(ioc, SIGHUP);
+    gcm::asio::signal_set stop_sig(ioc, SIGINT, SIGTERM);
+
     gcm::stream_protocol::acceptor acceptor(ioc);
     gcm::beast::error_code bec;
     gcm::stream_protocol::endpoint ep(opts.socket_path);
@@ -490,17 +526,21 @@ int main(int argc, char **argv) {
         std::cerr << "Socket open error: " << bec.message() << "\n";
         return 1;
     }
+    ::umask(0027);
     acceptor.bind(ep, bec);
     if (bec) {
+        ::umask(0077);
         std::cerr << "Socket bind error (" << opts.socket_path
                   << "): " << bec.message() << "\n";
         return 1;
     }
     if (::chmod(opts.socket_path.c_str(), 0660) != 0) {
+        ::umask(0077);
         std::cerr << "Socket chmod error: " << std::strerror(errno) << "\n";
         ::unlink(opts.socket_path.c_str());
         return 1;
     }
+    ::umask(0077);
     acceptor.listen(gcm::asio::socket_base::max_listen_connections, bec);
     if (bec) {
         std::cerr << "Socket listen error: " << bec.message() << "\n";
@@ -513,7 +553,6 @@ int main(int argc, char **argv) {
     Listener listener(ioc, std::move(acceptor), store, hub, cfg, limiter);
     listener.start();
 
-    gcm::asio::signal_set sighup_sig(ioc, SIGHUP);
     std::function<void()> arm_sighup;
     arm_sighup = [&]() {
         sighup_sig.async_wait([&](const gcm::beast::error_code &ec, int sig) {
@@ -521,15 +560,29 @@ int main(int argc, char **argv) {
             if (ec) {
                 return;
             }
-            gcm::ServerConfig next_cfg = cfg;
-            std::string reload_err;
-            if (load_secrets(opts, &next_cfg, &reload_err)) {
-                cfg.control_secret = std::move(next_cfg.control_secret);
-                cfg.bootstrap_secret = std::move(next_cfg.bootstrap_secret);
-                std::cerr << "Reloaded secrets on SIGHUP\n";
+            const char *cred_dir = std::getenv("CREDENTIALS_DIRECTORY");
+            if (cred_dir != nullptr && cred_dir[0] != '\0') {
+                std::cerr << "SIGHUP: systemd CREDENTIALS_DIRECTORY is active;"
+                          << " restart gcm-control.service to reload secrets\n";
             } else {
-                std::cerr << "SIGHUP secret reload failed (keeping prior): "
-                          << reload_err << "\n";
+                gcm::ServerConfig next_cfg;
+                std::string reload_err;
+                if (load_secrets(opts, &next_cfg, &reload_err)) {
+                    if (!cfg.control_secret.empty()) {
+                        OPENSSL_cleanse(cfg.control_secret.data(),
+                                        cfg.control_secret.size());
+                    }
+                    if (!cfg.bootstrap_secret.empty()) {
+                        OPENSSL_cleanse(cfg.bootstrap_secret.data(),
+                                        cfg.bootstrap_secret.size());
+                    }
+                    cfg.control_secret = std::move(next_cfg.control_secret);
+                    cfg.bootstrap_secret = std::move(next_cfg.bootstrap_secret);
+                    std::cerr << "Reloaded secrets on SIGHUP\n";
+                } else {
+                    std::cerr << "SIGHUP secret reload failed (keeping prior): "
+                              << reload_err << "\n";
+                }
             }
             hub.sync_from_db();
             arm_sighup();
@@ -537,7 +590,6 @@ int main(int argc, char **argv) {
     };
     arm_sighup();
 
-    gcm::asio::signal_set stop_sig(ioc, SIGINT, SIGTERM);
     stop_sig.async_wait([&](const gcm::beast::error_code &ec, int sig) {
         (void)sig;
         if (ec) {

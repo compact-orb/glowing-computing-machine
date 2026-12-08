@@ -22,13 +22,15 @@ sudo gcm login --username <user>
 sudo gcm locations [-l <filter>] [-p]  # list servers (HOST, PING_IP, WG_IP, NICK)
 ```
 
-2. Enable and start the primary tunnel (`ws-inet`), kill switch (`nftables`), and `unbound` DoT DNS (auto-starts at boot and adapts to NetworkManager uplink changes via `/usr/lib/NetworkManager/dispatcher.d/90-gcm`; `sudo gcm disconnect` disables and stops it):
+2. Enable and start the primary tunnel (`ws-inet`), kill switch (`nftables`), and `unbound` DoT DNS (auto-starts at boot and adapts to NetworkManager uplink changes via `/usr/lib/NetworkManager/dispatcher.d/90-gcm` and sleep/resume via `gcm-resume.service`, which refreshes `wg-p2p` exit IP cache and MTUs; requires `systemd` + `systemd-resolved`, and `dhcpcd` users should set `denyinterfaces ws-* wg-p2p vp_*` in `/etc/dhcpcd.conf`):
 
 ```bash
 sudo gcm connect
 sudo gcm status
 sudo gcm doctor
 ```
+
+For zero early-boot leakage before `network-pre.target`, optionally enable `sudo systemctl enable --now gcm-boot-killswitch.service`. If Windscribe login/API fails or hangs while locked, run `sudo gcm disconnect` (or `sudo gcm disconnect --system`) to unlock networking. `make uninstall` removes binaries and units non-destructively while keeping `/etc/gcm/{config.env,excludes.cidr}` and `/etc/gcm-control` intact.
 
 3. Join the P2P mesh (`wg-p2p` in `198.18.0.0/15`, routed over `ws-inet` or a dedicated `ws-p2p` transport):
 
@@ -56,7 +58,7 @@ WS_P2P_ENABLED=1
 WS_P2P_LOCATION=
 ```
 
-Place `/etc/gcm/{bootstrap,control}.secret` (`0600`), then log in P2P Windscribe auth, enroll, and connect:
+Place `/etc/gcm/{bootstrap,control}.secret` (`0600`), ensure `CONTROL_URL` is reachable over the host network namespace (e.g., via native WAN since `gcm-sync.service` runs on host routes rather than `ns_p2p`), then log in P2P Windscribe auth, enroll, and connect:
 
 ```bash
 sudo gcm p2p login --username <user>
@@ -88,16 +90,16 @@ BindReadOnlyPaths=/run/gcm/apps/qbittorrent.resolv.conf:/etc/resolv.conf
 NetworkNamespacePath=/run/netns/ns_app_qbittorrent
 ```
 
-Exposed `APP_LOCAL_PORTS` are reachable via `127.0.0.1:<port>` locally and `<P2P_ASSIGNED_IP>:<port>` over `wg-p2p`.
+Exposed `APP_LOCAL_PORTS` are reachable via `127.0.0.1:<port>` locally and `<P2P_ASSIGNED_IP>:<port>` over `wg-p2p`. Running `gcm-app@*` namespaces maintain an independent lifecycle from the host tunnel (`sudo gcm disconnect --system` leaves active apps running; stop each with `sudo systemctl stop gcm-app@<name>` or `sudo gcm app down <name>`).
 
 ## Control Server Setup
 
 `gcm-control` runs over `AF_UNIX` (`/run/gcm-control/control.sock`) directly behind NGINX HTTPS (see `examples/nginx-gcm.conf.example`). An upstream CDN or reverse proxy is optional.
 
-1. Generate `0600` secrets at `/etc/gcm-control/bootstrap.secret` and `/etc/gcm-control/control.secret`:
+1. Generate `0600` secrets at `/etc/gcm-control/bootstrap.secret` and `/etc/gcm-control/control.secret` (`/usr/lib/sysusers.d/gcm-control.conf` provisions user and group `gcm-control`, and `/etc/gcm-control` is `0750`):
 
 ```bash
-sudo install --directory --mode=0700 /etc/gcm-control
+sudo install --directory --mode=0750 /etc/gcm-control
 sudo sh -c 'umask 077 && openssl rand -hex 32 > /etc/gcm-control/bootstrap.secret'
 sudo sh -c 'umask 077 && openssl rand -hex 32 > /etc/gcm-control/control.secret'
 ```
@@ -113,12 +115,12 @@ sudo systemctl enable --now gcm-control.service
 sqlite3 /var/lib/gcm-control/control.db ".backup '/var/backups/gcm-control.db'"
 ```
 
-- Revoke a peer: `sudo gcm-control --db /var/lib/gcm-control/control.db --revoke <device_id>`
-- Rotate secrets: update the secret file(s) (and reverse-proxy/CDN header if injected there), then reload/restart `gcm-control.service` (`LoadCredential=` snapshots credentials at unit start).
+- Revoke a peer: `sudo -u gcm-control gcm-control --db /var/lib/gcm-control/control.db --revoke <device_id>`
+- Rotate secrets: update the secret file(s) (and reverse-proxy/CDN header if injected there), then restart `gcm-control.service` (`sudo systemctl restart gcm-control.service`; `LoadCredential=` snapshots secrets at unit start, so `SIGHUP` alone cannot refresh credentials).
 
 ## Configuration Reference
 
-- `/etc/gcm/config.env` (`0640`): `ALLOW_LAN_BYPASS`, `HANDSHAKE_*`, `MARK_*`, `P2P_SUBNET`, `TABLE_*`, `WS_INET_ENABLED`, `WS_LOCATION`, `WS_P2P_ENABLED`, `WS_P2P_LOCATION`, `WS_PORT`, `WS_PROTOCOL` (`WS_LOCATION` / `WS_P2P_LOCATION` match `HOST`, `PING_IP`, `WG_IP`, `NICK`, `CITY`, `IATA`, or `CC`; internal DNS domain, DoT upstreams, and P2P listen port are pushed by `gcm-control`).
+- `/etc/gcm/config.env` (`0640`): `ALLOW_LAN_BYPASS`, `HANDSHAKE_*`, `MARK_INET`, `MARK_P2P`, `P2P_SUBNET`, `TABLE_*`, `WS_INET_ENABLED`, `WS_LOCATION`, `WS_P2P_ENABLED`, `WS_P2P_LOCATION`, `WS_PORT`, `WS_PROTOCOL` (`WS_LOCATION` / `WS_P2P_LOCATION` match `HOST`, `PING_IP`, `WG_IP`, `NICK`, `CITY`, `IATA`, or `CC`; internal DNS domain, DoT upstreams, and P2P listen port are pushed by `gcm-control`).
 - `/etc/gcm/bootstrap.secret` and `/etc/gcm/control.secret` (`0600`): fixed client secret paths required by `gcm p2p register` / `gcm p2p sync` (copy from control server's `/etc/gcm-control/`).
 - `/etc/gcm/excludes.cidr` (`0640`): IPv4/IPv6 CIDRs routed through `main` (`pref 300/301`).
 - `/etc/gcm/apps.d/<name>.conf` (`0640`): `APP_SLOT`, `APP_ALLOW_P2P`, `APP_LOCAL_PORTS`, `WS_LOCATION`, `WS_PORT`.
@@ -136,3 +138,7 @@ For end-to-end Linux netns verification on a root host with kernel WireGuard sup
 ```bash
 sudo ./tests/test_client_e2e_netns.sh
 ```
+
+## Architecture & Development
+
+For subsystem contracts, invariants, packet flows, and extension boundaries, see [EGM.md](./EGM.md).

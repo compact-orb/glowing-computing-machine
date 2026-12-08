@@ -414,7 +414,12 @@ p2p_register_device() {
     P2P_DEVICE_ID="${device_id}"
     _p2p_write_env "${cfg_dir}"
 
-    write_file_atomic "${state_dir}/peers.json" "0644" "${filtered_snap}"$'\n'
+    force_remove "${state_dir}/p2p_endpoint"
+    if command -v systemctl >/dev/null 2>&1 &&
+        systemctl is-active --quiet gcm-sync.service 2>/dev/null; then
+        systemctl stop gcm-sync.service ||
+            log_warn "Failed to stop gcm-sync.service before seeding peers."
+    fi
     _p2p_seed_sync_dirs "${filtered_snap}" "${rev}"
     force_remove "${tmp_dir}"
     gcm_pop_trap
@@ -424,7 +429,11 @@ p2p_register_device() {
         systemctl restart gcm-sync.service ||
             log_warn "Failed to restart gcm-sync.service;" \
                 "check 'systemctl status gcm-sync.service'."
-        systemctl start gcm-reconcile.service 2>/dev/null || true
+        systemctl start --no-block gcm-reconcile.service 2>/dev/null || true
+    fi
+    if compgen -G "${GCM_APPS_RUN_DIR:-/run/gcm/apps}/*.json" >/dev/null &&
+        declare -F _app_sync_root_nft >/dev/null 2>&1; then
+        with_flock "/run/gcm/apps.lock" _app_sync_root_nft "${cfg_dir}"
     fi
 
     log_info "Registered ${device_id} (${assigned_ip}, rev=${rev}," \
@@ -536,6 +545,10 @@ _p2p_backoff_sleep() {
 
 p2p_sync_loop() {
     local cfg_dir="${1:?missing config dir}"
+    if ((${GCM_DRY_RUN:-0} == 1)); then
+        log_info "Dry-run: would run SSE sync loop for ${cfg_dir}"
+        return 0
+    fi
     local def_state="${STATE_DIRECTORY:-/var/lib/gcm-sync}"
     local state_dir="${GCM_SYNC_STATE_DIR:-${def_state}}"
     local run_dir="${GCM_SYNC_RUN_DIR:-${RUNTIME_DIRECTORY:-/run/gcm-sync}}"
@@ -577,7 +590,8 @@ p2p_sync_loop() {
             last_rev="$(jq -r '.revision // 0' "${state_dir}/peers.json")"
         fi
     fi
-    if [[ -r "${state_dir}/last_event_id" ]]; then
+    if [[ -r "${run_dir}/peers.json" ]] &&
+        [[ -r "${state_dir}/last_event_id" ]]; then
         local file_rev
         file_rev="$(<"${state_dir}/last_event_id")"
         file_rev="${file_rev//[$'\r\n ']/}"
@@ -660,9 +674,8 @@ p2p_sync_loop() {
                     )"; then
                         local new_rev
                         new_rev="$(jq -r '.revision' <<<"${clean_snap}")"
-                        if ((new_rev < last_rev)); then
-                            log_warn "Ignoring stale snapshot rev=${new_rev}" \
-                                "(last=${last_rev})"
+                        if ((new_rev == last_rev)); then
+                            log_debug "Snapshot rev=${new_rev} unchanged"
                         else
                             last_rev="${new_rev}"
                             GCM_SYNC_STATE_DIR="${state_dir}" \
@@ -713,6 +726,9 @@ p2p_sync_loop() {
             log_error "SSE auth rejected (HTTP 403, id=${srv_rid})"
             _p2p_write_sync_state "${run_dir}" "${last_rev}" "auth_error" \
                 403 "${srv_rid}"
+            force_remove "${tmp_dir}"
+            gcm_pop_trap
+            return 78
         else
             log_warn "SSE disconnected (HTTP ${exit_code}, id=${srv_rid});" \
                 "retrying in ~${delay_sec}s"
@@ -758,7 +774,11 @@ _p2p_cmd_login() {
         create_directory "${p2p_cfg}" "${p2p_st}"
         set_permissions 0700 "${p2p_cfg}" "${p2p_st}"
     fi
-    ws_login_interactive "${p2p_cfg}" "${p2p_st}" "${username}" "${force_init}"
+    local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
+    with_flock "${rec_lock}" \
+        with_flock "${GCM_STATE_DIR}/state.lock" \
+        ws_login_interactive "${p2p_cfg}" "${p2p_st}" "${username}" \
+        "${force_init}"
 }
 
 _p2p_cmd_logout() {
@@ -771,7 +791,10 @@ _p2p_cmd_logout() {
 
     ((${GCM_DRY_RUN:-0} == 1)) || require_root
     require_commands curl jq
-    ws_logout_session "${GCM_CONFIG_DIR}/p2p" "${purge_keys}"
+    local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
+    with_flock "${rec_lock}" \
+        with_flock "${GCM_STATE_DIR}/state.lock" \
+        ws_logout_session "${GCM_CONFIG_DIR}/p2p" "${purge_keys}"
 }
 
 _p2p_cmd_register() {

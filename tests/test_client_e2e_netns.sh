@@ -105,9 +105,6 @@ SH
 cat >"${TMP_DIR}/bin/systemctl" <<SH
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "${TMP_DIR}/systemctl.log"
-if [[ "\$*" == *"systemd-resolved"* ]]; then
-    exit 1
-fi
 exit 0
 SH
 set_permissions 0755 "${TMP_DIR}/bin/resolvectl" "${TMP_DIR}/bin/systemctl"
@@ -232,7 +229,7 @@ ALLOW_LAN_BYPASS=1
 EOF
 cat >"${TMP_DIR}/cfg/excludes.cidr" <<'EOF'
 172.31.50.0/24
-10.0.0.0/8
+172.31.50.0/25
 EOF
 
 cat >"${TMP_DIR}/cfg/p2p.env" <<'EOF'
@@ -557,7 +554,7 @@ wsp2p_mtu_low="$(ip -n "${GCM_P2P_NS}" link show dev ws-p2p)"
 wgp2p_mtu_low="$(
     nsenter --net="/run/netns/${NS_CLI}" -- ip link show dev wg-p2p
 )"
-[[ "${wgp2p_mtu_low}" =~ mtu[[:space:]]+1280[[:space:]] ]]
+[[ "${wgp2p_mtu_low}" =~ mtu[[:space:]]+1220[[:space:]] ]]
 ip -n "${NS_CLI}" link set veth_cli1 mtu 1450
 nsenter --net="/run/netns/${NS_CLI}" -- \
     "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \

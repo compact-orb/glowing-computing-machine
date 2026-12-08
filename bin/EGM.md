@@ -1,0 +1,41 @@
+# bin (`gcm` CLI Entrypoint)
+
+## Overview
+Provides the sole user and systemd CLI entrypoint (`bin/gcm`) for `glowing-computing-machine`. On startup it resolves the library path, normalizes debug/dry-run toggles, initializes an exit trap stack, parses global options up to the first subcommand, eagerly loads shared core/config/Windscribe helpers, and lazily sources only the feature library needed for the requested subcommand.
+
+## Interface
+- Global environment and CLI options (`bin/gcm:main`):
+  - `-c, --config-dir <path>` (`GCM_CONFIG_DIR`, default `/etc/gcm`): overrides the host config directory for manual invocations; `gcm-sync.service` reads fixed `/etc/gcm/*` paths via systemd `LoadCredential=`.
+  - `-s, --state-dir <path>` (`GCM_STATE_DIR`, default `/var/lib/gcm`): overrides persistent state directory (`tunnels.json`, `p2p_endpoint`, `state.lock`).
+  - `-n, --dry-run` (`GCM_DRY_RUN`, forced `0` at startup): skips root enforcement and side-effecting system calls.
+  - `-v, --verbose` (`GCM_VERBOSE`, forced `0` at startup): enables `log_debug` trace output on `stderr`.
+- Initialization & lazy dispatch (`bin/gcm:_init_lib_dir`, `bin/gcm:_load_module`):
+  - Prefers sibling `../lib/common.sh` when running from a source checkout, else uses `@LIBDIR@` substituted at install time by root `Makefile`.
+  - Eagerly sources `common.sh`, `config.sh`, and `windscribe_api.sh`, then arms `EXIT`/`INT`/`TERM` trap stack handling (`gcm_init_traps`).
+  - `connect`, `disconnect`, `reconcile` (`--delta`, `--inet-only`, `--init`, `--boot-lock`), and `switch`: lazily source `netns_wg` (which in turn loads `apps_pf` so `--delta` reconciles active app namespaces and MTUs) and call `gcm_cmd_<subcmd>`.
+  - `app`: lazily sources `netns_wg` and `apps_pf`, then calls `gcm_cmd_app`.
+  - `p2p`: lazily sources `apps_pf` and `p2p_control`, then calls `gcm_cmd_p2p` (loading `apps_pf` enables `gcm p2p register` to refresh `inet gcm_apps` root NAT rules when app namespaces are active).
+  - `doctor`, `status`: lazily source `status_doctor` and call `gcm_cmd_<subcmd>` (note: both call `require_root` unless `--dry-run` is active).
+  - `locations [-l|--location <filter>] [-p|--p2p]` (`bin/gcm:_cmd_locations`): read-only Windscribe server list lookup via `ws_list_locations` (`awk`, `curl`, `jq`).
+  - `login [-f|--force-init] [-u|--username <user>]` (`bin/gcm:_cmd_login`): interactive Windscribe authentication, WireGuard key generation, and `WgConfigs/init` via `ws_login_interactive` under `reconcile.lock -> state.lock` (`curl`, `jq`, `openssl`, `base64`, `wg`).
+  - `logout [-p|--purge-keys]` (`bin/gcm:_cmd_logout`): Windscribe session revocation and `auth.env` (plus `wg_inet.*` with `-p`) cleanup via `ws_logout_session` under `reconcile.lock -> state.lock` (`curl`, `jq`).
+  - `help`: prints `_GCM_SUBCOMMANDS_HELP` via `cli_show_help`.
+
+## Invariants
+- Strict bash execution (`set -euo pipefail`, `IFS=$'\n\t'`) with `GCM_LIB_DIR` locked `readonly` after resolution.
+- Inherited `GCM_DRY_RUN` and `GCM_VERBOSE` env vars are ignored (reset to `0`) so dry-run and debug modes require explicit CLI flags.
+- `cli_parse --stop-on-positional` halts global option parsing at the first subcommand token; missing subcommand prints help to `stderr` and exits `2`.
+- Inline handlers (`locations`, `login`, `logout`) and `status`/`doctor` enforce `require_root` unless `--dry-run` is active.
+- Subcommand argument lists pass through verbatim after stripping only global flags.
+- Canonical lock ordering across login/logout (`bin/gcm`, `p2p_control.sh`) acquires `reconcile.lock` before `state.lock`, preventing AB-BA lock inversions with `gcm-reconcile.service`.
+
+## Side Effects
+- `gcm login` acquires `reconcile.lock -> state.lock`, queries Windscribe HTTPS API, and writes root-owned `auth.env`, `wg_inet.key`, `wg_inet.pub`, and `wg_inet.psk` under `${GCM_CONFIG_DIR}`.
+- `gcm logout` acquires `reconcile.lock -> state.lock`, invokes `DELETE /Session`, and unlinks `auth.env` (and `wg_inet.*` when `--purge-keys` is passed).
+- `gcm locations` sends read-only HTTPS GET requests to Windscribe inventory endpoints.
+
+### Extension Boundaries
+- New subcommands belong in `_GCM_SUBCOMMANDS_HELP` and `main`'s `case` dispatch; place substantive logic in a lazy `lib/*.sh` module rather than `bin/gcm` so `gcm-sync.service`'s minimal module footprint stays small and unit tests can source modules directly.
+
+## Verification
+- Run: `make check`

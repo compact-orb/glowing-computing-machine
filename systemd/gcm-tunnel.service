@@ -1,6 +1,7 @@
 [Unit]
 After=network-online.target systemd-resolved.service
 Description=GCM Windscribe and P2P WireGuard Tunnel Manager
+Wants=gcm-reconcile-watchdog.timer gcm-reconcile.path
 Wants=network-online.target systemd-resolved.service
 
 [Service]
@@ -22,14 +23,15 @@ RestrictSUIDSGID=yes
 RuntimeDirectory=gcm netns
 RuntimeDirectoryPreserve=yes
 StateDirectory=gcm
+StateDirectoryMode=0700
 SystemCallArchitectures=native
-TimeoutStartSec=90
+TimeoutStartSec=240
 TimeoutStopSec=30
 Type=oneshot
 
 [Install]
 Also=gcm-reconcile-watchdog.timer
 Also=gcm-reconcile.path
+Also=gcm-resume.service
 Also=gcm-sync.service
-Also=gcm-unbound.service
 WantedBy=multi-user.target
