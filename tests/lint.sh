@@ -11,8 +11,9 @@ if [[ "${1:-}" == "--require-tools" ]]; then
 fi
 
 mapfile -t SHELL_FILES < <(
-    find "${REPO_ROOT}/bin" "${REPO_ROOT}/lib" "${REPO_ROOT}/tests" \
-        -maxdepth 1 -type f \( -name '*.sh' -o -path '*/bin/gcm' \) | sort
+    find "${REPO_ROOT}/bin" "${REPO_ROOT}/lib" "${REPO_ROOT}/systemd" \
+        "${REPO_ROOT}/tests" -maxdepth 1 -type f \
+        \( -name '*.sh' -o -path '*/bin/gcm' \) | sort
 )
 
 if ((${#SHELL_FILES[@]} == 0)); then

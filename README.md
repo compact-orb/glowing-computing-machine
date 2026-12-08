@@ -22,7 +22,7 @@ sudo gcm login --username <user>
 sudo gcm locations [-l <filter>] [-p]  # list servers (HOST, PING_IP, WG_IP, NICK)
 ```
 
-2. Start the primary tunnel (`ws-inet`), kill switch (`nftables`), and `unbound` DoT DNS:
+2. Enable and start the primary tunnel (`ws-inet`), kill switch (`nftables`), and `unbound` DoT DNS (auto-starts at boot and adapts to NetworkManager uplink changes via `/usr/lib/NetworkManager/dispatcher.d/90-gcm`; `sudo gcm disconnect` disables and stops it):
 
 ```bash
 sudo gcm connect

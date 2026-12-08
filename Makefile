@@ -4,6 +4,7 @@ DESTDIR ?=
 LIBDIR ?= $(PREFIX)/lib/gcm
 LOCALSTATEDIR ?= /var
 NM_CONFDIR ?= $(SYSCONFDIR)/NetworkManager/conf.d
+NM_DISPATCHERDIR ?= $(PREFIX)/lib/NetworkManager/dispatcher.d
 PREFIX ?= /usr/local
 SYSCONFDIR ?= /etc
 SYSCTL_CONFDIR ?= $(SYSCONFDIR)/sysctl.d
@@ -46,7 +47,7 @@ test:
 install: control-server
 	install -d -m 0755 $(DESTDIR)$(BINDIR) $(DESTDIR)$(LIBDIR) \
 		$(DESTDIR)$(SYSTEMD_UNITDIR) $(DESTDIR)$(SYSCTL_CONFDIR) \
-		$(DESTDIR)$(NM_CONFDIR)
+		$(DESTDIR)$(NM_CONFDIR) $(DESTDIR)$(NM_DISPATCHERDIR)
 	install -d -m 0750 $(DESTDIR)$(SYSCONFDIR)/gcm \
 		$(DESTDIR)$(SYSCONFDIR)/gcm/apps.d \
 		$(DESTDIR)$(SYSCONFDIR)/gcm/p2p \
@@ -69,6 +70,8 @@ install: control-server
 		$(DESTDIR)$(SYSCTL_CONFDIR)/90-gcm.conf
 	install -m 0644 systemd/90-glowing-computing-machine.conf \
 		$(DESTDIR)$(NM_CONFDIR)/90-glowing-computing-machine.conf
+	install -m 0755 systemd/90-gcm-dispatcher.sh \
+		$(DESTDIR)$(NM_DISPATCHERDIR)/90-gcm
 	@if [ ! -e "$(DESTDIR)$(SYSCONFDIR)/gcm/config.env" ]; then \
 		install -m 0640 examples/config.env.example \
 			"$(DESTDIR)$(SYSCONFDIR)/gcm/config.env"; \
@@ -93,4 +96,5 @@ uninstall:
 		rm -f "$(DESTDIR)$(SYSTEMD_UNITDIR)/$${u##*/}"; \
 	done
 	rm -f $(DESTDIR)$(SYSCTL_CONFDIR)/90-gcm.conf \
-		$(DESTDIR)$(NM_CONFDIR)/90-glowing-computing-machine.conf
+		$(DESTDIR)$(NM_CONFDIR)/90-glowing-computing-machine.conf \
+		$(DESTDIR)$(NM_DISPATCHERDIR)/90-gcm

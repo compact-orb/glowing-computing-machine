@@ -409,4 +409,55 @@ if _p2p_validate_and_filter_snapshot "${bad_dns_snap}" "" \
     die "Should reject .local domain in snapshot dns"
 fi
 
+# 6) NetworkManager dispatcher hook behavior checks.
+disp_log="${tmp_dir}/disp_systemctl.log"
+disp_script="${REPO_ROOT}/systemd/90-gcm-dispatcher.sh"
+(
+    systemctl() {
+        local IFS=' '
+        printf '%s\n' "$*" >>"${TEST_DISP_LOG}"
+        case "$1" in
+        is-enabled)
+            [[ "${TEST_GCM_ENABLED:-0}" == "1" ]]
+            return
+            ;;
+        is-active)
+            [[ "${TEST_GCM_ACTIVE:-0}" == "1" ]]
+            return
+            ;;
+        esac
+        return 0
+    }
+    export -f systemctl
+    _run_disp() {
+        local en="$1" act="$2" iface="$3" action="$4"
+        TEST_DISP_LOG="${disp_log}" TEST_GCM_ENABLED="${en}" \
+            TEST_GCM_ACTIVE="${act}" bash "${disp_script}" \
+            "${iface}" "${action}"
+    }
+
+    : >"${disp_log}"
+    _run_disp 1 1 ws-inet up
+    _run_disp 1 1 wg-p2p up
+    _run_disp 1 1 lo up
+    _run_disp 1 1 vp_1 up
+    _run_disp 1 1 wlan0 pre-up
+    _run_disp 0 0 wlan0 up
+    _run_disp 1 0 wlan0 down
+    if grep -Fq "start " "${disp_log}"; then
+        die "Dispatcher unexpectedly started unit: $(<"${disp_log}")"
+    fi
+
+    : >"${disp_log}"
+    _run_disp 1 0 wlan0 up
+    grep -Fqx "start --no-block gcm-tunnel.service" "${disp_log}" ||
+        die "Expected boot-offline tunnel start, got: $(<"${disp_log}")"
+
+    : >"${disp_log}"
+    _run_disp 1 1 eth0 down
+    _run_disp 1 1 wlan0 up
+    n_rec="$(grep -cFx "start --no-block gcm-reconcile.service" "${disp_log}")"
+    _assert_eq "2" "${n_rec}" "dispatcher reconcile starts"
+)
+
 printf 'All test_p2p_control.sh tests passed.\n'

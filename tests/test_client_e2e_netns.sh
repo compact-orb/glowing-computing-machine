@@ -542,6 +542,43 @@ grep -Fq 'forward-addr: 9.9.9.9@853#dns.quad9.net' /run/gcm/unbound.conf
 if command -v unbound-checkconf >/dev/null 2>&1; then
     unbound-checkconf /run/gcm/unbound.conf >/dev/null
 fi
+
+# Verify P2P-only tunnels.json + --delta MTU adaptation across WAN MTU swaps.
+jq --exit-status \
+    '.schema_version == 1 and .ws_inet == null and
+     .ws_p2p.endpoint_ip == "172.30.11.2"' \
+    "${TMP_DIR}/st/tunnels.json" >/dev/null
+ip -n "${NS_CLI}" link set veth_cli1 mtu 1380
+nsenter --net="/run/netns/${NS_CLI}" -- \
+    "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
+    --state-dir "${TMP_DIR}/st" reconcile --delta
+wsp2p_mtu_low="$(ip -n "${GCM_P2P_NS}" link show dev ws-p2p)"
+[[ "${wsp2p_mtu_low}" =~ mtu[[:space:]]+1300[[:space:]] ]]
+wgp2p_mtu_low="$(
+    nsenter --net="/run/netns/${NS_CLI}" -- ip link show dev wg-p2p
+)"
+[[ "${wgp2p_mtu_low}" =~ mtu[[:space:]]+1280[[:space:]] ]]
+ip -n "${NS_CLI}" link set veth_cli1 mtu 1450
+nsenter --net="/run/netns/${NS_CLI}" -- \
+    "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
+    --state-dir "${TMP_DIR}/st" reconcile --delta
+wsp2p_mtu_hi="$(ip -n "${GCM_P2P_NS}" link show dev ws-p2p)"
+[[ "${wsp2p_mtu_hi}" =~ mtu[[:space:]]+1370[[:space:]] ]]
+wgp2p_mtu_hi="$(
+    nsenter --net="/run/netns/${NS_CLI}" -- ip link show dev wg-p2p
+)"
+[[ "${wgp2p_mtu_hi}" =~ mtu[[:space:]]+1290[[:space:]] ]]
+
+# Verify gcm connect enables+starts and gcm disconnect disables+stops.
+: >"${TMP_DIR}/systemctl.log"
+"${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
+    --state-dir "${TMP_DIR}/st" connect
+grep -Fqx 'enable --now gcm-tunnel.service' "${TMP_DIR}/systemctl.log"
+: >"${TMP_DIR}/systemctl.log"
+"${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
+    --state-dir "${TMP_DIR}/st" disconnect
+grep -Fqx 'disable --now gcm-tunnel.service' "${TMP_DIR}/systemctl.log"
+
 nsenter --net="/run/netns/${NS_CLI}" -- \
     "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
     --state-dir "${TMP_DIR}/st" disconnect --system

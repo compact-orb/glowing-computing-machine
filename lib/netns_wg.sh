@@ -611,6 +611,34 @@ _recover_end() {
     gcm_pop_trap
 }
 
+_build_ws_p2p_json() {
+    local p_ep="$1" p_port="$2" p_key="$3" p_v4="$4" p_c4="$5" p_mtu="$6"
+    jq --null-input \
+        --arg p_c4 "${p_c4}" \
+        --arg p_ep "${p_ep}" \
+        --arg p_key "${p_key}" \
+        --arg p_v4 "${p_v4}" \
+        --argjson p_mtu "${p_mtu:-0}" \
+        --argjson p_port "${p_port:-0}" \
+        '{
+          endpoint_ip: $p_ep, port: $p_port, wg_pubkey: $p_key,
+          ipv4: $p_v4, hashed_v4: $p_c4, mtu: $p_mtu
+        }'
+}
+
+_refresh_ws_p2p_mtu() {
+    local prev_json="${1:-}"
+    [[ -n "${prev_json}" ]] || return 0
+    local ep_wsp2p wan_mtu_p2p cur_mtu_p2p=""
+    ep_wsp2p="$(jq -r '.ws_p2p.endpoint_ip // empty' <<<"${prev_json}")"
+    [[ -n "${ep_wsp2p}" ]] || return 0
+    wan_mtu_p2p="$(wg_compute_outer_mtu "${ep_wsp2p}" "${MARK_P2P}")"
+    _wg_get_iface_mtu "${GCM_IF_WSP2P}" "${GCM_P2P_NS}" cur_mtu_p2p
+    if [[ -n "${cur_mtu_p2p}" && "${cur_mtu_p2p}" != "${wan_mtu_p2p}" ]]; then
+        _ns_ip "${GCM_P2P_NS}" link set "${GCM_IF_WSP2P}" mtu "${wan_mtu_p2p}"
+    fi
+}
+
 _write_tunnels_state_json() {
     local state_dir="$1"
     local node_inet="$2"
@@ -713,6 +741,15 @@ _reconcile_init_p2p_only() {
         "${GCM_P2P_NS}" "${p_key}"; then
         die "Timed out waiting for ws-p2p handshake."
     fi
+    local ws_p2p_json meta_json
+    ws_p2p_json="$(_build_ws_p2p_json "${p_ep}" "${p_port}" "${p_key}" \
+        "${p_v4}" "${p_c4}" "${p_mtu}")"
+    meta_json="$(
+        jq --null-input \
+            --argjson ws_p2p "${ws_p2p_json}" \
+            '{schema_version: 1, api_ips: [], ws_inet: null, ws_p2p: $ws_p2p}'
+    )"
+    tunnels_state_write "${state_dir}" "${meta_json}"
     if ((has_wg_p2p == 1)); then
         dns_apply "${GCM_IF_P2P}" "10.255.255.1" 0 "${peers_f}"
         _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 1
@@ -808,19 +845,8 @@ _reconcile_init_impl() {
 
     local ws_p2p_json="null"
     if ((has_ws_p2p == 1)); then
-        ws_p2p_json="$(
-            jq --null-input \
-                --arg p_ep "${p_ep}" \
-                --argjson p_port "${p_port:-0}" \
-                --arg p_key "${p_key}" \
-                --arg p_v4 "${p_v4}" \
-                --arg p_c4 "${p_c4}" \
-                --argjson p_mtu "${p_mtu:-0}" \
-                '{
-                  endpoint_ip: $p_ep, port: $p_port, wg_pubkey: $p_key,
-                  ipv4: $p_v4, hashed_v4: $p_c4, mtu: $p_mtu
-                }'
-        )"
+        ws_p2p_json="$(_build_ws_p2p_json "${p_ep}" "${p_port}" "${p_key}" \
+            "${p_v4}" "${p_c4}" "${p_mtu}")"
     fi
     _write_tunnels_state_json "${state_dir}" "${node_inet}" \
         "${i_ep}" "${i_port}" "${i_key}" "${i_v4}" "${i_v6}" "${i_c4}" \
@@ -973,6 +999,9 @@ _reconcile_delta_impl() {
                 _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}"
                 return 0
             fi
+            local prev_json=""
+            prev_json="$(tunnels_state_read "${state_dir}" || true)"
+            _refresh_ws_p2p_mtu "${prev_json}"
         fi
         config_load_p2p "${cfg_dir}"
         local peers_f=""
@@ -983,10 +1012,17 @@ _reconcile_delta_impl() {
                 _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}"
                 return 0
             else
-                local listen_port
+                local listen_port inner_mtu cur_p2p_mtu=""
                 listen_port="$(_p2p_port_from_peers "${peers_f}")"
                 wg_apply_peers "${GCM_IF_P2P}" "${cfg_dir}/wg_p2p.key" \
                     "${listen_port}" "${peers_f}"
+                inner_mtu="$(wg_compute_inner_mtu "${GCM_IF_WSP2P}" \
+                    "${GCM_P2P_NS}")"
+                _wg_get_iface_mtu "${GCM_IF_P2P}" "" cur_p2p_mtu
+                if [[ -n "${cur_p2p_mtu}" &&
+                    "${cur_p2p_mtu}" != "${inner_mtu}" ]]; then
+                    _run_ip link set "${GCM_IF_P2P}" mtu "${inner_mtu}"
+                fi
             fi
             dns_apply "${GCM_IF_P2P}" "10.255.255.1" 0 "${peers_f}"
             _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 0
@@ -1038,20 +1074,16 @@ _reconcile_delta_impl() {
             fi
         fi
         if ((WS_P2P_ENABLED == 1)); then
-            local ep_wsp2p wan_mtu_p2p cur_mtu_p2p=""
-            ep_wsp2p="$(jq -r '.ws_p2p.endpoint_ip // empty' \
-                <<<"${prev_json}")"
-            if [[ -n "${ep_wsp2p}" ]]; then
-                wan_mtu_p2p="$(wg_compute_outer_mtu "${ep_wsp2p}" \
-                    "${MARK_P2P}")"
-                _wg_get_iface_mtu "${GCM_IF_WSP2P}" "${GCM_P2P_NS}" cur_mtu_p2p
-                if [[ -n "${cur_mtu_p2p}" &&
-                    "${cur_mtu_p2p}" != "${wan_mtu_p2p}" ]]; then
-                    _ns_ip "${GCM_P2P_NS}" link set "${GCM_IF_WSP2P}" \
-                        mtu "${wan_mtu_p2p}"
-                fi
-            fi
+            _refresh_ws_p2p_mtu "${prev_json}"
         fi
+    fi
+
+    local peers_f="" cur_dns="10.255.255.1" has_v6=0
+    peers_f="$(find_peers_json || true)"
+    if [[ -n "${prev_json}" ]]; then
+        cur_dns="$(jq -r '.ws_inet.dns // "10.255.255.1"' <<<"${prev_json}")"
+        [[ -n "$(jq -r '.ws_inet.ipv6 // empty' <<<"${prev_json}")" ]] &&
+            has_v6=1
     fi
 
     config_load_p2p "${cfg_dir}"
@@ -1061,8 +1093,7 @@ _reconcile_delta_impl() {
             _reconcile_init_impl
             return 0
         fi
-        local peers_f inner_mtu cur_p2p_mtu="" listen_port
-        peers_f="$(find_peers_json || true)"
+        local inner_mtu cur_p2p_mtu="" listen_port
         listen_port="$(_p2p_port_from_peers "${peers_f}")"
         wg_apply_peers "${GCM_IF_P2P}" "${cfg_dir}/wg_p2p.key" \
             "${listen_port}" "${peers_f}"
@@ -1076,16 +1107,9 @@ _reconcile_delta_impl() {
         if [[ -n "${cur_p2p_mtu}" && "${cur_p2p_mtu}" != "${inner_mtu}" ]]; then
             _run_ip link set "${GCM_IF_P2P}" mtu "${inner_mtu}"
         fi
-        local cur_dns="10.255.255.1" has_v6=0
-        if [[ -n "${prev_json}" ]]; then
-            cur_dns="$(jq -r '.ws_inet.dns // "10.255.255.1"' \
-                <<<"${prev_json}")"
-            [[ -n "$(jq -r '.ws_inet.ipv6 // empty' <<<"${prev_json}")" ]] &&
-                has_v6=1
-        fi
-        dns_apply "${GCM_IF_INET}" "${cur_dns}" "${has_v6}" "${peers_f}"
         _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 0
     fi
+    dns_apply "${GCM_IF_INET}" "${cur_dns}" "${has_v6}" "${peers_f}"
 }
 
 _teardown_system_impl() {
@@ -1167,10 +1191,10 @@ gcm_cmd_connect() {
         done
     else
         ((GCM_DRY_RUN == 1)) && {
-            log_info "Dry-run: would start gcm-tunnel.service"
+            log_info "Dry-run: would enable and start gcm-tunnel.service"
             return 0
         }
-        systemctl start gcm-tunnel.service
+        systemctl enable --now gcm-tunnel.service
         systemctl start gcm-reconcile.path gcm-reconcile-watchdog.timer \
             2>/dev/null || true
         if [[ -f "${GCM_CONFIG_DIR}/p2p.token" ]]; then
@@ -1192,10 +1216,10 @@ gcm_cmd_disconnect() {
         with_flock "${GCM_RECONCILE_LOCK}" _teardown_system_impl
     else
         ((GCM_DRY_RUN == 1)) && {
-            log_info "Dry-run: would stop gcm-tunnel.service"
+            log_info "Dry-run: would disable and stop gcm-tunnel.service"
             return 0
         }
         systemctl stop gcm-sync.service 2>/dev/null || true
-        systemctl stop gcm-tunnel.service
+        systemctl disable --now gcm-tunnel.service
     fi
 }
