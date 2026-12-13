@@ -1,0 +1,74 @@
+# AGENTS.md
+
+Agent onboarding and guardrails for `glowing-computing-machine` (`gcm`). Keep this file concise (`<=160` lines); put subsystem contracts and packet/state details in the `EGM.md` blueprints.
+
+## What This Repo Is
+
+Split-tunnel Linux WireGuard client (`ws-inet`), RFC 2544 P2P mesh (`wg-p2p` encapsulating over `ws-p2p` or `ws-inet`), local Unbound DoT/Robert DNS resolver (`gcm-unbound`), per-app port-forward network namespaces (`ns_app_<name>`), and a C++17 `AF_UNIX` HTTP/1.1 + SSE + SQLite WAL control plane (`gcm-control`). Targets Linux with `systemd` and `systemd-resolved`; primary target distro is Gentoo.
+
+## Read-First Blueprint Map
+
+Read [EGM.md](./EGM.md) and the relevant subsystem blueprint before reading or editing implementation files:
+
+- [EGM.md](./EGM.md) — system overview, architecture diagram, global invariants, boundaries
+- [bin/EGM.md](./bin/EGM.md) — `bin/gcm` CLI entrypoint and lazy module loading
+- [lib/EGM.md](./lib/EGM.md) — 9 Bash runtime modules (`common`, `config`, `windscribe_api`, `unbound_dns`, `routing_fw`, `netns_wg`, `apps_pf`, `p2p_control`, `status_doctor`)
+- [systemd/EGM.md](./systemd/EGM.md) — 11 systemd units, `sysusers`, `resolved` drop-in, NetworkManager dispatcher, mount-namespace constraints
+- [control-server/EGM.md](./control-server/EGM.md) & [control-server/src/EGM.md](./control-server/src/EGM.md) — C++17 `gcm-control` daemon, SQLite WAL IPAM store, SSE hub, ASan/UBSan build targets
+- [README.md](./README.md) — user installation, configuration reference, and recovery instructions
+
+Whenever code changes affect CLI flags, config keys, systemd units, firewall/routing rules, or invariants, update the corresponding `EGM.md` files and [README.md](./README.md).
+
+## Related Repositories
+
+Sibling checkouts may exist alongside this repo at `../<repo>`:
+
+- **Deployment & packaging:**
+  - https://github.com/compact-orb/solid-octo-couscous — Gentoo Ansible (`ansible-pull`) playbook deploying `gcm-control`, NGINX, and Bunny CDN; check parity when changing `gcm-control` CLI flags, `config.env`, socket path/group, or NGINX SSE proxy headers.
+  - https://github.com/compact-orb/automatic-journey — Gentoo overlay (`net-vpn/glowing-computing-machine`, `acct-user/gcm-control`, `acct-group/gcm-control`).
+  - https://github.com/compact-orb/potential-memory — Host Gentoo baseline (`optimize` profile, overlay setup, sysctl/NetworkManager conventions).
+- **Upstream read-only references:**
+  - https://github.com/Windscribe/Desktop-App & https://github.com/Windscribe/wsnet — Windscribe REST API endpoints, `HashedCIDR` IP derivation, and API error codes (`1310`, `1313`, `701`, `707`, `1340`, `1341`).
+  - https://github.com/WireGuard/wireguard-tools — `wg` CLI and policy-routing behavior.
+
+## Design Philosophy & Code Style
+
+- **One canonical way:** Prefer the smallest complete change. Avoid redundant fallbacks, duplicate code paths, compatibility shims, or speculative abstractions.
+- **Bash & systemd (`./tests/lint.sh --require-tools`):**
+  - `set -euo pipefail`, `IFS=$'\n\t'`, 4-space indentation, zero tabs, `<=80` columns (unless `# gcm-lint: long-line` is explicitly needed), sorted GNU `--long` flags (`awk`/`mawk` exempt), single trailing newline, `shellcheck -S warning`, `shfmt -i 4 -d`.
+  - Keep `[Section]` keys sorted alphabetically (`C` locale) in every `systemd/*` unit file with a single trailing newline.
+- **C++17 (`control-server/`):**
+  - Zero warnings under `-Wall -Wextra -Werror` and clean under `-fsanitize=address,undefined -fno-sanitize-recover=all`.
+  - Maintain compatibility with Gentoo `optimize` build flags (`clang++`, Polly, `-flto=thin`, `-fuse-ld=lld`, `-O3`, `-fno-plt`, `-Wl,--gc-sections`).
+
+## Load-Bearing Invariants ("Do Not Break")
+
+- **`gcm-unbound.service` cycle hazard:** Never add `After=gcm-tunnel.service`, `BindsTo=gcm-tunnel.service`, or `[Install]` to [gcm-unbound.service](./systemd/gcm-unbound.service); `unbound_dns_apply` starts Unbound synchronously inside `gcm-tunnel.service`'s `ExecStart`, which deadlocks if `After=` or `BindsTo=` waits on `gcm-tunnel`. Keep `PartOf=gcm-tunnel.service` + `After=network-online.target`.
+- **Host mount namespace for `NETNS_UNITS`:** Never add mount-isolating systemd directives (`PrivateTmp=`, `ProtectSystem=`, `BindPaths=`, `ReadWritePaths=`, etc., checked by `tests/lint.sh`) to any unit in `NETNS_UNITS`; private mount namespaces tear down `/run/netns/*` bind-mounts when oneshot units exit.
+- **Subshells & `with_flock`:** Never wrap a subshell needing `set -e` in `( ... ) || ...` (Bash silently disables `errexit` inside `||`/`&&`/`if`/`!`). Instead run `( gcm_init_traps; ... ) & wait "$!" || rc=$?`. Never key `_GCM_HELD_LOCKS` by `BASHPID` (deadlocks synchronous subshells waiting on a parent lock). Keep canonical lock order: `reconcile.lock -> state.lock -> apps.lock`.
+- **Routing & fwmarks:** Keep unified `fwmark 0x51800/0xfff00` on `pref 500/501/600` (`rules_install` and `pref 500` in `rules_install_p2p_only`) so `ws-pf` (`0x51811..0x5184f`) bypasses `ws-inet` rather than double-tunneling. `MARK_API` is deprecated (warned/ignored on load); recovery API bypass uses `meta skuid 0 ip daddr @api_ips`.
+- **Secrets, fail-closed DNS & kill-switch recovery:** Never `source` config/state files (`parse_env_allowlist` only); never pass secrets on process argv (`curl --config <(...)` only). `gcm-boot-killswitch.service` locks boot before `network-pre.target` and unlocks via `sudo gcm disconnect` (or `--system`). `gcm-control.service` uses `LoadCredential=`; rotating `/etc/gcm-control/*.secret` requires `systemctl restart gcm-control.service` (`SIGHUP` logs and skips reload when `CREDENTIALS_DIRECTORY` is set).
+
+## Build & Verification
+
+- Fast unprivileged local checks:
+  ```bash
+  ./tests/lint.sh
+  ./tests/unit_hashed_cidr.sh
+  ./tests/test_windscribe_api.sh
+  ./tests/test_p2p_control.sh
+  ```
+- Full Linux test suite (requires `shellcheck`, `shfmt`, `g++`/`clang++`, `nlohmann-json`, SQLite, OpenSSL, and Boost):
+  ```bash
+  make check
+  sudo ./tests/test_client_e2e_netns.sh
+  ```
+- Do not install missing packages (`shellcheck`, `shfmt`, headers) onto a stripped development host; run `make check` and live systemd/kernel tests in an isolated Linux test environment when changing C++, routing, firewall, DNS, or unit files.
+
+## Release Checklist
+
+1. Sync affected `EGM.md` files and [README.md](./README.md).
+2. Pass `make check` (including ASan/UBSan + `test_control_server.py`) and root netns/systemd verification.
+3. Commit with Conventional Commits, create annotated tag `vX.Y.Z`, and push commit + tag.
+4. Update `automatic-journey/net-vpn/glowing-computing-machine/` (`v${PV}.tar.gz`, keeping duplicate `/usr/lib/sysusers.d/gcm-control.conf` removal in `src_install()`, and regenerate `Manifest` `BLAKE2B`/`SHA512`).
+5. Check `solid-octo-couscous` parity for any `gcm-control` CLI/config/socket/NGINX changes.

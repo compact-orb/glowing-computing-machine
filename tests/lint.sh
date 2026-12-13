@@ -127,7 +127,12 @@ root = pathlib.Path(sys.argv[1])
 errors = []
 
 check_files = sorted(
-    [root / "Makefile", root / ".gitignore", root / "README.md"]
+    [
+        root / "AGENTS.md",
+        root / "Makefile",
+        root / ".gitignore",
+        root / "README.md",
+    ]
     + list((root / "examples").glob("*"))
     + list((root / "systemd").glob("*"))
     + list((root / "control-server").glob("Makefile"))
