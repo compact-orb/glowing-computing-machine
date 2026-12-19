@@ -437,84 +437,125 @@ ws_select_node() {
             "${srvs_f}"
     fi
 
-    jq \
-        --arg loc_f "${location_filter}" \
-        --arg port_ovr "${port_override}" \
-        --argjson is_prem "${is_prem}" \
-        --argjson req_p2p "${require_p2p}" \
-        --null-input \
-        --slurpfile locs_a "${locs_f}" \
-        --slurpfile pmap_a "${pmap_f}" \
-        --slurpfile srvs_a "${srvs_f}" '
-        ($pmap_a[0].data.portmap[] | select(.heading == "WireGuard")) as $wg |
-        ($wg.use // "") as $use |
-        (if $port_ovr != "" then ($port_ovr | tonumber)
-         else ($wg.ports[0] | tonumber) end) as $port |
-        ($loc_f | ascii_downcase) as $lf |
-        (reduce (
-          $srvs_a[0].data.servers[] |
-          select(
-            .dc_id != null and
-            ((.fd // 0) == 0) and
-            ((.[$use] // "") != "")
-          )
-        ) as $s ({}; .[($s.dc_id | tostring)] += [$s])) as $srv_by_dc |
-        [
-          $locs_a[0].data.locations[] as $l |
-          ($lf == "" or
-            (($l.country_code // "" | ascii_downcase) == $lf) or
-            (($l.short_name // "" | ascii_downcase) == $lf) or
-            (($l.name // "" | ascii_downcase) == $lf)
-          ) as $loc_match |
-          $l.datacenters[] as $d |
-          select(
-            ($d.status == 1) and
-            ($req_p2p == 0 or ($d.p2p // 0) != 0) and
-            ($is_prem == 1 or ($d.premium // 0) == 0) and
-            (($d.wg_pubkey // "") != "")
-          ) |
-          ($loc_match or
-            (($d.nick // "" | ascii_downcase) == $lf) or
-            (($d.city // "" | ascii_downcase) == $lf) or
-            (($d.iata // "" | ascii_downcase) == $lf)
-          ) as $dc_match |
-          (($srv_by_dc[($d.id | tostring)] // [])[] |
-            select(
-              .dc_id == $d.id and
-              ($dc_match or
-                ((.host // "" | ascii_downcase) == $lf) or
-                ((.ip // "" | ascii_downcase) == $lf) or
-                ((.[$use] // "" | ascii_downcase) == $lf))
-            )
-          ) as $s |
-          {
-            host: $s.host,
-            endpoint_ip: $s[$use],
-            port: $port,
-            wg_pubkey: $d.wg_pubkey,
-            srv_ipv6: (if ($s.ipv6 // 0) == 1 then 1 else 0 end),
-            amneziawg_config_id: ($srvs_a[0].data.amneziawg_config_id // ""),
-            country_code: $l.country_code,
-            city: $d.city,
-            net_load: ($s.net_load // 100),
-            weight: ($s.weight // 0)
-          }
-        ]
-        | sort_by(.net_load, -.weight, .host)
-        | .[0] // empty
-        | del(.net_load, .weight)
-    ' >"${out_file}"
+    local sel_ip="" sel_port="" sel_pub="" sel_host="" sel_sv6="" node_json=""
+    local jq_ok=0 sel_rc=0
+    : >"${out_file}"
+    if {
+        IFS= read -r -d '' sel_host &&
+            IFS= read -r -d '' sel_ip &&
+            IFS= read -r -d '' sel_port &&
+            IFS= read -r -d '' sel_pub &&
+            IFS= read -r -d '' sel_sv6 &&
+            IFS= read -r -d '' node_json
+    } < <(
+        jq -rj \
+            --arg loc_f "${location_filter}" \
+            --arg port_ovr "${port_override}" \
+            --argjson is_prem "${is_prem}" \
+            --argjson req_p2p "${require_p2p}" \
+            --null-input \
+            --slurpfile locs_a "${locs_f}" \
+            --slurpfile pmap_a "${pmap_f}" \
+            --slurpfile srvs_a "${srvs_f}" '
+            ($pmap_a[0].data.portmap[] |
+              select(.heading == "WireGuard")) as $wg |
+            ($wg.use // "") as $use |
+            (if $port_ovr != "" then ($port_ovr | tonumber)
+             else ($wg.ports[0] | tonumber) end) as $port |
+            ($loc_f | ascii_downcase) as $lf |
+            ($lf | length) as $lflen |
+            (reduce (
+              $locs_a[0].data.locations[] as $l |
+              ($lf == "" or
+                (($l.country_code // "") |
+                  length == $lflen and ascii_downcase == $lf) or
+                (($l.short_name // "") |
+                  length == $lflen and ascii_downcase == $lf) or
+                (($l.name // "") |
+                  length == $lflen and ascii_downcase == $lf)
+              ) as $loc_match |
+              $l.datacenters[] |
+              select(
+                .id != null and
+                (.status == 1) and
+                ($req_p2p == 0 or (.p2p // 0) != 0) and
+                ($is_prem == 1 or (.premium // 0) == 0) and
+                ((.wg_pubkey // "") != "")
+              ) |
+              {
+                id: .id,
+                city: .city,
+                wg_pubkey: .wg_pubkey,
+                country_code: $l.country_code,
+                dc_match: ($loc_match or
+                  ((.nick // "") |
+                    length == $lflen and ascii_downcase == $lf) or
+                  ((.city // "") |
+                    length == $lflen and ascii_downcase == $lf) or
+                  ((.iata // "") |
+                    length == $lflen and ascii_downcase == $lf))
+              }
+            ) as $d ({}; .[($d.id | tostring)] = $d)) as $dc_by_id |
+            (reduce (
+              $srvs_a[0].data.servers[] |
+              select(
+                .dc_id != null and
+                ((.fd // 0) == 0) and
+                ((.[$use] // "") != "")
+              ) |
+              ($dc_by_id[(.dc_id | tostring)] // null) as $d |
+              select(
+                $d != null and
+                .dc_id == $d.id and
+                ($d.dc_match or
+                  ((.host // "") |
+                    length == $lflen and ascii_downcase == $lf) or
+                  ((.ip // "") |
+                    length == $lflen and ascii_downcase == $lf) or
+                  ((.[$use] // "") |
+                    length == $lflen and ascii_downcase == $lf))
+              ) |
+              {
+                k: [(.net_load // 100), -(.weight // 0), .host],
+                s: .,
+                d: $d
+              }
+            ) as $c (null;
+              if . == null or $c.k < .k then $c else . end
+            )) as $best |
+            if $best == null then empty
+            else
+              {
+                host: $best.s.host,
+                endpoint_ip: $best.s[$use],
+                port: $port,
+                wg_pubkey: $best.d.wg_pubkey,
+                srv_ipv6: (if ($best.s.ipv6 // 0) == 1 then 1 else 0 end),
+                amneziawg_config_id: (
+                  $srvs_a[0].data.amneziawg_config_id // ""
+                ),
+                country_code: $best.d.country_code,
+                city: $best.d.city
+              } |
+              (.host // "" | tostring) + "\u0000" +
+              (.endpoint_ip // "" | tostring) + "\u0000" +
+              (.port // "" | tostring) + "\u0000" +
+              (.wg_pubkey // "" | tostring) + "\u0000" +
+              (.srv_ipv6 // 0 | tostring) + "\u0000" +
+              tojson + "\u0000"
+            end
+        '
+    ); then
+        jq_ok=1
+    fi
+    wait "$!" || sel_rc=$?
+    ((sel_rc == 0)) || return "${sel_rc}"
 
-    if [[ ! -s "${out_file}" ]]; then
+    if ((jq_ok == 0)) || [[ -z "${node_json}" ]]; then
         die "No eligible Windscribe WireGuard server matched filter;" \
             "check WS_LOCATION or WS_P2P_LOCATION."
     fi
-    local sel_ip sel_port sel_pub sel_host sel_sv6
-    sel_host="$(jq -r '.host // empty' "${out_file}")"
-    sel_ip="$(jq -r '.endpoint_ip // empty' "${out_file}")"
-    sel_port="$(jq -r '.port // empty' "${out_file}")"
-    sel_pub="$(jq -r '.wg_pubkey // empty' "${out_file}")"
-    sel_sv6="$(jq -r '.srv_ipv6 // 0' "${out_file}")"
+    printf '%s\n' "${node_json}" >"${out_file}"
     [[ "${sel_host}" =~ ^[A-Za-z0-9._-]+$ ]] ||
         die "Invalid server host from API: ${sel_host}"
     is_valid_ipv4 "${sel_ip}" || die "Invalid endpoint_ip from API: ${sel_ip}"
@@ -1231,51 +1272,68 @@ ws_list_locations() {
         ($pmap_a[0].data.portmap[] | select(.heading == "WireGuard")) as $wg |
         ($wg.use // "") as $use |
         ($loc_f | ascii_downcase) as $lf |
+        ($lf | length) as $lflen |
         (reduce (
+          $locs_a[0].data.locations[] as $l |
+          ($lf == "" or
+            (($l.country_code // "") |
+              length == $lflen and ascii_downcase == $lf) or
+            (($l.short_name // "") |
+              length == $lflen and ascii_downcase == $lf) or
+            (($l.name // "") |
+              length == $lflen and ascii_downcase == $lf)
+          ) as $loc_match |
+          $l.datacenters[] |
+          select(
+            .id != null and
+            (.status == 1) and
+            ($req_p2p == 0 or (.p2p // 0) != 0) and
+            ($is_prem == 1 or (.premium // 0) == 0) and
+            ((.wg_pubkey // "") != "")
+          ) |
+          {
+            id: .id,
+            cc: $l.country_code,
+            city: .city,
+            nick: .nick,
+            p2p: (if (.p2p // 0) != 0 then "yes" else "no" end),
+            dc_match: ($loc_match or
+              ((.nick // "") |
+                length == $lflen and ascii_downcase == $lf) or
+              ((.city // "") |
+                length == $lflen and ascii_downcase == $lf) or
+              ((.iata // "") |
+                length == $lflen and ascii_downcase == $lf))
+          }
+        ) as $d ({}; .[($d.id | tostring)] = $d)) as $dc_by_id |
+        [
           $srvs_a[0].data.servers[] |
           select(
             .dc_id != null and
             ((.fd // 0) == 0) and
             ((.[$use] // "") != "")
-          )
-        ) as $s ({}; .[($s.dc_id | tostring)] += [$s])) as $srv_by_dc |
-        [
-          $locs_a[0].data.locations[] as $l |
-          ($lf == "" or
-            (($l.country_code // "" | ascii_downcase) == $lf) or
-            (($l.short_name // "" | ascii_downcase) == $lf) or
-            (($l.name // "" | ascii_downcase) == $lf)
-          ) as $loc_match |
-          $l.datacenters[] as $d |
-          select(
-            ($d.status == 1) and
-            ($req_p2p == 0 or ($d.p2p // 0) != 0) and
-            ($is_prem == 1 or ($d.premium // 0) == 0) and
-            (($d.wg_pubkey // "") != "")
           ) |
-          ($loc_match or
-            (($d.nick // "" | ascii_downcase) == $lf) or
-            (($d.city // "" | ascii_downcase) == $lf) or
-            (($d.iata // "" | ascii_downcase) == $lf)
-          ) as $dc_match |
-          (($srv_by_dc[($d.id | tostring)] // [])[] |
-            select(
-              .dc_id == $d.id and
-              ($dc_match or
-                ((.host // "" | ascii_downcase) == $lf) or
-                ((.ip // "" | ascii_downcase) == $lf) or
-                ((.[$use] // "" | ascii_downcase) == $lf))
-            )
-          ) as $s |
+          ($dc_by_id[(.dc_id | tostring)] // null) as $d |
+          select(
+            $d != null and
+            .dc_id == $d.id and
+            ($d.dc_match or
+              ((.host // "") |
+                length == $lflen and ascii_downcase == $lf) or
+              ((.ip // "") |
+                length == $lflen and ascii_downcase == $lf) or
+              ((.[$use] // "") |
+                length == $lflen and ascii_downcase == $lf))
+          ) |
           {
-            cc: ($l.country_code | clean_field),
+            cc: ($d.cc | clean_field),
             city: ($d.city | clean_field),
             nick: ($d.nick | clean_field),
-            host: ($s.host | clean_field),
-            ping_ip: ($s.ip | clean_field),
-            wg_ip: ($s[$use] | clean_field),
-            load: ((($s.net_load // 100) | tonumber?) // 100),
-            p2p: (if ($d.p2p // 0) != 0 then "yes" else "no" end)
+            host: (.host | clean_field),
+            ping_ip: (.ip | clean_field),
+            wg_ip: (.[$use] | clean_field),
+            load: (((.net_load // 100) | tonumber?) // 100),
+            p2p: $d.p2p
           }
         ]
         | sort_by(.cc, .city, .nick, .load, .host)

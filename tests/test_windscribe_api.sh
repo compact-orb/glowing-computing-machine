@@ -1261,4 +1261,139 @@ PY
 _stop_esc_srv
 esc_pid=""
 
+# 11. Regression tests for ws_select_node: single jq spawn, equal load/weight
+# tie-breaking, strict dc_id type matching, and invalid-field validation.
+reg_dir="${tmp_dir}/reg_select"
+create_directory "${reg_dir}/inv" "${reg_dir}/bin"
+valid_wg_pub="QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+
+cat >"${reg_dir}/inv/portmap.json" <<'JSON'
+{"data":{"portmap":[{"heading":"WireGuard","use":"ip3","ports":["443"]}]}}
+JSON
+
+cat >"${reg_dir}/inv/locs.json" <<JSON
+{"data":{"locations":[{"country_code":"NL","short_name":"nl","name":"NL",
+"datacenters":[{"id":100,"city":"Amsterdam","nick":"ams","iata":"AMS",
+"status":1,"p2p":1,"premium":0,"wg_pubkey":"${valid_wg_pub}"}]}]}}
+JSON
+
+cat >"${reg_dir}/inv/srvs.json" <<'JSON'
+{"data":{"amneziawg_config_id":"p1","servers":[
+{"dc_id":"100","host":"nl-str-dc.windscribe.com","ip":"198.51.100.1",
+"ip3":"198.51.100.2","net_load":1,"weight":999,"fd":0,"ipv6":1},
+{"dc_id":null,"host":"nl-null-dc.windscribe.com","ip":"198.51.100.3",
+"ip3":"198.51.100.4","net_load":1,"weight":999,"fd":0,"ipv6":1},
+{"dc_id":100,"host":"nl-z.windscribe.com","ip":"198.51.100.10",
+"ip3":"198.51.100.11","net_load":20,"weight":50,"fd":0,"ipv6":1},
+{"dc_id":100,"host":"nl-a.windscribe.com","ip":"198.51.100.12",
+"ip3":"198.51.100.13","net_load":20,"weight":50,"fd":0,"ipv6":1},
+{"dc_id":100,"host":"nl-m.windscribe.com","ip":"198.51.100.14",
+"ip3":"198.51.100.15","net_load":20,"weight":50,"fd":0,"ipv6":0}
+]}}
+JSON
+
+jq_real="$(command -v jq)"
+jq_count_f="${reg_dir}/jq.count"
+cat >"${reg_dir}/bin/jq" <<SH
+#!/usr/bin/env bash
+printf '1\n' >>"${jq_count_f}"
+exec "${jq_real}" "\$@"
+SH
+set_permissions 0755 "${reg_dir}/bin/jq"
+
+: >"${jq_count_f}"
+reg_out="${reg_dir}/sel.json"
+PATH="${reg_dir}/bin:${PATH}" ws_select_node "valid-sess-hash" "NL" 1 0 "" \
+    "${reg_out}" "${reg_dir}/inv"
+_assert_eq "1" "$(wc -l <"${jq_count_f}")" \
+    "ws_select_node invokes jq exactly once"
+_assert_eq "nl-a.windscribe.com" "$(jq -r '.host' "${reg_out}")" \
+    "equal load/weight host tie-break and strict dc_id type match"
+_assert_eq "198.51.100.13" "$(jq -r '.endpoint_ip' "${reg_out}")" \
+    "selected endpoint_ip parity"
+_assert_eq "null" "$(jq -r '.net_load // "null"' "${reg_out}")" \
+    "net_load omitted from selected JSON"
+_assert_eq "null" "$(jq -r '.weight // "null"' "${reg_out}")" \
+    "weight omitted from selected JSON"
+
+# Missing match leaves pre-existing out_file empty and dies with expected msg.
+printf 'stale\n' >"${reg_out}"
+reg_err="${reg_dir}/err.txt"
+if (ws_select_node "valid-sess-hash" "NO_SUCH_LOC" 1 0 "" \
+    "${reg_out}" "${reg_dir}/inv") 2>"${reg_err}"; then
+    die "Expected missing match to fail"
+fi
+[[ ! -s "${reg_out}" ]] || die "Expected out_file to be empty on no match"
+[[ "$(<"${reg_err}")" == *"No eligible Windscribe WireGuard server"* ]] ||
+    die "Unexpected no-match error: $(<"${reg_err}")"
+
+# Strict dc_id type rejection when only string/null dc_id servers exist.
+create_directory "${reg_dir}/inv_str"
+copy_file "${reg_dir}/inv/portmap.json" "${reg_dir}/inv_str/portmap.json"
+copy_file "${reg_dir}/inv/locs.json" "${reg_dir}/inv_str/locs.json"
+cat >"${reg_dir}/inv_str/srvs.json" <<'JSON'
+{"data":{"servers":[
+{"dc_id":"100","host":"nl-str-only.windscribe.com","ip":"198.51.100.1",
+"ip3":"198.51.100.2","net_load":5,"weight":100,"fd":0},
+{"dc_id":null,"host":"nl-null-only.windscribe.com","ip":"198.51.100.3",
+"ip3":"198.51.100.4","net_load":5,"weight":100,"fd":0}
+]}}
+JSON
+if (ws_select_node "valid-sess-hash" "NL" 1 0 "" \
+    "${reg_out}" "${reg_dir}/inv_str") 2>/dev/null; then
+    die "Expected string/null dc_id servers to be rejected"
+fi
+[[ ! -s "${reg_out}" ]] || die "Expected out_file empty on dc_id mismatch"
+
+# Invalid-field validation failures (host, endpoint_ip, port, wg_pubkey).
+create_directory "${reg_dir}/inv_bad_host"
+copy_file "${reg_dir}/inv/portmap.json" "${reg_dir}/inv_bad_host/portmap.json"
+copy_file "${reg_dir}/inv/locs.json" "${reg_dir}/inv_bad_host/locs.json"
+cat >"${reg_dir}/inv_bad_host/srvs.json" <<'JSON'
+{"data":{"servers":[{"dc_id":100,"host":"bad host!","ip":"198.51.100.1",
+"ip3":"198.51.100.2","net_load":5,"weight":10,"fd":0}]}}
+JSON
+if (ws_select_node "valid-sess-hash" "NL" 1 0 "" \
+    "${reg_out}" "${reg_dir}/inv_bad_host") 2>"${reg_err}"; then
+    die "Expected invalid host to fail validation"
+fi
+[[ "$(<"${reg_err}")" == *"Invalid server host from API: bad host!"* ]] ||
+    die "Unexpected invalid host error: $(<"${reg_err}")"
+
+create_directory "${reg_dir}/inv_bad_ip"
+copy_file "${reg_dir}/inv/portmap.json" "${reg_dir}/inv_bad_ip/portmap.json"
+copy_file "${reg_dir}/inv/locs.json" "${reg_dir}/inv_bad_ip/locs.json"
+cat >"${reg_dir}/inv_bad_ip/srvs.json" <<'JSON'
+{"data":{"servers":[{"dc_id":100,"host":"nl-a.windscribe.com",
+"ip":"198.51.100.1","ip3":"999.999.999.999","net_load":5,"fd":0}]}}
+JSON
+if (ws_select_node "valid-sess-hash" "NL" 1 0 "" \
+    "${reg_out}" "${reg_dir}/inv_bad_ip") 2>"${reg_err}"; then
+    die "Expected invalid endpoint_ip to fail validation"
+fi
+[[ "$(<"${reg_err}")" == *"Invalid endpoint_ip from API: 999.999.999.999"* ]] ||
+    die "Unexpected invalid ip error: $(<"${reg_err}")"
+
+if (ws_select_node "valid-sess-hash" "NL" 1 0 "70000" \
+    "${reg_out}" "${reg_dir}/inv") 2>"${reg_err}"; then
+    die "Expected invalid port to fail validation"
+fi
+[[ "$(<"${reg_err}")" == *"Invalid port from API: 70000"* ]] ||
+    die "Unexpected invalid port error: $(<"${reg_err}")"
+
+create_directory "${reg_dir}/inv_bad_key"
+copy_file "${reg_dir}/inv/portmap.json" "${reg_dir}/inv_bad_key/portmap.json"
+copy_file "${reg_dir}/inv/srvs.json" "${reg_dir}/inv_bad_key/srvs.json"
+cat >"${reg_dir}/inv_bad_key/locs.json" <<'JSON'
+{"data":{"locations":[{"country_code":"NL","short_name":"nl","name":"NL",
+"datacenters":[{"id":100,"city":"Amsterdam","nick":"ams","iata":"AMS",
+"status":1,"p2p":1,"premium":0,"wg_pubkey":"not-a-valid-key"}]}]}}
+JSON
+if (ws_select_node "valid-sess-hash" "NL" 1 0 "" \
+    "${reg_out}" "${reg_dir}/inv_bad_key") 2>"${reg_err}"; then
+    die "Expected invalid wg_pubkey to fail validation"
+fi
+[[ "$(<"${reg_err}")" == *"Invalid wg_pubkey from API."* ]] ||
+    die "Unexpected invalid wg_pubkey error: $(<"${reg_err}")"
+
 printf 'All test_windscribe_api.sh tests passed.\n'
