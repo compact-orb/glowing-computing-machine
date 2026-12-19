@@ -781,6 +781,7 @@ std::optional<Snapshot> Store::get_snapshot(bool include_token_hashes) {
 
 std::optional<bool> Store::is_token_active(const std::string &device_id,
                                            const std::string &token_hash) {
+    ++is_token_active_calls_;
     StmtGuard st;
     if (sqlite3_prepare_v2(
             db_,

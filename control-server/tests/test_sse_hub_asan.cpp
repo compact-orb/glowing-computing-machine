@@ -1,6 +1,7 @@
 #include "http_session.hpp"
 #include "store.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -549,6 +550,125 @@ void test_per_client_rate_limit_isolation() {
     b_sse_sock.close();
 }
 
+void test_sse_ping_skips_db_and_hub_evicts_tokens() {
+    TempDb tmp;
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
+
+    gcm::Store store;
+    CHECK(store.open(tmp.db_path, subnet, &err));
+
+    const std::string pk1 = make_wg_pubkey(201);
+    const std::string pk2 = make_wg_pubkey(202);
+    const std::string pk3 = make_wg_pubkey(203);
+    auto r1 = store.register_device("dev-1", pk1, std::string("198.51.100.1"),
+                                    51820);
+    auto r2 = store.register_device("dev-2", pk2, std::string("198.51.100.2"),
+                                    51821);
+    auto r3 = store.register_device("dev-3", pk3, std::string("198.51.100.3"),
+                                    51822);
+    CHECK(r1.ok && r2.ok && r3.ok);
+
+    gcm::asio::io_context ioc(1);
+    gcm::ServerConfig cfg = make_cfg();
+    cfg.ping_interval_sec = 1;
+    gcm::KeyedRateLimiter limiter(0.0, 100.0);
+    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+
+    CHECK(store.is_token_active_calls() == 0);
+
+    auto [sock1, init1] =
+        open_sse_client(ioc, store, hub, cfg, limiter, r1.bearer_token);
+    auto [sock2, init2] =
+        open_sse_client(ioc, store, hub, cfg, limiter, r2.bearer_token);
+    auto [sock3, init3] =
+        open_sse_client(ioc, store, hub, cfg, limiter, r3.bearer_token);
+    CHECK(init1.find("HTTP/1.1 200 OK\r\n") == 0);
+    CHECK(init2.find("HTTP/1.1 200 OK\r\n") == 0);
+    CHECK(init3.find("HTTP/1.1 200 OK\r\n") == 0);
+    CHECK(hub.client_count() == 3);
+
+    const std::uint64_t active_calls_after_connect =
+        store.is_token_active_calls();
+    CHECK(active_calls_after_connect == 3);
+
+    // Wait for at least one 1s keepalive ping across all three sessions and
+    // verify zero additional Store::is_token_active calls are made.
+    std::string buf1;
+    std::string buf2;
+    std::string buf3;
+    for (int i = 0; i < 30; ++i) {
+        ioc.restart();
+        ioc.run_for(std::chrono::milliseconds(100));
+        buf1 += read_available(sock1);
+        buf2 += read_available(sock2);
+        buf3 += read_available(sock3);
+        if (buf1.find(": ping\n\n") != std::string::npos &&
+            buf2.find(": ping\n\n") != std::string::npos &&
+            buf3.find(": ping\n\n") != std::string::npos) {
+            break;
+        }
+    }
+    CHECK(buf1.find(": ping\n\n") != std::string::npos);
+    CHECK(buf2.find(": ping\n\n") != std::string::npos);
+    CHECK(buf3.find(": ping\n\n") != std::string::npos);
+    CHECK(store.is_token_active_calls() == active_calls_after_connect);
+
+    // Out-of-process device removal still evicts active SSE session via
+    // SseHub::sync_from_db() (1s revision polling).
+    auto rm = store.remove_device("dev-1");
+    CHECK(rm.ok && rm.found);
+    for (int i = 0; i < 30 && hub.device_client_count("dev-1") > 0; ++i) {
+        ioc.restart();
+        ioc.run_for(std::chrono::milliseconds(100));
+    }
+    CHECK(hub.device_client_count("dev-1") == 0);
+    CHECK(hub.device_client_count("dev-2") == 1);
+    CHECK(hub.device_client_count("dev-3") == 1);
+    CHECK(hub.client_count() == 2);
+    CHECK(store.is_token_active_calls() == active_calls_after_connect);
+
+    // In-process token rotation via POST /v1/register still evicts stale SSE
+    // session immediately via SseHub::evict_device_sessions().
+    std::string rot_body =
+        std::string(R"({"device_id":"dev-2","wg_p2p_pubkey":")") + pk2 +
+        R"("})";
+    std::string rot_req =
+        "POST /v1/register HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Connection: close\r\n"
+        "X-Control-Secret: " + cfg.control_secret + "\r\n"
+        "Authorization: Bearer " + cfg.bootstrap_secret + "\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: " + std::to_string(rot_body.size()) + "\r\n\r\n" +
+        rot_body;
+    {
+        gcm::stream_protocol::socket server_sock(ioc);
+        gcm::stream_protocol::socket client_sock(ioc);
+        gcm::asio::local::connect_pair(server_sock, client_sock);
+        auto sess = std::make_shared<gcm::HttpSession>(
+            std::move(server_sock), ioc.get_executor(), store, hub, cfg,
+            limiter);
+        sess->start();
+        gcm::asio::write(client_sock, gcm::asio::buffer(rot_req));
+        ioc.restart();
+        for (int i = 0; i < 64 && ioc.poll_one() > 0; ++i) {
+        }
+        std::string rot_resp = read_available(client_sock);
+        CHECK(rot_resp.find("HTTP/1.1 200 OK\r\n") == 0);
+    }
+    CHECK(hub.device_client_count("dev-2") == 0);
+    CHECK(hub.device_client_count("dev-3") == 1);
+    CHECK(hub.client_count() == 1);
+    CHECK(store.is_token_active_calls() == active_calls_after_connect);
+
+    hub.stop_all();
+    sock1.close();
+    sock2.close();
+    sock3.close();
+}
+
 } // namespace
 
 int main() {
@@ -559,6 +679,7 @@ int main() {
     test_zero_client_mutation_skip();
     test_broadcast_shares_single_frame_across_many_sessions();
     test_per_client_rate_limit_isolation();
+    test_sse_ping_skips_db_and_hub_evicts_tokens();
     std::cout << "All test_sse_hub_asan checks passed.\n";
     return 0;
 }

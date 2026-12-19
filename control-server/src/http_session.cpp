@@ -499,16 +499,12 @@ void SseHub::arm_poll_timer() {
     });
 }
 
-SseSession::SseSession(stream_protocol::socket socket,
-                       asio::any_io_executor db_exec, SseHub &hub,
-                       Store &store, const ServerConfig &cfg,
-                       std::string device_id, std::string token_hash,
-                       std::string request_id,
+SseSession::SseSession(stream_protocol::socket socket, SseHub &hub,
+                       const ServerConfig &cfg, std::string device_id,
+                       std::string token_hash, std::string request_id,
                        std::optional<std::int64_t> last_event_id)
     : socket_(std::move(socket)),
-      db_exec_(std::move(db_exec)),
       hub_(hub),
-      store_(store),
       cfg_(cfg),
       device_id_(std::move(device_id)),
       token_hash_(std::move(token_hash)),
@@ -586,31 +582,8 @@ void SseSession::schedule_ping() {
             if (ec || !self || self->closed_) {
                 return;
             }
-            std::string dev_id = self->device_id_;
-            std::string tok_hash = self->token_hash_;
-            auto io_exec = self->socket_.get_executor();
-            Store *store = &self->store_;
-            asio::post(self->db_exec_,
-                       [weak, io_exec, store, dev_id = std::move(dev_id),
-                        tok_hash = std::move(tok_hash)]() {
-                           auto active =
-                               store->is_token_active(dev_id, tok_hash);
-                           asio::post(io_exec, [weak, active]() {
-                               auto s = weak.lock();
-                               if (!s || s->closed_) {
-                                   return;
-                               }
-                               if (active.has_value() && !*active) {
-                                   std::cerr << "sse_evict device="
-                                             << s->device_id_
-                                             << " reason=ping_token_inactive\n";
-                                   s->close();
-                                   return;
-                               }
-                               s->enqueue_frame(sse_ping_frame());
-                               s->schedule_ping();
-                           });
-                       });
+            self->enqueue_frame(sse_ping_frame());
+            self->schedule_ping();
         });
 }
 
@@ -1281,8 +1254,7 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
                                 *retry_snap);
                         }
                         auto sess = std::make_shared<SseSession>(
-                            std::move(self->socket_), self->db_exec_,
-                            self->hub_, self->store_, self->cfg_,
+                            std::move(self->socket_), self->hub_, self->cfg_,
                             std::move(auth.device_id),
                             std::move(auth.token_hash), req_id, last_event_id);
                         sess->start(rev, std::move(frame));
@@ -1396,9 +1368,9 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
                         }
                     }
                     auto sess = std::make_shared<SseSession>(
-                        std::move(self->socket_), self->db_exec_, self->hub_,
-                        self->store_, self->cfg_, std::move(auth.device_id),
-                        std::move(auth.token_hash), req_id, last_event_id);
+                        std::move(self->socket_), self->hub_, self->cfg_,
+                        std::move(auth.device_id), std::move(auth.token_hash),
+                        req_id, last_event_id);
                     sess->start(initial_revision, std::move(initial_frame));
                 });
         });

@@ -147,6 +147,9 @@ public:
     std::optional<std::int64_t> current_revision();
     std::optional<Snapshot> get_snapshot(bool include_token_hashes = true);
     std::uint64_t get_snapshot_calls() const { return get_snapshot_calls_; }
+    std::uint64_t is_token_active_calls() const {
+        return is_token_active_calls_;
+    }
     std::optional<bool> is_token_active(const std::string &device_id,
                                         const std::string &token_hash);
     bool sync_policy_revision(std::string_view policy_hash,
@@ -163,6 +166,7 @@ private:
     sqlite3 *db_ = nullptr;
     SubnetRange subnet_{};
     std::uint64_t get_snapshot_calls_ = 0;
+    std::uint64_t is_token_active_calls_ = 0;
 };
 
 } // namespace gcm

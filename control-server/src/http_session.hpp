@@ -97,10 +97,9 @@ private:
 
 class SseSession : public std::enable_shared_from_this<SseSession> {
 public:
-    SseSession(stream_protocol::socket socket, asio::any_io_executor db_exec,
-               SseHub &hub, Store &store, const ServerConfig &cfg,
-               std::string device_id, std::string token_hash,
-               std::string request_id,
+    SseSession(stream_protocol::socket socket, SseHub &hub,
+               const ServerConfig &cfg, std::string device_id,
+               std::string token_hash, std::string request_id,
                std::optional<std::int64_t> last_event_id);
 
     void start(std::int64_t initial_revision, SharedFrame initial_frame);
@@ -115,9 +114,7 @@ private:
     void do_write();
 
     stream_protocol::socket socket_;
-    asio::any_io_executor db_exec_;
     SseHub &hub_;
-    Store &store_;
     const ServerConfig &cfg_;
     std::string device_id_;
     std::string token_hash_;
