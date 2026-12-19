@@ -40,6 +40,49 @@ void cleanup_db(const std::string &path) {
     std::remove((path + "-shm").c_str());
 }
 
+std::string explain_auth_query_plan(const std::string &db_path) {
+    sqlite3 *raw = nullptr;
+    CHECK(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    sqlite3_stmt *st = nullptr;
+    CHECK(sqlite3_prepare_v2(
+              raw,
+              "EXPLAIN QUERY PLAN SELECT device_id, token_hash, revoked "
+              "FROM devices WHERE token_hash = ?1;",
+              -1, &st, nullptr) == SQLITE_OK);
+    std::string plan;
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        const unsigned char *detail = sqlite3_column_text(st, 3);
+        if (detail != nullptr) {
+            if (!plan.empty()) {
+                plan.push_back('\n');
+            }
+            plan.append(reinterpret_cast<const char *>(detail));
+        }
+    }
+    CHECK(rc == SQLITE_DONE);
+    sqlite3_finalize(st);
+    sqlite3_close(raw);
+    return plan;
+}
+
+bool has_index(const std::string &db_path, const char *index_name) {
+    sqlite3 *raw = nullptr;
+    CHECK(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    sqlite3_stmt *st = nullptr;
+    CHECK(sqlite3_prepare_v2(
+              raw,
+              "SELECT COUNT(*) FROM sqlite_master "
+              "WHERE type = 'index' AND name = ?1;",
+              -1, &st, nullptr) == SQLITE_OK);
+    sqlite3_bind_text(st, 1, index_name, -1, SQLITE_STATIC);
+    CHECK(sqlite3_step(st) == SQLITE_ROW);
+    int count = sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+    sqlite3_close(raw);
+    return count > 0;
+}
+
 void test_validators_and_crypto() {
     CHECK(gcm::constant_time_equal("secret123", "secret123"));
     CHECK(!gcm::constant_time_equal("secret123", "secret124"));
@@ -142,6 +185,10 @@ void test_store_ipam_and_lifecycle() {
         gcm::Store store;
         CHECK(store.open(db_path, subnet, &err));
         CHECK(store.current_revision().value_or(-1) == 0);
+        CHECK(has_index(db_path, "idx_devices_token_hash"));
+        CHECK(explain_auth_query_plan(db_path).find(
+                  "SEARCH devices USING INDEX idx_devices_token_hash") !=
+              std::string::npos);
 
         // Usable hosts in 198.19.241.0/29 are .2..6 (5 hosts; .1 reserved).
         std::string tok1;
@@ -337,6 +384,10 @@ void test_store_ipam_and_lifecycle() {
         gcm::Store mig;
         CHECK(mig.open(leg_db, subnet, &err));
         CHECK(mig.current_revision().value_or(0) == 6);
+        CHECK(has_index(leg_db, "idx_devices_token_hash"));
+        CHECK(explain_auth_query_plan(leg_db).find(
+                  "SEARCH devices USING INDEX idx_devices_token_hash") !=
+              std::string::npos);
         auto reused = mig.register_device("old-rev", make_wg_pubkey(51),
                                           std::nullopt, std::nullopt);
         CHECK(reused.ok && reused.assigned_ip == "198.19.241.2");
@@ -398,6 +449,7 @@ void test_store_ipam_and_lifecycle() {
 
         gcm::Store bad;
         CHECK(!bad.open(bad_db, subnet, &err));
+        CHECK(!has_index(bad_db, "idx_devices_token_hash"));
         CHECK(sqlite3_open(bad_db.c_str(), &raw_db) == SQLITE_OK);
         sqlite3_stmt *st = nullptr;
         CHECK(sqlite3_prepare_v2(raw_db, "SELECT COUNT(*) FROM devices;", -1,
