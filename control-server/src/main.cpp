@@ -33,8 +33,8 @@ struct CliOptions {
     std::size_t max_sse_queue_bytes = 256 * 1024;
     int p2p_port = 0;
     int ping_interval_sec = 20;
-    double rate_limit_burst = 100.0;
-    double rate_limit_rps = 50.0;
+    double rate_limit_burst = 30.0;
+    double rate_limit_rps = 10.0;
     std::optional<std::string> remove_device_id;
     bool show_help = false;
     std::string socket_path = "/run/gcm-control/control.sock";
@@ -52,8 +52,8 @@ void print_usage(const char *prog) {
               << "  --max-sse-queue-bytes <N>        Slow-client drop limit\n"
               << "  --p2p-port <port>                EPF port (0=off)\n"
               << "  --ping-interval-sec <N>          SSE ping seconds (0=off)\n"
-              << "  --rate-limit-burst <float>       Token bucket burst cap\n"
-              << "  --rate-limit-rps <float>         Token bucket refill RPS\n"
+              << "  --rate-limit-burst <float>       Per-client burst cap\n"
+              << "  --rate-limit-rps <float>         Per-client refill RPS\n"
               << "  --remove <device_id>             Remove peer locally\n"
               << "  --socket <path>                  Unix socket path\n"
               << "  --sse-max-age-sec <N>            SSE recycle age (0=off)\n"
@@ -344,7 +344,7 @@ public:
              gcm::asio::any_io_executor db_exec,
              gcm::stream_protocol::acceptor acceptor, gcm::Store &store,
              gcm::SseHub &hub, const gcm::ServerConfig &cfg,
-             gcm::TokenBucket &limiter)
+             gcm::KeyedRateLimiter &limiter)
         : db_exec_(std::move(db_exec)),
           acceptor_(std::move(acceptor)),
           store_(store),
@@ -416,7 +416,7 @@ private:
     gcm::Store &store_;
     gcm::SseHub &hub_;
     const gcm::ServerConfig &cfg_;
-    gcm::TokenBucket &limiter_;
+    gcm::KeyedRateLimiter &limiter_;
     gcm::asio::steady_timer retry_timer_;
     std::shared_ptr<std::size_t> active_sessions_;
     std::vector<std::weak_ptr<gcm::HttpSession>> sessions_;
@@ -557,7 +557,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    gcm::TokenBucket limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
+    gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
     gcm::SseHub hub(ioc, db_pool.get_executor(), store, cfg);
     Listener listener(ioc, db_pool.get_executor(), std::move(acceptor), store,
                       hub, cfg, limiter);

@@ -96,7 +96,7 @@ std::string read_available(gcm::stream_protocol::socket &sock) {
 
 std::string run_http_request(gcm::asio::io_context &ioc, gcm::Store &store,
                              gcm::SseHub &hub, const gcm::ServerConfig &cfg,
-                             gcm::TokenBucket &limiter,
+                             gcm::KeyedRateLimiter &limiter,
                              const std::string &raw_req) {
     gcm::stream_protocol::socket server_sock(ioc);
     gcm::stream_protocol::socket client_sock(ioc);
@@ -115,8 +115,9 @@ std::string run_http_request(gcm::asio::io_context &ioc, gcm::Store &store,
 
 std::pair<gcm::stream_protocol::socket, std::string> open_sse_client(
     gcm::asio::io_context &ioc, gcm::Store &store, gcm::SseHub &hub,
-    const gcm::ServerConfig &cfg, gcm::TokenBucket &limiter,
-    const std::string &bearer, const std::string &last_event_id = "") {
+    const gcm::ServerConfig &cfg, gcm::KeyedRateLimiter &limiter,
+    const std::string &bearer, const std::string &last_event_id = "",
+    const std::string &real_ip = "") {
     gcm::stream_protocol::socket server_sock(ioc);
     gcm::stream_protocol::socket client_sock(ioc);
     gcm::asio::local::connect_pair(server_sock, client_sock);
@@ -130,6 +131,9 @@ std::pair<gcm::stream_protocol::socket, std::string> open_sse_client(
         "Host: localhost\r\n"
         "X-Control-Secret: " + cfg.control_secret + "\r\n"
         "Authorization: Bearer " + bearer + "\r\n";
+    if (!real_ip.empty()) {
+        req += "X-Real-IP: " + real_ip + "\r\n";
+    }
     if (!last_event_id.empty()) {
         req += "Last-Event-ID: " + last_event_id + "\r\n";
     }
@@ -259,7 +263,7 @@ void test_http_events_cache_last_event_id_and_revoked_token() {
 
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
-    gcm::TokenBucket limiter(0.0, 100.0);
+    gcm::KeyedRateLimiter limiter(0.0, 100.0);
     gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
 
     auto rev = store.current_revision();
@@ -330,7 +334,7 @@ void test_zero_client_mutation_skip() {
 
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
-    gcm::TokenBucket limiter(0.0, 100.0);
+    gcm::KeyedRateLimiter limiter(0.0, 100.0);
     gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
 
     // Pre-populate cache to verify invalidation on zero-client mutation.
@@ -436,7 +440,7 @@ void test_broadcast_shares_single_frame_across_many_sessions() {
 
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
-    gcm::TokenBucket limiter(0.0, 100.0);
+    gcm::KeyedRateLimiter limiter(0.0, 100.0);
     gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
 
     std::vector<gcm::stream_protocol::socket> client_socks;
@@ -475,6 +479,76 @@ void test_broadcast_shares_single_frame_across_many_sessions() {
     }
 }
 
+void test_per_client_rate_limit_isolation() {
+    TempDb tmp;
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
+
+    gcm::Store store;
+    CHECK(store.open(tmp.db_path, subnet, &err));
+    auto r1 = store.register_device("dev-a", make_wg_pubkey(101),
+                                    std::string("198.51.100.1"), 51820);
+    auto r2 = store.register_device("dev-b", make_wg_pubkey(102),
+                                    std::string("198.51.100.2"), 51821);
+    CHECK(r1.ok && r2.ok);
+
+    gcm::asio::io_context ioc(1);
+    gcm::ServerConfig cfg = make_cfg();
+    cfg.rate_limit_rps = 0.5;
+    cfg.rate_limit_burst = 2.0;
+    gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
+    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+
+    auto make_ep_req = [&](const std::string &bearer,
+                           const std::string &real_ip, int port) {
+        std::string body = R"({"endpoint_ip":"198.51.100.50","endpoint_port":)" +
+                           std::to_string(port) + "}";
+        return "POST /v1/endpoint HTTP/1.1\r\n"
+               "Host: localhost\r\n"
+               "Connection: close\r\n"
+               "X-Control-Secret: " + cfg.control_secret + "\r\n"
+               "X-Real-IP: " + real_ip + "\r\n"
+               "Authorization: Bearer " + bearer + "\r\n"
+               "Content-Type: application/json\r\n"
+               "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" +
+               body;
+    };
+
+    // Exhaust Client A's per-IP and per-device burst (2).
+    CHECK(run_http_request(ioc, store, hub, cfg, limiter,
+                           make_ep_req(r1.bearer_token, "198.51.100.1", 51830))
+              .find("HTTP/1.1 200 OK\r\n") == 0);
+    CHECK(run_http_request(ioc, store, hub, cfg, limiter,
+                           make_ep_req(r1.bearer_token, "198.51.100.1", 51831))
+              .find("HTTP/1.1 200 OK\r\n") == 0);
+    // Third request from Client A's IP -> 429.
+    std::string a_429 = run_http_request(
+        ioc, store, hub, cfg, limiter,
+        make_ep_req(r1.bearer_token, "198.51.100.1", 51832));
+    CHECK(a_429.find("HTTP/1.1 429 Too Many Requests\r\n") == 0);
+
+    // Client A rotating to a fresh IP still hits per-device 429.
+    std::string a_rot_429 = run_http_request(
+        ioc, store, hub, cfg, limiter,
+        make_ep_req(r1.bearer_token, "198.51.100.99", 51833));
+    CHECK(a_rot_429.find("HTTP/1.1 429 Too Many Requests\r\n") == 0);
+
+    // Client B succeeds on both /v1/endpoint and /v1/events.
+    std::string b_ep = run_http_request(
+        ioc, store, hub, cfg, limiter,
+        make_ep_req(r2.bearer_token, "198.51.100.2", 51840));
+    CHECK(b_ep.find("HTTP/1.1 200 OK\r\n") == 0);
+
+    auto [b_sse_sock, b_sse_resp] = open_sse_client(
+        ioc, store, hub, cfg, limiter, r2.bearer_token, "", "198.51.100.2");
+    CHECK(b_sse_resp.find("HTTP/1.1 200 OK\r\n") == 0);
+    CHECK(b_sse_resp.find("event: snapshot\n") != std::string::npos);
+
+    hub.stop_all();
+    b_sse_sock.close();
+}
+
 } // namespace
 
 int main() {
@@ -484,6 +558,7 @@ int main() {
     test_http_events_cache_last_event_id_and_revoked_token();
     test_zero_client_mutation_skip();
     test_broadcast_shares_single_frame_across_many_sessions();
+    test_per_client_rate_limit_isolation();
     std::cout << "All test_sse_hub_asan checks passed.\n";
     return 0;
 }
