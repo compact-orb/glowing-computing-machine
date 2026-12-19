@@ -389,8 +389,21 @@ ws_select_node() {
         (if $port_ovr != "" then ($port_ovr | tonumber)
          else ($wg.ports[0] | tonumber) end) as $port |
         ($loc_f | ascii_downcase) as $lf |
+        (reduce (
+          $srvs_a[0].data.servers[] |
+          select(
+            .dc_id != null and
+            ((.fd // 0) == 0) and
+            ((.[$use] // "") != "")
+          )
+        ) as $s ({}; .[($s.dc_id | tostring)] += [$s])) as $srv_by_dc |
         [
           $locs_a[0].data.locations[] as $l |
+          ($lf == "" or
+            (($l.country_code // "" | ascii_downcase) == $lf) or
+            (($l.short_name // "" | ascii_downcase) == $lf) or
+            (($l.name // "" | ascii_downcase) == $lf)
+          ) as $loc_match |
           $l.datacenters[] as $d |
           select(
             ($d.status == 1) and
@@ -398,21 +411,18 @@ ws_select_node() {
             ($is_prem == 1 or ($d.premium // 0) == 0) and
             (($d.wg_pubkey // "") != "")
           ) |
-          ($srvs_a[0].data.servers[] |
+          ($loc_match or
+            (($d.nick // "" | ascii_downcase) == $lf) or
+            (($d.city // "" | ascii_downcase) == $lf) or
+            (($d.iata // "" | ascii_downcase) == $lf)
+          ) as $dc_match |
+          (($srv_by_dc[($d.id | tostring)] // [])[] |
             select(
               .dc_id == $d.id and
-              ((.fd // 0) == 0) and
-              ((.[$use] // "") != "") and
-              ($lf == "" or
+              ($dc_match or
                 ((.host // "" | ascii_downcase) == $lf) or
                 ((.ip // "" | ascii_downcase) == $lf) or
-                ((.[$use] // "" | ascii_downcase) == $lf) or
-                (($d.nick // "" | ascii_downcase) == $lf) or
-                (($d.city // "" | ascii_downcase) == $lf) or
-                (($d.iata // "" | ascii_downcase) == $lf) or
-                (($l.country_code // "" | ascii_downcase) == $lf) or
-                (($l.short_name // "" | ascii_downcase) == $lf) or
-                (($l.name // "" | ascii_downcase) == $lf))
+                ((.[$use] // "" | ascii_downcase) == $lf))
             )
           ) as $s |
           {
@@ -1030,8 +1040,21 @@ ws_list_locations() {
         ($pmap_a[0].data.portmap[] | select(.heading == "WireGuard")) as $wg |
         ($wg.use // "") as $use |
         ($loc_f | ascii_downcase) as $lf |
+        (reduce (
+          $srvs_a[0].data.servers[] |
+          select(
+            .dc_id != null and
+            ((.fd // 0) == 0) and
+            ((.[$use] // "") != "")
+          )
+        ) as $s ({}; .[($s.dc_id | tostring)] += [$s])) as $srv_by_dc |
         [
           $locs_a[0].data.locations[] as $l |
+          ($lf == "" or
+            (($l.country_code // "" | ascii_downcase) == $lf) or
+            (($l.short_name // "" | ascii_downcase) == $lf) or
+            (($l.name // "" | ascii_downcase) == $lf)
+          ) as $loc_match |
           $l.datacenters[] as $d |
           select(
             ($d.status == 1) and
@@ -1039,21 +1062,18 @@ ws_list_locations() {
             ($is_prem == 1 or ($d.premium // 0) == 0) and
             (($d.wg_pubkey // "") != "")
           ) |
-          ($srvs_a[0].data.servers[] |
+          ($loc_match or
+            (($d.nick // "" | ascii_downcase) == $lf) or
+            (($d.city // "" | ascii_downcase) == $lf) or
+            (($d.iata // "" | ascii_downcase) == $lf)
+          ) as $dc_match |
+          (($srv_by_dc[($d.id | tostring)] // [])[] |
             select(
               .dc_id == $d.id and
-              ((.fd // 0) == 0) and
-              ((.[$use] // "") != "") and
-              ($lf == "" or
+              ($dc_match or
                 ((.host // "" | ascii_downcase) == $lf) or
                 ((.ip // "" | ascii_downcase) == $lf) or
-                ((.[$use] // "" | ascii_downcase) == $lf) or
-                (($d.nick // "" | ascii_downcase) == $lf) or
-                (($d.city // "" | ascii_downcase) == $lf) or
-                (($d.iata // "" | ascii_downcase) == $lf) or
-                (($l.country_code // "" | ascii_downcase) == $lf) or
-                (($l.short_name // "" | ascii_downcase) == $lf) or
-                (($l.name // "" | ascii_downcase) == $lf))
+                ((.[$use] // "" | ascii_downcase) == $lf))
             )
           ) as $s |
           {
