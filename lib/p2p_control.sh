@@ -789,6 +789,7 @@ _p2p_backoff_sleep() {
 }
 
 p2p_sync_loop() {
+    local LC_ALL=C
     local cfg_dir="${1:?missing config dir}"
     if ((${GCM_DRY_RUN:-0} == 1)); then
         log_info "Dry-run: would run SSE sync loop for ${cfg_dir}"
@@ -846,6 +847,9 @@ p2p_sync_loop() {
     fi
 
     local delay_sec=2
+    local max_sse_bytes=262144
+    local max_line_bytes=$((max_sse_bytes + 16))
+    local read_limit=$((max_line_bytes + 1))
     local events_url="${CONTROL_URL%/}/v1/events"
     [[ "${events_url}" =~ ^https?://[^[:space:]\"\\]+$ ]] ||
         die "Invalid CONTROL_URL '${CONTROL_URL}'."
@@ -894,8 +898,21 @@ p2p_sync_loop() {
         exec {sse_fd}<"${fifo}"
 
         local ev_id="" ev_name="" ev_data="" line="" got_ok=0 err_body=""
+        local ev_data_len=0 prev_delay_sec="${delay_sec}"
         local srv_req_id="${req_id}"
-        while IFS= read -r line <&"${sse_fd}" || [[ -n "${line}" ]]; do
+        while IFS= read -r -n "${read_limit}" line <&"${sse_fd}" ||
+            [[ -n "${line}" ]]; do
+            if ((${#line} > max_line_bytes)); then
+                log_warn "SSE line exceeded ${max_line_bytes} bytes" \
+                    "(id=${srv_req_id}); resetting stream"
+                ev_id=""
+                ev_name=""
+                ev_data=""
+                ev_data_len=0
+                delay_sec="${prev_delay_sec}"
+                kill "${curl_pid}" 2>/dev/null || true
+                break
+            fi
             line="${line%$'\r'}"
             if ((got_ok == 0)); then
                 local hc
@@ -935,6 +952,7 @@ p2p_sync_loop() {
                             _p2p_write_sync_state "${run_dir}" "${new_rev}" \
                                 "ok" 200 "${srv_req_id}"
                             delay_sec=2
+                            prev_delay_sec=2
                             log_debug "Applied snapshot rev=${new_rev}"
                         fi
                     else
@@ -944,6 +962,7 @@ p2p_sync_loop() {
                 ev_id=""
                 ev_name=""
                 ev_data=""
+                ev_data_len=0
                 continue
             fi
 
@@ -958,11 +977,27 @@ p2p_sync_loop() {
             elif [[ "${line}" == data:* ]]; then
                 local chunk="${line#data:}"
                 chunk="${chunk# }"
+                local add_len=${#chunk}
+                if [[ -n "${ev_data}" ]]; then
+                    add_len=$((add_len + 1))
+                fi
+                if ((ev_data_len + add_len > max_sse_bytes)); then
+                    log_warn "SSE event exceeded ${max_sse_bytes} bytes" \
+                        "(id=${srv_req_id}); resetting stream"
+                    ev_id=""
+                    ev_name=""
+                    ev_data=""
+                    ev_data_len=0
+                    delay_sec="${prev_delay_sec}"
+                    kill "${curl_pid}" 2>/dev/null || true
+                    break
+                fi
                 if [[ -n "${ev_data}" ]]; then
                     ev_data+=$'\n'"${chunk}"
                 else
                     ev_data="${chunk}"
                 fi
+                ev_data_len=$((ev_data_len + add_len))
             fi
         done
 

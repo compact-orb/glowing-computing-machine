@@ -47,6 +47,7 @@ test:
 	./tests/test_delta_fingerprints.sh
 	./tests/test_windscribe_api.sh
 	./tests/test_p2p_control.sh
+	./tests/test_sse_bounds.sh
 	./tests/test_lock_contention.sh
 	python3 -m unittest tests/test_control_server.py -v
 
