@@ -1239,11 +1239,46 @@ ws_list_locations() {
     gcm_pop_trap
 }
 
+_ws_run_with_locks() {
+    if (($# == 0)); then
+        return 0
+    fi
+    if [[ "$1" == "--" ]]; then
+        shift
+        "$@"
+        return $?
+    fi
+    local lock_file="$1"
+    shift
+    with_flock "${lock_file}" _ws_run_with_locks "$@"
+}
+
+_ws_login_commit() {
+    local config_dir="${1:?missing config dir}"
+    local state_dir="${2:?missing state dir}"
+    local stage_dir="${3:?missing stage dir}"
+    if [[ -r "${stage_dir}/wg_inet.key" ]]; then
+        write_file_atomic "${config_dir}/wg_inet.key" "0600" \
+            <"${stage_dir}/wg_inet.key"
+    fi
+    if [[ -r "${stage_dir}/wg_inet.pub" ]]; then
+        write_file_atomic "${config_dir}/wg_inet.pub" "0644" \
+            <"${stage_dir}/wg_inet.pub"
+    fi
+    write_file_atomic "${config_dir}/wg_inet.psk" "0600" \
+        <"${stage_dir}/wg_inet.psk"
+    write_file_atomic "${config_dir}/auth.env" "0600" \
+        <"${stage_dir}/auth.env"
+    create_directory "${state_dir}"
+}
+
 ws_login_interactive() {
     local config_dir="${1:?missing config dir}"
     local state_dir="${2:?missing state dir}"
     local username="${3:-}"
     local force_init="${4:-0}"
+    shift 4 2>/dev/null || shift $#
+    local -a commit_locks=("$@")
 
     if [[ -z "${username}" ]]; then
         _ws_tty_prompt "Windscribe username: " 0 username
@@ -1370,25 +1405,31 @@ ws_login_interactive() {
         die "Invalid is_premium value from Windscribe Session."
     config_ensure_device_ids
 
-    _ws_init_and_save_psk() {
-        local slot="$1" dev_id="$2" init_json="$3"
-        local pub psk
-        pub="$(<"${config_dir}/${slot}.pub")"
-        ws_wg_init "${SESSION_AUTH_HASH}" "${pub}" "${dev_id}" \
-            "${force_init}" "${init_json}"
-        psk="$(jq -r '.data.config.PresharedKey' "${init_json}")"
-        is_valid_b64_key "${psk}" ||
-            die "Invalid PresharedKey from WgConfigs/init."
-        write_file_atomic "${config_dir}/${slot}.psk" "0600" "${psk}"$'\n'
-    }
+    local stage_dir="${tmp_dir}/stage"
+    create_directory "${stage_dir}"
+    local pub="" psk=""
+    if [[ ! -r "${config_dir}/wg_inet.key" ]]; then
+        ensure_wg_keypair "${stage_dir}/wg_inet.key" \
+            "${stage_dir}/wg_inet.pub"
+        pub="$(<"${stage_dir}/wg_inet.pub")"
+    elif [[ ! -r "${config_dir}/wg_inet.pub" ]]; then
+        pub="$(wg pubkey <"${config_dir}/wg_inet.key")"
+        write_secret_file "${stage_dir}/wg_inet.pub" "0644" "${pub}"$'\n'
+    else
+        pub="$(<"${config_dir}/wg_inet.pub")"
+    fi
 
-    ensure_wg_keypair "${config_dir}/wg_inet.key" \
-        "${config_dir}/wg_inet.pub"
-    _ws_init_and_save_psk "wg_inet" "${DEVICE_ID_INET}" \
-        "${tmp_dir}/wg_init.json"
+    ws_wg_init "${SESSION_AUTH_HASH}" "${pub}" "${DEVICE_ID_INET}" \
+        "${force_init}" "${tmp_dir}/wg_init.json"
+    psk="$(jq -r '.data.config.PresharedKey' "${tmp_dir}/wg_init.json")"
+    is_valid_b64_key "${psk}" ||
+        die "Invalid PresharedKey from WgConfigs/init."
+    write_file_atomic "${stage_dir}/wg_inet.psk" "0600" "${psk}"$'\n'
+    config_write_auth_env "${stage_dir}"
 
-    config_write_auth_env "${config_dir}"
-    create_directory "${state_dir}"
+    _ws_run_with_locks "${commit_locks[@]}" -- \
+        _ws_login_commit "${config_dir}" "${state_dir}" "${stage_dir}"
+
     force_remove "${tmp_dir}"
     gcm_pop_trap
     log_info "Login succeeded (is_premium=${WS_IS_PREMIUM}, dir=${config_dir})."

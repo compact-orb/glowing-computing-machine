@@ -81,7 +81,8 @@ _app_check_unique_slot() {
     done
     if [[ -d "${GCM_APPS_RUN_DIR}" ]]; then
         local vp_if
-        for f in "${GCM_APPS_RUN_DIR}/"*.json; do
+        for f in "${GCM_APPS_RUN_DIR}/"*.json \
+            "${GCM_APPS_RUN_DIR}/"*.pending; do
             [[ -r "${f}" ]] || continue
             prev_info="$(
                 jq -r '[(.name // ""), (.vp_if // ""), (.ports // "")] |
@@ -292,7 +293,8 @@ _app_login() {
     fi
 
     ws_login_interactive "${app_dir}" "${app_state}" \
-        "${username}" "${force_init}"
+        "${username}" "${force_init}" \
+        "${GCM_APPS_LOCK:-/run/gcm/apps.lock}"
 }
 
 _app_logout_impl() {
@@ -302,6 +304,7 @@ _app_logout_impl() {
     local app_dir="${cfg_dir}/apps.d/${name}"
     local ns="ns_app_${name}"
     if [[ -e "${GCM_APPS_RUN_DIR}/${name}.json" ]] ||
+        [[ -e "${GCM_APPS_RUN_DIR}/${name}.pending" ]] ||
         nsenter --net="/run/netns/${ns}" -- true 2>/dev/null; then
         die "App '${name}' is still active; run 'gcm app down ${name}' first."
     fi
@@ -343,6 +346,7 @@ _app_logout() {
 _GCM_APP_UP_NAME=""
 _GCM_APP_UP_NS=""
 _GCM_APP_UP_SLOT=""
+_GCM_APP_UP_PENDING=""
 _GCM_APP_UP_COMMITTED=0
 
 _app_up_cleanup() {
@@ -358,6 +362,11 @@ _app_up_cleanup() {
                     "${GCM_APPS_RUN_DIR}/${_GCM_APP_UP_NAME}.resolv.conf" \
                     "/etc/netns/${_GCM_APP_UP_NS}"
             fi
+        fi
+        if [[ -n "${_GCM_APP_UP_PENDING:-}" ]]; then
+            with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" \
+                force_remove "${_GCM_APP_UP_PENDING}"
+            _GCM_APP_UP_PENDING=""
         fi
     fi
 }
@@ -392,9 +401,12 @@ _app_up() {
         die "App '${name}' not logged in; run 'gcm app login ${name}'."
 
     local ns="ns_app_${name}"
-    _GCM_APP_UP_NAME="${name}"
-    _GCM_APP_UP_NS="${ns}"
-    _GCM_APP_UP_SLOT="${slot}"
+    local apps_lock="${GCM_APPS_LOCK:-/run/gcm/apps.lock}"
+    local pending_file="${GCM_APPS_RUN_DIR}/${name}.pending"
+    _GCM_APP_UP_NAME=""
+    _GCM_APP_UP_NS=""
+    _GCM_APP_UP_SLOT=""
+    _GCM_APP_UP_PENDING=""
     _GCM_APP_UP_COMMITTED=0
     gcm_push_trap "_app_up_cleanup"
 
@@ -443,7 +455,6 @@ _app_up() {
     is_valid_b64_key "${psk_val}" || die "Invalid PSK for app '${name}'."
     is_valid_ipv4 "${ws_dns}" || die "Invalid DNS for app '${name}'."
 
-    write_file_atomic "${app_dir}/wg_inet.psk" "0600" "${psk_val}"$'\n'
     ws_v4="$(derive_hashed_ip "$(<"${app_dir}/wg_inet.pub")" "${cidr_v4}")"
 
     local app_mark host_ip app_ip
@@ -452,6 +463,27 @@ _app_up() {
     outer_mtu="$(wg_compute_outer_mtu "${ep_ip}" "${app_mark}" "${awg_s4}")"
 
     local vp_if="vp_${slot}"
+    _app_up_reserve() {
+        _app_check_unique_slot "${cfg_dir}" "${name}" "${slot}" "${ports_csv}"
+        create_directory "${GCM_APPS_RUN_DIR}"
+        local pending_json
+        pending_json="$(
+            jq --null-input \
+                --arg name "${name}" \
+                --arg vp_if "${vp_if}" \
+                --arg ports "${ports_csv}" \
+                '{name: $name, vp_if: $vp_if, ports: $ports}'
+        )"
+        write_file_atomic "${pending_file}" "0644" "${pending_json}"$'\n'
+        _GCM_APP_UP_PENDING="${pending_file}"
+        _GCM_APP_UP_NAME="${name}"
+        _GCM_APP_UP_NS="${ns}"
+        _GCM_APP_UP_SLOT="${slot}"
+    }
+    with_flock "${apps_lock}" _app_up_reserve
+
+    write_file_atomic "${app_dir}/wg_inet.psk" "0600" "${psk_val}"$'\n'
+
     create_directory /run/netns "${GCM_APPS_RUN_DIR}" "/etc/netns/${ns}"
     if ! nsenter --net="/run/netns/${ns}" -- true 2>/dev/null; then
         force_remove "/run/netns/${ns}"
@@ -536,10 +568,15 @@ _app_up() {
                 awg_s4: $awg_s4, config_hash: $cfg_hash
             }'
     )"
-    write_file_atomic "${GCM_APPS_RUN_DIR}/${name}.json" "0644" \
-        "${state_json}"$'\n'
-    _app_sync_root_nft "${cfg_dir}"
-    _GCM_APP_UP_COMMITTED=1
+    _app_up_commit() {
+        write_file_atomic "${GCM_APPS_RUN_DIR}/${name}.json" "0644" \
+            "${state_json}"$'\n'
+        force_remove "${pending_file}"
+        _GCM_APP_UP_PENDING=""
+        _app_sync_root_nft "${cfg_dir}"
+        _GCM_APP_UP_COMMITTED=1
+    }
+    with_flock "${apps_lock}" _app_up_commit
 
     force_remove "${tmp_dir}"
     gcm_pop_trap
@@ -567,8 +604,8 @@ _app_down() {
 
     [[ -n "${vp_if}" ]] && ip link del "${vp_if}" 2>/dev/null || true
     ip netns del "${ns}" 2>/dev/null || true
-    force_remove "${st_file}" "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" \
-        "/etc/netns/${ns}"
+    force_remove "${st_file}" "${GCM_APPS_RUN_DIR}/${name}.pending" \
+        "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" "/etc/netns/${ns}"
     _app_sync_root_nft "${GCM_CONFIG_DIR:-/etc/gcm}"
     log_info "Stopped app namespace ns_app_${name}."
 }
@@ -702,7 +739,7 @@ gcm_cmd_app() {
         ;;
     login)
         (($# >= 1)) || die "Usage: gcm app login <name> [options]"
-        with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" _app_login "$@"
+        _app_login "$@"
         ;;
     logout)
         (($# >= 1)) || die "Usage: gcm app logout <name> [-p|--purge-keys]"
@@ -713,7 +750,7 @@ gcm_cmd_app() {
         ;;
     up)
         (($# == 1)) || die "Usage: gcm app up <name>"
-        with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" _app_up "$1"
+        _app_up "$1"
         ;;
     -h | --help | help) _app_usage ;;
     *) die "Unknown app action '${action}'. Run 'gcm app --help'." ;;

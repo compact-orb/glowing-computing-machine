@@ -501,12 +501,24 @@ p2p_register_device() {
         return 0
     fi
 
+    local tmp_dir stage_dir resp_file hdr_file req_id
+    gcm_mktemp_dir tmp_dir
+    stage_dir="${tmp_dir}/stage"
+    create_directory "${stage_dir}"
+
     local key_file="${cfg_dir}/wg_p2p.key"
     local pub_file="${cfg_dir}/wg_p2p.pub"
-    ensure_wg_keypair "${key_file}" "${pub_file}" "0600"
-
-    local wg_pub
-    wg_pub="$(<"${pub_file}")"
+    local wg_pub=""
+    if [[ ! -r "${key_file}" ]]; then
+        ensure_wg_keypair "${stage_dir}/wg_p2p.key" \
+            "${stage_dir}/wg_p2p.pub" "0600"
+        wg_pub="$(<"${stage_dir}/wg_p2p.pub")"
+    elif [[ ! -r "${pub_file}" ]]; then
+        wg_pub="$(wg pubkey <"${key_file}")"
+        write_secret_file "${stage_dir}/wg_p2p.pub" "0600" "${wg_pub}"$'\n'
+    else
+        wg_pub="$(<"${pub_file}")"
+    fi
     wg_pub="${wg_pub//[$'\r\n ']/}"
     is_valid_b64_key "${wg_pub}" ||
         die "Invalid WireGuard public key in '${pub_file}'."
@@ -534,8 +546,6 @@ p2p_register_device() {
             }'
     )"
 
-    local tmp_dir resp_file hdr_file req_id
-    gcm_mktemp_dir tmp_dir
     resp_file="${tmp_dir}/register.json"
     hdr_file="${tmp_dir}/register.hdr"
     generate_uuid req_id
@@ -577,20 +587,32 @@ p2p_register_device() {
             "${P2P_SUBNET}"
     )" || die "Registration peer snapshot failed validation."
 
-    write_secret_file "${cfg_dir}/p2p.token" "0600" "${bearer_tok}"
+    _p2p_register_commit() {
+        if [[ -r "${stage_dir}/wg_p2p.key" ]]; then
+            write_file_atomic "${key_file}" "0600" \
+                <"${stage_dir}/wg_p2p.key"
+        fi
+        if [[ -r "${stage_dir}/wg_p2p.pub" ]]; then
+            write_file_atomic "${pub_file}" "0600" \
+                <"${stage_dir}/wg_p2p.pub"
+        fi
+        write_secret_file "${cfg_dir}/p2p.token" "0600" "${bearer_tok}"
 
-    CONTROL_URL="${control_url}"
-    P2P_ASSIGNED_IP="${assigned_ip}"
-    P2P_DEVICE_ID="${device_id}"
-    _p2p_write_env "${cfg_dir}"
+        CONTROL_URL="${control_url}"
+        P2P_ASSIGNED_IP="${assigned_ip}"
+        P2P_DEVICE_ID="${device_id}"
+        _p2p_write_env "${cfg_dir}"
 
-    force_remove "${state_dir}/p2p_endpoint"
-    if command -v systemctl >/dev/null 2>&1 &&
-        systemctl is-active --quiet gcm-sync.service 2>/dev/null; then
-        systemctl stop gcm-sync.service ||
-            log_warn "Failed to stop gcm-sync.service before seeding peers."
-    fi
-    _p2p_seed_sync_dirs "${filtered_snap}" "${rev}"
+        force_remove "${state_dir}/p2p_endpoint"
+        if command -v systemctl >/dev/null 2>&1 &&
+            systemctl is-active --quiet gcm-sync.service 2>/dev/null; then
+            systemctl stop gcm-sync.service ||
+                log_warn "Failed to stop gcm-sync.service before seeding peers."
+        fi
+        _p2p_seed_sync_dirs "${filtered_snap}" "${rev}"
+    }
+    with_flock "${state_dir}/state.lock" _p2p_register_commit
+
     force_remove "${tmp_dir}"
     gcm_pop_trap
 
@@ -1009,10 +1031,8 @@ _p2p_cmd_login() {
         set_permissions 0700 "${p2p_cfg}" "${p2p_st}"
     fi
     local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
-    with_flock "${rec_lock}" \
-        with_flock "${GCM_STATE_DIR}/state.lock" \
-        ws_login_interactive "${p2p_cfg}" "${p2p_st}" "${username}" \
-        "${force_init}"
+    ws_login_interactive "${p2p_cfg}" "${p2p_st}" "${username}" \
+        "${force_init}" "${rec_lock}" "${GCM_STATE_DIR}/state.lock"
 }
 
 _p2p_cmd_logout() {
@@ -1044,8 +1064,7 @@ _p2p_cmd_register() {
 
     ((${GCM_DRY_RUN:-0} == 1)) || require_root
     require_commands curl jq openssl wg ip
-    with_flock "${GCM_STATE_DIR}/state.lock" \
-        p2p_register_device "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
+    p2p_register_device "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
         "${control_url}" "${device_id}"
 }
 
