@@ -550,12 +550,19 @@ int_to_ipv4() {
 }
 
 ipv4_host_mask() {
-    local prefix="${1:?missing prefix}"
-    local host_bits=$((32 - 10#${prefix}))
-    if ((host_bits == 32)); then
-        printf '4294967295\n'
+    local _hm_prefix="${1:?missing prefix}"
+    local _hm_out="${2:-}"
+    local _hm_bits=$((32 - 10#${_hm_prefix}))
+    local _hm_val
+    if ((_hm_bits == 32)); then
+        _hm_val=4294967295
     else
-        printf '%u\n' $(((1 << host_bits) - 1))
+        _hm_val=$(((1 << _hm_bits) - 1))
+    fi
+    if [[ -n "${_hm_out}" ]]; then
+        printf -v "${_hm_out}" '%u' "${_hm_val}"
+    else
+        printf '%u\n' "${_hm_val}"
     fi
 }
 
