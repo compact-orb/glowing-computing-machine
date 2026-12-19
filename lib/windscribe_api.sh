@@ -8,6 +8,17 @@ readonly WS_APP_VER="2.26.4"
 readonly WS_AWG_VER="2.0.0"
 readonly WS_PLATFORM="linux_deb_x64_cli"
 readonly WS_SIG_TOKEN="if_you_copy_this_you_might_die_a_painful_death"
+readonly _WS_JQ_STRIP_CTRL='
+    def strip_ctrl:
+        tostring
+        | gsub("(\u001b\\]|\u009d)[^\u0007\u001b\u009c]*" +
+            "(\u0007|\u001b\\\\|\u009c)"; "")
+        | gsub("(\u001b\\[|\u009b)[0-?]*[ -/]*[@-~]"; "")
+        | gsub("(\u001b[PX^_]|[\u0090\u0098\u009e\u009f])" +
+            "[^\u001b\u009c]*(\u001b\\\\|\u009c)"; "")
+        | gsub("\u001b[@-Z\\\\-_]"; "")
+        | gsub("[\u0000-\u001f\u007f-\u009f]"; "");
+'
 
 _ws_api_base() {
     printf '%s' "${WS_API_BASE:-https://api.windscribe.com}"
@@ -321,7 +332,8 @@ ws_wg_init() {
 _ws_check_api_json() {
     local f="$1"
     local ec
-    ec="$(jq -r '.errorCode // 0' "${f}" 2>/dev/null || printf 'bad')"
+    ec="$(jq -r "${_WS_JQ_STRIP_CTRL} (.errorCode // 0) | strip_ctrl" \
+        "${f}" 2>/dev/null || printf 'bad')"
     [[ "${ec}" != "bad" ]] || die "Invalid JSON returned from ${f##*/}"
     if [[ "${ec}" == "701" ]]; then
         die "Windscribe session expired (701);" \
@@ -329,7 +341,9 @@ _ws_check_api_json() {
     fi
     if [[ "${ec}" != "0" ]]; then
         local em
-        em="$(jq -r '.errorMessage // "error"' "${f}")"
+        em="$(jq -r \
+            "${_WS_JQ_STRIP_CTRL} (.errorMessage // \"error\") | strip_ctrl" \
+            "${f}" 2>/dev/null || printf 'error')"
         die "Inventory fetch failed on ${f##*/} (${ec}): ${em}"
     fi
 }
@@ -616,8 +630,8 @@ ws_fetch_awg_params() {
         return 1
     fi
     local ec
-    ec="$(jq -r '.errorCode // 0' "${raw_f}" 2>/dev/null ||
-        printf 'parse_err')"
+    ec="$(jq -r "${_WS_JQ_STRIP_CTRL} (.errorCode // 0) | strip_ctrl" \
+        "${raw_f}" 2>/dev/null || printf 'parse_err')"
     if [[ "${ec}" == "parse_err" ]]; then
         force_remove "${tmp_dir}"
         gcm_pop_trap
@@ -626,8 +640,9 @@ ws_fetch_awg_params() {
     fi
     if [[ "${ec}" != "0" ]]; then
         local em
-        em="$(jq -r '.errorMessage // "error"' "${raw_f}" 2>/dev/null ||
-            printf 'error')"
+        em="$(jq -r \
+            "${_WS_JQ_STRIP_CTRL} (.errorMessage // \"error\") | strip_ctrl" \
+            "${raw_f}" 2>/dev/null || printf 'error')"
         force_remove "${tmp_dir}"
         gcm_pop_trap
         _ws_fa_fail "${_fa_errvar}" "API error ${ec}: ${em}"
@@ -681,8 +696,10 @@ ws_fetch_awg_params() {
             }
         ) as $p (
             {params: [], warnings: []};
-            (check_fields |
-                map(select(($p[.] | valid_ascii) | not)) | .[0]) as $bad |
+            ((check_fields |
+                map(select(($p[.] | valid_ascii) | not)) | .[0]) //
+                (if ($p.countries | all(valid_ascii)) then null
+                 else "countries" end)) as $bad |
             if $bad == null then
                 .params += [$p]
             elif ($bad == "id" or $bad == "title") then
@@ -1084,15 +1101,19 @@ ws_list_awg_presets() {
         write_file_atomic "${state_dir}/awg_presets.json" "0600" \
         <"${presets_f}"
 
-    jq -r '
+    jq -r "${_WS_JQ_STRIP_CTRL}"'
         .params[] |
         [
-            .id,
-            .title,
-            (if (.countries | length) > 0 then (.countries | join(","))
+            (.id // "" | strip_ctrl),
+            (.title // "" | strip_ctrl),
+            (if (.countries | type == "array") and ((.countries | length) > 0)
+             then (
+                 [.countries[] | strip_ctrl | select(. != "")] |
+                 if length > 0 then join(",") else "-" end
+             )
              else "-" end),
-            (.jc | tostring),
-            "\(.s1)/\(.s2)/\(.s3)/\(.s4)",
+            (.jc | tostring | strip_ctrl),
+            ("\(.s1)/\(.s2)/\(.s3)/\(.s4)" | strip_ctrl),
             ([.i1, .i2, .i3, .i4, .i5] | map(select(. != "")) | length |
              tostring)
         ] | @tsv
@@ -1108,12 +1129,16 @@ ws_list_awg_presets() {
         local eff_f="${tmp_dir}/effective.json"
         ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${state_dir}" \
             "${WS_AWG_PRESET:-}" "" "${eff_f}" 1
-        jq -r '
-            "Effective: title=\(.title) id=\(.id) source=\(.source)" +
+        jq -r "${_WS_JQ_STRIP_CTRL}"'
+            "Effective: title=\(.title // "" | strip_ctrl)" +
+            " id=\(.id // "" | strip_ctrl)" +
+            " source=\(.source // "" | strip_ctrl)" +
             " jc=\(.jc) jmin=\(.jmin) jmax=\(.jmax)" +
             " s=\(.s1)/\(.s2)/\(.s3)/\(.s4)" +
-            " overrides=\(if (.overrides | length) > 0
-                then (.overrides | join(",")) else "none" end)"
+            " overrides=\(if (.overrides | type == "array") and
+                ((.overrides | length) > 0)
+                then ([.overrides[] | strip_ctrl] | join(","))
+                else "none" end)"
         ' "${eff_f}"
     fi
     force_remove "${tmp_dir}"
@@ -1171,7 +1196,10 @@ ws_list_locations() {
         --null-input \
         --slurpfile locs_a "${locs_f}" \
         --slurpfile pmap_a "${pmap_f}" \
-        --slurpfile srvs_a "${srvs_f}" '
+        --slurpfile srvs_a "${srvs_f}" "${_WS_JQ_STRIP_CTRL}"'
+        def clean_field:
+            if . == null then "-"
+            else (strip_ctrl | if . == "" then "-" else . end) end;
         ($pmap_a[0].data.portmap[] | select(.heading == "WireGuard")) as $wg |
         ($wg.use // "") as $use |
         ($loc_f | ascii_downcase) as $lf |
@@ -1212,13 +1240,13 @@ ws_list_locations() {
             )
           ) as $s |
           {
-            cc: ($l.country_code // "-"),
-            city: ($d.city // "-"),
-            nick: ($d.nick // "-"),
-            host: ($s.host // "-"),
-            ping_ip: ($s.ip // "-"),
-            wg_ip: ($s[$use] // "-"),
-            load: ($s.net_load // 100),
+            cc: ($l.country_code | clean_field),
+            city: ($d.city | clean_field),
+            nick: ($d.nick | clean_field),
+            host: ($s.host | clean_field),
+            ping_ip: ($s.ip | clean_field),
+            wg_ip: ($s[$use] | clean_field),
+            load: ((($s.net_load // 100) | tonumber?) // 100),
             p2p: (if ($d.p2p // 0) != 0 then "yes" else "no" end)
           }
         ]
