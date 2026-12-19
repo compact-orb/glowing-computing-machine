@@ -43,6 +43,7 @@ lint:
 
 test:
 	$(MAKE) -C control-server test
+	./tests/test_curl_tls_args.sh
 	./tests/unit_hashed_cidr.sh
 	./tests/test_delta_fingerprints.sh
 	./tests/test_windscribe_api.sh
