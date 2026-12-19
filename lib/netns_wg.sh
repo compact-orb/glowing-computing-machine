@@ -207,22 +207,58 @@ _apply_outer_wg_link() {
     is_valid_b64_key "${psk_val}" || die "Invalid preshared key for ${iface}."
 
     local jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5
-    jc="$(jq -r '.jc // 0' "${awg_json}")"
-    jmin="$(jq -r '.jmin // 0' "${awg_json}")"
-    jmax="$(jq -r '.jmax // 0' "${awg_json}")"
-    s1="$(jq -r '.s1 // 0' "${awg_json}")"
-    s2="$(jq -r '.s2 // 0' "${awg_json}")"
-    s3="$(jq -r '.s3 // 0' "${awg_json}")"
-    s4="$(jq -r '.s4 // 0' "${awg_json}")"
-    h1="$(jq -r '.h1 // ""' "${awg_json}")"
-    h2="$(jq -r '.h2 // ""' "${awg_json}")"
-    h3="$(jq -r '.h3 // ""' "${awg_json}")"
-    h4="$(jq -r '.h4 // ""' "${awg_json}")"
-    i1="$(jq -r '.i1 // ""' "${awg_json}")"
-    i2="$(jq -r '.i2 // ""' "${awg_json}")"
-    i3="$(jq -r '.i3 // ""' "${awg_json}")"
-    i4="$(jq -r '.i4 // ""' "${awg_json}")"
-    i5="$(jq -r '.i5 // ""' "${awg_json}")"
+    local jq_fd="" jq_pid="" jq_rc=0 read_rc=0
+    exec {jq_fd}< <(
+        jq -j '
+            [
+                (.jc // 0),
+                (.jmin // 0),
+                (.jmax // 0),
+                (.s1 // 0),
+                (.s2 // 0),
+                (.s3 // 0),
+                (.s4 // 0),
+                (.h1 // ""),
+                (.h2 // ""),
+                (.h3 // ""),
+                (.h4 // ""),
+                (.i1 // ""),
+                (.i2 // ""),
+                (.i3 // ""),
+                (.i4 // ""),
+                (.i5 // "")
+            ] | map(
+                tostring |
+                if contains("\u0000") then
+                    error("NUL byte in AWG field")
+                else . end
+            ) | .[] | . + "\u0000"
+        ' "${awg_json}"
+    )
+    jq_pid=$!
+    {
+        IFS= read -r -d '' jc &&
+            IFS= read -r -d '' jmin &&
+            IFS= read -r -d '' jmax &&
+            IFS= read -r -d '' s1 &&
+            IFS= read -r -d '' s2 &&
+            IFS= read -r -d '' s3 &&
+            IFS= read -r -d '' s4 &&
+            IFS= read -r -d '' h1 &&
+            IFS= read -r -d '' h2 &&
+            IFS= read -r -d '' h3 &&
+            IFS= read -r -d '' h4 &&
+            IFS= read -r -d '' i1 &&
+            IFS= read -r -d '' i2 &&
+            IFS= read -r -d '' i3 &&
+            IFS= read -r -d '' i4 &&
+            IFS= read -r -d '' i5
+    } <&"${jq_fd}" || read_rc=$?
+    exec {jq_fd}<&-
+    wait "${jq_pid}" || jq_rc=$?
+    if ((jq_rc != 0 || read_rc != 0)); then
+        die "Failed to parse AmneziaWG preset JSON for ${iface}."
+    fi
 
     local fk fv
     for fk in h1 h2 h3 h4 i1 i2 i3 i4 i5; do
