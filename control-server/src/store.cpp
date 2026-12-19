@@ -662,6 +662,12 @@ INSERT OR IGNORE INTO meta (key, value) VALUES ('revision', '0');
             if (purged > 0 && !bump_revision_locked(&new_rev, &mig_err)) {
                 break;
             }
+            if (!exec_sql(
+                    "CREATE INDEX IF NOT EXISTS idx_devices_token_hash "
+                    "ON devices(token_hash);",
+                    &mig_err)) {
+                break;
+            }
             if (!tx.commit(&mig_err)) {
                 break;
             }
