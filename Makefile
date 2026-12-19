@@ -50,6 +50,7 @@ test:
 	./tests/test_p2p_control.sh
 	./tests/test_sse_bounds.sh
 	./tests/test_lock_contention.sh
+	./tests/test_rule_del_batch.sh
 	python3 -m unittest tests/test_control_server.py -v
 
 install: control-server
