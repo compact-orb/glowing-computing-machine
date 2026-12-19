@@ -746,4 +746,290 @@ _assert_inv_fault "/Inventory/servers:701" \
 _assert_inv_fault "/Inventory/servers:error500" \
     "Inventory fetch failed on f_err500_sr.json (500): Injected error" "err500"
 
+# 11. Terminal escape sequence sanitization (CWE-150).
+esc_dir="${tmp_dir}/esc_test"
+create_directory "${esc_dir}" "${esc_dir}/cfg" "${esc_dir}/st"
+cat >"${esc_dir}/cfg/auth.env" <<'EOF'
+SESSION_AUTH_HASH=valid-sess-hash
+DEVICE_ID_INET=dev-esc-test
+WS_IS_PREMIUM=1
+EOF
+printf 'WS_PROTOCOL=amneziawg\nWS_AWG_PRESET=p_ok\n' \
+    >"${esc_dir}/cfg/config.env"
+esc_port_f="${esc_dir}/port"
+esc_mode_f="${esc_dir}/mode"
+printf 'normal\n' >"${esc_mode_f}"
+esc_pid=""
+_stop_esc_srv() {
+    if [[ -n "${esc_pid}" ]]; then
+        kill "${esc_pid}" 2>/dev/null || true
+        wait "${esc_pid}" 2>/dev/null || true
+    fi
+}
+gcm_push_trap "_stop_esc_srv"
+python3 - "${esc_port_f}" "${esc_mode_f}" <<'PY' &
+import http.server
+import json
+import pathlib
+import socketserver
+import sys
+from urllib.parse import urlparse
+
+port_path = pathlib.Path(sys.argv[1])
+mode_path = pathlib.Path(sys.argv[2])
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def _send(self, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        mode = mode_path.read_text().strip()
+        if mode == "err":
+            return self._send(
+                {
+                    "errorCode": 500,
+                    "errorMessage": (
+                        "\x1b]0;ERR_TITLE\x07\x1b[31mBadErr\x1b[0m"
+                    ),
+                }
+            )
+        if path == "/PortMap":
+            return self._send(
+                {
+                    "data": {
+                        "portmap": [
+                            {
+                                "heading": "WireGuard",
+                                "use": "ip3",
+                                "ports": ["443"],
+                            }
+                        ]
+                    }
+                }
+            )
+        if path == "/Inventory/locations":
+            return self._send(
+                {
+                    "data": {
+                        "locations": [
+                            {
+                                "id": 1,
+                                "name": "US",
+                                "country_code": "\x1b[33mUS\x1b[0m",
+                                "short_name": "US",
+                                "datacenters": [
+                                    {
+                                        "id": 10,
+                                        "city": (
+                                            "\x1b]0;INERT_LOC_TITLE\x07"
+                                            "TestCity"
+                                        ),
+                                        "nick": "\x1b[31mINERT_NICK\x1b[0m",
+                                        "iata": "TST",
+                                        "status": 1,
+                                        "p2p": 1,
+                                        "premium": 0,
+                                        "wg_pubkey": "A" * 43 + "=",
+                                    }
+                                ],
+                            },
+                            {
+                                "id": 2,
+                                "name": "DE",
+                                "country_code": "DE",
+                                "short_name": "DE",
+                                "datacenters": [
+                                    {
+                                        "id": 20,
+                                        "city": "M\u00fcnchen",
+                                        "nick": "Z\u00fcrich",
+                                        "iata": "MUC",
+                                        "status": 1,
+                                        "p2p": 1,
+                                        "premium": 0,
+                                        "wg_pubkey": "A" * 43 + "=",
+                                    }
+                                ],
+                            },
+                        ]
+                    }
+                }
+            )
+        if path == "/Inventory/servers":
+            return self._send(
+                {
+                    "data": {
+                        "servers": [
+                            {
+                                "id": 100,
+                                "host": "\x1b[32mtest.ws.example\x1b[0m",
+                                "ip": "198.51.100.70\x07",
+                                "ip3": "198.51.100.71\x1b[0m",
+                                "dc_id": 10,
+                                "net_load": 10,
+                            },
+                            {
+                                "id": 101,
+                                "host": "muc.ws.example",
+                                "ip": "198.51.100.72",
+                                "ip3": "198.51.100.73",
+                                "dc_id": 20,
+                                "net_load": 12,
+                            },
+                        ]
+                    }
+                }
+            )
+        if path == "/UnblockParams/amneziawg":
+            return self._send(
+                {
+                    "data": {
+                        "params": [
+                            {
+                                "id": "p_ok",
+                                "title": "SafePreset",
+                                "countries": ["US"],
+                                "Jc": 4,
+                                "Jmin": 40,
+                                "Jmax": 70,
+                                "S1": 15,
+                                "S2": 30,
+                                "S3": 0,
+                                "S4": 0,
+                                "H1": "100",
+                                "H2": "200",
+                                "H3": "300",
+                                "H4": "400",
+                                "I1": "<t>",
+                            },
+                            {
+                                "id": "p_empty",
+                                "title": "NoCountries",
+                                "countries": None,
+                                "Jc": 4,
+                                "Jmin": 40,
+                                "Jmax": 70,
+                                "S1": 15,
+                                "S2": 30,
+                                "S3": 0,
+                                "S4": 0,
+                                "H1": "100",
+                                "H2": "200",
+                                "H3": "300",
+                                "H4": "400",
+                                "I1": "<t>",
+                            },
+                            {
+                                "id": "p_bad_c",
+                                "title": "BadCountries",
+                                "countries": [
+                                    "\x1b]0;INERT_AWG_TITLE\x07US"
+                                ],
+                                "Jc": 4,
+                                "Jmin": 40,
+                                "Jmax": 70,
+                                "S1": 15,
+                                "S2": 30,
+                                "S3": 0,
+                                "S4": 0,
+                                "H1": "100",
+                                "H2": "200",
+                                "H3": "300",
+                                "H4": "400",
+                                "I1": "<t>",
+                            },
+                        ]
+                    }
+                }
+            )
+        return self._send({"errorCode": 404, "errorMessage": "Not found"})
+
+    def log_message(self, *args):
+        pass
+
+
+srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+port_path.write_text(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+esc_pid="$!"
+for ((_i = 0; _i < 50; _i++)); do
+    if [[ -s "${esc_port_f}" ]]; then
+        break
+    fi
+    sleep 0.05
+done
+[[ -s "${esc_port_f}" ]] || die "Escape test server failed to start"
+esc_url="http://127.0.0.1:$(<"${esc_port_f}")"
+
+loc_bytes_f="${esc_dir}/loc.out"
+WS_API_BASE="${esc_url}" ws_list_locations "${esc_dir}/cfg" 0 >"${loc_bytes_f}"
+
+awg_bytes_f="${esc_dir}/awg.out"
+awg_warn_f="${esc_dir}/awg.err"
+config_load "${esc_dir}/cfg"
+WS_API_BASE="${esc_url}" ws_list_awg_presets "${esc_dir}/cfg" "${esc_dir}/st" \
+    >"${awg_bytes_f}" 2>"${awg_warn_f}"
+
+printf 'err\n' >"${esc_mode_f}"
+awg_api_err=""
+if WS_API_BASE="${esc_url}" ws_fetch_awg_params "valid-sess-hash" \
+    "${esc_dir}/err_awg.json" awg_api_err 2>/dev/null; then
+    die "Expected ws_fetch_awg_params to fail on error500"
+fi
+inv_err_f="${esc_dir}/inv.err"
+if (WS_API_BASE="${esc_url}" _ws_fetch_inventory "valid-sess-hash" \
+    "${esc_dir}/e_pm.json" "${esc_dir}/e_lo.json" \
+    "${esc_dir}/e_sr.json") 2>"${inv_err_f}"; then
+    die "Expected _ws_fetch_inventory to fail on error500"
+fi
+
+python3 - "${loc_bytes_f}" "${awg_bytes_f}" "${awg_warn_f}" \
+    "${inv_err_f}" "${awg_api_err}" <<'PY'
+import pathlib
+import sys
+
+loc_b = pathlib.Path(sys.argv[1]).read_bytes()
+awg_b = pathlib.Path(sys.argv[2]).read_bytes()
+warn_b = pathlib.Path(sys.argv[3]).read_bytes()
+inv_err_b = pathlib.Path(sys.argv[4]).read_bytes()
+awg_err_b = sys.argv[5].encode()
+
+for name, data in [
+    ("ws_list_locations", loc_b),
+    ("ws_list_awg_presets", awg_b),
+    ("awg_warn", warn_b),
+    ("_ws_check_api_json", inv_err_b),
+    ("ws_fetch_awg_params_err", awg_err_b),
+]:
+    assert b"\x1b" not in data, f"{name} contained ESC byte: {data!r}"
+    assert b"\x07" not in data, f"{name} contained BEL byte: {data!r}"
+
+loc_s = loc_b.decode("utf-8")
+assert "TestCity" in loc_s and "INERT_LOC_TITLE" not in loc_s, loc_s
+assert "INERT_NICK" in loc_s and "test.ws.example" in loc_s, loc_s
+assert "M\u00fcnchen" in loc_s and "Z\u00fcrich" in loc_s, loc_s
+
+awg_s = awg_b.decode("utf-8")
+assert "SafePreset" in awg_s and "NoCountries" in awg_s, awg_s
+assert "BadCountries" not in awg_s and "INERT_AWG_TITLE" not in awg_s, awg_s
+assert "p_empty" in awg_s and " - " in awg_s, awg_s
+
+warn_s = warn_b.decode("utf-8")
+assert "Dropping AWG preset 'BadCountries' (non-printable COUNTRIES)." in warn_s
+
+assert b"BadErr" in inv_err_b and b"ERR_TITLE" not in inv_err_b, inv_err_b
+assert b"BadErr" in awg_err_b and b"ERR_TITLE" not in awg_err_b, awg_err_b
+PY
+
+_stop_esc_srv
+esc_pid=""
+
 printf 'All test_windscribe_api.sh tests passed.\n'
