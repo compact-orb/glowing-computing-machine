@@ -3,9 +3,9 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <iostream>
 #include <limits>
 #include <openssl/crypto.h>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -142,6 +142,79 @@ bool parse_nonneg_int64(std::string_view sv, std::int64_t *out) {
     return true;
 }
 
+bool parse_optional_endpoint_mode(const nlohmann::json &j, EndpointMode *out,
+                                  std::string *err_msg) {
+    if (!j.contains("endpoint_mode") || j["endpoint_mode"].is_null()) {
+        *out = EndpointMode::kEpf;
+        return true;
+    }
+    if (!j["endpoint_mode"].is_string()) {
+        *err_msg = "endpoint_mode must be a string";
+        return false;
+    }
+    auto parsed = parse_endpoint_mode(j["endpoint_mode"].get<std::string>());
+    if (!parsed.has_value()) {
+        *err_msg = "endpoint_mode must be 'epf' or 'direct'";
+        return false;
+    }
+    *out = *parsed;
+    return true;
+}
+
+bool parse_x_real_ip_ipv4(const http::request<http::string_body> &req,
+                          std::string *out_ip, std::string *err_code,
+                          std::string *err_msg) {
+    if (req.count("X-Real-IP") > 1) {
+        *err_code = "invalid_client_ip";
+        *err_msg = "Duplicate X-Real-IP headers";
+        return false;
+    }
+    auto it = req.find("X-Real-IP");
+    if (it == req.end()) {
+        *err_code = "missing_client_ip";
+        *err_msg = "Missing X-Real-IP header";
+        return false;
+    }
+    std::string_view raw = to_sv(it->value());
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) {
+        raw.remove_suffix(1);
+    }
+    if (raw.empty()) {
+        *err_code = "missing_client_ip";
+        *err_msg = "Empty X-Real-IP header";
+        return false;
+    }
+    constexpr std::string_view kV4Mapped = "::ffff:";
+    if (raw.size() > kV4Mapped.size()) {
+        bool match = true;
+        for (std::size_t i = 0; i < kV4Mapped.size(); ++i) {
+            if (std::tolower(static_cast<unsigned char>(raw[i])) !=
+                kV4Mapped[i]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            raw.remove_prefix(kV4Mapped.size());
+        }
+    }
+    if (!parse_ipv4(raw)) {
+        *err_code = "non_ipv4_client_ip";
+        *err_msg = "Direct-WAN P2P requires an IPv4 client address";
+        return false;
+    }
+    if (!is_public_unicast_ipv4(raw)) {
+        *err_code = "non_public_client_ip";
+        *err_msg = "Direct-WAN P2P requires a public unicast IPv4 address";
+        return false;
+    }
+    *out_ip = std::string(raw);
+    return true;
+}
+
 } // namespace
 
 ServerConfig::~ServerConfig() {
@@ -169,13 +242,12 @@ std::size_t SseHub::device_client_count(const std::string &device_id) const {
     return count;
 }
 
-void SseHub::add_session(const std::shared_ptr<SseSession> &sess) {
+void SseHub::add_session(const std::shared_ptr<SseSession> &sess,
+                         std::int64_t initial_revision) {
     bool was_empty = sessions_.empty();
     sessions_.insert(sess);
     if (was_empty) {
-        if (auto rev = store_.current_revision(); rev.has_value()) {
-            last_seen_revision_ = *rev;
-        }
+        last_seen_revision_ = initial_revision;
         arm_poll_timer();
     }
 }
@@ -208,6 +280,28 @@ void SseHub::broadcast_snapshot(const Snapshot &snap) {
     }
 }
 
+void SseHub::evict_device_sessions(
+    const std::string &device_id,
+    std::optional<std::string_view> keep_token_hash) {
+    std::vector<std::shared_ptr<SseSession>> current(sessions_.begin(),
+                                                     sessions_.end());
+    for (const auto &sess : current) {
+        if (sess->device_id() != device_id) {
+            continue;
+        }
+        if (keep_token_hash.has_value() &&
+            constant_time_equal(sess->token_hash(), *keep_token_hash)) {
+            continue;
+        }
+        std::cerr << "sse_evict device=" << device_id
+                  << " reason="
+                  << (keep_token_hash.has_value() ? "token_rotated"
+                                                  : "removed")
+                  << "\n";
+        sess->close();
+    }
+}
+
 void SseHub::sync_from_db() {
     auto rev = store_.current_revision();
     if (!rev.has_value()) {
@@ -226,15 +320,14 @@ void SseHub::sync_from_db() {
     if (!snap.has_value()) {
         return;
     }
-    std::unordered_set<std::string> active_ids;
-    active_ids.reserve(snap->peers.size());
-    for (const auto &peer : snap->peers) {
-        active_ids.insert(peer.device_id);
-    }
     std::vector<std::shared_ptr<SseSession>> current(sessions_.begin(),
                                                      sessions_.end());
     for (const auto &sess : current) {
-        if (active_ids.find(sess->device_id()) == active_ids.end()) {
+        auto it = snap->active_token_hashes.find(sess->device_id());
+        if (it == snap->active_token_hashes.end() ||
+            !constant_time_equal(sess->token_hash(), it->second)) {
+            std::cerr << "sse_evict device=" << sess->device_id()
+                      << " reason=token_inactive\n";
             sess->close();
         }
     }
@@ -272,20 +365,22 @@ void SseHub::arm_poll_timer() {
 
 SseSession::SseSession(stream_protocol::socket socket, SseHub &hub,
                        Store &store, const ServerConfig &cfg,
-                       std::string device_id, std::string request_id,
+                       std::string device_id, std::string token_hash,
+                       std::string request_id,
                        std::optional<std::int64_t> last_event_id)
     : socket_(std::move(socket)),
       hub_(hub),
       store_(store),
       cfg_(cfg),
       device_id_(std::move(device_id)),
+      token_hash_(std::move(token_hash)),
       request_id_(std::move(request_id)),
       last_event_id_(last_event_id),
       ping_timer_(socket_.get_executor()),
       max_age_timer_(socket_.get_executor()) {}
 
-void SseSession::start() {
-    hub_.add_session(shared_from_this());
+void SseSession::start(Snapshot initial_snap) {
+    hub_.add_session(shared_from_this(), initial_snap.revision);
 
     std::string hdr =
         "HTTP/1.1 200 OK\r\n"
@@ -299,14 +394,10 @@ void SseSession::start() {
     enqueue_frame(std::move(hdr));
 
     if (!closed_) {
-        auto snap = store_.get_snapshot();
-        if (!snap.has_value()) {
-            close();
-            return;
-        }
-        if (!last_event_id_.has_value() || *last_event_id_ != snap->revision) {
+        if (!last_event_id_.has_value() ||
+            *last_event_id_ != initial_snap.revision) {
             enqueue_frame(
-                format_snapshot_frame(*snap, cfg_.dns, cfg_.p2p_port));
+                format_snapshot_frame(initial_snap, cfg_.dns, cfg_.p2p_port));
         } else {
             enqueue_frame(": connected\n\n");
         }
@@ -355,8 +446,12 @@ void SseSession::schedule_ping() {
             if (ec || self->closed_) {
                 return;
             }
-            auto revoked = self->store_.is_device_revoked(self->device_id_);
-            if (revoked.has_value() && *revoked) {
+            auto active =
+                self->store_.is_token_active(self->device_id_,
+                                             self->token_hash_);
+            if (active.has_value() && !*active) {
+                std::cerr << "sse_evict device=" << self->device_id_
+                          << " reason=ping_token_inactive\n";
                 self->close();
                 return;
             }
@@ -587,6 +682,8 @@ void HttpSession::handle_request(http::request<http::string_body> req) {
         handle_endpoint(req, req_id, keep_alive);
     } else if (path == "/v1/events") {
         handle_events(req, req_id, keep_alive);
+    } else if (path == "/v1/unregister") {
+        handle_unregister(req, req_id, keep_alive);
     } else {
         send_error(http::status::not_found, "not_found", "Unknown endpoint",
                    req_id, keep_alive);
@@ -618,6 +715,13 @@ void HttpSession::handle_register(const http::request<http::string_body> &req,
                    keep_alive);
         return;
     }
+    EndpointMode ep_mode = EndpointMode::kEpf;
+    std::string mode_err;
+    if (!parse_optional_endpoint_mode(j, &ep_mode, &mode_err)) {
+        send_error(http::status::bad_request, "bad_request", mode_err, req_id,
+                   keep_alive);
+        return;
+    }
     std::optional<std::string> ep_ip;
     std::optional<int> ep_port;
     if (j.contains("endpoint_ip") && !j["endpoint_ip"].is_null()) {
@@ -637,18 +741,47 @@ void HttpSession::handle_register(const http::request<http::string_body> &req,
         }
         ep_port = p;
     }
+    if (ep_mode == EndpointMode::kDirect) {
+        if (ep_ip.has_value()) {
+            send_error(http::status::unprocessable_entity, "invalid_endpoint",
+                       "endpoint_ip must be omitted or null in direct mode",
+                       req_id, keep_alive);
+            return;
+        }
+        if (ep_port.has_value()) {
+            if (*ep_port < 1 || *ep_port > 65535) {
+                send_error(http::status::unprocessable_entity,
+                           "invalid_endpoint", "Invalid endpoint port", req_id,
+                           keep_alive);
+                return;
+            }
+            std::string ip_val, ip_code, ip_msg;
+            if (!parse_x_real_ip_ipv4(req, &ip_val, &ip_code, &ip_msg)) {
+                send_error(http::status::unprocessable_entity, ip_code, ip_msg,
+                           req_id, keep_alive);
+                return;
+            }
+            ep_ip = std::move(ip_val);
+        }
+    }
 
     RegisterResult res = store_.register_device(
         j["device_id"].get<std::string>(),
-        j["wg_p2p_pubkey"].get<std::string>(), ep_ip, ep_port);
+        j["wg_p2p_pubkey"].get<std::string>(), ep_ip, ep_port, ep_mode);
     if (!res.ok) {
         send_error(static_cast<http::status>(res.http_status), res.error_code,
                    res.error_message, req_id, keep_alive);
         return;
     }
 
-    Snapshot snap{res.revision, res.peers};
+    hub_.evict_device_sessions(res.device_id, res.token_hash);
+    Snapshot snap{res.revision, res.peers, {}};
     hub_.broadcast_snapshot(snap);
+    std::cerr << "register req=" << req_id << " device=" << res.device_id
+              << " ip=" << res.assigned_ip
+              << " mode=" << endpoint_mode_to_string(ep_mode)
+              << " is_new=" << (res.is_new ? 1 : 0)
+              << " rev=" << res.revision << "\n";
 
     nlohmann::json peers_arr = nlohmann::json::array();
     for (const auto &p : res.peers) {
@@ -658,14 +791,19 @@ void HttpSession::handle_register(const http::request<http::string_body> &req,
         {"schema_version", 1},
         {"device_id", res.device_id},
         {"assigned_ip", res.assigned_ip},
-        {"bearer_token", res.bearer_token},
+        {"bearer_token", std::move(res.bearer_token)},
         {"revision", res.revision},
         {"dns", dns_policy_to_json(cfg_.dns)},
         {"p2p_port", cfg_.p2p_port > 0 ? nlohmann::json(cfg_.p2p_port)
                                        : nlohmann::json(nullptr)},
         {"peers", std::move(peers_arr)},
     };
-    send_json(http::status::ok, resp, req_id, keep_alive);
+    send_json(http::status::ok, resp, req_id, keep_alive, true);
+    auto &tok_ref = resp["bearer_token"].get_ref<std::string &>();
+    if (!tok_ref.empty()) {
+        OPENSSL_cleanse(tok_ref.data(), tok_ref.size());
+        tok_ref.clear();
+    }
 }
 
 void HttpSession::handle_endpoint(const http::request<http::string_body> &req,
@@ -679,8 +817,8 @@ void HttpSession::handle_endpoint(const http::request<http::string_body> &req,
     AuthResult auth =
         tok.has_value() ? store_.authenticate_token(*tok) : AuthResult{};
     if (!auth.ok) {
-        send_error(http::status::forbidden, "forbidden",
-                   "Invalid or revoked bearer token", req_id, keep_alive);
+        send_error(http::status::unauthorized, "invalid_token",
+                   "Invalid or removed bearer token", req_id, keep_alive);
         return;
     }
 
@@ -705,15 +843,16 @@ void HttpSession::handle_endpoint(const http::request<http::string_body> &req,
         }
     }
 
-    bool has_ip_key = j.contains("endpoint_ip");
-    bool has_port_key = j.contains("endpoint_port");
-    if (!has_ip_key && !has_port_key) {
-        send_error(http::status::bad_request, "bad_request",
-                   "endpoint_ip and endpoint_port are required", req_id,
+    EndpointMode ep_mode = EndpointMode::kEpf;
+    std::string mode_err;
+    if (!parse_optional_endpoint_mode(j, &ep_mode, &mode_err)) {
+        send_error(http::status::bad_request, "bad_request", mode_err, req_id,
                    keep_alive);
         return;
     }
 
+    bool has_ip_key = j.contains("endpoint_ip");
+    bool has_port_key = j.contains("endpoint_port");
     std::optional<std::string> ep_ip;
     std::optional<int> ep_port;
     if (has_ip_key && !j["endpoint_ip"].is_null()) {
@@ -734,29 +873,66 @@ void HttpSession::handle_endpoint(const http::request<http::string_body> &req,
         ep_port = p;
     }
 
-    if (!ep_ip.has_value() && !ep_port.has_value()) {
-        send_error(http::status::unprocessable_entity, "invalid_endpoint",
-                   "endpoint_ip and endpoint_port must be non-null", req_id,
-                   keep_alive);
-        return;
+    if (ep_mode == EndpointMode::kDirect) {
+        if (ep_ip.has_value()) {
+            send_error(http::status::unprocessable_entity, "invalid_endpoint",
+                       "endpoint_ip must be omitted or null in direct mode",
+                       req_id, keep_alive);
+            return;
+        }
+        if (!ep_port.has_value() || *ep_port < 1 || *ep_port > 65535) {
+            send_error(http::status::unprocessable_entity, "invalid_endpoint",
+                       "Valid endpoint_port is required in direct mode", req_id,
+                       keep_alive);
+            return;
+        }
+        std::string ip_val, ip_code, ip_msg;
+        if (!parse_x_real_ip_ipv4(req, &ip_val, &ip_code, &ip_msg)) {
+            send_error(http::status::unprocessable_entity, ip_code, ip_msg,
+                       req_id, keep_alive);
+            return;
+        }
+        ep_ip = std::move(ip_val);
+    } else {
+        if (!has_ip_key && !has_port_key) {
+            send_error(http::status::bad_request, "bad_request",
+                       "endpoint_ip and endpoint_port are required", req_id,
+                       keep_alive);
+            return;
+        }
+        if (!ep_ip.has_value() || !ep_port.has_value()) {
+            send_error(http::status::unprocessable_entity, "invalid_endpoint",
+                       "endpoint_ip and endpoint_port must be non-null", req_id,
+                       keep_alive);
+            return;
+        }
     }
 
-    EndpointResult res = store_.update_endpoint(auth.device_id, req_device_id,
-                                                ep_ip, ep_port);
+    EndpointResult res = store_.update_endpoint(
+        auth.device_id, auth.token_hash, req_device_id, ep_ip, ep_port,
+        ep_mode);
     if (!res.ok) {
         send_error(static_cast<http::status>(res.http_status), res.error_code,
                    res.error_message, req_id, keep_alive);
         return;
     }
 
-    if (auto snap = store_.get_snapshot(); snap.has_value()) {
-        hub_.broadcast_snapshot(*snap);
+    if (res.changed) {
+        if (auto snap = store_.get_snapshot(); snap.has_value()) {
+            hub_.broadcast_snapshot(*snap);
+        }
     }
 
     nlohmann::json resp = {
         {"schema_version", 1},
         {"device_id", auth.device_id},
         {"revision", res.revision},
+        {"endpoint_ip", res.resolved_ip.has_value()
+                            ? nlohmann::json(*res.resolved_ip)
+                            : nlohmann::json(nullptr)},
+        {"endpoint_port", res.resolved_port.has_value()
+                              ? nlohmann::json(*res.resolved_port)
+                              : nlohmann::json(nullptr)},
     };
     send_json(http::status::ok, resp, req_id, keep_alive);
 }
@@ -772,8 +948,8 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
     AuthResult auth =
         tok.has_value() ? store_.authenticate_token(*tok) : AuthResult{};
     if (!auth.ok) {
-        send_error(http::status::forbidden, "forbidden",
-                   "Invalid or revoked bearer token", req_id, false);
+        send_error(http::status::unauthorized, "invalid_token",
+                   "Invalid or removed bearer token", req_id, false);
         return;
     }
 
@@ -796,14 +972,87 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
         return;
     }
 
+    auto snap = store_.get_snapshot();
+    if (!snap.has_value()) {
+        send_error(http::status::internal_server_error, "db_error",
+                   "Failed to read snapshot", req_id, false);
+        return;
+    }
+    auto tok_it = snap->active_token_hashes.find(auth.device_id);
+    if (tok_it == snap->active_token_hashes.end() ||
+        !constant_time_equal(auth.token_hash, tok_it->second)) {
+        send_error(http::status::unauthorized, "invalid_token",
+                   "Invalid or removed bearer token", req_id, false);
+        return;
+    }
+
     auto sess = std::make_shared<SseSession>(
         std::move(socket_), hub_, store_, cfg_, std::move(auth.device_id),
-        req_id, last_event_id);
-    sess->start();
+        std::move(auth.token_hash), req_id, last_event_id);
+    sess->start(std::move(*snap));
+}
+
+void HttpSession::handle_unregister(
+    const http::request<http::string_body> &req, const std::string &req_id,
+    bool keep_alive) {
+    if (req.method() != http::verb::post) {
+        send_error(http::status::method_not_allowed, "method_not_allowed",
+                   "Method not allowed", req_id, keep_alive);
+        return;
+    }
+    auto tok = extract_bearer_token(req);
+    AuthResult auth =
+        tok.has_value() ? store_.authenticate_token(*tok) : AuthResult{};
+    if (!auth.ok) {
+        send_error(http::status::unauthorized, "invalid_token",
+                   "Invalid or removed bearer token", req_id, keep_alive);
+        return;
+    }
+    if (!req.body().empty()) {
+        nlohmann::json j;
+        if (!parse_json_object(req.body(), &j, req_id, keep_alive)) {
+            return;
+        }
+        if (j.contains("device_id") && !j["device_id"].is_null()) {
+            if (!j["device_id"].is_string()) {
+                send_error(http::status::bad_request, "bad_request",
+                           "device_id must be a string", req_id, keep_alive);
+                return;
+            }
+            if (j["device_id"].get<std::string>() != auth.device_id) {
+                send_error(http::status::forbidden, "device_mismatch",
+                           "device_id does not match bearer token", req_id,
+                           keep_alive);
+                return;
+            }
+        }
+    }
+
+    RemoveResult res = store_.remove_device(auth.device_id, auth.token_hash);
+    if (!res.ok) {
+        send_error(static_cast<http::status>(res.http_status), res.error_code,
+                   res.error_message, req_id, keep_alive);
+        return;
+    }
+
+    hub_.evict_device_sessions(auth.device_id, std::nullopt);
+    if (auto snap = store_.get_snapshot(); snap.has_value()) {
+        hub_.broadcast_snapshot(*snap);
+    }
+    std::cerr << "unregister req=" << req_id << " device=" << auth.device_id
+              << " ip=" << res.assigned_ip << " pub=" << res.pubkey_prefix
+              << " rev=" << res.revision << "\n";
+    nlohmann::json resp = {
+        {"schema_version", 1},
+        {"removed", auth.device_id},
+        {"revision", res.revision},
+    };
+    send_json(http::status::ok, resp, req_id, keep_alive);
 }
 
 void HttpSession::send_json(http::status status, const nlohmann::json &body,
-                            const std::string &req_id, bool keep_alive) {
+                            const std::string &req_id, bool keep_alive,
+                            bool cleanse_body) {
     auto res = std::make_shared<http::response<http::string_body>>(status, 11);
     res->set(http::field::content_type, "application/json");
     res->set(http::field::cache_control, "no-store");
@@ -815,9 +1064,13 @@ void HttpSession::send_json(http::status status, const nlohmann::json &body,
     auto self = shared_from_this();
     http::async_write(
         socket_, *res,
-        [self, res, keep_alive](const beast::error_code &ec,
-                                std::size_t bytes_written) {
+        [self, res, keep_alive, cleanse_body](const beast::error_code &ec,
+                                              std::size_t bytes_written) {
             (void)bytes_written;
+            if (cleanse_body && !res->body().empty()) {
+                OPENSSL_cleanse(res->body().data(), res->body().size());
+                res->body().clear();
+            }
             if (ec) {
                 return;
             }
@@ -835,6 +1088,9 @@ void HttpSession::send_json(http::status status, const nlohmann::json &body,
 void HttpSession::send_error(http::status status, const std::string &code,
                              const std::string &msg, const std::string &req_id,
                              bool keep_alive) {
+    std::cerr << "http_error req=" << req_id
+              << " status=" << static_cast<unsigned>(status)
+              << " error=" << code << " msg=" << msg << "\n";
     nlohmann::json err = {
         {"schema_version", 1},
         {"error", code},

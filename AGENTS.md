@@ -4,7 +4,7 @@ Agent onboarding and guardrails for `glowing-computing-machine` (`gcm`). Keep th
 
 ## What This Repo Is
 
-Split-tunnel Linux WireGuard client (`ws-inet`), RFC 2544 P2P mesh (`wg-p2p` encapsulating over `ws-p2p` or `ws-inet`), local Unbound DoT/Robert DNS resolver (`gcm-unbound`), per-app port-forward network namespaces (`ns_app_<name>`), and a C++17 `AF_UNIX` HTTP/1.1 + SSE + SQLite WAL control plane (`gcm-control`). Targets Linux with `systemd` and `systemd-resolved`; primary target distro is Gentoo.
+Split-tunnel Linux WireGuard/AmneziaWG client (`ws-inet`), RFC 2544 P2P mesh (`wg-p2p` encapsulating over `ws-p2p`, `ws-inet`, or explicit direct-WAN IPv4), local Unbound DoT/Robert DNS resolver (`gcm-unbound`), per-app port-forward network namespaces (`ns_app_<name>`), and a C++17 `AF_UNIX` HTTP/1.1 + SSE + SQLite WAL control plane (`gcm-control`). Targets Linux with `systemd` and `systemd-resolved`; primary target distro is Gentoo.
 
 ## Read-First Blueprint Map
 
@@ -45,9 +45,9 @@ Sibling checkouts may exist alongside this repo at `../<repo>`:
 
 - **`gcm-unbound.service` cycle hazard:** Never add `After=gcm-tunnel.service`, `BindsTo=gcm-tunnel.service`, or `[Install]` to [gcm-unbound.service](./systemd/gcm-unbound.service); `unbound_dns_apply` starts Unbound synchronously inside `gcm-tunnel.service`'s `ExecStart`, which deadlocks if `After=` or `BindsTo=` waits on `gcm-tunnel`. Keep `PartOf=gcm-tunnel.service` + `After=network-online.target`.
 - **Host mount namespace for `NETNS_UNITS`:** Never add mount-isolating systemd directives (`PrivateTmp=`, `ProtectSystem=`, `BindPaths=`, `ReadWritePaths=`, etc., checked by `tests/lint.sh`) to any unit in `NETNS_UNITS`; private mount namespaces tear down `/run/netns/*` bind-mounts when oneshot units exit.
-- **Subshells & `with_flock`:** Never wrap a subshell needing `set -e` in `( ... ) || ...` (Bash silently disables `errexit` inside `||`/`&&`/`if`/`!`). Instead run `( gcm_init_traps; ... ) & wait "$!" || rc=$?`. Never key `_GCM_HELD_LOCKS` by `BASHPID` (deadlocks synchronous subshells waiting on a parent lock). Keep canonical lock order: `reconcile.lock -> state.lock -> apps.lock`.
+- **Subshells & `with_flock`:** Never wrap a subshell needing `set -e` in `( ... ) || ...` (Bash silently disables `errexit` inside `||`/`&&`/`if`/`!`). Instead run `( gcm_init_traps; ... ) & wait "$!" || rc=$?`. Never key `_GCM_HELD_LOCKS` by `BASHPID` (deadlocks synchronous subshells waiting on a parent lock). Keep canonical lock order: `reconcile.lock -> state.lock -> apps.lock -> awg_presets.lock` (`awg_presets.lock` is a strict leaf lock).
 - **Routing & fwmarks:** Keep unified `fwmark 0x51800/0xfff00` on `pref 500/501/600` (`rules_install` and `pref 500` in `rules_install_p2p_only`) so `ws-pf` (`0x51811..0x5184f`) bypasses `ws-inet` rather than double-tunneling. `MARK_API` is deprecated (warned/ignored on load); recovery API bypass uses `meta skuid 0 ip daddr @api_ips`.
-- **Secrets, fail-closed DNS & kill-switch recovery:** Never `source` config/state files (`parse_env_allowlist` only); never pass secrets on process argv (`curl --config <(...)` only). `gcm-boot-killswitch.service` locks boot before `network-pre.target` and unlocks via `sudo gcm disconnect` (or `--system`). `gcm-control.service` uses `LoadCredential=`; rotating `/etc/gcm-control/*.secret` requires `systemctl restart gcm-control.service` (`SIGHUP` logs and skips reload when `CREDENTIALS_DIRECTORY` is set).
+- **Secrets, fail-closed DNS & kill-switch recovery:** Never `source` config/state files (`parse_env_allowlist` only); never pass secrets on process argv (`curl --config <(...)` only). `gcm-boot-killswitch.service` locks boot before `network-pre.target` and unlocks via `sudo gcm disconnect` (or `--system`). `gcm-control.service` uses `LoadCredential=`; rotating `/etc/gcm-control/*.secret` requires `systemctl restart gcm-control.service` (`SIGHUP` logs and skips reload when `CREDENTIALS_DIRECTORY` is set). Peer removal uses `gcm-control --remove` (server CLI) or self-only `POST /v1/unregister` (`401 invalid_token` on removed/invalid bearer tokens).
 
 ## Build & Verification
 

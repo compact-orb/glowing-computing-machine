@@ -381,7 +381,84 @@ def make_handler(state: MockState):
                                 "net_load": 99,
                             }
                         )
-                return self._send_json(200, {"data": {"servers": srvs}})
+                return self._send_json(
+                    200,
+                    {
+                        "data": {
+                            "amneziawg_config_id": "p2",
+                            "servers": srvs,
+                        }
+                    },
+                )
+
+            if path == "/UnblockParams/amneziawg":
+                if params.get("amneziawg_version") != "2.0.0":
+                    return self._send_json(
+                        200,
+                        {"errorCode": 500, "errorMessage": "Bad awg version"},
+                    )
+                return self._send_json(
+                    200,
+                    {
+                        "data": {
+                            "params": [
+                                {
+                                    "id": "p1",
+                                    "title": "Standard",
+                                    "countries": ["IR", "RU"],
+                                    "Jc": 4,
+                                    "Jmin": 40,
+                                    "Jmax": 70,
+                                    "S1": 29,
+                                    "S2": 87,
+                                    "S3": 0,
+                                    "S4": 0,
+                                    "H1": "100-200",
+                                    "H2": "300-400",
+                                    "H3": "500-600",
+                                    "H4": "700-800",
+                                    "I1": "<b 0xc600>",
+                                    "I2": "",
+                                },
+                                {
+                                    "id": "p2",
+                                    "title": "Hinted Preset",
+                                    "countries": ["CN"],
+                                    "Jc": 5,
+                                    "Jmin": 10,
+                                    "Jmax": 50,
+                                    "S1": 15,
+                                    "S2": 30,
+                                    "S3": 10,
+                                    "S4": 16,
+                                    "H1": "97329410",
+                                    "H2": "907372093",
+                                    "H3": "1342305062",
+                                    "H4": "1802786097",
+                                    "I1": "<b 0xc601>",
+                                    "I2": "<t>",
+                                },
+                                {
+                                    "id": "p_bad",
+                                    "title": "BadControl",
+                                    "countries": [],
+                                    "Jc": 1,
+                                    "Jmin": 1,
+                                    "Jmax": 2,
+                                    "S1": 1,
+                                    "S2": 2,
+                                    "S3": 0,
+                                    "S4": 0,
+                                    "H1": "1",
+                                    "H2": "2",
+                                    "H3": "3",
+                                    "H4": "4",
+                                    "I1": "bad\nline",
+                                },
+                            ]
+                        }
+                    },
+                )
 
             return self._send_json(
                 404, {"errorCode": 404, "errorMessage": "Not found"}

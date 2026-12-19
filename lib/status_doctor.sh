@@ -15,7 +15,7 @@ source "${GCM_LIB_DIR}/netns_wg.sh"
 _wg_iface_json() {
     local iface="$1"
     local netns_name="${2:-}"
-    local link_up=0 mtu=0 hs_json="[]"
+    local link_up=0 mtu=0 kind="" listen_port=0 hs_json="[]"
 
     local link_info=""
     if [[ -n "${netns_name}" ]]; then
@@ -31,36 +31,60 @@ _wg_iface_json() {
         if [[ "${link_info}" =~ [[:space:]]mtu[[:space:]]+([0-9]+) ]]; then
             mtu="${BASH_REMATCH[1]}"
         fi
+        kind="$(_wg_link_kind "${iface}" "${netns_name}")"
     fi
 
-    if ((link_up == 1)) && command -v wg >/dev/null 2>&1; then
-        local now
+    local tool
+    tool="$(_wg_tool_for_kind "${kind:-wireguard}")"
+    if ((link_up == 1)) && command -v "${tool}" >/dev/null 2>&1; then
+        local now dump_lines=""
         printf -v now '%(%s)T' -1
-        local hs_lines
-        hs_lines="$(_wg_latest_handshakes "${iface}" "${netns_name}")"
-        hs_json="$(
-            printf '%s\n' "${hs_lines}" |
-                jq --argjson now "${now}" --raw-input --slurp '
-                    split("\n") | map(select(length > 0)) | map(
-                        split("\t") | {
-                            pubkey_prefix: ((.[0] // "")[0:8]),
-                            last_handshake_epoch: ((.[1] // "0") | tonumber),
-                            age_sec: (
-                                if ((.[1] // "0") | tonumber) == 0 then null
-                                else ($now - ((.[1] // "0") | tonumber)) end
-                            )
-                        }
-                    )
-                '
-        )"
+        if [[ -n "${netns_name}" ]]; then
+            dump_lines="$(_ns_wg_kind "${netns_name}" "${kind:-wireguard}" \
+                show "${iface}" dump 2>/dev/null || true)"
+        else
+            dump_lines="$(_run_wg_kind "${kind:-wireguard}" \
+                show "${iface}" dump 2>/dev/null || true)"
+        fi
+        if [[ -n "${dump_lines}" ]]; then
+            listen_port="$(
+                printf '%s\n' "${dump_lines}" |
+                    awk -F '\t' 'NR==1 { print ($3 ~ /^[0-9]+$/ ? $3 : 0) }'
+            )"
+            hs_json="$(
+                printf '%s\n' "${dump_lines}" |
+                    jq --argjson now "${now}" --raw-input --slurp '
+                        split("\n") | .[1:] | map(select(length > 0)) | map(
+                            split("\t") | {
+                                pubkey_prefix: ((.[0] // "")[0:8]),
+                                last_handshake_epoch:
+                                    ((.[4] // "0") | tonumber? // 0),
+                                age_sec: (
+                                    if ((.[4] // "0") | tonumber? // 0) == 0
+                                    then null
+                                    else ($now -
+                                        ((.[4] // "0") | tonumber? // 0)) end
+                                ),
+                                rx_bytes: ((.[5] // "0") | tonumber? // 0),
+                                tx_bytes: ((.[6] // "0") | tonumber? // 0)
+                            }
+                        )
+                    '
+            )"
+        fi
     fi
 
     jq --null-input \
         --arg iface "${iface}" \
+        --arg kind "${kind}" \
         --argjson up "${link_up}" \
         --argjson mtu "${mtu:-0}" \
+        --argjson lport "${listen_port:-0}" \
         --argjson peers "${hs_json}" \
-        '{ interface: $iface, up: ($up == 1), mtu: $mtu, peers: $peers }'
+        '{
+            interface: $iface, up: ($up == 1), kind: $kind,
+            mtu: $mtu, listen_port: $lport, peers: $peers
+        }'
 }
 
 _collect_status_json() {
@@ -70,7 +94,8 @@ _collect_status_json() {
 
     local inet_j p2p_tr_j wg_p2p_j sync_j fw_j dns_j
     inet_j="$(_wg_iface_json "${GCM_IF_INET}")"
-    if ((WS_P2P_ENABLED == 1)); then
+    if ((WS_P2P_ENABLED == 1)) ||
+        _wg_link_exists "${GCM_IF_WSP2P}" "${GCM_P2P_NS}"; then
         p2p_tr_j="$(_wg_iface_json "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
     else
         p2p_tr_j="null"
@@ -134,7 +159,8 @@ _collect_status_json() {
     )"
 
     local stub_ok=0 res_status="" rc_path="/etc/resolv.conf"
-    if [[ -r "${rc_path}" && "$(<"${rc_path}")" == *"127.0.0.53"* ]]; then
+    local stub_re='^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.53\b'
+    if [[ -r "${rc_path}" ]] && grep -Eq "${stub_re}" "${rc_path}"; then
         stub_ok=1
     fi
     if command -v resolvectl >/dev/null 2>&1; then
@@ -171,21 +197,65 @@ _collect_status_json() {
         fi
     fi
 
+    local rt_mode mod_loaded=0 mod_ver="" direct_j="null"
+    rt_mode="$(gcm_runtime_mode)"
+    [[ -d /sys/module/amneziawg ]] && mod_loaded=1
+    if command -v modinfo >/dev/null 2>&1; then
+        mod_ver="$(modinfo -F version amneziawg 2>/dev/null || true)"
+    fi
+    if [[ "${rt_mode}" == "direct_wan" ]]; then
+        local d_port=0 d_ep=""
+        if [[ -r "${state_dir}/p2p_port" ]]; then
+            IFS= read -r d_port <"${state_dir}/p2p_port" || true
+            d_port="${d_port//[$'\r\n\t ']/}"
+            if [[ "${d_port}" =~ ^[0-9]+$ ]]; then
+                d_port="$((10#${d_port}))"
+            else
+                d_port=0
+            fi
+        fi
+        if [[ -r "${state_dir}/p2p_endpoint" ]]; then
+            IFS= read -r d_ep <"${state_dir}/p2p_endpoint" || true
+        fi
+        direct_j="$(
+            jq --null-input \
+                --arg ep "${d_ep}" \
+                --argjson port "${d_port:-0}" \
+                '{
+                    listen_port: $port,
+                    endpoint: (if $ep == "" then null else $ep end)
+                }'
+        )"
+    fi
+
     jq --null-input \
+        --arg p2p_mode "${rt_mode}" \
+        --arg ws_proto "${WS_PROTOCOL:-wireguard}" \
+        --arg mod_ver "${mod_ver}" \
+        --argjson mod_loaded "${mod_loaded}" \
         --argjson inet_en "${WS_INET_ENABLED:-1}" \
         --argjson inet "${inet_j}" \
         --argjson ws_p2p "${p2p_tr_j}" \
         --argjson wg_p2p "${wg_p2p_j}" \
+        --argjson direct "${direct_j}" \
         --argjson sync "${sync_j}" \
         --argjson fw "${fw_j}" \
         --argjson dns "${dns_j}" \
         --argjson meta "${meta_j}" \
         '{
           schema_version: 1,
+          p2p_mode: $p2p_mode,
+          ws_protocol: $ws_proto,
           ws_inet_enabled: ($inet_en == 1),
           ws_inet: ($inet + {host: ($meta.ws_inet.host // null)}),
           ws_p2p: $ws_p2p,
           wg_p2p: $wg_p2p,
+          direct_wan: $direct,
+          awg: {
+            module_loaded: ($mod_loaded == 1),
+            module_version: (if $mod_ver == "" then null else $mod_ver end),
+            active: ($meta.awg // null)
+          },
           sync: $sync,
           firewall: $fw,
           dns: $dns
@@ -195,20 +265,33 @@ _collect_status_json() {
 _print_status_human() {
     local payload="$1"
     jq -r '
+        "mode:    \(.p2p_mode) proto=\(.ws_protocol)" +
+            (if .ws_protocol == "amneziawg" then
+                " (mod=\(.awg.module_loaded)" +
+                " preset=\(.awg.active.title // "-")" +
+                " src=\(.awg.active.source // "-"))"
+             else "" end),
         "ws-inet: " + (if .ws_inet_enabled then
-            "up=\(.ws_inet.up) mtu=\(.ws_inet.mtu) host=\(.ws_inet.host // "-")"
-            else "disabled (p2p-only)" end),
+            "up=\(.ws_inet.up) kind=\(.ws_inet.kind // "-")" +
+            " mtu=\(.ws_inet.mtu) host=\(.ws_inet.host // "-")"
+            else "disabled (\(.p2p_mode))" end),
         "ws-p2p:  " + (if .ws_p2p then
-            "up=\(.ws_p2p.up) mtu=\(.ws_p2p.mtu)"
+            "up=\(.ws_p2p.up) kind=\(.ws_p2p.kind // "-") mtu=\(.ws_p2p.mtu)"
             else "disabled" end),
         "wg-p2p:  up=\(.wg_p2p.up) mtu=\(.wg_p2p.mtu)" +
+            " port=\(.wg_p2p.listen_port)" +
             " peers=\(.wg_p2p.peers | length)",
+        (if .direct_wan then
+            "direct:  port=\(.direct_wan.listen_port)" +
+            " ep=\(.direct_wan.endpoint // "-")"
+         else empty end),
         "fw:      table=\(.firewall.table_present)" +
             " rules=\(.firewall.gcm_rule_count)" +
             " api_ips=\(.firewall.api_ips_count)",
         "dns:     mode=\(.dns.mode)" +
             " stub_127.0.0.53=\(.dns.resolv_conf_stub_127_0_0_53)",
-        "sync:    status=\(.sync.status) rev=\(.sync.revision)"
+        "sync:    status=\(.sync.status) rev=\(.sync.revision)" +
+            " http=\(.sync.http_code // 0) req=\(.sync.request_id // "-")"
     ' <<<"${payload}"
 }
 
@@ -240,17 +323,37 @@ gcm_cmd_doctor() {
     payload="$(_collect_status_json)"
 
     local inet_en inet_up wsp2p_up wgp2p_up fw_ok api_cnt rule_cnt p600
-    local stub_ok ws_dns
+    local stub_ok ws_dns p2p_mode ws_proto inet_kind wsp2p_kind awg_mod
+    local sync_st sync_hc
+    p2p_mode="$(jq -r '.p2p_mode' <<<"${payload}")"
+    ws_proto="$(jq -r '.ws_protocol' <<<"${payload}")"
     inet_en="$(jq -r '.ws_inet_enabled' <<<"${payload}")"
     inet_up="$(jq -r '.ws_inet.up' <<<"${payload}")"
+    inet_kind="$(jq -r '.ws_inet.kind // ""' <<<"${payload}")"
     wsp2p_up="$(jq -r '.ws_p2p.up // false' <<<"${payload}")"
+    wsp2p_kind="$(jq -r '.ws_p2p.kind // ""' <<<"${payload}")"
     wgp2p_up="$(jq -r '.wg_p2p.up' <<<"${payload}")"
+    awg_mod="$(jq -r '.awg.module_loaded' <<<"${payload}")"
     fw_ok="$(jq -r '.firewall.table_present' <<<"${payload}")"
     api_cnt="$(jq -r '.firewall.api_ips_count' <<<"${payload}")"
     rule_cnt="$(jq -r '.firewall.gcm_rule_count' <<<"${payload}")"
     p600="$(jq -r '.firewall.has_pref600' <<<"${payload}")"
     stub_ok="$(jq -r '.dns.resolv_conf_stub_127_0_0_53' <<<"${payload}")"
     ws_dns="$(jq -r '.dns.ws_inet_dns' <<<"${payload}")"
+    sync_st="$(jq -r '.sync.status // ""' <<<"${payload}")"
+    sync_hc="$(jq -r '.sync.http_code // 0' <<<"${payload}")"
+
+    if [[ "${ws_proto}" == "amneziawg" && "${p2p_mode}" != "direct_wan" ]]; then
+        [[ "${awg_mod}" == "true" ]] || {
+            log_error "WS_PROTOCOL=amneziawg but amneziawg kernel module" \
+                "is not loaded."
+            rc=1
+        }
+        command -v awg >/dev/null 2>&1 || {
+            log_error "WS_PROTOCOL=amneziawg but 'awg' CLI is missing."
+            rc=1
+        }
+    fi
 
     if [[ "${inet_en}" == "true" ]]; then
         [[ "${inet_up}" == "true" ]] || {
@@ -258,6 +361,16 @@ gcm_cmd_doctor() {
                 "'gcm reconcile --init'."
             rc=1
         }
+        if [[ "${ws_proto}" == "amneziawg" && "${inet_up}" == "true" &&
+            "${inet_kind}" != "amneziawg" ]]; then
+            log_error "ws-inet link kind is '${inet_kind}', expected amneziawg."
+            rc=1
+        fi
+        if [[ "${ws_proto}" == "amneziawg" && "${wsp2p_up}" == "true" &&
+            "${wsp2p_kind}" != "amneziawg" ]]; then
+            log_error "ws-p2p link kind is '${wsp2p_kind}', expected amneziawg."
+            rc=1
+        fi
         [[ "${fw_ok}" == "true" ]] || {
             log_error "nftables table 'inet gcm' is absent;" \
                 "run 'gcm reconcile --init'."
@@ -280,20 +393,63 @@ gcm_cmd_doctor() {
         }
     else
         [[ "${wgp2p_up}" == "true" ]] || {
-            log_error "wg-p2p is down in P2P-only mode; run" \
+            log_error "wg-p2p is down in ${p2p_mode} mode; run" \
                 "'gcm reconcile --init'."
             rc=1
         }
-        if ((${WS_P2P_ENABLED:-0} == 1)) && [[ "${wsp2p_up}" != "true" ]]; then
-            log_error "ws-p2p is down while WS_P2P_ENABLED=1; run" \
-                "'gcm reconcile --init'."
-            rc=1
+        if [[ "${p2p_mode}" == "direct_wan" ]]; then
+            [[ "${inet_up}" == "false" ]] || {
+                log_error "ws-inet should not exist in direct_wan mode."
+                rc=1
+            }
+            [[ "${wsp2p_up}" == "false" ]] || {
+                log_error "ws-p2p should not exist in direct_wan mode."
+                rc=1
+            }
+            local d_port d_ep
+            d_port="$(jq -r '.direct_wan.listen_port // 0' <<<"${payload}")"
+            d_ep="$(jq -r '.direct_wan.endpoint // ""' <<<"${payload}")"
+            ((d_port >= 1024 && d_port <= 65535)) || {
+                log_error "Invalid direct-WAN listen port (${d_port})."
+                rc=1
+            }
+            if [[ "${wgp2p_up}" == "true" ]]; then
+                local live_port
+                live_port="$(jq -r '.wg_p2p.listen_port // 0' <<<"${payload}")"
+                ((live_port == d_port)) || {
+                    log_error "wg-p2p listen_port (${live_port}) != p2p_port" \
+                        "(${d_port})."
+                    rc=1
+                }
+            fi
+            [[ -n "${d_ep}" ]] ||
+                log_warn "Direct-WAN endpoint cache is empty; run" \
+                    "'gcm p2p refresh-endpoint'."
+        elif [[ "${p2p_mode}" == "ws_p2p_only" ]]; then
+            [[ "${wsp2p_up}" == "true" ]] || {
+                log_error "ws-p2p is down while WS_P2P_ENABLED=1; run" \
+                    "'gcm reconcile --init'."
+                rc=1
+            }
+            if [[ "${ws_proto}" == "amneziawg" && "${wsp2p_up}" == "true" &&
+                "${wsp2p_kind}" != "amneziawg" ]]; then
+                log_error "ws-p2p link kind is '${wsp2p_kind}'," \
+                    "expected amneziawg."
+                rc=1
+            fi
         fi
         ((rule_cnt >= 2)) || {
             log_error "Missing P2P policy routing rules (${rule_cnt});" \
                 "run 'gcm reconcile --init'."
             rc=1
         }
+    fi
+    if [[ "${sync_st}" == "auth_error" ]]; then
+        log_error "gcm-sync reports auth_error (HTTP ${sync_hc});" \
+            "device token rejected or removed."
+        rc=1
+    elif [[ "${sync_st}" == "backoff" ]]; then
+        log_warn "gcm-sync is in backoff (HTTP ${sync_hc})."
     fi
     if ((${GCM_SKIP_RESOLVECTL:-0} == 0)) &&
         command -v resolvectl >/dev/null 2>&1; then

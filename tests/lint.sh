@@ -33,7 +33,7 @@ import re
 import sys
 
 EXCLUDED_CMDS = {
-    "awk", "flock", "ip", "jq", "mawk", "nft", "nsenter", "od",
+    "awg", "awk", "flock", "ip", "jq", "mawk", "nft", "nsenter", "od",
     "openssl", "resolvectl", "wg",
 }
 

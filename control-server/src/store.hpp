@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -11,6 +12,11 @@
 struct sqlite3;
 
 namespace gcm {
+
+enum class EndpointMode { kEpf, kDirect };
+
+std::string_view endpoint_mode_to_string(EndpointMode mode);
+std::optional<EndpointMode> parse_endpoint_mode(std::string_view text);
 
 struct PeerRecord {
     std::string device_id;
@@ -31,15 +37,18 @@ struct DnsPolicy {
 struct Snapshot {
     std::int64_t revision = 0;
     std::vector<PeerRecord> peers;
+    std::unordered_map<std::string, std::string> active_token_hashes;
 };
 
 struct RegisterResult {
     bool ok = false;
+    bool is_new = false;
     int http_status = 500;
     std::string error_code;
     std::string error_message;
     std::string device_id;
     std::string assigned_ip;
+    std::string token_hash;
     std::int64_t revision = 0;
     std::string bearer_token;
     std::vector<PeerRecord> peers;
@@ -47,20 +56,28 @@ struct RegisterResult {
 
 struct EndpointResult {
     bool ok = false;
+    bool changed = false;
     int http_status = 500;
     std::string error_code;
     std::string error_message;
+    std::optional<std::string> resolved_ip;
+    std::optional<int> resolved_port;
     std::int64_t revision = 0;
 };
 
 struct AuthResult {
     bool ok = false;
     std::string device_id;
+    std::string token_hash;
 };
 
-struct RevokeResult {
+struct RemoveResult {
     bool ok = false;
     bool found = false;
+    int http_status = 500;
+    std::string error_code;
+    std::string assigned_ip;
+    std::string pubkey_prefix;
     std::int64_t revision = 0;
     std::string error_message;
 };
@@ -79,6 +96,7 @@ bool constant_time_equal(std::string_view a, std::string_view b);
 bool parse_ipv4(std::string_view text, std::uint32_t *out = nullptr);
 std::string format_ipv4(std::uint32_t ip);
 bool is_valid_unicast_ipv4(std::string_view text);
+bool is_public_unicast_ipv4(std::string_view text);
 bool parse_rfc2544_subnet(std::string_view cidr, SubnetRange *out,
                           std::string *err_msg);
 bool is_valid_device_id(std::string_view id);
@@ -109,30 +127,37 @@ public:
         const std::string &device_id,
         const std::string &wg_pubkey,
         const std::optional<std::string> &endpoint_ip,
-        const std::optional<int> &endpoint_port);
+        const std::optional<int> &endpoint_port,
+        EndpointMode endpoint_mode = EndpointMode::kEpf);
 
     AuthResult authenticate_token(std::string_view bearer_token);
 
     EndpointResult update_endpoint(
         const std::string &auth_device_id,
+        const std::string &auth_token_hash,
         const std::optional<std::string> &req_device_id,
         const std::optional<std::string> &endpoint_ip,
-        const std::optional<int> &endpoint_port);
+        const std::optional<int> &endpoint_port,
+        EndpointMode endpoint_mode = EndpointMode::kEpf);
 
-    RevokeResult revoke_device(const std::string &device_id);
+    RemoveResult remove_device(
+        const std::string &device_id,
+        std::optional<std::string_view> required_token_hash = std::nullopt);
 
     std::optional<std::int64_t> current_revision();
     std::optional<Snapshot> get_snapshot();
-    std::optional<bool> is_device_revoked(const std::string &device_id);
+    std::optional<bool> is_token_active(const std::string &device_id,
+                                        const std::string &token_hash);
     bool sync_policy_revision(std::string_view policy_hash,
                               std::string *err_msg,
-                              bool clear_endpoints = false);
+                              bool clear_epf_endpoints = false);
 
 private:
     bool exec_sql(const char *sql, std::string *err_msg);
     std::optional<std::int64_t> read_revision_locked();
     bool bump_revision_locked(std::int64_t *new_rev, std::string *err_msg);
-    std::optional<std::vector<PeerRecord>> fetch_active_peers_locked();
+    std::optional<std::vector<PeerRecord>> fetch_active_peers_locked(
+        std::unordered_map<std::string, std::string> *token_hashes = nullptr);
 
     sqlite3 *db_ = nullptr;
     SubnetRange subnet_{};

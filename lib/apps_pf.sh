@@ -259,7 +259,7 @@ _app_login() {
     cli_parse "$@"
 
     ((${GCM_DRY_RUN:-0} == 1)) || require_root
-    require_commands curl jq openssl base64 wg
+    require_commands curl jq nsenter openssl base64 wg
 
     local cfg_dir="${GCM_CONFIG_DIR:-/etc/gcm}"
     local st_dir="${GCM_STATE_DIR:-/var/lib/gcm}"
@@ -272,6 +272,51 @@ _app_login() {
 
     ws_login_interactive "${app_dir}" "${app_state}" \
         "${username}" "${force_init}"
+}
+
+_app_logout_impl() {
+    local name="$1"
+    local purge_keys="$2"
+    local cfg_dir="${GCM_CONFIG_DIR:-/etc/gcm}"
+    local app_dir="${cfg_dir}/apps.d/${name}"
+    local ns="ns_app_${name}"
+    if [[ -e "${GCM_APPS_RUN_DIR}/${name}.json" ]] ||
+        nsenter --net="/run/netns/${ns}" -- true 2>/dev/null; then
+        die "App '${name}' is still active; run 'gcm app down ${name}' first."
+    fi
+    ws_logout_session "${app_dir}" "${purge_keys}"
+}
+
+_app_logout() {
+    local name="${1:-}"
+    shift || true
+    if [[ "${name}" == "-h" || "${name}" == "--help" ||
+        "${name}" == "help" ]]; then
+        printf 'Usage: gcm app logout <name> [-p|--purge-keys]\n'
+        return 0
+    fi
+    _app_validate_name "${name}"
+
+    local purge_keys=0
+    cli_reset
+    cli_set_help "Usage: gcm app logout <name> [options]"
+    cli_define_flag "purge_keys" "-p|--purge-keys" \
+        "Remove app WireGuard keys in addition to auth.env" 0
+    cli_parse "$@"
+
+    ((${GCM_DRY_RUN:-0} == 1)) || require_root
+    if ((${GCM_DRY_RUN:-0} == 1)); then
+        log_info "Dry-run: would logout app '${name}'" \
+            "(purge_keys=${purge_keys})."
+        return 0
+    fi
+    require_commands curl jq nsenter
+    local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
+    local st_lock="${GCM_STATE_DIR:-/var/lib/gcm}/state.lock"
+    with_flock "${rec_lock}" \
+        with_flock "${st_lock}" \
+        with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" \
+        _app_logout_impl "${name}" "${purge_keys}"
 }
 
 _GCM_APP_UP_NAME=""
@@ -336,10 +381,24 @@ _app_up() {
     gcm_mktemp_dir tmp_dir
     local node_f="${tmp_dir}/node.json"
     local init_f="${tmp_dir}/init.json"
+    local awg_json="" awg_s4=0 proto="${WS_PROTOCOL:-wireguard}" cfg_hash
+    cfg_hash="$(config_awg_fingerprint)"
+    if [[ "${proto}" == "amneziawg" ]]; then
+        _awg_preflight
+    fi
     ws_select_node "${SESSION_AUTH_HASH}" "${app_loc}" 1 \
         "${WS_IS_PREMIUM:-0}" "${app_port}" "${node_f}"
     ws_wg_init "${SESSION_AUTH_HASH}" "$(<"${app_dir}/wg_inet.pub")" \
         "${DEVICE_ID_INET}" 0 "${init_f}"
+    if [[ "${proto}" == "amneziawg" ]]; then
+        local app_hint
+        app_hint="$(jq -r '.amneziawg_config_id // ""' "${node_f}")"
+        awg_json="${tmp_dir}/next_awg.json"
+        ws_resolve_awg_preset "${SESSION_AUTH_HASH}" \
+            "${GCM_STATE_DIR:-/var/lib/gcm}" "${WS_AWG_PRESET:-}" \
+            "${app_hint}" "${awg_json}" 1
+        awg_s4="$(jq -r '.s4 // 0' "${awg_json}")"
+    fi
 
     local ep_ip ep_port peer_key psk_val ws_dns cidr_v4 ws_v4 outer_mtu
     ep_ip="$(jq -r '.endpoint_ip // empty' "${node_f}")"
@@ -363,7 +422,7 @@ _app_up() {
     local app_mark host_ip app_ip
     _app_fwmark "${slot}" app_mark
     _app_slot_ips "${slot}" host_ip app_ip
-    outer_mtu="$(wg_compute_outer_mtu "${ep_ip}" "${app_mark}")"
+    outer_mtu="$(wg_compute_outer_mtu "${ep_ip}" "${app_mark}" "${awg_s4}")"
 
     local vp_if="vp_${slot}"
     create_directory /run/netns "${GCM_APPS_RUN_DIR}" "/etc/netns/${ns}"
@@ -375,15 +434,10 @@ _app_up() {
 
     _ns_ip "${ns}" link del ws-pf 2>/dev/null || true
     ip link del "app_tmp_${slot}" 2>/dev/null || true
-    ip link add "app_tmp_${slot}" type wireguard
-    wg set "app_tmp_${slot}" \
-        fwmark "${app_mark}" \
-        private-key "${app_dir}/wg_inet.key" \
-        peer "${peer_key}" \
-        preshared-key "${app_dir}/wg_inet.psk" \
-        endpoint "${ep_ip}:${ep_port}" \
-        allowed-ips "0.0.0.0/0" \
-        persistent-keepalive 25
+    ip link add "app_tmp_${slot}" type "${proto}"
+    _apply_outer_wg_link "app_tmp_${slot}" "${proto}" "${app_mark}" \
+        "${app_dir}/wg_inet.key" "${app_dir}/wg_inet.psk" "${peer_key}" \
+        "${ep_ip}" "${ep_port}" "0.0.0.0/0" "${awg_json}"
     ip link set "app_tmp_${slot}" netns "${ns}" name ws-pf
     _ns_ip "${ns}" addr add "${ws_v4}" dev ws-pf
     _ns_ip "${ns}" link set ws-pf mtu "${outer_mtu}" up
@@ -442,13 +496,17 @@ _app_up() {
             --arg host_ip "${host_ip}" \
             --arg app_ip "${app_ip}" \
             --arg allow_p2p "${allow_p2p}" \
+            --arg cfg_hash "${cfg_hash}" \
             --arg ports "${ports_csv}" \
+            --arg proto "${proto}" \
             --arg ws_v4 "${ws_v4}" \
             --arg ep "${ep_ip}:${ep_port}" \
+            --argjson awg_s4 "${awg_s4:-0}" \
             '{
                 name: $name, ns: $ns, vp_if: $vp_if, host_ip: $host_ip,
                 app_ip: $app_ip, allow_p2p: $allow_p2p, ports: $ports,
-                ws_v4: $ws_v4, endpoint: $ep
+                ws_v4: $ws_v4, endpoint: $ep, protocol: $proto,
+                awg_s4: $awg_s4, config_hash: $cfg_hash
             }'
     )"
     write_file_atomic "${GCM_APPS_RUN_DIR}/${name}.json" "0644" \
@@ -491,44 +549,55 @@ _app_down() {
 _app_reconcile_active() {
     local cfg_dir="${1:-${GCM_CONFIG_DIR:-/etc/gcm}}"
     [[ -d "${GCM_APPS_RUN_DIR}" ]] || return 0
-    local p2p_mtu=""
-    if ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
+    local p2p_mtu="" want_proto="${WS_PROTOCOL:-wireguard}" want_hash=""
+    want_hash="$(config_awg_fingerprint)"
+    if _wg_link_exists "${GCM_IF_P2P}"; then
         _wg_get_iface_mtu "${GCM_IF_P2P}" "" p2p_mtu
     fi
     local f
     for f in "${GCM_APPS_RUN_DIR}/"*.json; do
         [[ -r "${f}" ]] || continue
         local info name ns vp_if allow_p2p ep ep_ip slot app_mark
+        local awg_s4=0 prev_hash="" live_kind=""
         info="$(
             jq -r '[(.name // ""), (.ns // ""), (.vp_if // ""),
-                (.allow_p2p // "0"), (.endpoint // "")] | join("|")' \
+                (.allow_p2p // "0"), (.endpoint // ""),
+                ((.awg_s4 // 0) | tostring), (.config_hash // "")] |
+                join("|")' \
                 "${f}" 2>/dev/null || true
         )"
-        IFS='|' read -r name ns vp_if allow_p2p ep <<<"${info}"
+        IFS='|' read -r name ns vp_if allow_p2p ep awg_s4 prev_hash \
+            <<<"${info}"
         [[ -n "${name}" && -n "${ns}" && -n "${vp_if}" ]] || continue
         slot="${vp_if#vp_}"
         if [[ "${allow_p2p}" == "1" ]] && [[ -n "${p2p_mtu}" ]]; then
             sysctl -w "net.ipv4.conf.${GCM_IF_P2P}.forwarding=1" >/dev/null \
                 2>&1 || true
         fi
-        if ! _ns_ip "${ns}" link show dev ws-pf >/dev/null 2>&1 ||
+        live_kind="$(_wg_link_kind ws-pf "${ns}")"
+        if [[ -z "${live_kind}" || "${live_kind}" != "${want_proto}" ||
+            (-n "${prev_hash}" && "${prev_hash}" != "${want_hash}") ]] ||
             wg_has_stale_handshake "${HANDSHAKE_STALE_SEC:-180}" \
                 ws-pf "${ns}"; then
-            log_warn "App '${name}' ws-pf missing or stale; restarting."
+            log_warn "App '${name}' ws-pf missing, changed, or stale;" \
+                "restarting."
             local rc=0
             (
                 gcm_init_traps
-                with_flock "/run/gcm/apps.lock" _app_up "${name}"
+                with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" \
+                    _app_up "${name}"
             ) &
             wait "$!" || rc=$?
-            ((rc == 0)) || log_warn "Failed to restart app '${name}'."
+            ((rc == 0)) ||
+                log_warn "Failed to restart app '${name}' (rc=${rc})."
             continue
         fi
         ep_ip="${ep%:*}"
         if is_valid_ipv4 "${ep_ip}" && [[ "${slot}" =~ ^[0-9]+$ ]]; then
             _app_fwmark "${slot}" app_mark
             local wan_mtu cur_mtu=""
-            wan_mtu="$(wg_compute_outer_mtu "${ep_ip}" "${app_mark}")"
+            wan_mtu="$(wg_compute_outer_mtu "${ep_ip}" "${app_mark}" \
+                "${awg_s4}")"
             _wg_get_iface_mtu ws-pf "${ns}" cur_mtu
             if [[ -n "${cur_mtu}" && "${cur_mtu}" != "${wan_mtu}" ]]; then
                 _ns_ip "${ns}" link set ws-pf mtu "${wan_mtu}"
@@ -549,11 +618,32 @@ _app_reconcile_active() {
 _app_status() {
     local f
     local found=0
+    local now_s
+    printf -v now_s '%(%s)T' -1
     if [[ -d "${GCM_APPS_RUN_DIR}" ]]; then
         for f in "${GCM_APPS_RUN_DIR}/"*.json; do
             [[ -r "${f}" ]] || continue
             found=1
-            jq -c . "${f}"
+            local ns kind="" mtu="" hs_age="null" hs_ts=""
+            ns="$(jq -r '.ns // empty' "${f}")"
+            if [[ -n "${ns}" ]]; then
+                kind="$(_wg_link_kind ws-pf "${ns}")"
+                _wg_get_iface_mtu ws-pf "${ns}" mtu
+                IFS=$'\t' read -r _ hs_ts \
+                    < <(_wg_latest_handshakes ws-pf "${ns}") || true
+                if [[ "${hs_ts}" =~ ^[0-9]+$ ]] && ((hs_ts > 0)); then
+                    hs_age="$((now_s - hs_ts))"
+                fi
+            fi
+            jq -c \
+                --arg kind "${kind}" \
+                --argjson mtu "${mtu:-0}" \
+                --argjson hs_age "${hs_age}" \
+                '. + {
+                    kind: $kind,
+                    mtu: (if $mtu > 0 then $mtu else null end),
+                    latest_handshake_age_sec: $hs_age
+                }' "${f}"
         done
     fi
     ((found == 1)) || printf 'No active app namespaces.\n'
@@ -564,10 +654,11 @@ _app_usage() {
         'Usage: gcm app <action> [args]' \
         '' \
         'Actions:' \
-        '  down <name>           Tear down isolated app namespace' \
-        '  login <name> [opts]   Authenticate dedicated Windscribe slot' \
-        '  status                List active app namespaces' \
-        '  up <name>             Start isolated app namespace and NAT rules'
+        '  down <name>             Tear down isolated app namespace' \
+        '  login <name> [opts]     Authenticate dedicated Windscribe slot' \
+        '  logout <name> [opts]    Revoke app Windscribe session' \
+        '  status                  List active app namespaces' \
+        '  up <name>               Start isolated app namespace and NAT rules'
 }
 
 gcm_cmd_app() {
@@ -580,18 +671,22 @@ gcm_cmd_app() {
     case "${action}" in
     down)
         (($# == 1)) || die "Usage: gcm app down <name>"
-        with_flock "/run/gcm/apps.lock" _app_down "$1"
+        with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" _app_down "$1"
         ;;
     login)
         (($# >= 1)) || die "Usage: gcm app login <name> [options]"
-        with_flock "/run/gcm/apps.lock" _app_login "$@"
+        with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" _app_login "$@"
+        ;;
+    logout)
+        (($# >= 1)) || die "Usage: gcm app logout <name> [-p|--purge-keys]"
+        _app_logout "$@"
         ;;
     status)
         _app_status
         ;;
     up)
         (($# == 1)) || die "Usage: gcm app up <name>"
-        with_flock "/run/gcm/apps.lock" _app_up "$1"
+        with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" _app_up "$1"
         ;;
     -h | --help | help) _app_usage ;;
     *) die "Unknown app action '${action}'. Run 'gcm app --help'." ;;

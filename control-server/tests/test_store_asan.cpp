@@ -68,6 +68,26 @@ void test_validators_and_crypto() {
     CHECK(!gcm::is_valid_unicast_ipv4("01.02.03.04"));
     CHECK(!gcm::is_valid_unicast_ipv4("::1"));
 
+    CHECK(gcm::is_public_unicast_ipv4("1.1.1.1"));
+    CHECK(gcm::is_public_unicast_ipv4("198.51.100.42"));
+    CHECK(!gcm::is_public_unicast_ipv4("10.0.0.1"));
+    CHECK(!gcm::is_public_unicast_ipv4("172.16.0.1"));
+    CHECK(!gcm::is_public_unicast_ipv4("172.31.255.254"));
+    CHECK(gcm::is_public_unicast_ipv4("172.32.0.1"));
+    CHECK(!gcm::is_public_unicast_ipv4("192.168.1.1"));
+    CHECK(!gcm::is_public_unicast_ipv4("100.64.0.1"));
+    CHECK(!gcm::is_public_unicast_ipv4("100.127.255.254"));
+    CHECK(gcm::is_public_unicast_ipv4("100.128.0.1"));
+    CHECK(!gcm::is_public_unicast_ipv4("127.0.0.1"));
+    CHECK(!gcm::is_public_unicast_ipv4("169.254.0.1"));
+    CHECK(!gcm::is_public_unicast_ipv4("0.0.0.0"));
+    CHECK(!gcm::is_public_unicast_ipv4("224.0.0.1"));
+    CHECK(!gcm::is_public_unicast_ipv4("255.255.255.255"));
+    CHECK(!gcm::is_public_unicast_ipv4("01.02.03.04"));
+    CHECK(!gcm::is_public_unicast_ipv4("::1"));
+    CHECK(!gcm::is_public_unicast_ipv4("198.18.0.1"));
+    CHECK(!gcm::is_public_unicast_ipv4("192.0.0.1"));
+
     CHECK(gcm::is_valid_device_id("laptop-01"));
     CHECK(!gcm::is_valid_device_id("laptop-01.home_net"));
     CHECK(!gcm::is_valid_device_id("-bad"));
@@ -162,58 +182,111 @@ void test_store_ipam_and_lifecycle() {
         CHECK(!bad_key.ok && bad_key.http_status == 409);
 
         // Endpoint updates & validation.
+        std::string hash1 = gcm::sha256_hex(tok1);
+        std::string wrong_hash = gcm::sha256_hex("wrong-token");
         auto mismatch = store.update_endpoint(
-            "dev-1", std::string("dev-2"), std::string("198.51.100.20"), 443);
+            "dev-1", hash1, std::string("dev-2"), std::string("198.51.100.20"),
+            443);
         CHECK(!mismatch.ok && mismatch.http_status == 403);
 
+        auto bad_tok = store.update_endpoint(
+            "dev-1", wrong_hash, std::nullopt, std::string("198.51.100.20"),
+            443);
+        CHECK(!bad_tok.ok && bad_tok.http_status == 401 &&
+              bad_tok.error_code == "invalid_token");
+
         auto unpaired = store.update_endpoint(
-            "dev-1", std::nullopt, std::string("198.51.100.20"), std::nullopt);
+            "dev-1", hash1, std::nullopt, std::string("198.51.100.20"),
+            std::nullopt);
         CHECK(!unpaired.ok && unpaired.http_status == 422);
 
         auto bad_ip = store.update_endpoint(
-            "dev-1", std::nullopt, std::string("127.0.0.1"), 443);
+            "dev-1", hash1, std::nullopt, std::string("127.0.0.1"), 443);
         CHECK(!bad_ip.ok && bad_ip.http_status == 422);
 
+        auto bad_direct_ip = store.update_endpoint(
+            "dev-1", hash1, std::nullopt, std::string("10.0.0.5"), 443,
+            gcm::EndpointMode::kDirect);
+        CHECK(!bad_direct_ip.ok && bad_direct_ip.http_status == 422);
+
         auto bad_port = store.update_endpoint(
-            "dev-1", std::nullopt, std::string("198.51.100.20"), 70000);
+            "dev-1", hash1, std::nullopt, std::string("198.51.100.20"), 70000);
         CHECK(!bad_port.ok && bad_port.http_status == 422);
 
         auto ep_ok = store.update_endpoint(
-            "dev-1", std::string("dev-1"), std::string("198.51.100.20"), 51820);
-        CHECK(ep_ok.ok && ep_ok.http_status == 200);
+            "dev-1", hash1, std::string("dev-1"), std::string("198.51.100.20"),
+            51820);
+        CHECK(ep_ok.ok && ep_ok.http_status == 200 && ep_ok.changed);
+        CHECK(ep_ok.resolved_ip == std::optional<std::string>("198.51.100.20"));
+        CHECK(ep_ok.resolved_port == std::optional<int>(51820));
 
-        // Revocation.
-        auto missing_rev = store.revoke_device("no-such-dev");
-        CHECK(!missing_rev.ok && !missing_rev.found);
+        // Idempotent update does not bump revision.
+        auto ep_same = store.update_endpoint(
+            "dev-1", hash1, std::string("dev-1"), std::string("198.51.100.20"),
+            51820);
+        CHECK(ep_same.ok && !ep_same.changed &&
+              ep_same.revision == ep_ok.revision);
 
-        auto rev = store.revoke_device("dev-1");
-        CHECK(rev.ok && rev.found);
-        auto rev_again = store.revoke_device("dev-1");
-        CHECK(rev_again.ok && rev_again.found &&
-              rev_again.revision == rev.revision);
-        CHECK(store.is_device_revoked("dev-1").value_or(false));
+        // Switching mode with identical IP/port bumps revision.
+        auto ep_sw = store.update_endpoint(
+            "dev-1", hash1, std::string("dev-1"), std::string("198.51.100.20"),
+            51820, gcm::EndpointMode::kDirect);
+        CHECK(ep_sw.ok && ep_sw.changed && ep_sw.revision > ep_ok.revision);
+        auto ep_back = store.update_endpoint(
+            "dev-1", hash1, std::string("dev-1"), std::string("198.51.100.20"),
+            51820, gcm::EndpointMode::kEpf);
+        CHECK(ep_back.ok && ep_back.changed &&
+              ep_back.revision > ep_sw.revision);
+
+        // Hard removal & immediate device_id/IP reuse.
+        auto missing_rm = store.remove_device("no-such-dev");
+        CHECK(!missing_rm.ok && !missing_rm.found &&
+              missing_rm.http_status == 404);
+
+        auto wrong_rm = store.remove_device("dev-1", wrong_hash);
+        CHECK(!wrong_rm.ok && !wrong_rm.found && wrong_rm.http_status == 401);
+
+        CHECK(store.is_token_active("dev-1", hash1).value_or(false));
+        CHECK(!store.is_token_active("dev-1", wrong_hash).value_or(true));
+
+        auto rm = store.remove_device("dev-1", hash1);
+        CHECK(rm.ok && rm.found && rm.assigned_ip == "198.19.241.2");
+        auto rm_again = store.remove_device("dev-1");
+        CHECK(!rm_again.ok && !rm_again.found);
+        CHECK(!store.is_token_active("dev-1", hash1).value_or(true));
         CHECK(!store.authenticate_token(tok1).ok);
-
-        auto rereg_rev = store.register_device("dev-1", make_wg_pubkey(1),
-                                               std::nullopt, std::nullopt);
-        CHECK(!rereg_rev.ok && rereg_rev.http_status == 403);
 
         auto snap = store.get_snapshot();
         CHECK(snap.has_value());
-        CHECK(snap->revision == rev.revision);
+        CHECK(snap->revision == rm.revision);
         CHECK(snap->peers.size() == 4);
 
-        // Clearing endpoints when p2p_port transitions to 0.
-        auto ep2 = store.update_endpoint(
-            "dev-2", std::string("dev-2"), std::string("198.51.100.21"), 51820);
-        CHECK(ep2.ok);
+        // Clearing EPF endpoints preserves direct endpoints.
+        auto ep2_auth = store.register_device(
+            "dev-2", make_wg_pubkey(2), std::string("198.51.100.21"), 51820,
+            gcm::EndpointMode::kEpf);
+        CHECK(ep2_auth.ok);
+        auto ep4_auth = store.register_device(
+            "dev-4", make_wg_pubkey(4), std::string("203.0.113.44"), 44123,
+            gcm::EndpointMode::kDirect);
+        CHECK(ep4_auth.ok);
         CHECK(store.sync_policy_revision("hash-clear-ep", &err, true));
         auto snap_cleared = store.get_snapshot();
         CHECK(snap_cleared.has_value());
         for (const auto &p : snap_cleared->peers) {
-            CHECK(!p.endpoint_ip.has_value());
-            CHECK(!p.endpoint_port.has_value());
+            if (p.device_id == "dev-4") {
+                CHECK(p.endpoint_ip ==
+                      std::optional<std::string>("203.0.113.44"));
+                CHECK(p.endpoint_port == std::optional<int>(44123));
+            } else {
+                CHECK(!p.endpoint_ip.has_value());
+                CHECK(!p.endpoint_port.has_value());
+            }
         }
+
+        // Verify token_hash is never serialized in snapshot_to_json.
+        auto snap_json = gcm::snapshot_to_json(*snap_cleared, nullptr, 0);
+        CHECK(snap_json.dump().find("token_hash") == std::string::npos);
 
         // Open with create_if_missing=false rejects missing DB path.
         gcm::Store missing;
@@ -226,7 +299,7 @@ void test_store_ipam_and_lifecycle() {
     {
         gcm::Store reopened;
         CHECK(reopened.open(db_path, subnet, &err));
-        CHECK(reopened.is_device_revoked("dev-1").value_or(false));
+        CHECK(!reopened.is_token_active("dev-1", "deadbeef").value_or(true));
         auto snap = reopened.get_snapshot();
         CHECK(snap.has_value());
         CHECK(snap->peers.size() == 4);
@@ -235,6 +308,39 @@ void test_store_ipam_and_lifecycle() {
         CHECK(j_off["p2p_port"].is_null());
         auto j_on = gcm::snapshot_to_json(*snap, nullptr, 41234);
         CHECK(j_on["p2p_port"] == 41234);
+    }
+
+    // Legacy revoked != 0 row is purged on Store::open() and bumps revision.
+    {
+        std::string leg_db = tmp_dir + "/legacy.db";
+        sqlite3 *raw = nullptr;
+        CHECK(sqlite3_open(leg_db.c_str(), &raw) == SQLITE_OK);
+        std::string leg_sql_s =
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+            "CREATE TABLE devices ("
+            "  device_id TEXT PRIMARY KEY,"
+            "  wg_p2p_pubkey TEXT NOT NULL UNIQUE,"
+            "  assigned_ip TEXT NOT NULL UNIQUE,"
+            "  endpoint_ip TEXT, endpoint_port INTEGER,"
+            "  token_hash TEXT NOT NULL,"
+            "  revoked INTEGER NOT NULL DEFAULT 0,"
+            "  updated_at INTEGER NOT NULL);"
+            "INSERT INTO meta VALUES ('schema_version', '1');"
+            "INSERT INTO meta VALUES ('revision', '5');"
+            "INSERT INTO devices VALUES ('old-rev', '" +
+            make_wg_pubkey(50) +
+            "', 'revoked:old-rev', NULL, NULL, 'abc', 1, 1);";
+        CHECK(sqlite3_exec(raw, leg_sql_s.c_str(), nullptr, nullptr, nullptr) ==
+              SQLITE_OK);
+        sqlite3_close(raw);
+
+        gcm::Store mig;
+        CHECK(mig.open(leg_db, subnet, &err));
+        CHECK(mig.current_revision().value_or(0) == 6);
+        auto reused = mig.register_device("old-rev", make_wg_pubkey(51),
+                                          std::nullopt, std::nullopt);
+        CHECK(reused.ok && reused.assigned_ip == "198.19.241.2");
+        cleanup_db(leg_db);
     }
 
     // Verify policy_hash keeps fresh DB at rev 0 and bumps on policy changes.
@@ -252,7 +358,7 @@ void test_store_ipam_and_lifecycle() {
         cleanup_db(p_db);
     }
 
-    // Revoking dev-1 and deleting dev-3 reclaim their IP slots.
+    // Removing dev-1 and deleting dev-3 reclaim their IP slots.
     {
         sqlite3 *raw_db = nullptr;
         CHECK(sqlite3_open(db_path.c_str(), &raw_db) == SQLITE_OK);
@@ -269,6 +375,38 @@ void test_store_ipam_and_lifecycle() {
         auto res7 = reclaimed.register_device("dev-7", make_wg_pubkey(7),
                                               std::nullopt, std::nullopt);
         CHECK(res7.ok && res7.assigned_ip == "198.19.241.4");
+    }
+
+    // Store::open() fails without mutating unknown meta.schema_version.
+    {
+        std::string bad_db = tmp_dir + "/bad_schema.db";
+        sqlite3 *raw_db = nullptr;
+        CHECK(sqlite3_open(bad_db.c_str(), &raw_db) == SQLITE_OK);
+        CHECK(sqlite3_exec(
+                  raw_db,
+                  "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);"
+                  "INSERT INTO meta (key, value) VALUES ('schema_version','9');"
+                  "CREATE TABLE devices (device_id TEXT PRIMARY KEY, "
+                  "wg_p2p_pubkey TEXT NOT NULL, assigned_ip TEXT NOT NULL, "
+                  "endpoint_ip TEXT, endpoint_port INTEGER, "
+                  "token_hash TEXT NOT NULL, revoked INTEGER NOT NULL, "
+                  "updated_at INTEGER NOT NULL);"
+                  "INSERT INTO devices VALUES ('old','k','198.19.241.2',"
+                  "NULL,NULL,'th',1,0);",
+                  nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(raw_db);
+
+        gcm::Store bad;
+        CHECK(!bad.open(bad_db, subnet, &err));
+        CHECK(sqlite3_open(bad_db.c_str(), &raw_db) == SQLITE_OK);
+        sqlite3_stmt *st = nullptr;
+        CHECK(sqlite3_prepare_v2(raw_db, "SELECT COUNT(*) FROM devices;", -1,
+                                 &st, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_step(st) == SQLITE_ROW);
+        CHECK(sqlite3_column_int(st, 0) == 1);
+        sqlite3_finalize(st);
+        sqlite3_close(raw_db);
+        cleanup_db(bad_db);
     }
 
     cleanup_db(db_path);

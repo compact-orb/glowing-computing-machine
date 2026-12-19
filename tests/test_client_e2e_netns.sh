@@ -142,10 +142,16 @@ class H(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/v1/endpoint":
             j = json.loads(raw)
+            ep_ip = j.get("endpoint_ip")
+            if j.get("endpoint_mode") == "direct":
+                ep_ip = "203.0.113.88"
             EP_CALLS.append({"device_id": j.get("device_id"),
-                             "ip": j.get("endpoint_ip"),
+                             "mode": j.get("endpoint_mode"),
+                             "ip": ep_ip,
                              "port": j.get("endpoint_port")})
-            return self._send({"schema_version": 1, "revision": 5})
+            return self._send({"schema_version": 1, "revision": 5,
+                               "endpoint_ip": ep_ip,
+                               "endpoint_port": j.get("endpoint_port")})
         p = {k: v[0] for k, v in parse_qs(raw, keep_blank_values=True).items()}
         if path == "/AuthToken/login":
             return self._send({"data": {"token": "tok1"}})
@@ -160,6 +166,10 @@ class H(BaseHTTPRequestHandler):
                 "HashedCIDR": ["100.64.0.0/10"],
                 "DNS": "10.255.255.3"
             }}})
+        self._send({"errorCode": 404})
+    def do_DELETE(self):
+        if urlparse(self.path).path == "/Session":
+            return self._send({"data": {"success": 1}})
         self._send({"errorCode": 404})
     def do_GET(self):
         path = urlparse(self.path).path
@@ -202,6 +212,10 @@ class H(BaseHTTPRequestHandler):
                  "ip2": "172.30.12.2", "ip3": "172.30.12.2", "ipv6": 0,
                  "dc_id": 12, "weight": 10, "net_load": 30}
             ]}})
+        self._send({"errorCode": 404})
+    def do_DELETE(self):
+        if urlparse(self.path).path == "/Session":
+            return self._send({"data": {"success": 1}})
         self._send({"errorCode": 404})
 
 srv = ThreadingHTTPServer(("172.30.0.1", 18080), H)
@@ -579,5 +593,56 @@ grep -Fqx 'disable --now gcm-tunnel.service' "${TMP_DIR}/systemctl.log"
 nsenter --net="/run/netns/${NS_CLI}" -- \
     "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
     --state-dir "${TMP_DIR}/st" disconnect --system
+
+# 8. Verify direct-WAN P2P mode (0/0 + P2P_DIRECT_WAN=1) & --local-only unreg.
+cat >"${TMP_DIR}/cfg/config.env" <<'EOF'
+ALLOW_LAN_BYPASS=1
+HANDSHAKE_STALE_SEC=10
+HANDSHAKE_WAIT_SEC=10
+P2P_DIRECT_WAN=1
+P2P_SUBNET=198.19.240.0/24
+WS_INET_ENABLED=0
+WS_P2P_ENABLED=0
+EOF
+rm -f "${TMP_DIR}/st/p2p_port" "${TMP_DIR}/st/p2p_endpoint"
+nsenter --net="/run/netns/${NS_CLI}" -- \
+    "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
+    --state-dir "${TMP_DIR}/st" reconcile --init
+! ip -n "${NS_CLI}" link show dev ws-inet 2>/dev/null
+_assert_no_p2p_ns
+nsenter --net="/run/netns/${NS_CLI}" -- ip link show dev wg-p2p >/dev/null
+[[ -s "${TMP_DIR}/st/p2p_port" ]]
+d_lp="$(nsenter --net="/run/netns/${NS_CLI}" -- wg show wg-p2p listen-port)"
+[[ "${d_lp}" == "$(<"${TMP_DIR}/st/p2p_port")" ]]
+jq --exit-status '.p2p_mode == "direct_wan" and .ws_inet == null and
+    .ws_p2p == null' "${TMP_DIR}/st/tunnels.json" >/dev/null
+ep_direct_j="$(nsenter --net="/run/netns/${NS_SRV}" -- \
+    curl --cacert "${TMP_DIR}/srv.crt" --silent \
+    https://172.30.0.1:18080/calls)"
+jq --exit-status --argjson lp "${d_lp}" \
+    '.ep_calls[-1] | .mode == "direct" and .ip == "203.0.113.88" and
+     .port == $lp' <<<"${ep_direct_j}" >/dev/null
+nsenter --net="/run/netns/${NS_CLI}" -- \
+    "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
+    --state-dir "${TMP_DIR}/st" p2p unregister --local-only
+! ip -n "${NS_CLI}" link show dev wg-p2p 2>/dev/null
+[[ ! -e "${TMP_DIR}/cfg/p2p.env" && ! -e "${TMP_DIR}/st/p2p_port" ]]
+
+# 9. Verify gcm app logout refuses active app and succeeds after removal.
+mkdir -p "${TMP_DIR}/cfg/apps.d/demo" /run/gcm/apps
+printf '%s\n%s\n%s\n' \
+    'SESSION_AUTH_HASH=e2e-app-sess' 'DEVICE_ID_INET=app-1' 'WS_IS_PREMIUM=0' \
+    >"${TMP_DIR}/cfg/apps.d/demo/auth.env"
+printf '{"name":"demo","ns":"ns_app_demo"}\n' >/run/gcm/apps/demo.json
+if nsenter --net="/run/netns/${NS_CLI}" -- \
+    "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
+    --state-dir "${TMP_DIR}/st" app logout demo 2>/dev/null; then
+    die "Expected gcm app logout to refuse active app"
+fi
+rm -f /run/gcm/apps/demo.json
+nsenter --net="/run/netns/${NS_CLI}" -- \
+    "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
+    --state-dir "${TMP_DIR}/st" app logout demo
+[[ ! -e "${TMP_DIR}/cfg/apps.d/demo/auth.env" ]]
 
 printf 'All test_client_e2e_netns.sh tests passed.\n'

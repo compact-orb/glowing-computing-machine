@@ -47,6 +47,46 @@ sudo gcm p2p register \
 
 If `P2P_PORT` / `--p2p-port` is set on `gcm-control`, each node automatically binds `wg-p2p` to that port and publishes its Windscribe tunnel exit IP (from `/MyIp`) whenever the tunnel connects or switches. Each `--device-id` doubles as its internal DNS hostname (`<device_id>.<domain>`, default `gcm.internal`) resolved by local `unbound` on `127.0.53.1`.
 
+## Direct-WAN P2P Mode (Non-NAT IPv4 Servers)
+
+For servers with a public IPv4 address (not behind NAT) that should join `wg-p2p` over standard internet without Windscribe:
+
+```bash
+# /etc/gcm/config.env
+WS_INET_ENABLED=0
+WS_P2P_ENABLED=0
+P2P_DIRECT_WAN=1
+```
+
+On first start, `gcm` chooses a random unreserved UDP port (saved to `/var/lib/gcm/p2p_port`, `0600`) and discovers the server's public IPv4 from `gcm-control`'s NGINX-injected `X-Real-IP` header. Dual-stack servers keep host IPv6 WAN routing untouched; P2P overlay and endpoints stay IPv4-only.
+
+```bash
+sudo gcm p2p rotate-port        # rotate random UDP port and re-publish
+sudo gcm p2p refresh-endpoint   # force re-publish current public IPv4:port
+sudo gcm p2p unregister         # self-unregister via /v1/unregister & clean state
+sudo gcm p2p unregister --local-only  # offline local cleanup only
+```
+
+## AmneziaWG Obfuscation (Windscribe Links Only)
+
+Set globally in `/etc/gcm/config.env` to enable AmneziaWG on all three outer Windscribe links (`ws-inet`, `ws-p2p`, `ws-pf`) using the out-of-tree `amneziawg` kernel module + `awg` (`wg-p2p` remains plain `wireguard`):
+
+```bash
+WS_PROTOCOL=amneziawg
+WS_AWG_PRESET=                  # optional preset id/title from `gcm presets`
+# Optional client-only overrides:
+# WS_AWG_JC=4
+# WS_AWG_JMIN=40
+# WS_AWG_JMAX=70
+# WS_AWG_I1=
+# WS_AWG_I2=
+# WS_AWG_I3=
+# WS_AWG_I4=
+# WS_AWG_I5=
+```
+
+List Windscribe presets and inspect the merged effective config with `sudo gcm presets`.
+
 ## P2P-Only Host Traffic Mode (Keep Host WAN Default Route)
 
 To keep the host default route intact and route only `wg-p2p` over its own Windscribe exit (`ws-p2p` in `ns_p2p`; native-WAN P2P is forbidden):
@@ -106,7 +146,7 @@ sudo sh -c 'umask 077 && openssl rand -hex 32 > /etc/gcm-control/control.secret'
 
 2. Optionally configure `/etc/gcm-control/config.env` (`0600`): `DNS_DOMAIN`, `DNS_UPSTREAMS` (comma-separated `ip@port#sni`), `P2P_PORT` (Windscribe Ephemeral Port Forward port), `SUBNET`.
 3. If NGINX runs as `nginx` instead of `www-data`, add it to the `gcm-control` group (`sudo usermod -aG gcm-control nginx`).
-4. Enable TLS 1.3 in NGINX 1.30+ and proxy `/v1/` to `http://unix:/run/gcm-control/control.sock` (see `examples/nginx-gcm.conf.example`).
+4. Enable TLS 1.3 in NGINX 1.30+ and proxy `/v1/` to `http://unix:/run/gcm-control/control.sock` with `proxy_set_header X-Real-IP $remote_addr;` (see `examples/nginx-gcm.conf.example`). **Rollout order for Direct-WAN:** (1) deploy NGINX `X-Real-IP` config and reload NGINX, (2) upgrade and restart `gcm-control.service`, (3) upgrade clients and enable `P2P_DIRECT_WAN=1`.
 5. If placing NGINX behind a CDN or reverse proxy, disable response buffering, compression, caching, and origin shielding on `/v1/events`, forward or inject `X-Control-Secret`, and restrict origin traffic with `set_real_ip_from` / `allow` CIDRs.
 6. Enable the daemon and back up its SQLite WAL state periodically:
 
@@ -115,17 +155,18 @@ sudo systemctl enable --now gcm-control.service
 sqlite3 /var/lib/gcm-control/control.db ".backup '/var/backups/gcm-control.db'"
 ```
 
-- Revoke a peer: `sudo -u gcm-control gcm-control --db /var/lib/gcm-control/control.db --revoke <device_id>`
+- Remove a peer (frees `device_id`, pubkey, and lowest unassigned IP for reuse): `sudo -u gcm-control gcm-control --db /var/lib/gcm-control/control.db --remove <device_id>`
+- Logout an inactive app slot: `sudo gcm app logout <name> [-p|--purge-keys]`
 - Rotate secrets: update the secret file(s) (and reverse-proxy/CDN header if injected there), then restart `gcm-control.service` (`sudo systemctl restart gcm-control.service`; `LoadCredential=` snapshots secrets at unit start, so `SIGHUP` alone cannot refresh credentials).
 
 ## Configuration Reference
 
-- `/etc/gcm/config.env` (`0640`): `ALLOW_LAN_BYPASS`, `HANDSHAKE_*`, `MARK_INET`, `MARK_P2P`, `P2P_SUBNET`, `TABLE_*`, `WS_INET_ENABLED`, `WS_LOCATION`, `WS_P2P_ENABLED`, `WS_P2P_LOCATION`, `WS_PORT`, `WS_PROTOCOL` (`WS_LOCATION` / `WS_P2P_LOCATION` match `HOST`, `PING_IP`, `WG_IP`, `NICK`, `CITY`, `IATA`, or `CC`; internal DNS domain, DoT upstreams, and P2P listen port are pushed by `gcm-control`).
+- `/etc/gcm/config.env` (`0640`): `ALLOW_LAN_BYPASS`, `HANDSHAKE_*`, `MARK_INET`, `MARK_P2P`, `P2P_DIRECT_WAN`, `P2P_SUBNET`, `TABLE_*`, `WS_AWG_I1..I5`, `WS_AWG_JC`, `WS_AWG_JMAX`, `WS_AWG_JMIN`, `WS_AWG_PRESET`, `WS_INET_ENABLED`, `WS_LOCATION`, `WS_P2P_ENABLED`, `WS_P2P_LOCATION`, `WS_PORT`, `WS_PROTOCOL` (`WS_LOCATION` / `WS_P2P_LOCATION` match `HOST`, `PING_IP`, `WG_IP`, `NICK`, `CITY`, `IATA`, or `CC`; internal DNS domain, DoT upstreams, and P2P listen port are pushed by `gcm-control`).
 - `/etc/gcm/bootstrap.secret` and `/etc/gcm/control.secret` (`0600`): fixed client secret paths required by `gcm p2p register` / `gcm p2p sync` (copy from control server's `/etc/gcm-control/`).
 - `/etc/gcm/excludes.cidr` (`0640`): IPv4/IPv6 CIDRs routed through `main` (`pref 300/301`).
-- `/etc/gcm/apps.d/<name>.conf` (`0640`): `APP_SLOT`, `APP_ALLOW_P2P`, `APP_LOCAL_PORTS`, `WS_LOCATION`, `WS_PORT`.
+- `/etc/gcm/apps.d/<name>.conf` (`0640`): `APP_SLOT`, `APP_ALLOW_P2P`, `APP_LOCAL_PORTS`, `WS_LOCATION`, `WS_PORT` (`WS_PROTOCOL` and `WS_AWG_*` are global-only).
 - `/etc/gcm-control/bootstrap.secret`, `/etc/gcm-control/control.secret`, and `/etc/gcm-control/config.env` (`0600`): server secrets and optional env config (`DNS_DOMAIN`, `DNS_UPSTREAMS`, `P2P_PORT`, `SUBNET`).
-- `gcm-control` CLI flags: `--db`, `--dns-domain`, `--dns-upstream`, `-h`/`--help`, `--max-sse-clients`, `--max-sse-queue-bytes`, `--p2p-port`, `--ping-interval-sec`, `--rate-limit-burst`, `--rate-limit-rps`, `--revoke`, `--socket`, `--sse-max-age-sec`, `--subnet`.
+- `gcm-control` CLI flags: `--db`, `--dns-domain`, `--dns-upstream`, `-h`/`--help`, `--max-sse-clients`, `--max-sse-queue-bytes`, `--p2p-port`, `--ping-interval-sec`, `--rate-limit-burst`, `--rate-limit-rps`, `--remove`, `--socket`, `--sse-max-age-sec`, `--subnet`.
 
 ## Building & Testing
 

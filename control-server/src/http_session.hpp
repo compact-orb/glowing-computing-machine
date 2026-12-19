@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -79,10 +80,14 @@ public:
 
     std::size_t client_count() const { return sessions_.size(); }
     std::size_t device_client_count(const std::string &device_id) const;
-    void add_session(const std::shared_ptr<SseSession> &sess);
+    void add_session(const std::shared_ptr<SseSession> &sess,
+                     std::int64_t initial_revision);
     void remove_session(SseSession *sess);
 
     void broadcast_snapshot(const Snapshot &snap);
+    void evict_device_sessions(
+        const std::string &device_id,
+        std::optional<std::string_view> keep_token_hash);
     void sync_from_db();
     void stop_all();
 
@@ -100,13 +105,14 @@ class SseSession : public std::enable_shared_from_this<SseSession> {
 public:
     SseSession(stream_protocol::socket socket, SseHub &hub, Store &store,
                const ServerConfig &cfg, std::string device_id,
-               std::string request_id,
+               std::string token_hash, std::string request_id,
                std::optional<std::int64_t> last_event_id);
 
-    void start();
+    void start(Snapshot initial_snap);
     void enqueue_frame(std::string frame);
     void close();
     const std::string &device_id() const { return device_id_; }
+    const std::string &token_hash() const { return token_hash_; }
 
 private:
     void schedule_ping();
@@ -118,6 +124,7 @@ private:
     Store &store_;
     const ServerConfig &cfg_;
     std::string device_id_;
+    std::string token_hash_;
     std::string request_id_;
     std::optional<std::int64_t> last_event_id_;
     asio::steady_timer ping_timer_;
@@ -149,10 +156,13 @@ private:
                          const std::string &req_id, bool keep_alive);
     void handle_events(const http::request<http::string_body> &req,
                        const std::string &req_id, bool keep_alive);
+    void handle_unregister(const http::request<http::string_body> &req,
+                           const std::string &req_id, bool keep_alive);
     bool parse_json_object(std::string_view body, nlohmann::json *out,
                            const std::string &req_id, bool keep_alive);
     void send_json(http::status status, const nlohmann::json &body,
-                   const std::string &req_id, bool keep_alive);
+                   const std::string &req_id, bool keep_alive,
+                   bool cleanse_body = false);
     void send_error(http::status status, const std::string &code,
                     const std::string &msg, const std::string &req_id,
                     bool keep_alive);

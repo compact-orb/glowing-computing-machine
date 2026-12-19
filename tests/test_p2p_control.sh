@@ -7,10 +7,6 @@ REPO_ROOT="${_gcm_self%/*/*}"
 unset _gcm_self
 # shellcheck source=../lib/common.sh
 source "${REPO_ROOT}/lib/common.sh"
-# shellcheck source=../lib/config.sh
-source "${REPO_ROOT}/lib/config.sh"
-# shellcheck source=../lib/p2p_control.sh
-source "${REPO_ROOT}/lib/p2p_control.sh"
 
 gcm_init_traps
 
@@ -28,6 +24,16 @@ fi
 
 tmp_dir=""
 gcm_mktemp_dir tmp_dir
+export GCM_APPS_RUN_DIR="${tmp_dir}/run-apps"
+export GCM_APPS_LOCK="${tmp_dir}/apps.lock"
+export GCM_RECONCILE_LOCK="${tmp_dir}/reconcile.lock"
+export GCM_UNBOUND_CONF="${tmp_dir}/unbound.conf"
+# shellcheck source=../lib/config.sh
+source "${REPO_ROOT}/lib/config.sh"
+# shellcheck source=../lib/p2p_control.sh
+source "${REPO_ROOT}/lib/p2p_control.sh"
+# shellcheck source=../lib/netns_wg.sh
+source "${REPO_ROOT}/lib/netns_wg.sh"
 mock_pid=""
 sync_pid=""
 
@@ -154,11 +160,41 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         if self.path == "/v1/endpoint":
             if auth != "Bearer devtok-secret-123":
-                self._send_json(403, {"schema_version": 1,
-                                      "error": "forbidden"}, req_id)
+                self._send_json(401, {"schema_version": 1,
+                                      "error": "invalid_token"}, req_id)
                 return
             log_req({"path": self.path, "body": body})
-            self._send_json(200, {"schema_version": 1, "revision": 2}, req_id)
+            if body.get("endpoint_mode") == "direct":
+                if body.get("endpoint_ip") is not None:
+                    self._send_json(422, {"schema_version": 1,
+                                          "error": "invalid_endpoint"}, req_id)
+                    return
+                self._send_json(200, {
+                    "schema_version": 1,
+                    "revision": 2,
+                    "endpoint_ip": "203.0.113.77",
+                    "endpoint_port": body.get("endpoint_port"),
+                }, req_id)
+                return
+            self._send_json(200, {
+                "schema_version": 1,
+                "revision": 2,
+                "endpoint_ip": body.get("endpoint_ip"),
+                "endpoint_port": body.get("endpoint_port"),
+            }, req_id)
+            return
+
+        if self.path == "/v1/unregister":
+            if auth != "Bearer devtok-secret-123":
+                self._send_json(401, {"schema_version": 1,
+                                      "error": "invalid_token"}, req_id)
+                return
+            log_req({"path": self.path, "body": body})
+            self._send_json(200, {
+                "schema_version": 1,
+                "removed": "host-a",
+                "revision": 9,
+            }, req_id)
             return
 
         self._send_json(404, {"schema_version": 1, "error": "not_found"},
@@ -203,9 +239,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
             time.sleep(0.15)
             return
 
-        if call_n >= 3:
-            self._send_json(403, {"schema_version": 1, "error": "revoked",
-                                  "message": "revoked"}, req_id)
+        if call_n == 3:
+            self._send_json(403, {"schema_version": 1, "error": "forbidden",
+                                  "message": "proxy denied"}, req_id)
+            return
+
+        if call_n == 4:
+            self._send_json(401, {"schema_version": 1,
+                                  "error": "invalid_token",
+                                  "message": "removed"}, req_id)
+            return
+
+        if call_n >= 5:
+            raw = b'{"schema_version":1,"error":"device_revoked"}'
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("X-Request-Id", req_id)
+            self.end_headers()
+            self.wfile.write(raw)
             return
 
         self.send_response(200)
@@ -280,6 +332,8 @@ MOCK_URL="http://127.0.0.1:$(<"${port_file}")"
 export GCM_P2P_REQUIRE_INET=0
 export GCM_SYNC_STATE_DIR="${sync_state}"
 export GCM_SYNC_RUN_DIR="${sync_run}"
+systemctl() { return 1; }
+export -f systemctl
 
 # 1) Test registration & own-pubkey filtering & secret hygiene.
 reg_out="$(
@@ -335,8 +389,9 @@ CREDENTIALS_DIRECTORY="${cred_dir}" p2p_sync_loop "${cfg_dir}" \
     >"${tmp_dir}/sync.log" 2>&1 &
 sync_pid="$!"
 
-# Wait for reconnect (call 2 tests rollback rev=2, call 3 triggers 403).
-for ((_i = 0; _i < 100; _i++)); do
+# Wait for reconnect (call 2 tests rollback rev=2, call 3 generic 403
+# backs off, call 4 triggers 401 auth_error).
+for ((_i = 0; _i < 150; _i++)); do
     if [[ -r "${sync_run}/state.json" ]]; then
         cur_st="$(jq -r '.status' "${sync_run}/state.json" 2>/dev/null || true)"
         [[ "${cur_st}" == "auth_error" ]] && break
@@ -346,7 +401,7 @@ done
 
 _assert_eq "auth_error" "$(jq -r '.status' "${sync_run}/state.json")" \
     "sync final status"
-_assert_eq "403" "$(jq -r '.http_code' "${sync_run}/state.json")" \
+_assert_eq "401" "$(jq -r '.http_code' "${sync_run}/state.json")" \
     "sync http_code"
 _assert_eq "2" "$(jq -r '.revision' "${sync_run}/peers.json")" \
     "rollback rev=2 accepted after rogue rev=4 rejected"
@@ -363,8 +418,16 @@ _assert_eq "3" "${last_hdr}" "reconnect sent Last-Event-ID: 3"
 
 sync_rc=0
 wait "${sync_pid}" || sync_rc=$?
-_assert_eq "78" "${sync_rc}" "sync exits 78 on HTTP 403"
+_assert_eq "78" "${sync_rc}" "sync exits 78 on HTTP 401"
 sync_pid=""
+
+# Legacy 403 device_revoked without trailing newline still exits 78.
+legacy_rc=0
+CREDENTIALS_DIRECTORY="${cred_dir}" p2p_sync_loop "${cfg_dir}" \
+    >"${tmp_dir}/sync_legacy.log" 2>&1 || legacy_rc=$?
+_assert_eq "78" "${legacy_rc}" "sync exits 78 on legacy 403 device_revoked"
+_assert_eq "403" "$(jq -r '.http_code' "${sync_run}/state.json")" \
+    "legacy 403 http_code recorded"
 
 # 5) Security & validation negative checks.
 bad_delim_snap="$(
@@ -504,5 +567,60 @@ disp_script="${REPO_ROOT}/systemd/90-gcm-dispatcher.sh"
     n_res="$(grep -cFx "start --no-block gcm-resume.service" "${disp_log}")"
     _assert_eq "3" "${n_res}" "dispatcher resume starts on link changes"
 )
+
+# 7) Direct-WAN port selection, config validation, and CLI help checks.
+d_port1="$(p2p_ensure_direct_port "${state_dir}")"
+is_valid_port "${d_port1}" || die "Invalid direct port '${d_port1}'"
+_assert_eq "${d_port1}" "$(p2p_ensure_direct_port "${state_dir}")" \
+    "p2p_ensure_direct_port persists port"
+_assert_eq "600" "$(stat --format='%a' "${state_dir}/p2p_port")" \
+    "p2p_port mode"
+d_port2="$(p2p_pick_random_port "${d_port1}")"
+[[ "${d_port2}" != "${d_port1}" ]] ||
+    die "p2p_pick_random_port did not exclude previous port"
+
+resolved_ip=""
+p2p_publish_endpoint "${cfg_dir}" "" "${d_port1}" "direct" resolved_ip
+_assert_eq "203.0.113.77" "${resolved_ip}" "direct endpoint_ip returned"
+
+# New CLI help surfaces.
+"${REPO_ROOT}/bin/gcm" --dry-run presets >/dev/null
+"${REPO_ROOT}/bin/gcm" p2p unregister --help >/dev/null
+"${REPO_ROOT}/bin/gcm" p2p rotate-port --help >/dev/null
+"${REPO_ROOT}/bin/gcm" p2p refresh-endpoint --help >/dev/null
+"${REPO_ROOT}/bin/gcm" app logout --help >/dev/null
+
+# Config guardrails: 0/0 requires explicit P2P_DIRECT_WAN=1.
+bad_cfg="${tmp_dir}/bad_cfg"
+create_directory "${bad_cfg}"
+printf 'WS_INET_ENABLED=0\nWS_P2P_ENABLED=0\n' >"${bad_cfg}/config.env"
+if (config_load "${bad_cfg}" 2>/dev/null); then
+    die "Should reject WS_INET_ENABLED=0, WS_P2P_ENABLED=0 without flag"
+fi
+printf 'WS_INET_ENABLED=0\nWS_P2P_ENABLED=0\nP2P_DIRECT_WAN=1\n' \
+    >"${bad_cfg}/config.env"
+config_load "${bad_cfg}"
+_assert_eq "direct_wan" "$(gcm_runtime_mode)" "gcm_runtime_mode direct_wan"
+
+# App config must reject global-only WS_PROTOCOL / WS_AWG_* keys.
+bad_app="${tmp_dir}/bad_app.conf"
+printf 'APP_SLOT=1\nWS_PROTOCOL=amneziawg\n' >"${bad_app}"
+if (config_load_app "${bad_app}" 2>/dev/null); then
+    die "Should reject WS_PROTOCOL in app config"
+fi
+printf 'APP_SLOT=1\nWS_AWG_JC=5\n' >"${bad_app}"
+if (config_load_app "${bad_app}" 2>/dev/null); then
+    die "Should reject WS_AWG_JC in app config"
+fi
+
+# Unregister remote (200) cleans local credentials and state.
+_wg_link_exists() { return 1; }
+_run_ip() { return 0; }
+_del_rules_for_prefs() { return 0; }
+dns_revert() { return 0; }
+_p2p_unregister_impl "${cfg_dir}" "${state_dir}" 0 >/dev/null 2>&1
+[[ ! -e "${cfg_dir}/p2p.env" && ! -e "${cfg_dir}/p2p.token" &&
+    ! -e "${cfg_dir}/wg_p2p.key" && ! -e "${state_dir}/p2p_port" ]] ||
+    die "Remote unregister left local P2P files behind"
 
 printf 'All test_p2p_control.sh tests passed.\n'

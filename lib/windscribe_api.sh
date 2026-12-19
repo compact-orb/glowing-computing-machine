@@ -5,6 +5,7 @@
 readonly _GCM_WS_API_LOADED=1
 
 readonly WS_APP_VER="2.26.4"
+readonly WS_AWG_VER="2.0.0"
 readonly WS_PLATFORM="linux_deb_x64_cli"
 readonly WS_SIG_TOKEN="if_you_copy_this_you_might_die_a_painful_death"
 
@@ -420,6 +421,7 @@ ws_select_node() {
             port: $port,
             wg_pubkey: $d.wg_pubkey,
             srv_ipv6: (if ($s.ipv6 // 0) == 1 then 1 else 0 end),
+            amneziawg_config_id: ($srvs_a[0].data.amneziawg_config_id // ""),
             country_code: $l.country_code,
             city: $d.city,
             net_load: ($s.net_load // 100),
@@ -448,6 +450,527 @@ ws_select_node() {
     is_valid_b64_key "${sel_pub}" || die "Invalid wg_pubkey from API."
     [[ "${sel_sv6}" =~ ^[01]$ ]] ||
         die "Invalid srv_ipv6 from API: ${sel_sv6}"
+    force_remove "${tmp_dir}"
+    gcm_pop_trap
+}
+
+_ws_is_valid_awg_h() {
+    local val="${1-}"
+    [[ "${val}" =~ ^[0-9]{1,10}(-[0-9]{1,10})?$ ]] || return 1
+    local lo="${val%%-*}" hi="${val#*-}"
+    ((10#${lo} <= 4294967295 && 10#${hi} <= 4294967295)) || return 1
+    ((10#${lo} <= 10#${hi}))
+}
+
+_ws_awg_static_fallback_json() {
+    local i1=""
+    i1+="<b 0xc6000000010843290a47ba8ba2ed000044d0e3efd9326adb60561baa3bc"
+    i1+="4b52471b2d459ddcc9a508dffddc97e4d40d811d3de7bc98cf06ea85902361ca"
+    i1+="3ae66b2a99c7de96f0ace4ba4710658aefde6dec6837bc1a48f47bbd63c6e60f"
+    i1+="f494d3e1bea5f13927922401c40b0f4570d26be6806b506a9ff5f75ca86fae5f"
+    i1+="8175d4b6bfd418df9b922cdff8e60b06decfe66f2b07da61a47b5c8b32fa999d"
+    i1+="8feac21c8878b6e15ee03b8388b2afd9ffd3b46753b0284907b10747e526eebf"
+    i1+="287ff08735929c4c5e4784a5e2ad3dd8ac8200d0e99ad1219e54060ddc72813e"
+    i1+="8a3e2291ac713c5f3251c5d748fd68782a2e8eb0c021e437a79aafb253efae3e"
+    i1+="e72e1051b647c45b676d3b9e474d4f60c7bf7d328106cb94f67eaf2c991cd704"
+    i1+="3371debbf2b4159b8f80f5da0e1b18f4da35fca0a88026b375f1082731d1cbbe"
+    i1+="9ba3ae2bfefec250ee328ded7f8330d4cda38f74a7fe10b58ace936fc83cfcb3"
+    i1+="e1ebed520f7559549a8f20568a248e16949611057a3dd9952bae9b7be518c2b5"
+    i1+="b2568b8582c165c73a6e8f9b042ec9702704a94dd99893421310d43ffc9caf00"
+    i1+="3ff5fc7bcd718f3fa99d663a8bbad6b595ec1d4cf3c0ed1668d0541c4e5b7e5d"
+    i1+="ed40c6628eb64b29f514424d08d8522ddf7b856e9b820441907177a3dbd9b958"
+    i1+="172173be8c45c8c7b1816fe4d24927f9b12778153fc118194786c6cf49bc5cf0"
+    i1+="9177f73be27917a239592f9acd9a21150abbd1ca93b1e305dc64d9883429a032"
+    i1+="c3179e0639592c248cbacec00c90bfb5d5eaf8920bf80c47085a490ead8d0af4"
+    i1+="5f6754e8ae5692f86be02c480ca2a1e6156dccf1bcb5c911c05e3c3a946ca234"
+    i1+="61669c57d287dcfa9dd187fc6a58394f0b2878c07e1d8cb6be41725d49c118e9"
+    i1+="ddbe1ae6e5d1a04b36ad98a24f0378deea84febb60b22dc81d8377fb3f21069d"
+    i1+="83e90b9eba2b6b0ea95acf5fd0482a00d064a9b73e0b3732fde45404e22349a5"
+    i1+="14151381fc6095a8204234359c28765e360a57eb222418b11be704651e4da1b5"
+    i1+="2b135d31ba63a7f06a0f7b8b6177f9bd02fb517877a1340e59d8dbe52ea8135b"
+    i1+="c80b2aa1959539803a31720ac949c7bf0785c2e413e8b83dd4fd40d8a63fbd83"
+    i1+="2ecb727d0c0df04ce10dac6a7d6d75e264aaf856e7485cc2c4e1749f169e5ad4"
+    i1+="de6f89a2333e362910dd0d962e3bf59a353df5760fd15956fe32e40f863ea020"
+    i1+="e9709aa9a9ebeffc885e64231dc6fc384bc6a9e7e5c64c0eaf39f9f14a136588"
+    i1+="83ee8dd94737cb3a8c2f7020bfacb80f0122866635873e248e22b5a5abc84d50"
+    i1+="7e1720d3fb5f827d75c1d39235a361a217eb0587d1639b0b31aef1fe91958220"
+    i1+="fcf934c2517dea2f1afe51cd63ac31b5f9323a427c36a5442f8a89b7494f1592"
+    i1+="666f62be0d8cf67fdf5ef38fafc55b7b4f569a105dfa9925f0a41913c6ee1306"
+    i1+="4d4b83f9ee1c3231c402d68a624e2388e357144be99197dcafb92118d9a9ec6f"
+    i1+="e832771e12448a146fb5b9620a4718070b368aab646b03cce41ec4d5d9a9c880"
+    i1+="a9cff06aba991cc0845030abbac87c67255f0373eb38444a51d0958e57c7a330"
+    i1+="42697465c84abe6791cb8f28e484c4cd04f10791ad911b0dcc217f66cb3aa5fc"
+    i1+="dbb1e2be88139c4ac2652e469122408feba59ad04f66eb8ab8c80aaf10c2ec1f"
+    i1+="80b5be111d3ccc832df2395a947e335e7908fda5dcdaa14a61f0fa7156c94b1c"
+    i1+="96e5c191d850e341adc2e22c8f69fcfa5c3e403eadc933f18be3734bc345def4"
+    i1+="f40ea3e12>"
+    jq --null-input \
+        --arg ver "${WS_AWG_VER}" \
+        --arg i1 "${i1}" \
+        '{
+            awg_version: $ver,
+            fetched_at: 0,
+            params: [{
+                id: "fallback",
+                title: "Z - API Blocked",
+                countries: [],
+                jc: 0, jmin: 0, jmax: 0,
+                s1: 29, s2: 87, s3: 0, s4: 0,
+                h1: "97329410", h2: "907372093",
+                h3: "1342305062", h4: "1802786097",
+                i1: $i1, i2: "", i3: "", i4: "", i5: ""
+            }]
+        }'
+}
+
+_ws_fa_fail() {
+    local errvar="$1"
+    local msg="$2"
+    if [[ -n "${errvar}" ]]; then
+        printf -v "${errvar}" '%s' "${msg}"
+    fi
+    return 1
+}
+
+ws_fetch_awg_params() {
+    local _fa_tok="${1:-}"
+    local _fa_out="${2:?missing output file}"
+    local _fa_errvar="${3:-}"
+    if ! is_valid_ws_token "${_fa_tok}"; then
+        _ws_fa_fail "${_fa_errvar}" "invalid session token"
+        return 1
+    fi
+    local tmp_dir raw_f
+    if ! gcm_mktemp_dir tmp_dir; then
+        _ws_fa_fail "${_fa_errvar}" "failed to create temp directory"
+        return 1
+    fi
+    raw_f="${tmp_dir}/awg_raw.json"
+    local rc=0 hc=""
+    hc="$(ws_http_call GET "UnblockParams/amneziawg" "${_fa_tok}" "${raw_f}" \
+        --data-urlencode "amneziawg_version=${WS_AWG_VER}")" || rc=$?
+    if ((rc != 0)); then
+        force_remove "${tmp_dir}"
+        gcm_pop_trap
+        _ws_fa_fail "${_fa_errvar}" "curl exit ${rc}, HTTP ${hc:-000}"
+        return 1
+    fi
+    local ec
+    ec="$(jq -r '.errorCode // 0' "${raw_f}" 2>/dev/null ||
+        printf 'parse_err')"
+    if [[ "${ec}" == "parse_err" ]]; then
+        force_remove "${tmp_dir}"
+        gcm_pop_trap
+        _ws_fa_fail "${_fa_errvar}" "invalid JSON (HTTP ${hc:-000})"
+        return 1
+    fi
+    if [[ "${ec}" != "0" ]]; then
+        local em
+        em="$(jq -r '.errorMessage // "error"' "${raw_f}" 2>/dev/null ||
+            printf 'error')"
+        force_remove "${tmp_dir}"
+        gcm_pop_trap
+        _ws_fa_fail "${_fa_errvar}" "API error ${ec}: ${em}"
+        return 1
+    fi
+
+    local now_s count=0
+    printf -v now_s '%(%s)T' -1
+    local valid_lines="${tmp_dir}/valid.jsonl"
+    if ! : >"${valid_lines}"; then
+        force_remove "${tmp_dir}"
+        gcm_pop_trap
+        _ws_fa_fail "${_fa_errvar}" "failed to initialize temp presets file"
+        return 1
+    fi
+    local row_json
+    while IFS= read -r row_json || [[ -n "${row_json}" ]]; do
+        [[ -n "${row_json}" ]] || continue
+        local title bad=0 fk fv
+        if ! title="$(
+            printf '%s' "${row_json}" | jq -r '(.title // "") + "X"' 2>/dev/null
+        )"; then
+            log_warn "Dropping AWG preset (failed to parse title)."
+            continue
+        fi
+        title="${title%X}"
+        for fk in id title h1 h2 h3 h4 i1 i2 i3 i4 i5; do
+            if ! fv="$(
+                printf '%s' "${row_json}" |
+                    jq -r --arg k "${fk}" '(.[$k] // "") + "X"' 2>/dev/null
+            )"; then
+                log_warn "Dropping AWG preset (failed to parse ${fk^^})."
+                bad=1
+                break
+            fi
+            fv="${fv%X}"
+            if [[ -n "${fv}" ]] &&
+                ! is_printable_single_line_ascii "${fv}" 4096; then
+                if [[ "${fk}" == "id" || "${fk}" == "title" ]]; then
+                    log_warn "Dropping AWG preset" \
+                        "(non-printable ${fk^^})."
+                else
+                    log_warn "Dropping AWG preset '${title}'" \
+                        "(non-printable ${fk^^})."
+                fi
+                bad=1
+                break
+            fi
+        done
+        if ((bad == 0)); then
+            if ! printf '%s\n' "${row_json}" >>"${valid_lines}"; then
+                force_remove "${tmp_dir}"
+                gcm_pop_trap
+                _ws_fa_fail "${_fa_errvar}" "failed to append preset row"
+                return 1
+            fi
+            count=$((count + 1))
+        fi
+    done < <(jq -c '
+        (.data.params // [])[] |
+        select((.id | type == "string") and (.title | type == "string")) |
+        {
+            id: .id,
+            title: .title,
+            countries: (if (.countries | type == "array")
+                        then [.countries[] | tostring] else [] end),
+            jc: ((.Jc // 0) | tonumber? // 0),
+            jmin: ((.Jmin // 0) | tonumber? // 0),
+            jmax: ((.Jmax // 0) | tonumber? // 0),
+            s1: ((.S1 // 0) | tonumber? // 0),
+            s2: ((.S2 // 0) | tonumber? // 0),
+            s3: ((.S3 // 0) | tonumber? // 0),
+            s4: ((.S4 // 0) | tonumber? // 0),
+            h1: (.H1 // "" | tostring),
+            h2: (.H2 // "" | tostring),
+            h3: (.H3 // "" | tostring),
+            h4: (.H4 // "" | tostring),
+            i1: (.I1 // "" | tostring),
+            i2: (.I2 // "" | tostring),
+            i3: (.I3 // "" | tostring),
+            i4: (.I4 // "" | tostring),
+            i5: (.I5 // "" | tostring)
+        }
+    ' "${raw_f}" 2>/dev/null || true)
+
+    if ((count < 1)); then
+        force_remove "${tmp_dir}"
+        gcm_pop_trap
+        _ws_fa_fail "${_fa_errvar}" "no valid AmneziaWG presets returned"
+        return 1
+    fi
+
+    if ! jq --slurp \
+        --arg ver "${WS_AWG_VER}" \
+        --argjson ts "${now_s}" \
+        '{awg_version: $ver, fetched_at: $ts, params: .}' \
+        "${valid_lines}" >"${_fa_out}"; then
+        force_remove "${tmp_dir}"
+        gcm_pop_trap
+        _ws_fa_fail "${_fa_errvar}" "failed to write normalized presets"
+        return 1
+    fi
+
+    force_remove "${tmp_dir}"
+    gcm_pop_trap
+    if [[ -n "${_fa_errvar}" ]]; then
+        printf -v "${_fa_errvar}" '%s' ""
+    fi
+    return 0
+}
+
+_ws_awg_cache_valid() {
+    local cache_file="${1:?missing cache file}"
+    [[ -r "${cache_file}" ]] || return 1
+    jq --exit-status \
+        '(.params | type == "array") and ((.params | length) >= 1)' \
+        "${cache_file}" >/dev/null 2>&1
+}
+
+_ws_awg_load_presets_locked() {
+    local sess_tok="$1"
+    local cache_file="$2"
+    local out_presets="$3"
+    local meta_out="$4"
+    local allow_reuse="$5"
+    local now_s fetch_err="" source="api"
+    printf -v now_s '%(%s)T' -1
+
+    if ((allow_reuse == 1)) && _ws_awg_cache_valid "${cache_file}"; then
+        local fetched_at age
+        fetched_at="$(jq -r '.fetched_at // 0' "${cache_file}" 2>/dev/null ||
+            printf '0')"
+        if [[ "${fetched_at}" =~ ^[0-9]+$ ]] && ((fetched_at > 0)); then
+            age=$((now_s - fetched_at))
+            if ((age >= 0 && age < 300)); then
+                copy_file "${cache_file}" "${out_presets}"
+                printf 'cache\n\n' >"${meta_out}"
+                return 0
+            fi
+        fi
+    fi
+
+    local fresh_tmp="${out_presets}.fresh"
+    if ws_fetch_awg_params "${sess_tok}" "${fresh_tmp}" fetch_err; then
+        write_file_atomic "${cache_file}" "0600" <"${fresh_tmp}"
+        mv --force -- "${fresh_tmp}" "${out_presets}"
+        printf 'api\n\n' >"${meta_out}"
+        return 0
+    fi
+    force_remove "${fresh_tmp}"
+    fetch_err="${fetch_err//$'\n'/ }"
+
+    if _ws_awg_cache_valid "${cache_file}"; then
+        source="cache"
+        log_warn "UnblockParams/amneziawg fetch failed (${fetch_err});" \
+            "using cached presets."
+        copy_file "${cache_file}" "${out_presets}"
+        printf '%s\n%s\n' "${source}" "${fetch_err}" >"${meta_out}"
+        return 0
+    fi
+
+    source="fallback"
+    log_warn "UnblockParams/amneziawg fetch failed (${fetch_err}) and no" \
+        "valid cache exists; using static 'Z - API Blocked' fallback."
+    _ws_awg_static_fallback_json >"${out_presets}"
+    printf '%s\n%s\n' "${source}" "${fetch_err}" >"${meta_out}"
+    return 0
+}
+
+ws_resolve_awg_preset() {
+    local sess_tok="${1:?missing session hash}"
+    local state_dir="${2:?missing state dir}"
+    local preset_sel="${3:-}"
+    local config_id_hint="${4:-}"
+    local out_json="${5:?missing out json}"
+    local allow_reuse="${6:-1}"
+
+    local tmp_dir presets_f meta_f
+    gcm_mktemp_dir tmp_dir
+    presets_f="${tmp_dir}/presets.json"
+    meta_f="${tmp_dir}/meta.txt"
+    local cache_file="${state_dir}/awg_presets.json"
+    local lock_file="${state_dir}/awg_presets.lock"
+
+    # Strict leaf lock: never acquire another lock inside awg_presets.lock.
+    with_flock "${lock_file}" _ws_awg_load_presets_locked \
+        "${sess_tok}" "${cache_file}" "${presets_f}" "${meta_f}" \
+        "${allow_reuse}"
+
+    local source="" fetch_err=""
+    {
+        IFS= read -r source || true
+        IFS= read -r fetch_err || true
+    } <"${meta_f}"
+
+    local chosen_f="${tmp_dir}/chosen.json"
+    if [[ -n "${preset_sel}" && "${source}" != "fallback" ]]; then
+        jq --arg sel "${preset_sel}" '
+            (.params) as $ps |
+            ([$ps[] | select(.id == $sel)][0] //
+             [$ps[] | select(.title == $sel)][0] //
+             [$ps[] | select((.title | ascii_downcase) ==
+                 ($sel | ascii_downcase))][0] //
+             empty)
+        ' "${presets_f}" >"${chosen_f}"
+        if [[ ! -s "${chosen_f}" ]]; then
+            local avail
+            avail="$(jq -r '.params | map("\(.id): \(.title)") | join(", ")' \
+                "${presets_f}")"
+            die "Unknown WS_AWG_PRESET '${preset_sel}'. Available: ${avail}"
+        fi
+    else
+        if [[ -n "${preset_sel}" && "${source}" == "fallback" ]]; then
+            log_warn "Ignoring WS_AWG_PRESET='${preset_sel}' while using" \
+                "static fallback."
+        fi
+        jq --arg hint "${config_id_hint}" '
+            (.params) as $ps |
+            (if $hint != "" then [$ps[] | select(.id == $hint)][0]
+             else null end)
+            // $ps[0] // empty
+        ' "${presets_f}" >"${chosen_f}"
+    fi
+    [[ -s "${chosen_f}" ]] || die "No AmneziaWG preset available."
+
+    local -a ovr_keys=()
+    local jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5 pid ptitle
+    pid="$(jq -r '.id' "${chosen_f}")"
+    ptitle="$(jq -r '.title' "${chosen_f}")"
+    jc="$(jq -r '.jc // 0' "${chosen_f}")"
+    jmin="$(jq -r '.jmin // 0' "${chosen_f}")"
+    jmax="$(jq -r '.jmax // 0' "${chosen_f}")"
+    s1="$(jq -r '.s1 // 0' "${chosen_f}")"
+    s2="$(jq -r '.s2 // 0' "${chosen_f}")"
+    s3="$(jq -r '.s3 // 0' "${chosen_f}")"
+    s4="$(jq -r '.s4 // 0' "${chosen_f}")"
+    h1="$(jq -r '.h1 // ""' "${chosen_f}")"
+    h2="$(jq -r '.h2 // ""' "${chosen_f}")"
+    h3="$(jq -r '.h3 // ""' "${chosen_f}")"
+    h4="$(jq -r '.h4 // ""' "${chosen_f}")"
+    i1="$(jq -r '.i1 // ""' "${chosen_f}")"
+    i2="$(jq -r '.i2 // ""' "${chosen_f}")"
+    i3="$(jq -r '.i3 // ""' "${chosen_f}")"
+    i4="$(jq -r '.i4 // ""' "${chosen_f}")"
+    i5="$(jq -r '.i5 // ""' "${chosen_f}")"
+
+    if [[ -n "${WS_AWG_JC:-}" ]]; then
+        jc="${WS_AWG_JC}"
+        ovr_keys+=("WS_AWG_JC")
+    fi
+    if [[ -n "${WS_AWG_JMIN:-}" ]]; then
+        jmin="${WS_AWG_JMIN}"
+        ovr_keys+=("WS_AWG_JMIN")
+    fi
+    if [[ -n "${WS_AWG_JMAX:-}" ]]; then
+        jmax="${WS_AWG_JMAX}"
+        ovr_keys+=("WS_AWG_JMAX")
+    fi
+    local _idx _ok
+    for _idx in 1 2 3 4 5; do
+        _ok="WS_AWG_I${_idx}"
+        if [[ -n "${!_ok:-}" ]]; then
+            printf -v "i${_idx}" '%s' "${!_ok}"
+            ovr_keys+=("${_ok}")
+        fi
+    done
+
+    [[ "${jc}" =~ ^[0-9]+$ ]] && ((10#${jc} >= 0 && 10#${jc} <= 128)) ||
+        die "Invalid merged AWG Jc '${jc}' (expected 0..128)."
+    [[ "${jmin}" =~ ^[0-9]+$ ]] && ((10#${jmin} >= 0 && 10#${jmin} <= 1280)) ||
+        die "Invalid merged AWG Jmin '${jmin}' (expected 0..1280)."
+    [[ "${jmax}" =~ ^[0-9]+$ ]] && ((10#${jmax} >= 0 && 10#${jmax} <= 1280)) ||
+        die "Invalid merged AWG Jmax '${jmax}' (expected 0..1280)."
+    ((10#${jmin} <= 10#${jmax})) ||
+        die "Invalid merged AWG Jmin/Jmax (${jmin} > ${jmax})."
+    local _sk _sv
+    for _sk in s1 s2 s3 s4; do
+        _sv="${!_sk}"
+        [[ "${_sv}" =~ ^[0-9]+$ ]] && ((10#${_sv} >= 0 && 10#${_sv} <= 1132)) ||
+            die "Invalid AWG ${_sk^^} '${_sv}' (expected 0..1132)."
+    done
+    for _sk in h1 h2 h3 h4; do
+        _sv="${!_sk}"
+        if [[ -n "${_sv}" ]] && ! _ws_is_valid_awg_h "${_sv}"; then
+            die "Invalid AWG ${_sk^^} '${_sv}' (expected uint32 or range)."
+        fi
+    done
+    for _sk in i1 i2 i3 i4 i5; do
+        _sv="${!_sk}"
+        if [[ -n "${_sv}" ]] &&
+            ! is_printable_single_line_ascii "${_sv}" 4096; then
+            die "Invalid AWG ${_sk^^} (must be printable single-line ASCII)."
+        fi
+    done
+    if ((10#${jc} == 0 && 10#${jmin} == 0 && 10#${jmax} == 0 && \
+        10#${s1} == 0 && 10#${s2} == 0 && 10#${s3} == 0 && 10#${s4} == 0)) &&
+            [[ -z "${h1}${h2}${h3}${h4}${i1}${i2}${i3}${i4}${i5}" ]]; then
+        die "Merged AmneziaWG preset has no active obfuscation parameters."
+    fi
+
+    local ovr_json="[]"
+    if ((${#ovr_keys[@]} > 0)); then
+        ovr_json="$(printf '%s\n' "${ovr_keys[@]}" |
+            jq -R . | jq -s .)"
+    fi
+    local cfg_hash
+    cfg_hash="$(config_awg_fingerprint)"
+    jq --null-input \
+        --arg id "${pid}" \
+        --arg title "${ptitle}" \
+        --arg source "${source}" \
+        --arg fetch_error "${fetch_err}" \
+        --arg ver "${WS_AWG_VER}" \
+        --argjson jc "$((10#${jc}))" \
+        --argjson jmin "$((10#${jmin}))" \
+        --argjson jmax "$((10#${jmax}))" \
+        --argjson s1 "$((10#${s1}))" \
+        --argjson s2 "$((10#${s2}))" \
+        --argjson s3 "$((10#${s3}))" \
+        --argjson s4 "$((10#${s4}))" \
+        --arg h1 "${h1}" --arg h2 "${h2}" --arg h3 "${h3}" --arg h4 "${h4}" \
+        --arg i1 "${i1}" --arg i2 "${i2}" --arg i3 "${i3}" --arg i4 "${i4}" \
+        --arg i5 "${i5}" \
+        --argjson overrides "${ovr_json}" \
+        --arg config_hash "${cfg_hash}" \
+        '{
+            id: $id, title: $title, source: $source,
+            fetch_error: $fetch_error, awg_version: $ver,
+            jc: $jc, jmin: $jmin, jmax: $jmax,
+            s1: $s1, s2: $s2, s3: $s3, s4: $s4,
+            h1: $h1, h2: $h2, h3: $h3, h4: $h4,
+            i1: $i1, i2: $i2, i3: $i3, i4: $i4, i5: $i5,
+            overrides: $overrides, config_hash: $config_hash
+        }' >"${out_json}"
+    set_permissions 0600 "${out_json}"
+    force_remove "${tmp_dir}"
+    gcm_pop_trap
+}
+
+ws_list_awg_presets() {
+    local cfg_dir="${1:?missing config dir}"
+    local state_dir="${2:?missing state dir}"
+
+    if ((${GCM_DRY_RUN:-0} == 1)); then
+        log_info "Dry-run: would query Windscribe UnblockParams/amneziawg"
+        return 0
+    fi
+
+    if [[ -r "${cfg_dir}/auth.env" ]]; then
+        config_load_auth "${cfg_dir}"
+    elif [[ -r "${cfg_dir}/p2p/auth.env" ]]; then
+        config_load_auth "${cfg_dir}/p2p"
+    else
+        die "Not logged in; run 'gcm login' or 'gcm p2p login'."
+    fi
+    [[ -n "${SESSION_AUTH_HASH}" ]] ||
+        die "Not logged in; run 'gcm login' or 'gcm p2p login'."
+
+    local tmp_dir presets_f fetch_err=""
+    gcm_mktemp_dir tmp_dir
+    presets_f="${tmp_dir}/presets.json"
+    if ! ws_fetch_awg_params "${SESSION_AUTH_HASH}" "${presets_f}" \
+        fetch_err; then
+        force_remove "${tmp_dir}"
+        gcm_pop_trap
+        die "Failed to fetch AmneziaWG presets (${fetch_err})."
+    fi
+    with_flock "${state_dir}/awg_presets.lock" \
+        write_file_atomic "${state_dir}/awg_presets.json" "0600" \
+        <"${presets_f}"
+
+    jq -r '
+        .params[] |
+        [
+            .id,
+            .title,
+            (if (.countries | length) > 0 then (.countries | join(","))
+             else "-" end),
+            (.jc | tostring),
+            "\(.s1)/\(.s2)/\(.s3)/\(.s4)",
+            ([.i1, .i2, .i3, .i4, .i5] | map(select(. != "")) | length |
+             tostring)
+        ] | @tsv
+    ' "${presets_f}" | awk -F '\t' '
+        BEGIN {
+            fmt = "%-10s %-26s %-14s %-4s %-15s %s\n"
+            printf fmt, "ID", "TITLE", "COUNTRIES", "JC", "S1/S2/S3/S4", "I_CNT"
+        }
+        { printf fmt, $1, $2, $3, $4, $5, $6 }
+    '
+
+    if [[ "${WS_PROTOCOL:-wireguard}" == "amneziawg" ]]; then
+        local eff_f="${tmp_dir}/effective.json"
+        ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${state_dir}" \
+            "${WS_AWG_PRESET:-}" "" "${eff_f}" 1
+        jq -r '
+            "Effective: title=\(.title) id=\(.id) source=\(.source)" +
+            " jc=\(.jc) jmin=\(.jmin) jmax=\(.jmax)" +
+            " s=\(.s1)/\(.s2)/\(.s3)/\(.s4)" +
+            " overrides=\(if (.overrides | length) > 0
+                then (.overrides | join(",")) else "none" end)"
+        ' "${eff_f}"
+    fi
     force_remove "${tmp_dir}"
     gcm_pop_trap
 }
@@ -725,11 +1248,34 @@ ws_logout_session() {
         if ((GCM_DRY_RUN == 1)); then
             log_info "Dry-run: would call DELETE Session"
         else
-            local tmp_dir body
+            local tmp_dir body rc=0 hc=""
             gcm_mktemp_dir tmp_dir
             body="${tmp_dir}/logout.json"
-            ws_http_call DELETE "Session" "${SESSION_AUTH_HASH}" \
-                "${body}" >/dev/null || true
+            hc="$(ws_http_call DELETE "Session" "${SESSION_AUTH_HASH}" \
+                "${body}")" || rc=$?
+            if ((rc != 0)); then
+                log_warn "DELETE Session failed (curl exit ${rc}," \
+                    "HTTP ${hc:-000}); clearing local auth anyway."
+            elif [[ "${hc:-}" != "200" ]]; then
+                local ec em
+                ec="$(jq -r '.errorCode // "unknown"' "${body}" 2>/dev/null ||
+                    printf 'unknown')"
+                em="$(jq -r '.errorMessage // ""' "${body}" 2>/dev/null ||
+                    printf '')"
+                log_warn "DELETE Session returned HTTP ${hc:-000}" \
+                    "(errorCode=${ec}${em:+, ${em}}); clearing local auth."
+            else
+                local ec
+                ec="$(jq -r '.errorCode // 0' "${body}" 2>/dev/null ||
+                    printf 'parse_err')"
+                if [[ "${ec}" != "0" ]]; then
+                    local em
+                    em="$(jq -r '.errorMessage // ""' "${body}" 2>/dev/null ||
+                        printf '')"
+                    log_warn "DELETE Session rejected (errorCode=${ec}" \
+                        "${em:+, ${em}}); clearing local auth anyway."
+                fi
+            fi
             force_remove "${tmp_dir}"
             gcm_pop_trap
         fi

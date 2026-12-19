@@ -88,9 +88,199 @@ _wg_get_iface_mtu() {
     fi
 }
 
+_wg_link_exists() {
+    local iface="${1:?missing iface}"
+    local ns="${2:-}"
+    if [[ -n "${ns}" ]]; then
+        _ns_ip "${ns}" link show dev "${iface}" >/dev/null 2>&1
+    else
+        _run_ip link show dev "${iface}" >/dev/null 2>&1
+    fi
+}
+
+_wg_link_kind() {
+    local iface="${1:?missing iface}"
+    local ns="${2:-}"
+    local raw=""
+    if [[ -n "${ns}" ]]; then
+        raw="$(_ns_ip "${ns}" -j -d link show dev "${iface}" 2>/dev/null ||
+            true)"
+    else
+        raw="$(_run_ip -j -d link show dev "${iface}" 2>/dev/null || true)"
+    fi
+    [[ -n "${raw}" ]] || return 0
+    jq -r '.[0].linkinfo.info_kind // empty' <<<"${raw}" 2>/dev/null || true
+}
+
+_wg_tool_for_kind() {
+    local kind="${1:-wireguard}"
+    if [[ "${kind}" == "amneziawg" ]]; then
+        printf 'awg\n'
+    else
+        printf 'wg\n'
+    fi
+}
+
+_run_wg_kind() {
+    local kind="${1:?missing kind}"
+    shift
+    local tool
+    tool="$(_wg_tool_for_kind "${kind}")"
+    log_debug "${tool} $*"
+    "${tool}" "$@"
+}
+
+_ns_wg_kind() {
+    local ns="${1:?missing netns}"
+    local kind="${2:?missing kind}"
+    shift 2
+    local tool
+    tool="$(_wg_tool_for_kind "${kind}")"
+    log_debug "netns(${ns}): ${tool} $*"
+    nsenter --net="/run/netns/${ns}" -- "${tool}" "$@"
+}
+
+_awg_preflight() {
+    command -v awg >/dev/null 2>&1 ||
+        die "WS_PROTOCOL=amneziawg requires 'awg' (net-vpn/amneziawg-tools)."
+    if [[ ! -d /sys/module/amneziawg ]]; then
+        modprobe amneziawg 2>/dev/null || true
+    fi
+    if [[ ! -d /sys/module/amneziawg ]]; then
+        local probe
+        printf -v probe 'awg_%x' "${BASHPID}"
+        if _run_ip link add "${probe}" type amneziawg 2>/dev/null; then
+            _run_ip link del "${probe}" 2>/dev/null || true
+        fi
+    fi
+    if [[ ! -d /sys/module/amneziawg ]]; then
+        die "AmneziaWG kernel module is not loaded. Install" \
+            "net-vpn/amneziawg-modules, add 'amneziawg' to" \
+            "/etc/modules-load.d/amneziawg.conf (run 'emerge @module-rebuild'" \
+            "after kernel upgrades), or set WS_PROTOCOL=wireguard."
+    fi
+}
+
+_awg_emit_kv_if_set() {
+    local key="$1" val="$2"
+    [[ -n "${val}" && "${val}" != "0" ]] || return 0
+    printf '%s = %s\n' "${key}" "${val}"
+}
+
+_apply_outer_wg_link() {
+    local iface="${1:?missing iface}"
+    local kind="${2:?missing kind}"
+    local fwmark="${3:?missing fwmark}"
+    local priv_key_file="${4:?missing priv key file}"
+    local psk_file="${5:?missing psk file}"
+    local peer_key="${6:?missing peer key}"
+    local ep_ip="${7:?missing ep ip}"
+    local ep_port="${8:?missing ep port}"
+    local allowed_ips="${9:?missing allowed ips}"
+    local awg_json="${10:-}"
+
+    if [[ "${kind}" == "wireguard" ]]; then
+        _run_wg set "${iface}" \
+            fwmark "${fwmark}" \
+            private-key "${priv_key_file}" \
+            peer "${peer_key}" \
+            preshared-key "${psk_file}" \
+            endpoint "${ep_ip}:${ep_port}" \
+            allowed-ips "${allowed_ips}" \
+            persistent-keepalive 25
+        return 0
+    fi
+
+    [[ -n "${awg_json}" && -r "${awg_json}" ]] ||
+        die "Missing resolved AmneziaWG preset JSON for ${iface}."
+    [[ -r "${priv_key_file}" && -r "${psk_file}" ]] ||
+        die "Missing WireGuard key/psk files for ${iface}."
+
+    # Validate & extract all fields BEFORE creating temp dir so early
+    # errors never leak secret files when invoked inside $(...).
+    local priv_key psk_val
+    priv_key="$(<"${priv_key_file}")"
+    priv_key="${priv_key//[$'\r\n ']/}"
+    psk_val="$(<"${psk_file}")"
+    psk_val="${psk_val//[$'\r\n ']/}"
+    is_valid_b64_key "${priv_key}" || die "Invalid private key for ${iface}."
+    is_valid_b64_key "${psk_val}" || die "Invalid preshared key for ${iface}."
+
+    local jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5
+    jc="$(jq -r '.jc // 0' "${awg_json}")"
+    jmin="$(jq -r '.jmin // 0' "${awg_json}")"
+    jmax="$(jq -r '.jmax // 0' "${awg_json}")"
+    s1="$(jq -r '.s1 // 0' "${awg_json}")"
+    s2="$(jq -r '.s2 // 0' "${awg_json}")"
+    s3="$(jq -r '.s3 // 0' "${awg_json}")"
+    s4="$(jq -r '.s4 // 0' "${awg_json}")"
+    h1="$(jq -r '.h1 // ""' "${awg_json}")"
+    h2="$(jq -r '.h2 // ""' "${awg_json}")"
+    h3="$(jq -r '.h3 // ""' "${awg_json}")"
+    h4="$(jq -r '.h4 // ""' "${awg_json}")"
+    i1="$(jq -r '.i1 // ""' "${awg_json}")"
+    i2="$(jq -r '.i2 // ""' "${awg_json}")"
+    i3="$(jq -r '.i3 // ""' "${awg_json}")"
+    i4="$(jq -r '.i4 // ""' "${awg_json}")"
+    i5="$(jq -r '.i5 // ""' "${awg_json}")"
+
+    local fk fv
+    for fk in h1 h2 h3 h4 i1 i2 i3 i4 i5; do
+        fv="${!fk}"
+        if [[ -n "${fv}" ]] &&
+            ! is_printable_single_line_ascii "${fv}" 4096; then
+            die "Non-printable AmneziaWG field ${fk^^} for ${iface}."
+        fi
+    done
+
+    local tmp_dir conf_f rc=0
+    gcm_mktemp_dir tmp_dir
+    conf_f="${tmp_dir}/${iface}.awg.conf"
+    (
+        gcm_init_traps
+        umask 077
+        {
+            printf '[Interface]\n'
+            printf 'PrivateKey = %s\n' "${priv_key}"
+            printf 'FwMark = %s\n' "${fwmark}"
+            _awg_emit_kv_if_set "Jc" "${jc}"
+            _awg_emit_kv_if_set "Jmin" "${jmin}"
+            _awg_emit_kv_if_set "Jmax" "${jmax}"
+            _awg_emit_kv_if_set "S1" "${s1}"
+            _awg_emit_kv_if_set "S2" "${s2}"
+            _awg_emit_kv_if_set "S3" "${s3}"
+            _awg_emit_kv_if_set "S4" "${s4}"
+            _awg_emit_kv_if_set "H1" "${h1}"
+            _awg_emit_kv_if_set "H2" "${h2}"
+            _awg_emit_kv_if_set "H3" "${h3}"
+            _awg_emit_kv_if_set "H4" "${h4}"
+            _awg_emit_kv_if_set "I1" "${i1}"
+            _awg_emit_kv_if_set "I2" "${i2}"
+            _awg_emit_kv_if_set "I3" "${i3}"
+            _awg_emit_kv_if_set "I4" "${i4}"
+            _awg_emit_kv_if_set "I5" "${i5}"
+            printf '\n[Peer]\n'
+            printf 'PublicKey = %s\n' "${peer_key}"
+            printf 'PresharedKey = %s\n' "${psk_val}"
+            printf 'Endpoint = %s:%s\n' "${ep_ip}" "${ep_port}"
+            printf 'AllowedIPs = %s\n' "${allowed_ips}"
+            printf 'PersistentKeepalive = 25\n'
+        } >"${conf_f}"
+    ) &
+    wait "$!" || rc=$?
+    if ((rc == 0)); then
+        _run_wg_kind amneziawg setconf "${iface}" "${conf_f}" || rc=$?
+    fi
+    force_remove "${tmp_dir}"
+    gcm_pop_trap
+    return "${rc}"
+}
+
 wg_compute_outer_mtu() {
     local endpoint_ip="${1:?missing endpoint ip}"
     local mark="${2:-${MARK_INET:-0x51801}}"
+    local extra_overhead="${3:-0}"
+    [[ "${extra_overhead}" =~ ^[0-9]+$ ]] || extra_overhead=0
     local route_line="" wan_mtu=1500
     IFS= read -r route_line < <(
         _run_ip route get "${endpoint_ip}" mark "${mark}" 2>/dev/null || true
@@ -103,8 +293,33 @@ wg_compute_outer_mtu() {
         _wg_get_iface_mtu "${BASH_REMATCH[1]}" "" found_mtu
         [[ -n "${found_mtu}" ]] && wan_mtu="${found_mtu}"
     fi
+    local mtu=$((wan_mtu - _GCM_WG_OVERHEAD - 10#${extra_overhead}))
+    if ((10#${extra_overhead} == 0 && mtu < _GCM_MIN_MTU)); then
+        mtu="${_GCM_MIN_MTU}"
+    fi
+    ((mtu >= 576)) ||
+        die "Computed outer MTU ${mtu} (< 576) is unusable (wan=${wan_mtu}," \
+            "extra_overhead=${extra_overhead})."
+    printf '%d\n' "${mtu}"
+}
+
+wg_compute_direct_wan_mtu() {
+    local route_line="" wan_mtu=1500
+    IFS= read -r route_line < <(
+        _run_ip -4 route get 1.1.1.1 2>/dev/null || true
+    ) || true
+    local dev_re='[[:space:]]dev[[:space:]]+([^[:space:]]+)'
+    if [[ "${route_line}" =~ (^|[[:space:]])mtu[[:space:]]+([0-9]+) ]]; then
+        wan_mtu="${BASH_REMATCH[2]}"
+    elif [[ "${route_line}" =~ ${dev_re} ]]; then
+        local found_mtu=""
+        _wg_get_iface_mtu "${BASH_REMATCH[1]}" "" found_mtu
+        [[ -n "${found_mtu}" ]] && wan_mtu="${found_mtu}"
+    fi
     local mtu=$((wan_mtu - _GCM_WG_OVERHEAD))
-    ((mtu < _GCM_MIN_MTU)) && mtu="${_GCM_MIN_MTU}"
+    ((mtu >= 576)) ||
+        die "Computed direct-WAN MTU ${mtu} (< 576) is unusable" \
+            "(wan=${wan_mtu})."
     printf '%d\n' "${mtu}"
 }
 
@@ -221,11 +436,14 @@ wg_apply_peers() {
 _wg_latest_handshakes() {
     local iface="$1"
     local netns_name="${2:-}"
+    local kind
+    kind="$(_wg_link_kind "${iface}" "${netns_name}")"
     if [[ -n "${netns_name}" ]]; then
-        _ns_wg "${netns_name}" show "${iface}" latest-handshakes \
-            2>/dev/null || true
+        _ns_wg_kind "${netns_name}" "${kind:-wireguard}" \
+            show "${iface}" latest-handshakes 2>/dev/null || true
     else
-        _run_wg show "${iface}" latest-handshakes 2>/dev/null || true
+        _run_wg_kind "${kind:-wireguard}" \
+            show "${iface}" latest-handshakes 2>/dev/null || true
     fi
 }
 
@@ -285,8 +503,10 @@ _configure_ws_inet_dev() {
     local cfg_dir="$1"
     local node_json="$2"
     local init_json="$3"
+    local awg_json="${4:-}"
 
-    local ep_ip ep_port peer_key srv_v6 robert_dns psk_inet
+    local ep_ip ep_port peer_key srv_v6 robert_dns psk_inet awg_s4=0
+    local proto="${WS_PROTOCOL:-wireguard}"
     ep_ip="$(jq -r '.endpoint_ip // empty' "${node_json}")"
     ep_port="$(jq -r '.port // empty' "${node_json}")"
     peer_key="$(jq -r '.wg_pubkey // empty' "${node_json}")"
@@ -294,6 +514,10 @@ _configure_ws_inet_dev() {
     robert_dns="$(jq -r '.data.config.DNS // "10.255.255.1"' "${init_json}")"
     robert_dns="${robert_dns%%,*}"
     [[ -n "${robert_dns}" ]] || robert_dns="10.255.255.1"
+    if [[ "${proto}" == "amneziawg" && -n "${awg_json}" &&
+        -r "${awg_json}" ]]; then
+        awg_s4="$(jq -r '.s4 // 0' "${awg_json}")"
+    fi
 
     is_valid_ipv4 "${ep_ip}" || die "Invalid endpoint_ip from API: ${ep_ip}"
     is_valid_port "${ep_port}" || die "Invalid port from API: ${ep_port}"
@@ -319,39 +543,47 @@ _configure_ws_inet_dev() {
     cidr_v4="$(jq -r '.data.config.HashedCIDR[0]' "${init_json}")"
     ip_v4="$(derive_hashed_ip "${pub_inet}" "${cidr_v4}")"
 
-    local allowed_ips="0.0.0.0/0"
-    if ((srv_v6 == 1)); then
+    local outer_mtu
+    outer_mtu="$(wg_compute_outer_mtu "${ep_ip}" "${MARK_INET}" "${awg_s4}")"
+
+    local allowed_ips="0.0.0.0/0" effective_v6=0
+    if ((srv_v6 == 1 && outer_mtu < _GCM_MIN_MTU)); then
+        log_warn "ws-inet outer MTU ${outer_mtu} < ${_GCM_MIN_MTU}" \
+            "(AWG S4=${awg_s4}); disabling IPv6 on ws-inet (RFC 8200)."
+    elif ((srv_v6 == 1)); then
         cidr_v6="$(jq -r '.data.config.HashedCIDRv6[0] // empty' \
             "${init_json}")"
         if [[ -n "${cidr_v6}" ]]; then
             ip_v6="$(derive_hashed_ip "${pub_inet}" "${cidr_v6}")"
             allowed_ips="0.0.0.0/0, ::/0"
+            effective_v6=1
         fi
     fi
 
-    local outer_mtu
-    outer_mtu="$(wg_compute_outer_mtu "${ep_ip}" "${MARK_INET}")"
     if command -v sysctl >/dev/null 2>&1; then
         sysctl -w net.ipv4.conf.all.src_valid_mark=1 >/dev/null 2>&1 || true
     fi
 
-    if ! _run_ip link show dev "${GCM_IF_INET}" >/dev/null 2>&1; then
-        _run_ip link add "${GCM_IF_INET}" type wireguard
+    if _wg_link_exists "${GCM_IF_INET}"; then
+        local cur_kind
+        cur_kind="$(_wg_link_kind "${GCM_IF_INET}")"
+        if [[ "${cur_kind}" != "${proto}" ]]; then
+            _run_ip link del "${GCM_IF_INET}"
+            _run_ip link add "${GCM_IF_INET}" type "${proto}"
+        elif [[ "${proto}" == "wireguard" ]]; then
+            local _old_peer
+            while IFS= read -r _old_peer; do
+                [[ -n "${_old_peer}" && "${_old_peer}" != "${peer_key}" ]] &&
+                    _run_wg set "${GCM_IF_INET}" peer "${_old_peer}" \
+                        remove || true
+            done < <(_run_wg show "${GCM_IF_INET}" peers 2>/dev/null || true)
+        fi
     else
-        local _old_peer
-        while IFS= read -r _old_peer; do
-            [[ -n "${_old_peer}" && "${_old_peer}" != "${peer_key}" ]] &&
-                _run_wg set "${GCM_IF_INET}" peer "${_old_peer}" remove || true
-        done < <(_run_wg show "${GCM_IF_INET}" peers 2>/dev/null || true)
+        _run_ip link add "${GCM_IF_INET}" type "${proto}"
     fi
-    _run_wg set "${GCM_IF_INET}" \
-        fwmark "${MARK_INET}" \
-        private-key "${cfg_dir}/wg_inet.key" \
-        peer "${peer_key}" \
-        preshared-key "${psk_file}" \
-        endpoint "${ep_ip}:${ep_port}" \
-        allowed-ips "${allowed_ips}" \
-        persistent-keepalive 25
+    _apply_outer_wg_link "${GCM_IF_INET}" "${proto}" "${MARK_INET}" \
+        "${cfg_dir}/wg_inet.key" "${psk_file}" "${peer_key}" "${ep_ip}" \
+        "${ep_port}" "${allowed_ips}" "${awg_json}"
 
     _run_ip -4 addr flush dev "${GCM_IF_INET}" 2>/dev/null || true
     _run_ip -6 addr flush dev "${GCM_IF_INET}" scope global \
@@ -363,7 +595,7 @@ _configure_ws_inet_dev() {
     _run_ip link set "${GCM_IF_INET}" mtu "${outer_mtu}" up
 
     printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
-        "${ep_ip}" "${ep_port}" "${peer_key}" "${srv_v6}" \
+        "${ep_ip}" "${ep_port}" "${peer_key}" "${effective_v6}" \
         "${robert_dns}" "${ip_v4}" "${ip_v6}" "${cidr_v4}" "${outer_mtu}"
 }
 
@@ -371,11 +603,17 @@ _configure_ws_p2p_dev() {
     local p2p_cfg_dir="$1"
     local node_json="$2"
     local init_json="$3"
+    local awg_json="${4:-}"
 
-    local ep_ip ep_port peer_key psk_p2p
+    local ep_ip ep_port peer_key psk_p2p awg_s4=0
+    local proto="${WS_PROTOCOL:-wireguard}"
     ep_ip="$(jq -r '.endpoint_ip // empty' "${node_json}")"
     ep_port="$(jq -r '.port // empty' "${node_json}")"
     peer_key="$(jq -r '.wg_pubkey // empty' "${node_json}")"
+    if [[ "${proto}" == "amneziawg" && -n "${awg_json}" &&
+        -r "${awg_json}" ]]; then
+        awg_s4="$(jq -r '.s4 // 0' "${awg_json}")"
+    fi
     is_valid_ipv4 "${ep_ip}" || die "Invalid P2P endpoint_ip: ${ep_ip}"
     is_valid_port "${ep_port}" || die "Invalid P2P port: ${ep_port}"
     is_valid_b64_key "${peer_key}" || die "Invalid P2P wg_pubkey from API."
@@ -390,7 +628,7 @@ _configure_ws_p2p_dev() {
     pub_p2p="$(<"${p2p_cfg_dir}/wg_inet.pub")"
     cidr_v4="$(jq -r '.data.config.HashedCIDR[0]' "${init_json}")"
     ip_v4="$(derive_hashed_ip "${pub_p2p}" "${cidr_v4}")"
-    outer_mtu="$(wg_compute_outer_mtu "${ep_ip}" "${MARK_P2P}")"
+    outer_mtu="$(wg_compute_outer_mtu "${ep_ip}" "${MARK_P2P}" "${awg_s4}")"
 
     create_directory /run/netns
     if ! nsenter --net="/run/netns/${GCM_P2P_NS}" -- true 2>/dev/null; then
@@ -401,15 +639,10 @@ _configure_ws_p2p_dev() {
 
     _ns_ip "${GCM_P2P_NS}" link del "${GCM_IF_WSP2P}" 2>/dev/null || true
     _run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
-    _run_ip link add "${GCM_IF_WSP2P}" type wireguard
-    _run_wg set "${GCM_IF_WSP2P}" \
-        fwmark "${MARK_P2P}" \
-        private-key "${p2p_cfg_dir}/wg_inet.key" \
-        peer "${peer_key}" \
-        preshared-key "${psk_file}" \
-        endpoint "${ep_ip}:${ep_port}" \
-        allowed-ips "0.0.0.0/0" \
-        persistent-keepalive 25
+    _run_ip link add "${GCM_IF_WSP2P}" type "${proto}"
+    _apply_outer_wg_link "${GCM_IF_WSP2P}" "${proto}" "${MARK_P2P}" \
+        "${p2p_cfg_dir}/wg_inet.key" "${psk_file}" "${peer_key}" "${ep_ip}" \
+        "${ep_port}" "0.0.0.0/0" "${awg_json}"
     _run_ip link set "${GCM_IF_WSP2P}" netns "${GCM_P2P_NS}"
     _ns_ip "${GCM_P2P_NS}" addr add "${ip_v4}" dev "${GCM_IF_WSP2P}"
     _ns_ip "${GCM_P2P_NS}" link set "${GCM_IF_WSP2P}" \
@@ -479,14 +712,39 @@ _p2p_sync_endpoint() {
     local force_refresh="${4:-0}"
 
     ((GCM_DRY_RUN == 1)) && return 0
-    _run_ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1 || return 0
-    [[ -n "${peers_f}" && -r "${peers_f}" ]] || return 0
+    _wg_link_exists "${GCM_IF_P2P}" || return 0
     [[ -r "${cfg_dir}/control.secret" && -r "${cfg_dir}/p2p.token" ]] ||
         return 0
     config_load_p2p "${cfg_dir}"
     [[ -n "${CONTROL_URL}" && -n "${P2P_DEVICE_ID}" ]] || return 0
 
-    local p2p_port ep_cache="${state_dir}/p2p_endpoint"
+    local rt_mode ep_cache="${state_dir}/p2p_endpoint"
+    rt_mode="$(gcm_runtime_mode)"
+
+    if [[ "${rt_mode}" == "direct_wan" ]]; then
+        local direct_port prev_ep="" resolved_ip=""
+        direct_port="$(p2p_ensure_direct_port "${state_dir}")"
+        if ((force_refresh == 1)); then
+            force_remove "${ep_cache}"
+        elif [[ -r "${ep_cache}" ]]; then
+            IFS= read -r prev_ep <"${ep_cache}" || true
+        fi
+        if ((force_refresh == 0)) &&
+            [[ "${prev_ep}" == *":${direct_port}" ]]; then
+            return 0
+        fi
+        if p2p_publish_endpoint "${cfg_dir}" "" "${direct_port}" "direct" \
+            resolved_ip; then
+            create_directory "${state_dir}"
+            write_file_atomic "${ep_cache}" "0600" \
+                "${resolved_ip}:${direct_port}"$'\n'
+            return 0
+        fi
+        return 1
+    fi
+
+    [[ -n "${peers_f}" && -r "${peers_f}" ]] || return 0
+    local p2p_port
     p2p_port="$(_p2p_port_from_peers "${peers_f}")"
     if [[ "${p2p_port}" == "0" ]]; then
         force_remove "${ep_cache}"
@@ -508,36 +766,48 @@ _p2p_sync_endpoint() {
     if ! _p2p_is_valid_unicast_ipv4 "${exit_ip}"; then
         log_warn "Unable to detect P2P tunnel exit IP via Windscribe MyIp;" \
             "will retry."
-        return 0
+        return 1
     fi
 
     local desired="${exit_ip}:${p2p_port}"
     [[ "${desired}" != "${prev_ep}" ]] || return 0
 
-    if p2p_publish_endpoint "${cfg_dir}" "${exit_ip}" "${p2p_port}"; then
+    if p2p_publish_endpoint "${cfg_dir}" "${exit_ip}" "${p2p_port}" "epf"; then
         create_directory "${state_dir}"
         write_file_atomic "${ep_cache}" "0600" "${desired}"$'\n'
+        return 0
     fi
+    return 1
 }
 
 _setup_wg_p2p_overlay() {
     local cfg_dir="$1"
-    local p2p_json="${2:-}"
+    local state_dir="$2"
+    local p2p_json="${3:-}"
 
     config_load_p2p "${cfg_dir}"
     [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
         is_valid_ipv4 "${P2P_ASSIGNED_IP}" || return 1
 
-    local inner_mtu
-    if ((WS_P2P_ENABLED == 1)); then
+    local rt_mode inner_mtu listen_port
+    rt_mode="$(gcm_runtime_mode)"
+    if [[ "${rt_mode}" == "direct_wan" ]]; then
+        inner_mtu="$(wg_compute_direct_wan_mtu)"
+        listen_port="$(p2p_ensure_direct_port "${state_dir}")"
+        if ! _wg_link_exists "${GCM_IF_P2P}"; then
+            _run_ip link add "${GCM_IF_P2P}" type wireguard
+        fi
+    elif [[ "${rt_mode}" == "ws_p2p_only" || "${WS_P2P_ENABLED}" == "1" ]]; then
         inner_mtu="$(wg_compute_inner_mtu "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
+        listen_port="$(_p2p_port_from_peers "${p2p_json}")"
         _run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
         _ns_ip "${GCM_P2P_NS}" link del "${GCM_IF_P2P}" 2>/dev/null || true
         _ns_ip "${GCM_P2P_NS}" link add "${GCM_IF_P2P}" type wireguard
         _ns_ip "${GCM_P2P_NS}" link set "${GCM_IF_P2P}" netns "$$"
     else
         inner_mtu="$(wg_compute_inner_mtu "${GCM_IF_INET}")"
-        if ! _run_ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
+        listen_port="$(_p2p_port_from_peers "${p2p_json}")"
+        if ! _wg_link_exists "${GCM_IF_P2P}"; then
             _run_ip link add "${GCM_IF_P2P}" type wireguard
         fi
     fi
@@ -546,8 +816,6 @@ _setup_wg_p2p_overlay() {
     _run_ip -4 addr add "${P2P_ASSIGNED_IP}/32" dev "${GCM_IF_P2P}"
     _run_ip link set "${GCM_IF_P2P}" mtu "${inner_mtu}" up
 
-    local listen_port
-    listen_port="$(_p2p_port_from_peers "${p2p_json}")"
     wg_apply_peers "${GCM_IF_P2P}" "${cfg_dir}/wg_p2p.key" \
         "${listen_port}" "${p2p_json}"
     if compgen -G "${GCM_APPS_RUN_DIR:-/run/gcm/apps}/*.json" >/dev/null &&
@@ -572,6 +840,22 @@ _GCM_RECOVER_PREV_PORT=""
 _GCM_RECOVER_PREV_KEY=""
 _GCM_RECOVER_PREV_MTU=""
 _GCM_RECOVER_PREV_PSK=""
+_GCM_RECOVER_PREV_KIND=""
+_GCM_RECOVER_PREV_AWG_JSON=""
+_GCM_RECOVER_PREV_AWG_CONF=""
+
+_awg_summary_json() {
+    local awg_json="${1:-}"
+    if [[ -z "${awg_json}" || ! -r "${awg_json}" ]]; then
+        printf 'null\n'
+        return 0
+    fi
+    jq -c '{
+        id, title, source, fetch_error, awg_version,
+        jc, jmin, jmax, s1, s2, s3, s4,
+        overrides, config_hash
+    }' "${awg_json}" 2>/dev/null || printf 'null\n'
+}
 
 _recover_restore_ws_inet() {
     local cfg_dir="${GCM_CONFIG_DIR}"
@@ -582,6 +866,7 @@ _recover_restore_ws_inet() {
     local v6="${_GCM_RECOVER_PREV_V6}"
     local mtu="${_GCM_RECOVER_PREV_MTU:-1420}"
     local psk="${_GCM_RECOVER_PREV_PSK}"
+    local prev_kind="${_GCM_RECOVER_PREV_KIND:-wireguard}"
     local psk_file="${cfg_dir}/wg_inet.psk"
 
     [[ -n "${key}" && -n "${ep}" && -n "${port}" ]] || return 0
@@ -591,19 +876,44 @@ _recover_restore_ws_inet() {
     [[ -r "${cfg_dir}/wg_inet.key" && -r "${psk_file}" ]] || return 0
     local allowed="0.0.0.0/0"
     [[ -n "${v6}" ]] && allowed="0.0.0.0/0, ::/0"
-    local _old_p
-    while IFS= read -r _old_p; do
-        [[ -n "${_old_p}" && "${_old_p}" != "${key}" ]] &&
-            _run_wg set "${GCM_IF_INET}" peer "${_old_p}" remove || true
-    done < <(_run_wg show "${GCM_IF_INET}" peers 2>/dev/null || true)
-    _run_wg set "${GCM_IF_INET}" \
-        fwmark "${MARK_INET}" \
-        private-key "${cfg_dir}/wg_inet.key" \
-        peer "${key}" \
-        preshared-key "${psk_file}" \
-        endpoint "${ep}:${port}" \
-        allowed-ips "${allowed}" \
-        persistent-keepalive 25 2>/dev/null || true
+    if _wg_link_exists "${GCM_IF_INET}"; then
+        local live_kind
+        live_kind="$(_wg_link_kind "${GCM_IF_INET}")"
+        if [[ "${live_kind}" != "${prev_kind}" ]]; then
+            _run_ip link del "${GCM_IF_INET}" 2>/dev/null || true
+            _run_ip link add "${GCM_IF_INET}" type "${prev_kind}" \
+                2>/dev/null || true
+        elif [[ "${prev_kind}" == "wireguard" ]]; then
+            local _old_p
+            while IFS= read -r _old_p; do
+                [[ -n "${_old_p}" && "${_old_p}" != "${key}" ]] &&
+                    _run_wg set "${GCM_IF_INET}" peer "${_old_p}" \
+                        remove || true
+            done < <(_run_wg show "${GCM_IF_INET}" peers 2>/dev/null || true)
+        fi
+    else
+        _run_ip link add "${GCM_IF_INET}" type "${prev_kind}" \
+            2>/dev/null || true
+    fi
+    if [[ "${prev_kind}" == "amneziawg" &&
+        -n "${_GCM_RECOVER_PREV_AWG_JSON}" &&
+        -r "${_GCM_RECOVER_PREV_AWG_JSON}" ]]; then
+        _apply_outer_wg_link "${GCM_IF_INET}" amneziawg "${MARK_INET}" \
+            "${cfg_dir}/wg_inet.key" "${psk_file}" "${key}" "${ep}" "${port}" \
+            "${allowed}" "${_GCM_RECOVER_PREV_AWG_JSON}" 2>/dev/null || true
+    elif [[ "${prev_kind}" == "amneziawg" &&
+        -n "${_GCM_RECOVER_PREV_AWG_CONF}" &&
+        -r "${_GCM_RECOVER_PREV_AWG_CONF}" ]]; then
+        _run_wg_kind amneziawg setconf "${GCM_IF_INET}" \
+            "${_GCM_RECOVER_PREV_AWG_CONF}" 2>/dev/null || true
+    elif [[ "${prev_kind}" == "wireguard" ]]; then
+        _apply_outer_wg_link "${GCM_IF_INET}" wireguard "${MARK_INET}" \
+            "${cfg_dir}/wg_inet.key" "${psk_file}" "${key}" "${ep}" "${port}" \
+            "${allowed}" "" 2>/dev/null || true
+    else
+        log_error "Cannot restore ws-inet (amneziawg):" \
+            "no saved preset or showconf."
+    fi
     _run_ip -4 addr flush dev "${GCM_IF_INET}" 2>/dev/null || true
     _run_ip -6 addr flush dev "${GCM_IF_INET}" scope global \
         2>/dev/null || true
@@ -656,6 +966,7 @@ _recover_begin() {
     local ws_inet_v4="${3:-}" ws_inet_v6="${4:-}" wg_p2p_v4="${5:-}"
     local prev_dns="${6:-10.255.255.1}"
     local has_wsp2p="${7:-0}" has_wgp2p="${8:-0}"
+    local prev_awg_dir="${9:-}"
     local host api_port
     IFS='|' read -r host api_port < <(_api_host_and_port)
 
@@ -668,6 +979,25 @@ _recover_begin() {
     _GCM_RECOVER_HAS_V6=0
     [[ -n "${ws_inet_v6}" ]] && _GCM_RECOVER_HAS_V6=1
     _GCM_RECOVER_PREV_DNS="${prev_dns}"
+    _GCM_RECOVER_PREV_KIND="$(_wg_link_kind "${GCM_IF_INET}")"
+    _GCM_RECOVER_PREV_AWG_JSON=""
+    _GCM_RECOVER_PREV_AWG_CONF=""
+    if [[ "${_GCM_RECOVER_PREV_KIND}" == "amneziawg" &&
+        -n "${prev_awg_dir}" ]]; then
+        if [[ -r "${state_dir}/awg_active.json" ]]; then
+            copy_file "${state_dir}/awg_active.json" \
+                "${prev_awg_dir}/prev_awg.json"
+            set_permissions 0600 "${prev_awg_dir}/prev_awg.json"
+            _GCM_RECOVER_PREV_AWG_JSON="${prev_awg_dir}/prev_awg.json"
+        elif command -v awg >/dev/null 2>&1; then
+            (
+                umask 077
+                awg showconf "${GCM_IF_INET}" \
+                    >"${prev_awg_dir}/prev_awg.conf" 2>/dev/null
+            ) && _GCM_RECOVER_PREV_AWG_CONF="${prev_awg_dir}/prev_awg.conf" ||
+                true
+        fi
+    fi
     _GCM_RECOVER_ACTIVE=1
     gcm_push_trap "_recover_cleanup"
 
@@ -704,26 +1034,32 @@ _recover_end() {
 
 _build_ws_p2p_json() {
     local p_ep="$1" p_port="$2" p_key="$3" p_v4="$4" p_c4="$5" p_mtu="$6"
+    local p_proto="${7:-wireguard}" p_s4="${8:-0}"
     jq --null-input \
         --arg p_c4 "${p_c4}" \
         --arg p_ep "${p_ep}" \
         --arg p_key "${p_key}" \
+        --arg p_proto "${p_proto}" \
         --arg p_v4 "${p_v4}" \
         --argjson p_mtu "${p_mtu:-0}" \
         --argjson p_port "${p_port:-0}" \
+        --argjson p_s4 "${p_s4:-0}" \
         '{
           endpoint_ip: $p_ep, port: $p_port, wg_pubkey: $p_key,
-          ipv4: $p_v4, hashed_v4: $p_c4, mtu: $p_mtu
+          ipv4: $p_v4, hashed_v4: $p_c4, mtu: $p_mtu,
+          protocol: $p_proto, awg_s4: $p_s4
         }'
 }
 
 _refresh_ws_p2p_mtu() {
     local prev_json="${1:-}"
     [[ -n "${prev_json}" ]] || return 0
-    local ep_wsp2p wan_mtu_p2p cur_mtu_p2p=""
+    local ep_wsp2p wan_mtu_p2p cur_mtu_p2p="" awg_s4=0
     ep_wsp2p="$(jq -r '.ws_p2p.endpoint_ip // empty' <<<"${prev_json}")"
     [[ -n "${ep_wsp2p}" ]] || return 0
-    wan_mtu_p2p="$(wg_compute_outer_mtu "${ep_wsp2p}" "${MARK_P2P}")"
+    awg_s4="$(jq -r '.ws_p2p.awg_s4 // .awg.s4 // 0' <<<"${prev_json}")"
+    wan_mtu_p2p="$(wg_compute_outer_mtu "${ep_wsp2p}" "${MARK_P2P}" \
+        "${awg_s4}")"
     _wg_get_iface_mtu "${GCM_IF_WSP2P}" "${GCM_P2P_NS}" cur_mtu_p2p
     if [[ -n "${cur_mtu_p2p}" && "${cur_mtu_p2p}" != "${wan_mtu_p2p}" ]]; then
         _ns_ip "${GCM_P2P_NS}" link set "${GCM_IF_WSP2P}" mtu "${wan_mtu_p2p}"
@@ -736,7 +1072,9 @@ _write_tunnels_state_json() {
     local i_ep="$3" i_port="$4" i_key="$5" i_v4="$6" i_v6="$7"
     local i_c4="$8" i_dns="$9" i_sv6="${10}" i_mtu="${11}"
     local ws_p2p_json="${12}"
-    shift 12
+    local awg_summary_json="${13:-null}"
+    local cfg_hash="${14:-}"
+    shift 14
     local -a api_ips=("$@")
 
     local api_json="[]"
@@ -747,23 +1085,32 @@ _write_tunnels_state_json() {
                     'split("\n") | map(select(length > 0))'
         )"
     fi
+    [[ -n "${awg_summary_json}" ]] || awg_summary_json="null"
     local meta_json
     meta_json="$(
         jq --null-input \
-            --argjson api_ips "${api_json}" \
-            --arg i_host "$(jq -r '.host' "${node_inet}")" \
+            --arg cfg_hash "${cfg_hash}" \
+            --arg i_c4 "${i_c4}" \
+            --arg i_dns "${i_dns}" \
             --arg i_ep "${i_ep}" \
-            --argjson i_port "${i_port:-0}" \
+            --arg i_host "$(jq -r '.host' "${node_inet}")" \
             --arg i_key "${i_key}" \
             --arg i_v4 "${i_v4}" \
             --arg i_v6 "${i_v6}" \
-            --arg i_c4 "${i_c4}" \
-            --arg i_dns "${i_dns}" \
-            --argjson i_sv6 "${i_sv6:-0}" \
+            --arg proto "${WS_PROTOCOL:-wireguard}" \
+            --arg rt_mode "$(gcm_runtime_mode)" \
+            --argjson api_ips "${api_json}" \
+            --argjson awg "${awg_summary_json}" \
             --argjson i_mtu "${i_mtu:-0}" \
+            --argjson i_port "${i_port:-0}" \
+            --argjson i_sv6 "${i_sv6:-0}" \
             --argjson ws_p2p "${ws_p2p_json}" \
             '{
               schema_version: 1,
+              p2p_mode: $rt_mode,
+              protocol: $proto,
+              config_hash: $cfg_hash,
+              awg: $awg,
               api_ips: $api_ips,
               ws_inet: {
                 host: $i_host, endpoint_ip: $i_ep, port: $i_port,
@@ -780,6 +1127,7 @@ _init_ws_p2p_transport() {
     local cfg_dir="$1"
     local tmp_dir="$2"
     local _out_line="$3"
+    local awg_json="${4:-}"
     local p2p_cfg="${cfg_dir}/p2p"
     config_load_auth "${p2p_cfg}"
     [[ -n "${SESSION_AUTH_HASH}" && -r "${p2p_cfg}/wg_inet.key" ]] ||
@@ -792,8 +1140,21 @@ _init_ws_p2p_transport() {
     ws_wg_init "${SESSION_AUTH_HASH}" \
         "$(<"${p2p_cfg}/wg_inet.pub")" "${DEVICE_ID_INET}" 0 \
         "${init_p2p}"
+    if [[ "${WS_PROTOCOL:-wireguard}" == "amneziawg" &&
+        (-z "${awg_json}" || ! -r "${awg_json}") ]]; then
+        _awg_preflight
+        local p2p_hint
+        p2p_hint="$(jq -r '.amneziawg_config_id // ""' "${node_p2p}")"
+        awg_json="${tmp_dir}/next_awg.json"
+        ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${GCM_STATE_DIR}" \
+            "${WS_AWG_PRESET:-}" "${p2p_hint}" "${awg_json}" 1
+    fi
     local line
-    line="$(_configure_ws_p2p_dev "${p2p_cfg}" "${node_p2p}" "${init_p2p}")"
+    line="$(
+        gcm_init_traps
+        _configure_ws_p2p_dev "${p2p_cfg}" "${node_p2p}" "${init_p2p}" \
+            "${awg_json}"
+    )"
     printf -v "${_out_line}" '%s' "${line}"
 }
 
@@ -804,27 +1165,82 @@ _reconcile_p2p_only_cleanup() {
 _reconcile_init_p2p_only() {
     local cfg_dir="$1"
     local state_dir="$2"
-
-    ((WS_P2P_ENABLED == 1)) ||
-        die "WS_P2P_ENABLED=1 is required when WS_INET_ENABLED=0."
-    dns_require_resolved
+    local rt_mode cfg_hash
+    rt_mode="$(gcm_runtime_mode)"
+    cfg_hash="$(config_awg_fingerprint)"
 
     local tmp_dir p_c4="" p_ep="" p_port="" p_key="" p_v4="" p_mtu=""
-    local has_ws_p2p=1 has_wg_p2p=0 p2p_line=""
+    local has_ws_p2p=0 has_wg_p2p=0 p2p_line="" awg_json="" awg_s4=0
     gcm_mktemp_dir tmp_dir
     _clear_gcm_rules 2>/dev/null || true
     gcm_push_trap "_reconcile_p2p_only_cleanup"
 
-    _init_ws_p2p_transport "${cfg_dir}" "${tmp_dir}" p2p_line
-    IFS='|' read -r p_ep p_port p_key p_v4 p_c4 p_mtu <<<"${p2p_line}"
-
     local peers_f=""
     peers_f="$(find_peers_json || true)"
     config_load_p2p "${cfg_dir}"
+
+    if [[ "${rt_mode}" == "direct_wan" ]]; then
+        dns_revert "${GCM_IF_INET}" || true
+        _run_ip link del "${GCM_IF_INET}" 2>/dev/null || true
+        _ns_ip "${GCM_P2P_NS}" link del "${GCM_IF_WSP2P}" 2>/dev/null || true
+        _run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
+        _run_ip netns del "${GCM_P2P_NS}" 2>/dev/null || true
+        if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
+            is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
+            if wg_check_p2p_collision "${P2P_SUBNET}"; then
+                _setup_wg_p2p_overlay "${cfg_dir}" "${state_dir}" "${peers_f}"
+                has_wg_p2p=1
+            else
+                log_warn "Disabling wg-p2p (fail-closed) due to P2P_SUBNET" \
+                    "collision."
+                _run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
+            fi
+        fi
+        fw_teardown
+        rules_install_p2p_only 0 "${has_wg_p2p}"
+        local direct_meta
+        direct_meta="$(
+            jq --null-input \
+                --arg cfg_hash "${cfg_hash}" \
+                --arg proto "${WS_PROTOCOL:-wireguard}" \
+                '{
+                    schema_version: 1, p2p_mode: "direct_wan",
+                    protocol: $proto, config_hash: $cfg_hash,
+                    awg: null, api_ips: [], ws_inet: null, ws_p2p: null
+                }'
+        )"
+        tunnels_state_write "${state_dir}" "${direct_meta}"
+        if ((has_wg_p2p == 1)); then
+            dns_apply "${GCM_IF_P2P}" "10.255.255.1" 0 "${peers_f}"
+            _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 1 ||
+                true
+        fi
+        force_remove "${tmp_dir}"
+        gcm_pop_trap
+        gcm_pop_trap
+        return 0
+    fi
+
+    ((WS_P2P_ENABLED == 1)) ||
+        die "WS_P2P_ENABLED=1 or P2P_DIRECT_WAN=1 required when" \
+            "WS_INET_ENABLED=0."
+    dns_require_resolved
+    has_ws_p2p=1
+
+    if [[ "${WS_PROTOCOL:-wireguard}" == "amneziawg" ]]; then
+        _awg_preflight
+        awg_json="${tmp_dir}/next_awg.json"
+    fi
+    _init_ws_p2p_transport "${cfg_dir}" "${tmp_dir}" p2p_line "${awg_json}"
+    IFS='|' read -r p_ep p_port p_key p_v4 p_c4 p_mtu <<<"${p2p_line}"
+    if [[ -n "${awg_json}" && -r "${awg_json}" ]]; then
+        awg_s4="$(jq -r '.s4 // 0' "${awg_json}")"
+    fi
+
     if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
         is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
         if wg_check_p2p_collision "${P2P_SUBNET}" "${p_c4}"; then
-            _setup_wg_p2p_overlay "${cfg_dir}" "${peers_f}"
+            _setup_wg_p2p_overlay "${cfg_dir}" "${state_dir}" "${peers_f}"
             has_wg_p2p=1
         else
             log_warn "Disabling wg-p2p (fail-closed) due to P2P_SUBNET" \
@@ -839,18 +1255,32 @@ _reconcile_init_p2p_only() {
         "${GCM_P2P_NS}" "${p_key}"; then
         die "Timed out waiting for ws-p2p handshake."
     fi
-    local ws_p2p_json meta_json
+    if [[ -n "${awg_json}" && -r "${awg_json}" ]]; then
+        write_file_atomic "${state_dir}/awg_active.json" "0600" <"${awg_json}"
+    else
+        force_remove "${state_dir}/awg_active.json"
+    fi
+    local ws_p2p_json awg_sum meta_json
     ws_p2p_json="$(_build_ws_p2p_json "${p_ep}" "${p_port}" "${p_key}" \
-        "${p_v4}" "${p_c4}" "${p_mtu}")"
+        "${p_v4}" "${p_c4}" "${p_mtu}" "${WS_PROTOCOL:-wireguard}" \
+        "${awg_s4}")"
+    awg_sum="$(_awg_summary_json "${awg_json}")"
     meta_json="$(
         jq --null-input \
+            --arg cfg_hash "${cfg_hash}" \
+            --arg proto "${WS_PROTOCOL:-wireguard}" \
+            --argjson awg "${awg_sum}" \
             --argjson ws_p2p "${ws_p2p_json}" \
-            '{schema_version: 1, api_ips: [], ws_inet: null, ws_p2p: $ws_p2p}'
+            '{
+                schema_version: 1, p2p_mode: "ws_p2p_only",
+                protocol: $proto, config_hash: $cfg_hash,
+                awg: $awg, api_ips: [], ws_inet: null, ws_p2p: $ws_p2p
+            }'
     )"
     tunnels_state_write "${state_dir}" "${meta_json}"
     if ((has_wg_p2p == 1)); then
         dns_apply "${GCM_IF_P2P}" "10.255.255.1" 0 "${peers_f}"
-        _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 1
+        _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 1 || true
     fi
     force_remove "${tmp_dir}"
     gcm_pop_trap
@@ -882,13 +1312,17 @@ _reconcile_init_impl() {
     _GCM_RECOVER_PREV_KEY=""
     _GCM_RECOVER_PREV_MTU=""
     _GCM_RECOVER_PREV_PSK=""
+    _GCM_RECOVER_PREV_KIND=""
+    _GCM_RECOVER_PREV_AWG_JSON=""
+    _GCM_RECOVER_PREV_AWG_CONF=""
 
     local tmp_dir api_port host
     gcm_mktemp_dir tmp_dir
     IFS='|' read -r host api_port < <(_api_host_and_port)
 
     local -a api_ips=()
-    _recover_begin api_ips "${state_dir}" "" "" ""
+    _recover_begin api_ips "${state_dir}" "" "" "" "10.255.255.1" 0 0 \
+        "${tmp_dir}"
 
     local node_inet="${tmp_dir}/node_inet.json"
     local init_inet="${tmp_dir}/init_inet.json"
@@ -897,16 +1331,31 @@ _reconcile_init_impl() {
     ws_wg_init "${SESSION_AUTH_HASH}" "$(<"${cfg_dir}/wg_inet.pub")" \
         "${DEVICE_ID_INET}" 0 "${init_inet}"
 
+    local awg_json="" awg_s4=0 cfg_hash
+    cfg_hash="$(config_awg_fingerprint)"
+    if [[ "${WS_PROTOCOL:-wireguard}" == "amneziawg" ]]; then
+        _awg_preflight
+        local inet_hint
+        inet_hint="$(jq -r '.amneziawg_config_id // ""' "${node_inet}")"
+        awg_json="${tmp_dir}/next_awg.json"
+        ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${state_dir}" \
+            "${WS_AWG_PRESET:-}" "${inet_hint}" "${awg_json}" 1
+        awg_s4="$(jq -r '.s4 // 0' "${awg_json}")"
+    fi
+
     local i_ep i_port i_key i_sv6 i_dns i_v4 i_v6 i_c4 i_mtu inet_line
-    inet_line="$(_configure_ws_inet_dev "${cfg_dir}" "${node_inet}" \
-        "${init_inet}")"
+    inet_line="$(
+        gcm_init_traps
+        _configure_ws_inet_dev "${cfg_dir}" "${node_inet}" \
+            "${init_inet}" "${awg_json}"
+    )"
     IFS='|' read -r i_ep i_port i_key i_sv6 i_dns i_v4 i_v6 i_c4 i_mtu \
         <<<"${inet_line}"
 
     local has_ws_p2p=0 p_c4="" p_ep="" p_port="" p_key="" p_v4="" p_mtu=""
     local p2p_line=""
     if ((WS_P2P_ENABLED == 1)); then
-        _init_ws_p2p_transport "${cfg_dir}" "${tmp_dir}" p2p_line
+        _init_ws_p2p_transport "${cfg_dir}" "${tmp_dir}" p2p_line "${awg_json}"
         IFS='|' read -r p_ep p_port p_key p_v4 p_c4 p_mtu <<<"${p2p_line}"
         has_ws_p2p=1
     fi
@@ -917,7 +1366,7 @@ _reconcile_init_impl() {
     if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
         is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
         if wg_check_p2p_collision "${P2P_SUBNET}" "${i_c4}" "${p_c4}"; then
-            _setup_wg_p2p_overlay "${cfg_dir}" "${peers_f}"
+            _setup_wg_p2p_overlay "${cfg_dir}" "${state_dir}" "${peers_f}"
             wg_p2p_ip="${P2P_ASSIGNED_IP}/32"
             has_wg_p2p=1
         else
@@ -949,16 +1398,24 @@ _reconcile_init_impl() {
     fi
     _recover_end
 
-    local ws_p2p_json="null"
+    if [[ -n "${awg_json}" && -r "${awg_json}" ]]; then
+        write_file_atomic "${state_dir}/awg_active.json" "0600" <"${awg_json}"
+    else
+        force_remove "${state_dir}/awg_active.json"
+    fi
+    local ws_p2p_json="null" awg_sum
     if ((has_ws_p2p == 1)); then
         ws_p2p_json="$(_build_ws_p2p_json "${p_ep}" "${p_port}" "${p_key}" \
-            "${p_v4}" "${p_c4}" "${p_mtu}")"
+            "${p_v4}" "${p_c4}" "${p_mtu}" "${WS_PROTOCOL:-wireguard}" \
+            "${awg_s4}")"
     fi
+    awg_sum="$(_awg_summary_json "${awg_json}")"
     _write_tunnels_state_json "${state_dir}" "${node_inet}" \
         "${i_ep}" "${i_port}" "${i_key}" "${i_v4}" "${i_v6}" "${i_c4}" \
-        "${i_dns}" "${i_sv6}" "${i_mtu}" "${ws_p2p_json}" "${api_ips[@]}"
+        "${i_dns}" "${i_sv6}" "${i_mtu}" "${ws_p2p_json}" "${awg_sum}" \
+        "${cfg_hash}" "${api_ips[@]}"
     if ((has_wg_p2p == 1)); then
-        _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 1
+        _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 1 || true
     fi
     force_remove "${tmp_dir}"
     gcm_pop_trap
@@ -989,6 +1446,9 @@ _reconcile_inet_only_impl() {
     _GCM_RECOVER_PREV_KEY=""
     _GCM_RECOVER_PREV_MTU=""
     _GCM_RECOVER_PREV_PSK=""
+    _GCM_RECOVER_PREV_KIND=""
+    _GCM_RECOVER_PREV_AWG_JSON=""
+    _GCM_RECOVER_PREV_AWG_CONF=""
     if [[ -r "${cfg_dir}/wg_inet.psk" ]]; then
         IFS= read -r _GCM_RECOVER_PREV_PSK <"${cfg_dir}/wg_inet.psk" || true
     fi
@@ -1019,7 +1479,7 @@ _reconcile_inet_only_impl() {
         dev "${GCM_IF_WSP2P}" >/dev/null 2>&1; then
         prev_wsp2p=1
     fi
-    if _run_ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
+    if _wg_link_exists "${GCM_IF_P2P}"; then
         prev_wgp2p=1
     fi
 
@@ -1029,7 +1489,8 @@ _reconcile_inet_only_impl() {
 
     local -a api_ips=()
     _recover_begin api_ips "${state_dir}" "${prev_v4}" "${prev_v6}" \
-        "${wg_p2p_v4}" "${prev_dns}" "${prev_wsp2p}" "${prev_wgp2p}"
+        "${wg_p2p_v4}" "${prev_dns}" "${prev_wsp2p}" "${prev_wgp2p}" \
+        "${tmp_dir}"
 
     local node_inet="${tmp_dir}/node_inet.json"
     local init_inet="${tmp_dir}/init_inet.json"
@@ -1038,9 +1499,23 @@ _reconcile_inet_only_impl() {
     ws_wg_init "${SESSION_AUTH_HASH}" "$(<"${cfg_dir}/wg_inet.pub")" \
         "${DEVICE_ID_INET}" 0 "${init_inet}"
 
+    local awg_json="" cfg_hash
+    cfg_hash="$(config_awg_fingerprint)"
+    if [[ "${WS_PROTOCOL:-wireguard}" == "amneziawg" ]]; then
+        _awg_preflight
+        local inet_hint
+        inet_hint="$(jq -r '.amneziawg_config_id // ""' "${node_inet}")"
+        awg_json="${tmp_dir}/next_awg.json"
+        ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${state_dir}" \
+            "${WS_AWG_PRESET:-}" "${inet_hint}" "${awg_json}" 1
+    fi
+
     local i_ep i_port i_key i_sv6 i_dns i_v4 i_v6 i_c4 i_mtu inet_line
-    inet_line="$(_configure_ws_inet_dev "${cfg_dir}" "${node_inet}" \
-        "${init_inet}")"
+    inet_line="$(
+        gcm_init_traps
+        _configure_ws_inet_dev "${cfg_dir}" "${node_inet}" \
+            "${init_inet}" "${awg_json}"
+    )"
     IFS='|' read -r i_ep i_port i_key i_sv6 i_dns i_v4 i_v6 i_c4 i_mtu \
         <<<"${inet_line}"
 
@@ -1053,7 +1528,7 @@ _reconcile_inet_only_impl() {
                     "P2P_SUBNET collision."
                 _run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
                 wg_p2p_v4=""
-            elif _run_ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
+            elif _wg_link_exists "${GCM_IF_P2P}"; then
                 local new_inner_mtu cur_p2p_mtu=""
                 new_inner_mtu="$(wg_compute_inner_mtu "${GCM_IF_INET}")"
                 _wg_get_iface_mtu "${GCM_IF_P2P}" "" cur_p2p_mtu
@@ -1063,7 +1538,7 @@ _reconcile_inet_only_impl() {
                 fi
                 has_wg_p2p=1
             fi
-        elif _run_ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
+        elif _wg_link_exists "${GCM_IF_P2P}"; then
             if wg_check_p2p_collision "${P2P_SUBNET}" "${i_c4}" \
                 "${prev_c4_p2p}"; then
                 has_wg_p2p=1
@@ -1092,15 +1567,22 @@ _reconcile_inet_only_impl() {
     fi
     _recover_end
 
-    local existing_p2p="null"
+    if [[ -n "${awg_json}" && -r "${awg_json}" ]]; then
+        write_file_atomic "${state_dir}/awg_active.json" "0600" <"${awg_json}"
+    else
+        force_remove "${state_dir}/awg_active.json"
+    fi
+    local existing_p2p="null" awg_sum
     if [[ -n "${prev_json}" ]]; then
         existing_p2p="$(jq -c '.ws_p2p // null' <<<"${prev_json}")"
     fi
+    awg_sum="$(_awg_summary_json "${awg_json}")"
     _write_tunnels_state_json "${state_dir}" "${node_inet}" \
         "${i_ep}" "${i_port}" "${i_key}" "${i_v4}" "${i_v6}" "${i_c4}" \
-        "${i_dns}" "${i_sv6}" "${i_mtu}" "${existing_p2p}" "${api_ips[@]}"
+        "${i_dns}" "${i_sv6}" "${i_mtu}" "${existing_p2p}" "${awg_sum}" \
+        "${cfg_hash}" "${api_ips[@]}"
     if ((has_wg_p2p == 1 && WS_P2P_ENABLED == 0)); then
-        _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 1
+        _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 1 || true
     fi
     force_remove "${tmp_dir}"
     gcm_pop_trap
@@ -1117,25 +1599,72 @@ _reconcile_delta_impl() {
     fi
 
     local force_ep="${GCM_FORCE_REFRESH:-0}"
-    if ((WS_INET_ENABLED == 0)); then
-        if ((WS_P2P_ENABLED == 1)); then
-            if ! _ns_ip "${GCM_P2P_NS}" link show \
-                dev "${GCM_IF_WSP2P}" >/dev/null 2>&1 ||
-                wg_has_stale_handshake "${HANDSHAKE_STALE_SEC}" \
-                    "${GCM_IF_WSP2P}" "${GCM_P2P_NS}"; then
-                _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}"
-                return 0
-            fi
-            local prev_json=""
-            prev_json="$(tunnels_state_read "${state_dir}" || true)"
-            _refresh_ws_p2p_mtu "${prev_json}"
+    local rt_mode want_proto want_hash
+    rt_mode="$(gcm_runtime_mode)"
+    want_proto="${WS_PROTOCOL:-wireguard}"
+    want_hash="$(config_awg_fingerprint)"
+
+    if [[ "${rt_mode}" == "direct_wan" ]]; then
+        local prev_json="" prev_mode=""
+        prev_json="$(tunnels_state_read "${state_dir}" || true)"
+        [[ -n "${prev_json}" ]] &&
+            prev_mode="$(jq -r '.p2p_mode // ""' <<<"${prev_json}")"
+        if [[ "${prev_mode}" != "direct_wan" ]] ||
+            _wg_link_exists "${GCM_IF_INET}" ||
+            _wg_link_exists "${GCM_IF_WSP2P}" "${GCM_P2P_NS}"; then
+            _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}"
+            return 0
         fi
         config_load_p2p "${cfg_dir}"
         local peers_f=""
         peers_f="$(find_peers_json || true)"
         if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
             is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
-            if ! _run_ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
+            if ! _wg_link_exists "${GCM_IF_P2P}"; then
+                _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}"
+                return 0
+            fi
+            local listen_port inner_mtu cur_p2p_mtu=""
+            listen_port="$(p2p_ensure_direct_port "${state_dir}")"
+            wg_apply_peers "${GCM_IF_P2P}" "${cfg_dir}/wg_p2p.key" \
+                "${listen_port}" "${peers_f}"
+            inner_mtu="$(wg_compute_direct_wan_mtu)"
+            _wg_get_iface_mtu "${GCM_IF_P2P}" "" cur_p2p_mtu
+            if [[ -n "${cur_p2p_mtu}" &&
+                "${cur_p2p_mtu}" != "${inner_mtu}" ]]; then
+                _run_ip link set "${GCM_IF_P2P}" mtu "${inner_mtu}"
+            fi
+            dns_apply "${GCM_IF_P2P}" "10.255.255.1" 0 "${peers_f}"
+            _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" \
+                "${force_ep}" || true
+        fi
+        if declare -F _app_reconcile_active >/dev/null 2>&1; then
+            _app_reconcile_active "${cfg_dir}"
+        fi
+        return 0
+    fi
+
+    if ((WS_INET_ENABLED == 0)); then
+        local prev_json="" prev_hash="" wsp2p_kind=""
+        prev_json="$(tunnels_state_read "${state_dir}" || true)"
+        [[ -n "${prev_json}" ]] &&
+            prev_hash="$(jq -r '.config_hash // ""' <<<"${prev_json}")"
+        wsp2p_kind="$(_wg_link_kind "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
+        if [[ -z "${wsp2p_kind}" || "${wsp2p_kind}" != "${want_proto}" ||
+            (-n "${prev_hash}" && "${prev_hash}" != "${want_hash}") ||
+            (-z "${prev_hash}" && "${want_proto}" == "amneziawg") ]] ||
+            wg_has_stale_handshake "${HANDSHAKE_STALE_SEC}" \
+                "${GCM_IF_WSP2P}" "${GCM_P2P_NS}"; then
+            _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}"
+            return 0
+        fi
+        _refresh_ws_p2p_mtu "${prev_json}"
+        config_load_p2p "${cfg_dir}"
+        local peers_f=""
+        peers_f="$(find_peers_json || true)"
+        if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
+            is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
+            if ! _wg_link_exists "${GCM_IF_P2P}"; then
                 _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}"
                 return 0
             else
@@ -1153,7 +1682,7 @@ _reconcile_delta_impl() {
             fi
             dns_apply "${GCM_IF_P2P}" "10.255.255.1" 0 "${peers_f}"
             _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" \
-                "${force_ep}"
+                "${force_ep}" || true
         fi
         if declare -F _app_reconcile_active >/dev/null 2>&1; then
             _app_reconcile_active "${cfg_dir}"
@@ -1161,7 +1690,7 @@ _reconcile_delta_impl() {
         return 0
     fi
 
-    if ! _run_ip link show dev "${GCM_IF_INET}" >/dev/null 2>&1; then
+    if ! _wg_link_exists "${GCM_IF_INET}"; then
         if [[ -n "${INVOCATION_ID:-}" ]] &&
             command -v systemctl >/dev/null 2>&1 &&
             systemctl is-failed --quiet gcm-tunnel.service 2>/dev/null; then
@@ -1172,13 +1701,26 @@ _reconcile_delta_impl() {
         return 0
     fi
 
+    local prev_json="" prev_hash="" inet_kind="" wsp2p_kind=""
+    prev_json="$(tunnels_state_read "${state_dir}" || true)"
+    [[ -n "${prev_json}" ]] &&
+        prev_hash="$(jq -r '.config_hash // ""' <<<"${prev_json}")"
+    inet_kind="$(_wg_link_kind "${GCM_IF_INET}")"
+    if [[ "${inet_kind}" != "${want_proto}" ||
+        (-n "${prev_hash}" && "${prev_hash}" != "${want_hash}") ||
+        (-z "${prev_hash}" && "${want_proto}" == "amneziawg") ]]; then
+        log_info "Protocol/AWG config changed; re-initializing tunnels."
+        _reconcile_init_impl
+        return 0
+    fi
+
     local stale_inet=0 stale_p2p=0
     if wg_has_stale_handshake "${HANDSHAKE_STALE_SEC}" "${GCM_IF_INET}"; then
         stale_inet=1
     fi
     if ((WS_P2P_ENABLED == 1)); then
-        if ! _ns_ip "${GCM_P2P_NS}" link show \
-            dev "${GCM_IF_WSP2P}" >/dev/null 2>&1 ||
+        wsp2p_kind="$(_wg_link_kind "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
+        if [[ -z "${wsp2p_kind}" || "${wsp2p_kind}" != "${want_proto}" ]] ||
             wg_has_stale_handshake "${HANDSHAKE_STALE_SEC}" \
                 "${GCM_IF_WSP2P}" "${GCM_P2P_NS}"; then
             stale_p2p=1
@@ -1186,7 +1728,7 @@ _reconcile_delta_impl() {
     fi
 
     if ((stale_p2p == 1)); then
-        log_warn "ws-p2p handshake age exceeded ${HANDSHAKE_STALE_SEC}s;" \
+        log_warn "ws-p2p missing, wrong kind, or stale;" \
             "re-initializing tunnels."
         _reconcile_init_impl
         return 0
@@ -1197,13 +1739,20 @@ _reconcile_delta_impl() {
         return 0
     fi
 
-    local prev_json=""
-    prev_json="$(tunnels_state_read "${state_dir}" || true)"
     if [[ -n "${prev_json}" ]]; then
-        local ep_inet wan_mtu_inet cur_mtu_inet=""
+        local ep_inet wan_mtu_inet cur_mtu_inet="" awg_s4=0 prev_v6=""
         ep_inet="$(jq -r '.ws_inet.endpoint_ip // empty' <<<"${prev_json}")"
+        prev_v6="$(jq -r '.ws_inet.ipv6 // empty' <<<"${prev_json}")"
+        awg_s4="$(jq -r '.awg.s4 // 0' <<<"${prev_json}")"
         if [[ -n "${ep_inet}" ]]; then
-            wan_mtu_inet="$(wg_compute_outer_mtu "${ep_inet}" "${MARK_INET}")"
+            wan_mtu_inet="$(wg_compute_outer_mtu "${ep_inet}" "${MARK_INET}" \
+                "${awg_s4}")"
+            if [[ -n "${prev_v6}" ]] && ((wan_mtu_inet < _GCM_MIN_MTU)); then
+                log_warn "ws-inet MTU ${wan_mtu_inet} < ${_GCM_MIN_MTU};" \
+                    "re-initializing ws-inet without IPv6."
+                _reconcile_inet_only_impl
+                return 0
+            fi
             _wg_get_iface_mtu "${GCM_IF_INET}" "" cur_mtu_inet
             if [[ -n "${cur_mtu_inet}" &&
                 "${cur_mtu_inet}" != "${wan_mtu_inet}" ]]; then
@@ -1226,7 +1775,7 @@ _reconcile_delta_impl() {
     config_load_p2p "${cfg_dir}"
     if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
         is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
-        if ! _run_ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
+        if ! _wg_link_exists "${GCM_IF_P2P}"; then
             _reconcile_init_impl
             return 0
         fi
@@ -1245,7 +1794,7 @@ _reconcile_delta_impl() {
             _run_ip link set "${GCM_IF_P2P}" mtu "${inner_mtu}"
         fi
         _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" \
-            "${force_ep}"
+            "${force_ep}" || true
     fi
     fw_sync_dns_guard "${has_v6}"
     dns_apply "${GCM_IF_INET}" "${cur_dns}" "${has_v6}" "${peers_f}"

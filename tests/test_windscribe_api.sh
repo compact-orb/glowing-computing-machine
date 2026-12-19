@@ -177,6 +177,83 @@ fi
 ws_wg_init "${SESSION_AUTH_HASH}" "${pub_test}" "fourth-slot" 1 \
     "${tmp_dir}/wgi_force.json"
 
+# 5b. AmneziaWG UnblockParams fetch, filter, selection, overrides, fallback.
+node_awg="${tmp_dir}/node_awg.json"
+ws_select_node "${SESSION_AUTH_HASH}" "US" 1 1 "" "${node_awg}"
+_assert_eq "p2" "$(jq -r '.amneziawg_config_id' "${node_awg}")" \
+    "amneziawg_config_id extracted"
+
+awg_st="${tmp_dir}/awg_state"
+create_directory "${awg_st}"
+awg_params="${tmp_dir}/awg_params.json"
+awg_err=""
+ws_fetch_awg_params "${SESSION_AUTH_HASH}" "${awg_params}" awg_err
+_assert_eq "" "${awg_err}" "awg_err empty on success"
+_assert_eq "2" "$(jq -r '.params | length' "${awg_params}")" \
+    "non-printable AWG preset dropped"
+
+awg_res="${tmp_dir}/awg_res.json"
+WS_AWG_JC=7 WS_AWG_JMIN=20 WS_AWG_JMAX=60 WS_AWG_I3="<r 8>" \
+    ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${awg_st}" "" "p2" \
+    "${awg_res}" 1
+_assert_eq "p2" "$(jq -r '.id' "${awg_res}")" "hinted preset selected"
+_assert_eq "api" "$(jq -r '.source' "${awg_res}")" "preset source=api"
+_assert_eq "7" "$(jq -r '.jc' "${awg_res}")" "WS_AWG_JC override"
+_assert_eq "20" "$(jq -r '.jmin' "${awg_res}")" "WS_AWG_JMIN override"
+_assert_eq "60" "$(jq -r '.jmax' "${awg_res}")" "WS_AWG_JMAX override"
+_assert_eq "<r 8>" "$(jq -r '.i3' "${awg_res}")" "WS_AWG_I3 override"
+_assert_eq "16" "$(jq -r '.s4' "${awg_res}")" "preset s4"
+
+# Explicit title match (case-insensitive) and explicit unknown preset fail.
+ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${awg_st}" "standard" "" \
+    "${awg_res}" 1
+_assert_eq "p1" "$(jq -r '.id' "${awg_res}")" "case-insensitive preset match"
+_assert_eq "cache" "$(jq -r '.source' "${awg_res}")" "fresh cache reused"
+if (ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${awg_st}" "no-such-preset" \
+    "" "${awg_res}" 1 2>/dev/null); then
+    die "Should fail on unknown explicit WS_AWG_PRESET"
+fi
+
+# Live fetch failure falls back to stale cache, then static Z - API Blocked.
+awg_res_fb="${tmp_dir}/awg_fb.json"
+WS_API_BASE="http://127.0.0.1:1" \
+    ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${awg_st}" "" "p2" \
+    "${awg_res_fb}" 0
+_assert_eq "cache" "$(jq -r '.source' "${awg_res_fb}")" \
+    "stale cache fallback on API failure"
+
+awg_st_empty="${tmp_dir}/awg_state_empty"
+create_directory "${awg_st_empty}"
+WS_API_BASE="http://127.0.0.1:1" \
+    ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${awg_st_empty}" \
+    "nonexistent" "" "${awg_res_fb}" 0
+_assert_eq "fallback" "$(jq -r '.source' "${awg_res_fb}")" \
+    "static fallback on API failure with no cache"
+_assert_eq "Z - API Blocked" "$(jq -r '.title' "${awg_res_fb}")" \
+    "static fallback title"
+_assert_eq "29" "$(jq -r '.s1' "${awg_res_fb}")" "static fallback S1"
+_assert_eq "87" "$(jq -r '.s2' "${awg_res_fb}")" "static fallback S2"
+
+# ws_list_awg_presets prints table; dry-run skips network.
+presets_cfg="${tmp_dir}/presets_cfg"
+create_directory "${presets_cfg}"
+printf 'WS_PROTOCOL=amneziawg\nWS_AWG_PRESET=p2\n' >"${presets_cfg}/config.env"
+cat >"${presets_cfg}/auth.env" <<EOF
+SESSION_AUTH_HASH=${SESSION_AUTH_HASH}
+DEVICE_ID_INET=dev-awg-test
+WS_IS_PREMIUM=1
+EOF
+# shellcheck disable=SC2034
+GCM_DRY_RUN=1
+ws_list_awg_presets "${presets_cfg}" "${awg_st_empty}" >/dev/null
+# shellcheck disable=SC2034
+GCM_DRY_RUN=0
+config_load "${presets_cfg}"
+presets_out="$(ws_list_awg_presets "${presets_cfg}" "${awg_st}")"
+[[ "${presets_out}" == *"Hinted Preset"* &&
+    "${presets_out}" == *"Effective:"* ]] ||
+    die "ws_list_awg_presets output missing expected rows: ${presets_out}"
+
 # 6. Test tunnels.json persistence and DELETE /Session logout + purge.
 sample_tj='{"schema_version":1,"api_ips":["198.51.100.5"],"ws_inet":null}'
 tunnels_state_write "${st_a}" "${sample_tj}"

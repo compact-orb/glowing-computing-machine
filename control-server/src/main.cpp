@@ -1,6 +1,7 @@
 #include "http_session.hpp"
 #include "store.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <csignal>
@@ -34,7 +35,7 @@ struct CliOptions {
     int ping_interval_sec = 20;
     double rate_limit_burst = 100.0;
     double rate_limit_rps = 50.0;
-    std::optional<std::string> revoke_device_id;
+    std::optional<std::string> remove_device_id;
     bool show_help = false;
     std::string socket_path = "/run/gcm-control/control.sock";
     int sse_max_age_sec = 0;
@@ -53,7 +54,7 @@ void print_usage(const char *prog) {
               << "  --ping-interval-sec <N>          SSE ping seconds (0=off)\n"
               << "  --rate-limit-burst <float>       Token bucket burst cap\n"
               << "  --rate-limit-rps <float>         Token bucket refill RPS\n"
-              << "  --revoke <device_id>             Revoke peer locally\n"
+              << "  --remove <device_id>             Remove peer locally\n"
               << "  --socket <path>                  Unix socket path\n"
               << "  --sse-max-age-sec <N>            SSE recycle age (0=off)\n"
               << "  --subnet <cidr>                  RFC2544 CIDR\n";
@@ -228,9 +229,9 @@ bool parse_args(int argc, char **argv, CliOptions *opts, std::string *err) {
             }
         } else if (key == "--subnet") {
             if (!need_val(&opts->subnet_cidr)) return false;
-        } else if (key == "--revoke") {
+        } else if (key == "--remove") {
             if (!need_val(&v)) return false;
-            opts->revoke_device_id = v;
+            opts->remove_device_id = v;
         } else if (key == "--max-sse-clients") {
             if (!need_val(&v) || !parse_size(v, &opts->max_sse_clients) ||
                 opts->max_sse_clients == 0) {
@@ -444,7 +445,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (opts.revoke_device_id.has_value() && ::geteuid() == 0) {
+    if (opts.remove_device_id.has_value() && ::geteuid() == 0) {
         struct stat st{};
         std::string check_path = opts.db_path;
         if (::stat(check_path.c_str(), &st) != 0) {
@@ -455,29 +456,33 @@ int main(int argc, char **argv) {
                                            : opts.db_path.substr(0, slash));
         }
         if (::stat(check_path.c_str(), &st) == 0 && st.st_uid != 0) {
-            std::cerr << "Refusing --revoke as root on DB owned by uid "
+            std::cerr << "Refusing --remove as root on DB owned by uid "
                       << st.st_uid << "; run as owning user\n";
             return 1;
         }
     }
 
     const int busy_ms = 5000;
-    const bool create_db = !opts.revoke_device_id.has_value();
+    const bool create_db = !opts.remove_device_id.has_value();
     gcm::Store store;
     if (!store.open(opts.db_path, subnet, &err, busy_ms, create_db)) {
         std::cerr << "Database error: " << err << "\n";
         return 1;
     }
 
-    if (opts.revoke_device_id.has_value()) {
-        gcm::RevokeResult res = store.revoke_device(*opts.revoke_device_id);
+    if (opts.remove_device_id.has_value()) {
+        gcm::RemoveResult res = store.remove_device(*opts.remove_device_id);
         if (!res.ok) {
-            std::cerr << "Revoke failed: " << res.error_message << "\n";
+            std::cerr << "Remove failed: " << res.error_message << "\n";
             return 1;
         }
+        std::cerr << "remove source=cli device=" << *opts.remove_device_id
+                  << " ip=" << res.assigned_ip << " pub=" << res.pubkey_prefix
+                  << " rev=" << res.revision << "\n";
         nlohmann::json out = {
             {"schema_version", 1},
-            {"revoked", *opts.revoke_device_id},
+            {"removed", *opts.remove_device_id},
+            {"assigned_ip", res.assigned_ip},
             {"revision", res.revision},
         };
         std::cout << out.dump() << "\n";

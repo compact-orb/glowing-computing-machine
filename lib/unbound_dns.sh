@@ -5,7 +5,7 @@
 readonly _GCM_UNBOUND_DNS_LOADED=1
 
 readonly GCM_UNBOUND_ADDR="127.0.53.1"
-readonly GCM_UNBOUND_CONF="/run/gcm/unbound.conf"
+readonly GCM_UNBOUND_CONF="${GCM_UNBOUND_CONF:-/run/gcm/unbound.conf}"
 readonly GCM_UPLINK_LINKS_FILE="/run/gcm/uplink_dns_links"
 
 _dns_effective_policy() {

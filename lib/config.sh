@@ -6,9 +6,11 @@ readonly _GCM_CONFIG_LOADED=1
 
 _GCM_CONFIG_KEYS_RE='^(ALLOW_LAN_BYPASS|HANDSHAKE_STALE_SEC|'
 _GCM_CONFIG_KEYS_RE+='HANDSHAKE_WAIT_SEC|MARK_INET|MARK_P2P|'
-_GCM_CONFIG_KEYS_RE+='P2P_SUBNET|TABLE_INET|TABLE_P2P|WS_INET_ENABLED|'
-_GCM_CONFIG_KEYS_RE+='WS_LOCATION|WS_P2P_ENABLED|WS_P2P_LOCATION|WS_PORT|'
-_GCM_CONFIG_KEYS_RE+='WS_PROTOCOL)$'
+_GCM_CONFIG_KEYS_RE+='P2P_DIRECT_WAN|P2P_SUBNET|TABLE_INET|TABLE_P2P|'
+_GCM_CONFIG_KEYS_RE+='WS_AWG_I1|WS_AWG_I2|WS_AWG_I3|WS_AWG_I4|WS_AWG_I5|'
+_GCM_CONFIG_KEYS_RE+='WS_AWG_JC|WS_AWG_JMAX|WS_AWG_JMIN|WS_AWG_PRESET|'
+_GCM_CONFIG_KEYS_RE+='WS_INET_ENABLED|WS_LOCATION|WS_P2P_ENABLED|'
+_GCM_CONFIG_KEYS_RE+='WS_P2P_LOCATION|WS_PORT|WS_PROTOCOL)$'
 readonly _GCM_CONFIG_KEYS_RE
 
 _GCM_APP_KEYS_RE='^(APP_ALLOW_P2P|APP_LOCAL_PORTS|APP_SLOT|'
@@ -30,9 +32,19 @@ config_set_defaults() {
     HANDSHAKE_WAIT_SEC="${HANDSHAKE_WAIT_SEC:-15}"
     MARK_INET="${MARK_INET:-0x51801}"
     MARK_P2P="${MARK_P2P:-0x51802}"
+    P2P_DIRECT_WAN="${P2P_DIRECT_WAN:-0}"
     P2P_SUBNET="${P2P_SUBNET:-198.19.240.0/24}"
     TABLE_INET="${TABLE_INET:-51801}"
     TABLE_P2P="${TABLE_P2P:-51802}"
+    WS_AWG_I1="${WS_AWG_I1:-}"
+    WS_AWG_I2="${WS_AWG_I2:-}"
+    WS_AWG_I3="${WS_AWG_I3:-}"
+    WS_AWG_I4="${WS_AWG_I4:-}"
+    WS_AWG_I5="${WS_AWG_I5:-}"
+    WS_AWG_JC="${WS_AWG_JC:-}"
+    WS_AWG_JMAX="${WS_AWG_JMAX:-}"
+    WS_AWG_JMIN="${WS_AWG_JMIN:-}"
+    WS_AWG_PRESET="${WS_AWG_PRESET:-}"
     WS_INET_ENABLED="${WS_INET_ENABLED:-1}"
     WS_LOCATION="${WS_LOCATION:-}"
     WS_P2P_ENABLED="${WS_P2P_ENABLED:-0}"
@@ -91,6 +103,11 @@ parse_env_allowlist() {
         if [[ "${key}" == "MARK_API" ]]; then
             log_warn "${file_path}:${lineno}: deprecated key '${key}' ignored"
             continue
+        fi
+        if [[ "${allowed_re}" == "${_GCM_APP_KEYS_RE}" &&
+            "${key}" =~ ^(WS_PROTOCOL|WS_AWG_.+)$ ]]; then
+            die "${file_path}:${lineno}: '${key}' is global-only;" \
+                "configure it in config.env instead."
         fi
         if [[ ! "${key}" =~ ${allowed_re} ]]; then
             die "${file_path}:${lineno}: disallowed key '${key}'"
@@ -173,9 +190,9 @@ _validate_dns_upstreams() {
 }
 
 config_validate() {
-    [[ "${WS_PROTOCOL}" == "wireguard" ]] ||
-        die "Unsupported WS_PROTOCOL '${WS_PROTOCOL}'; only 'wireguard'" \
-            "is supported."
+    [[ "${WS_PROTOCOL}" == "wireguard" || "${WS_PROTOCOL}" == "amneziawg" ]] ||
+        die "Unsupported WS_PROTOCOL '${WS_PROTOCOL}';" \
+            "must be 'wireguard' or 'amneziawg'."
     [[ "${WS_INET_ENABLED}" =~ ^[01]$ ]] ||
         die "Invalid WS_INET_ENABLED '${WS_INET_ENABLED}'; must be 0 or 1."
     if [[ -n "${WS_PORT}" ]] && ! is_valid_port "${WS_PORT}"; then
@@ -183,10 +200,48 @@ config_validate() {
     fi
     [[ "${WS_P2P_ENABLED}" =~ ^[01]$ ]] ||
         die "Invalid WS_P2P_ENABLED '${WS_P2P_ENABLED}'; must be 0 or 1."
-    if ((WS_INET_ENABLED == 0 && WS_P2P_ENABLED == 0)); then
-        die "At least one of WS_INET_ENABLED or WS_P2P_ENABLED must be 1;" \
-            "P2P traffic must never use the native public IP."
+    [[ "${P2P_DIRECT_WAN}" =~ ^[01]$ ]] ||
+        die "Invalid P2P_DIRECT_WAN '${P2P_DIRECT_WAN}'; must be 0 or 1."
+    if ((P2P_DIRECT_WAN == 1 && (\
+        WS_INET_ENABLED != 0 || WS_P2P_ENABLED != 0))); then
+        die "P2P_DIRECT_WAN=1 requires WS_INET_ENABLED=0 and WS_P2P_ENABLED=0."
     fi
+    if ((WS_INET_ENABLED == 0 && WS_P2P_ENABLED == 0 && \
+        P2P_DIRECT_WAN == 0)); then
+        die "WS_INET_ENABLED=0 and WS_P2P_ENABLED=0 require explicit" \
+            "P2P_DIRECT_WAN=1 (non-NAT servers only)."
+    fi
+    if [[ -n "${WS_AWG_PRESET}" ]] &&
+        ! is_printable_single_line_ascii "${WS_AWG_PRESET}" 128; then
+        die "Invalid WS_AWG_PRESET; must be printable single-line ASCII."
+    fi
+    if [[ -n "${WS_AWG_JC}" ]]; then
+        [[ "${WS_AWG_JC}" =~ ^[0-9]+$ ]] &&
+            ((10#${WS_AWG_JC} >= 0 && 10#${WS_AWG_JC} <= 128)) ||
+            die "Invalid WS_AWG_JC '${WS_AWG_JC}'; must be in 0..128."
+    fi
+    if [[ -n "${WS_AWG_JMIN}" ]]; then
+        [[ "${WS_AWG_JMIN}" =~ ^[0-9]+$ ]] &&
+            ((10#${WS_AWG_JMIN} >= 0 && 10#${WS_AWG_JMIN} <= 1280)) ||
+            die "Invalid WS_AWG_JMIN '${WS_AWG_JMIN}'; must be in 0..1280."
+    fi
+    if [[ -n "${WS_AWG_JMAX}" ]]; then
+        [[ "${WS_AWG_JMAX}" =~ ^[0-9]+$ ]] &&
+            ((10#${WS_AWG_JMAX} >= 0 && 10#${WS_AWG_JMAX} <= 1280)) ||
+            die "Invalid WS_AWG_JMAX '${WS_AWG_JMAX}'; must be in 0..1280."
+    fi
+    if [[ -n "${WS_AWG_JMIN}" && -n "${WS_AWG_JMAX}" ]] &&
+        ((10#${WS_AWG_JMIN} > 10#${WS_AWG_JMAX})); then
+        die "Invalid WS_AWG_JMIN/JMAX: Jmin must be <= Jmax."
+    fi
+    local _ik _iv
+    for _ik in WS_AWG_I1 WS_AWG_I2 WS_AWG_I3 WS_AWG_I4 WS_AWG_I5; do
+        _iv="${!_ik:-}"
+        if [[ -n "${_iv}" ]] &&
+            ! is_printable_single_line_ascii "${_iv}" 4096; then
+            die "Invalid ${_ik}; must be printable single-line ASCII (<=4096)."
+        fi
+    done
     [[ "${ALLOW_LAN_BYPASS}" =~ ^[01]$ ]] ||
         die "Invalid ALLOW_LAN_BYPASS '${ALLOW_LAN_BYPASS}'; must be 0 or 1."
     _validate_p2p_subnet "${P2P_SUBNET}" ||
@@ -272,6 +327,35 @@ config_load_excludes() {
     done <"${file_path}"
 }
 
+gcm_runtime_mode() {
+    if ((${WS_INET_ENABLED:-1} == 1)); then
+        printf 'full_tunnel\n'
+    elif ((${WS_P2P_ENABLED:-0} == 1)); then
+        printf 'ws_p2p_only\n'
+    else
+        printf 'direct_wan\n'
+    fi
+}
+
+config_awg_fingerprint() {
+    local _digest
+    _digest="$(
+        printf '%s\0' \
+            "${WS_PROTOCOL:-wireguard}" \
+            "${WS_AWG_PRESET:-}" \
+            "${WS_AWG_JC:-}" \
+            "${WS_AWG_JMIN:-}" \
+            "${WS_AWG_JMAX:-}" \
+            "${WS_AWG_I1:-}" \
+            "${WS_AWG_I2:-}" \
+            "${WS_AWG_I3:-}" \
+            "${WS_AWG_I4:-}" \
+            "${WS_AWG_I5:-}" |
+            openssl dgst -sha256 -r
+    )"
+    printf '%s\n' "${_digest%% *}"
+}
+
 config_load() {
     local config_dir="${1:?missing config dir}"
     ALLOW_LAN_BYPASS=""
@@ -279,9 +363,19 @@ config_load() {
     HANDSHAKE_WAIT_SEC=""
     MARK_INET=""
     MARK_P2P=""
+    P2P_DIRECT_WAN=""
     P2P_SUBNET=""
     TABLE_INET=""
     TABLE_P2P=""
+    WS_AWG_I1=""
+    WS_AWG_I2=""
+    WS_AWG_I3=""
+    WS_AWG_I4=""
+    WS_AWG_I5=""
+    WS_AWG_JC=""
+    WS_AWG_JMAX=""
+    WS_AWG_JMIN=""
+    WS_AWG_PRESET=""
     WS_INET_ENABLED=""
     WS_LOCATION=""
     WS_P2P_ENABLED=""

@@ -579,6 +579,14 @@ is_valid_ws_token() {
     [[ -n "${tok}" && "${tok}" =~ ^[A-Za-z0-9:._~+/=-]+$ ]]
 }
 
+is_printable_single_line_ascii() {
+    local val="${1-}"
+    local max_len="${2:-4096}"
+    local LC_ALL=C
+    local re='^[ -~]+$'
+    [[ -n "${val}" && "${val}" =~ ${re} ]] && ((${#val} <= max_len))
+}
+
 is_valid_hostname_label() {
     local lbl="${1:-}"
     [[ "${lbl}" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]

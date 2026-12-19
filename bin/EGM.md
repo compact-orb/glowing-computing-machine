@@ -14,7 +14,8 @@ Provides the sole user and systemd CLI entrypoint (`bin/gcm`) for `glowing-compu
   - Eagerly sources `common.sh`, `config.sh`, and `windscribe_api.sh`, then arms `EXIT`/`INT`/`TERM` trap stack handling (`gcm_init_traps`).
   - `connect`, `disconnect`, `reconcile` (`--delta`, `--inet-only`, `--init`, `--boot-lock`), and `switch`: lazily source `netns_wg` (which in turn loads `apps_pf` so `--delta` reconciles active app namespaces and MTUs) and call `gcm_cmd_<subcmd>`.
   - `app`: lazily sources `netns_wg` and `apps_pf`, then calls `gcm_cmd_app`.
-  - `p2p`: lazily sources `apps_pf` and `p2p_control`, then calls `gcm_cmd_p2p` (loading `apps_pf` enables `gcm p2p register` to refresh `inet gcm_apps` root NAT rules when app namespaces are active).
+  - `p2p`: lazily sources `netns_wg`, `apps_pf`, and `p2p_control`, then calls `gcm_cmd_p2p` (`login`, `logout`, `register`, `unregister [--local-only]`, `rotate-port`, `refresh-endpoint`, `sync`).
+  - `presets`: lists live Windscribe AmneziaWG `UnblockParams/amneziawg` presets (plus effective merged config when `WS_PROTOCOL=amneziawg`); short-circuits cleanly on `--dry-run`.
   - `doctor`, `status`: lazily source `status_doctor` and call `gcm_cmd_<subcmd>` (note: both call `require_root` unless `--dry-run` is active).
   - `locations [-l|--location <filter>] [-p|--p2p]` (`bin/gcm:_cmd_locations`): read-only Windscribe server list lookup via `ws_list_locations` (`awk`, `curl`, `jq`).
   - `login [-f|--force-init] [-u|--username <user>]` (`bin/gcm:_cmd_login`): interactive Windscribe authentication, WireGuard key generation, and `WgConfigs/init` via `ws_login_interactive` under `reconcile.lock -> state.lock` (`curl`, `jq`, `openssl`, `base64`, `wg`).

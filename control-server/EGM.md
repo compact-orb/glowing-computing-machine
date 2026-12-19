@@ -16,7 +16,7 @@ Houses the C++17 P2P mesh control-plane server (`gcm-control`) and its hardened 
 
 ## Invariants
 - WAL state stays bounded (`PRAGMA journal_size_limit=1048576`) and truncates on clean `Store` teardown; `SseHub::sync_from_db()` reads a single snapshot per poll/notify pass.
-- `CREDENTIALS_DIRECTORY` snapshots prevent hot-reloading secrets on `SIGHUP` (operators must `systemctl restart gcm-control.service`), whereas `--revoke` refuses to create missing DBs (`create_if_missing = false`) or run as `root` on non-root-owned DBs.
+- `CREDENTIALS_DIRECTORY` snapshots prevent hot-reloading secrets on `SIGHUP` (operators must `systemctl restart gcm-control.service`), whereas `--remove` refuses to create missing DBs (`create_if_missing = false`) or run as `root` on non-root-owned DBs.
 
 ## Verification
 - Run: `make -C control-server test`

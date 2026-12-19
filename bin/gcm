@@ -36,6 +36,7 @@ _GCM_SUBCOMMANDS_HELP="Subcommands:
   login       Authenticate Windscribe ws-inet account and persist auth.env
   logout      Revoke Windscribe ws-inet session and remove auth.env
   p2p         Manage P2P Windscribe login, enrollment, and SSE sync
+  presets     List Windscribe AmneziaWG obfuscation presets
   reconcile   Reconcile tunnels, routes, and firewall rules idempotently
   status      Print redacted tunnel and P2P telemetry
   switch      Switch ws-inet exit location in place"
@@ -52,6 +53,16 @@ _cmd_locations() {
     ((GCM_DRY_RUN == 1)) || require_root
     require_commands awk curl jq
     ws_list_locations "${GCM_CONFIG_DIR}" "${require_p2p}" "${loc_filter}"
+}
+
+_cmd_presets() {
+    cli_reset
+    cli_set_help "Usage: gcm presets"
+    cli_parse "$@"
+    ((GCM_DRY_RUN == 1)) || require_root
+    require_commands awk curl jq openssl
+    config_load "${GCM_CONFIG_DIR}"
+    ws_list_awg_presets "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}"
 }
 
 _cmd_login() {
@@ -142,10 +153,12 @@ main() {
     login) _cmd_login "$@" ;;
     logout) _cmd_logout "$@" ;;
     p2p)
+        _load_module "netns_wg"
         _load_module "apps_pf"
         _load_module "p2p_control"
         gcm_cmd_p2p "$@"
         ;;
+    presets) _cmd_presets "$@" ;;
     *) die "Unknown subcommand '${subcmd}'; run 'gcm --help' for usage." ;;
     esac
 }
