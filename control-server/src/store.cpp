@@ -96,30 +96,6 @@ bool sha256_raw(std::string_view input,
     return ok;
 }
 
-bool validate_endpoint(const std::optional<std::string> &endpoint_ip,
-                       const std::optional<int> &endpoint_port,
-                       EndpointMode endpoint_mode,
-                       std::string *err_code, std::string *err_msg) {
-    if (endpoint_ip.has_value() != endpoint_port.has_value()) {
-        *err_code = "invalid_endpoint";
-        *err_msg = "endpoint_ip and endpoint_port must both be set or null";
-        return false;
-    }
-    if (endpoint_ip.has_value()) {
-        bool ip_ok = (endpoint_mode == EndpointMode::kDirect)
-                         ? is_public_unicast_ipv4(*endpoint_ip)
-                         : is_valid_unicast_ipv4(*endpoint_ip);
-        if (!ip_ok || *endpoint_port < 1 || *endpoint_port > 65535) {
-            *err_code = "invalid_endpoint";
-            *err_msg = (endpoint_mode == EndpointMode::kDirect)
-                           ? "Invalid direct-WAN endpoint IP or port"
-                           : "Invalid endpoint IP or port";
-            return false;
-        }
-    }
-    return true;
-}
-
 void bind_optional_endpoint(sqlite3_stmt *stmt, int ip_col, int port_col,
                             const std::optional<std::string> &endpoint_ip,
                             const std::optional<int> &endpoint_port) {
@@ -148,6 +124,30 @@ std::optional<std::string> col_opt_text(sqlite3_stmt *s, int col) {
 }
 
 } // namespace
+
+bool validate_endpoint(const std::optional<std::string> &endpoint_ip,
+                       const std::optional<int> &endpoint_port,
+                       EndpointMode endpoint_mode,
+                       std::string *err_code, std::string *err_msg) {
+    if (endpoint_ip.has_value() != endpoint_port.has_value()) {
+        *err_code = "invalid_endpoint";
+        *err_msg = "endpoint_ip and endpoint_port must both be set or null";
+        return false;
+    }
+    if (endpoint_ip.has_value()) {
+        bool ip_ok = (endpoint_mode == EndpointMode::kDirect)
+                         ? is_public_unicast_ipv4(*endpoint_ip)
+                         : is_valid_unicast_ipv4(*endpoint_ip);
+        if (!ip_ok || *endpoint_port < 1 || *endpoint_port > 65535) {
+            *err_code = "invalid_endpoint";
+            *err_msg = (endpoint_mode == EndpointMode::kDirect)
+                           ? "Invalid direct-WAN endpoint IP or port"
+                           : "Invalid endpoint IP or port";
+            return false;
+        }
+    }
+    return true;
+}
 
 std::string sha256_hex(std::string_view input) {
     std::array<unsigned char, 32> digest{};
@@ -836,6 +836,50 @@ AuthResult Store::authenticate_token(std::string_view bearer_token) {
     return res;
 }
 
+EndpointAuthResult Store::authenticate_token_for_endpoint(
+    std::string_view bearer_token) {
+    EndpointAuthResult res;
+    if (bearer_token.empty()) {
+        return res;
+    }
+    std::string hash = sha256_hex(bearer_token);
+    if (hash.empty()) {
+        return res;
+    }
+    StmtGuard st;
+    if (sqlite3_prepare_v2(
+            db_,
+            "SELECT device_id, token_hash, endpoint_ip, endpoint_port, "
+            "endpoint_mode, revoked, "
+            "(SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'revision') "
+            "FROM devices WHERE token_hash = ?1;",
+            -1, &st.stmt, nullptr) != SQLITE_OK) {
+        return res;
+    }
+    sqlite3_bind_text(st.stmt, 1, hash.c_str(), static_cast<int>(hash.size()),
+                      SQLITE_TRANSIENT);
+    if (sqlite3_step(st.stmt) != SQLITE_ROW) {
+        return res;
+    }
+    auto db_hash = col_opt_text(st.stmt, 1).value_or("");
+    int revoked = sqlite3_column_int(st.stmt, 5);
+    if (revoked != 0 || !constant_time_equal(hash, db_hash)) {
+        return res;
+    }
+    res.ok = true;
+    res.device_id = col_opt_text(st.stmt, 0).value_or("");
+    res.token_hash = std::move(hash);
+    res.endpoint_ip = col_opt_text(st.stmt, 2);
+    if (sqlite3_column_type(st.stmt, 3) != SQLITE_NULL) {
+        res.endpoint_port = sqlite3_column_int(st.stmt, 3);
+    }
+    res.endpoint_mode = col_opt_text(st.stmt, 4).value_or("epf");
+    if (sqlite3_column_type(st.stmt, 6) != SQLITE_NULL) {
+        res.revision = sqlite3_column_int64(st.stmt, 6);
+    }
+    return res;
+}
+
 RegisterResult Store::register_device(
     const std::string &device_id,
     const std::string &wg_pubkey,
@@ -1121,6 +1165,70 @@ EndpointResult Store::update_endpoint(
     }
 
     std::string_view mode_sv = endpoint_mode_to_string(endpoint_mode);
+
+    // Read-only autocommit pre-check: short-circuit unchanged refreshes and
+    // invalid/revoked tokens without acquiring the SQLite write lock.
+    {
+        StmtGuard st;
+        if (sqlite3_prepare_v2(
+                db_,
+                "SELECT token_hash, endpoint_ip, endpoint_port, "
+                "endpoint_mode, revoked, "
+                "(SELECT CAST(value AS INTEGER) FROM meta "
+                "WHERE key = 'revision') "
+                "FROM devices WHERE device_id = ?1;",
+                -1, &st.stmt, nullptr) != SQLITE_OK) {
+            out.error_code = "db_error";
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
+        sqlite3_bind_text(st.stmt, 1, auth_device_id.c_str(),
+                          static_cast<int>(auth_device_id.size()),
+                          SQLITE_TRANSIENT);
+        int step = sqlite3_step(st.stmt);
+        if (step != SQLITE_ROW && step != SQLITE_DONE) {
+            out.error_code = "db_error";
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
+        if (step != SQLITE_ROW) {
+            out.http_status = 401;
+            out.error_code = "invalid_token";
+            out.error_message = "Invalid or removed bearer token";
+            return out;
+        }
+        auto db_tok_hash = col_opt_text(st.stmt, 0).value_or("");
+        auto db_ip = col_opt_text(st.stmt, 1);
+        std::optional<int> db_port;
+        if (sqlite3_column_type(st.stmt, 2) != SQLITE_NULL) {
+            db_port = sqlite3_column_int(st.stmt, 2);
+        }
+        std::string db_mode = col_opt_text(st.stmt, 3).value_or("epf");
+        int revoked = sqlite3_column_int(st.stmt, 4);
+        if (revoked != 0 ||
+            !constant_time_equal(auth_token_hash, db_tok_hash)) {
+            out.http_status = 401;
+            out.error_code = "invalid_token";
+            out.error_message = "Invalid or removed bearer token";
+            return out;
+        }
+        if (db_ip == endpoint_ip && db_port == endpoint_port &&
+            db_mode == mode_sv) {
+            if (sqlite3_column_type(st.stmt, 5) == SQLITE_NULL) {
+                out.error_code = "db_error";
+                out.error_message = "Failed to read meta.revision";
+                return out;
+            }
+            out.ok = true;
+            out.changed = false;
+            out.http_status = 200;
+            out.revision = sqlite3_column_int64(st.stmt, 5);
+            out.resolved_ip = endpoint_ip;
+            out.resolved_port = endpoint_port;
+            return out;
+        }
+    }
+
     std::string err_msg;
     TxGuard tx(db_);
     if (!tx.begin(&err_msg)) {

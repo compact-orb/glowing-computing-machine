@@ -71,6 +71,16 @@ struct AuthResult {
     std::string token_hash;
 };
 
+struct EndpointAuthResult {
+    bool ok = false;
+    std::string device_id;
+    std::string token_hash;
+    std::optional<std::string> endpoint_ip;
+    std::optional<int> endpoint_port;
+    std::string endpoint_mode;
+    std::optional<std::int64_t> revision;
+};
+
 struct RemoveResult {
     bool ok = false;
     bool found = false;
@@ -103,6 +113,10 @@ bool is_valid_device_id(std::string_view id);
 bool is_valid_dns_domain(std::string_view dom);
 bool is_valid_dns_upstream(std::string_view entry);
 bool is_valid_wg_pubkey(std::string_view b64);
+bool validate_endpoint(const std::optional<std::string> &endpoint_ip,
+                       const std::optional<int> &endpoint_port,
+                       EndpointMode endpoint_mode,
+                       std::string *err_code, std::string *err_msg);
 std::string sanitize_request_id(std::string_view raw);
 
 nlohmann::json peer_to_json(const PeerRecord &p);
@@ -131,6 +145,8 @@ public:
         EndpointMode endpoint_mode = EndpointMode::kEpf);
 
     AuthResult authenticate_token(std::string_view bearer_token);
+    EndpointAuthResult authenticate_token_for_endpoint(
+        std::string_view bearer_token);
 
     EndpointResult update_endpoint(
         const std::string &auth_device_id,

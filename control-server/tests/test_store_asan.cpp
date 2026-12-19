@@ -1,5 +1,7 @@
 #include "store.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -7,6 +9,7 @@
 #include <openssl/evp.h>
 #include <sqlite3.h>
 #include <string>
+#include <thread>
 #include <unistd.h>
 
 #define CHECK(cond)                                                          \
@@ -465,11 +468,245 @@ void test_store_ipam_and_lifecycle() {
     ::rmdir(tmp_dir.c_str());
 }
 
+void test_endpoint_readonly_fast_path() {
+    char dir_tmpl[] = "/tmp/gcm-store-ep-XXXXXX";
+    char *dir_ptr = ::mkdtemp(dir_tmpl);
+    CHECK(dir_ptr != nullptr);
+    std::string tmp_dir(dir_ptr);
+    std::string db_path = tmp_dir + "/control.db";
+    cleanup_db(db_path);
+
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.242.0/29", &subnet, &err));
+
+    {
+        // Use a short busy_timeout so any unexpected write-lock acquisition
+        // while a second connection holds BEGIN IMMEDIATE fails fast.
+        gcm::Store store;
+        CHECK(store.open(db_path, subnet, &err, 50));
+
+        auto reg = store.register_device(
+            "dev-1", make_wg_pubkey(11), std::string("203.0.113.10"), 51820,
+            gcm::EndpointMode::kDirect);
+        CHECK(reg.ok);
+        const std::string tok = reg.bearer_token;
+        const std::string tok_hash = gcm::sha256_hex(tok);
+        const std::string wrong_hash = gcm::sha256_hex("wrong-token");
+
+        // Verify authenticate_token_for_endpoint returns full row + revision.
+        auto ep_auth = store.authenticate_token_for_endpoint(tok);
+        CHECK(ep_auth.ok);
+        CHECK(ep_auth.device_id == "dev-1");
+        CHECK(ep_auth.token_hash == tok_hash);
+        CHECK(ep_auth.endpoint_ip == std::optional<std::string>("203.0.113.10"));
+        CHECK(ep_auth.endpoint_port == std::optional<int>(51820));
+        CHECK(ep_auth.endpoint_mode == "direct");
+        CHECK(ep_auth.revision == std::optional<std::int64_t>(reg.revision));
+
+        CHECK(!store.authenticate_token_for_endpoint("").ok);
+        CHECK(!store.authenticate_token_for_endpoint("invalid-token").ok);
+
+        // Verify query plan uses idx_devices_token_hash.
+        {
+            sqlite3 *raw = nullptr;
+            CHECK(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+            sqlite3_stmt *st = nullptr;
+            CHECK(sqlite3_prepare_v2(
+                      raw,
+                      "EXPLAIN QUERY PLAN SELECT device_id, token_hash, "
+                      "endpoint_ip, endpoint_port, endpoint_mode, revoked, "
+                      "(SELECT CAST(value AS INTEGER) FROM meta "
+                      "WHERE key = 'revision') "
+                      "FROM devices WHERE token_hash = ?1;",
+                      -1, &st, nullptr) == SQLITE_OK);
+            std::string plan;
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                const unsigned char *detail = sqlite3_column_text(st, 3);
+                if (detail != nullptr) {
+                    plan.append(reinterpret_cast<const char *>(detail));
+                    plan.push_back('\n');
+                }
+            }
+            sqlite3_finalize(st);
+            sqlite3_close(raw);
+            CHECK(plan.find("SEARCH devices USING INDEX "
+                            "idx_devices_token_hash") != std::string::npos);
+        }
+
+        // Hold BEGIN IMMEDIATE on a second SQLite connection to verify no-op
+        // reads/refreshes never block on or acquire the write lock.
+        sqlite3 *locker = nullptr;
+        CHECK(sqlite3_open(db_path.c_str(), &locker) == SQLITE_OK);
+        CHECK(sqlite3_exec(locker, "BEGIN IMMEDIATE;", nullptr, nullptr,
+                           nullptr) == SQLITE_OK);
+
+        auto auth_while_locked = store.authenticate_token_for_endpoint(tok);
+        CHECK(auth_while_locked.ok &&
+              auth_while_locked.revision ==
+                  std::optional<std::int64_t>(reg.revision));
+
+        auto noop_while_locked = store.update_endpoint(
+            "dev-1", tok_hash, std::string("dev-1"),
+            std::string("203.0.113.10"), 51820, gcm::EndpointMode::kDirect);
+        CHECK(noop_while_locked.ok && !noop_while_locked.changed &&
+              noop_while_locked.http_status == 200 &&
+              noop_while_locked.revision == reg.revision &&
+              noop_while_locked.resolved_ip ==
+                  std::optional<std::string>("203.0.113.10") &&
+              noop_while_locked.resolved_port == std::optional<int>(51820));
+
+        // Invalid token also fails fast with 401 without waiting for write lock.
+        auto bad_tok_locked = store.update_endpoint(
+            "dev-1", wrong_hash, std::nullopt, std::string("203.0.113.10"),
+            51820, gcm::EndpointMode::kDirect);
+        CHECK(!bad_tok_locked.ok && bad_tok_locked.http_status == 401 &&
+              bad_tok_locked.error_code == "invalid_token");
+
+        // Changing endpoint must acquire the write lock and therefore fails
+        // with db_error (SQLITE_BUSY) while locker holds BEGIN IMMEDIATE.
+        auto change_while_locked = store.update_endpoint(
+            "dev-1", tok_hash, std::nullopt, std::string("203.0.113.20"), 51820,
+            gcm::EndpointMode::kDirect);
+        CHECK(!change_while_locked.ok &&
+              change_while_locked.http_status == 500 &&
+              change_while_locked.error_code == "db_error");
+
+        CHECK(sqlite3_exec(locker, "ROLLBACK;", nullptr, nullptr, nullptr) ==
+              SQLITE_OK);
+
+        // Once the write lock is released, the changing update succeeds.
+        auto change_ok = store.update_endpoint(
+            "dev-1", tok_hash, std::nullopt, std::string("203.0.113.20"), 51820,
+            gcm::EndpointMode::kDirect);
+        CHECK(change_ok.ok && change_ok.changed &&
+              change_ok.revision == reg.revision + 1);
+
+        // Mode switch with same IP/port still writes and bumps revision.
+        auto mode_sw = store.update_endpoint(
+            "dev-1", tok_hash, std::nullopt, std::string("203.0.113.20"), 51820,
+            gcm::EndpointMode::kEpf);
+        CHECK(mode_sw.ok && mode_sw.changed &&
+              mode_sw.revision == change_ok.revision + 1);
+
+        // Revoked row is rejected on both authenticate_token_for_endpoint and
+        // no-op update_endpoint.
+        CHECK(sqlite3_exec(locker,
+                           "UPDATE devices SET revoked = 1 "
+                           "WHERE device_id = 'dev-1';",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        CHECK(!store.authenticate_token_for_endpoint(tok).ok);
+        auto rev_ep = store.update_endpoint(
+            "dev-1", tok_hash, std::nullopt, std::string("203.0.113.20"), 51820,
+            gcm::EndpointMode::kEpf);
+        CHECK(!rev_ep.ok && rev_ep.http_status == 401 &&
+              rev_ep.error_code == "invalid_token");
+        CHECK(sqlite3_exec(locker,
+                           "UPDATE devices SET revoked = 0 "
+                           "WHERE device_id = 'dev-1';",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+
+        // Missing meta.revision returns std::nullopt on auth and 500 db_error
+        // on no-op update_endpoint.
+        CHECK(sqlite3_exec(locker, "DELETE FROM meta WHERE key = 'revision';",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        auto no_rev_auth = store.authenticate_token_for_endpoint(tok);
+        CHECK(no_rev_auth.ok && !no_rev_auth.revision.has_value());
+        auto no_rev_ep = store.update_endpoint(
+            "dev-1", tok_hash, std::nullopt, std::string("203.0.113.20"), 51820,
+            gcm::EndpointMode::kEpf);
+        CHECK(!no_rev_ep.ok && no_rev_ep.http_status == 500 &&
+              no_rev_ep.error_code == "db_error");
+        CHECK(sqlite3_exec(locker,
+                           "INSERT INTO meta (key, value) VALUES "
+                           "('revision', '10');",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+
+        sqlite3_close(locker);
+    }
+
+    // Concurrent-writer races between read-only pre-check and BEGIN IMMEDIATE:
+    // use normal busy_timeout so update_endpoint waits for the writer to commit.
+    {
+        gcm::Store store;
+        CHECK(store.open(db_path, subnet, &err, 5000));
+        auto reg2 = store.register_device(
+            "dev-race", make_wg_pubkey(12), std::string("203.0.113.30"), 51820,
+            gcm::EndpointMode::kDirect);
+        CHECK(reg2.ok);
+        const std::string tok_hash = gcm::sha256_hex(reg2.bearer_token);
+
+        // Race A: concurrent writer updates endpoint to the same target value
+        // before update_endpoint acquires BEGIN IMMEDIATE -> changed == false.
+        {
+            sqlite3 *writer = nullptr;
+            CHECK(sqlite3_open(db_path.c_str(), &writer) == SQLITE_OK);
+            sqlite3_busy_timeout(writer, 5000);
+            CHECK(sqlite3_exec(writer, "BEGIN IMMEDIATE;", nullptr, nullptr,
+                               nullptr) == SQLITE_OK);
+
+            std::thread wt([&]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                CHECK(sqlite3_exec(
+                          writer,
+                          "UPDATE devices SET endpoint_ip = '203.0.113.31', "
+                          "endpoint_port = 51821 WHERE device_id = 'dev-race';"
+                          "UPDATE meta SET value = CAST(CAST(value AS INTEGER) "
+                          "+ 1 AS TEXT) WHERE key = 'revision';"
+                          "COMMIT;",
+                          nullptr, nullptr, nullptr) == SQLITE_OK);
+            });
+
+            auto res = store.update_endpoint(
+                "dev-race", tok_hash, std::nullopt, std::string("203.0.113.31"),
+                51821, gcm::EndpointMode::kDirect);
+            wt.join();
+            sqlite3_close(writer);
+
+            CHECK(res.ok && !res.changed && res.http_status == 200 &&
+                  res.revision == reg2.revision + 1);
+        }
+
+        // Race B: concurrent writer revokes the device before update_endpoint
+        // acquires BEGIN IMMEDIATE -> 401 invalid_token.
+        {
+            sqlite3 *writer = nullptr;
+            CHECK(sqlite3_open(db_path.c_str(), &writer) == SQLITE_OK);
+            sqlite3_busy_timeout(writer, 5000);
+            CHECK(sqlite3_exec(writer, "BEGIN IMMEDIATE;", nullptr, nullptr,
+                               nullptr) == SQLITE_OK);
+
+            std::thread wt([&]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                CHECK(sqlite3_exec(
+                          writer,
+                          "UPDATE devices SET revoked = 1 "
+                          "WHERE device_id = 'dev-race';"
+                          "COMMIT;",
+                          nullptr, nullptr, nullptr) == SQLITE_OK);
+            });
+
+            auto res = store.update_endpoint(
+                "dev-race", tok_hash, std::nullopt, std::string("203.0.113.32"),
+                51822, gcm::EndpointMode::kDirect);
+            wt.join();
+            sqlite3_close(writer);
+
+            CHECK(!res.ok && res.http_status == 401 &&
+                  res.error_code == "invalid_token");
+        }
+    }
+
+    cleanup_db(db_path);
+    ::rmdir(tmp_dir.c_str());
+}
+
 } // namespace
 
 int main() {
     test_validators_and_crypto();
     test_store_ipam_and_lifecycle();
+    test_endpoint_readonly_fast_path();
     std::cout << "All test_store_asan checks passed.\n";
     return 0;
 }
