@@ -10,8 +10,8 @@ Houses the C++17 P2P mesh control-plane server (`gcm-control`) and its hardened 
 - `control-server/Makefile` respects overridable `CXX` (`?= g++`), `CXXFLAGS`, and `LDFLAGS` and exposes:
   - `all`: compiles hardened `gcm-control` (`-std=c++17 -O2 -Wall -Wextra -fstack-protector-strong -fPIE -pthread`, optional `WERROR=1`, `-pie -Wl,-z,relro,-z,now`, linking `-lsqlite3 -lcrypto -lpthread`).
   - `asan-bin`: compiles `gcm-control-asan` with `-std=c++17 -O1 -g -Wall -Wextra -Werror -pthread -fno-omit-frame-pointer` plus `-fsanitize=address,undefined -fno-sanitize-recover=all`.
-  - `test`: builds `test_store_asan` (against `store.asan.o`) and `gcm-control-asan`, then runs `./test_store_asan` under ASan/UBSan.
-  - `test-unit`: builds non-sanitized `test_store` and runs `./test_store` without sanitizer runtime instrumentation (used by Gentoo ebuild `src_test` where Portage sandboxes/LDFLAGS disallow ASan).
+  - `test`: builds `test_store_asan`, `test_sse_hub_asan`, and `gcm-control-asan`, then runs `./test_store_asan` and `./test_sse_hub_asan` under ASan/UBSan.
+  - `test-unit`: builds non-sanitized `test_store` and `test_sse_hub` and runs both without sanitizer runtime instrumentation (used by Gentoo ebuild `src_test` where Portage sandboxes/LDFLAGS disallow ASan).
   - `clean`: removes `.o`, `.asan.o`, daemon, and test binaries.
 
 ## Invariants

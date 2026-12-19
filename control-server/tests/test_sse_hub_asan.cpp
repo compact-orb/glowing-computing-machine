@@ -1,0 +1,489 @@
+#include "http_session.hpp"
+#include "store.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <memory>
+#include <openssl/evp.h>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+#define CHECK(cond)                                                          \
+    do {                                                                     \
+        if (!(cond)) {                                                       \
+            std::cerr << __FILE__ << ":" << __LINE__                         \
+                      << ": CHECK failed: " << #cond << "\n";                \
+            std::abort();                                                    \
+        }                                                                    \
+    } while (0)
+
+namespace {
+
+std::string make_wg_pubkey(unsigned int tag) {
+    unsigned char raw[32];
+    for (int i = 0; i < 32; ++i) {
+        raw[i] = static_cast<unsigned char>((tag * 37u + static_cast<unsigned int>(i)) & 0xFFu);
+    }
+    raw[0] &= 248;
+    raw[31] &= 127;
+    raw[31] |= 64;
+    char b64[64] = {};
+    int len = EVP_EncodeBlock(reinterpret_cast<unsigned char *>(b64), raw, 32);
+    CHECK(len == 44);
+    return std::string(b64, static_cast<std::size_t>(len));
+}
+
+void cleanup_db(const std::string &path) {
+    std::remove(path.c_str());
+    std::remove((path + "-wal").c_str());
+    std::remove((path + "-shm").c_str());
+}
+
+struct TempDb {
+    std::string dir;
+    std::string db_path;
+
+    TempDb() {
+        char tmpl[] = "/tmp/gcm-sse-hub-asan-XXXXXX";
+        char *ptr = ::mkdtemp(tmpl);
+        CHECK(ptr != nullptr);
+        dir = ptr;
+        db_path = dir + "/control.db";
+        cleanup_db(db_path);
+    }
+
+    ~TempDb() {
+        cleanup_db(db_path);
+        ::rmdir(dir.c_str());
+    }
+};
+
+gcm::ServerConfig make_cfg() {
+    gcm::ServerConfig cfg;
+    cfg.control_secret = "ctrl-secret-test";
+    cfg.bootstrap_secret = "boot-secret-test";
+    cfg.max_sse_clients = 128;
+    cfg.max_sse_queue_bytes = 2 * 1024 * 1024;
+    cfg.ping_interval_sec = 0;
+    cfg.sse_max_age_sec = 0;
+    cfg.rate_limit_rps = 0.0;
+    cfg.rate_limit_burst = 100.0;
+    return cfg;
+}
+
+std::string read_available(gcm::stream_protocol::socket &sock) {
+    sock.non_blocking(true);
+    std::string out;
+    char buf[4096];
+    for (;;) {
+        gcm::beast::error_code ec;
+        std::size_t n = sock.read_some(gcm::asio::buffer(buf), ec);
+        if (n > 0) {
+            out.append(buf, n);
+        }
+        if (ec == gcm::asio::error::would_block ||
+            ec == gcm::asio::error::try_again ||
+            ec == gcm::asio::error::eof) {
+            break;
+        }
+        CHECK(!ec);
+    }
+    sock.non_blocking(false);
+    return out;
+}
+
+std::string run_http_request(gcm::asio::io_context &ioc, gcm::Store &store,
+                             gcm::SseHub &hub, const gcm::ServerConfig &cfg,
+                             gcm::TokenBucket &limiter,
+                             const std::string &raw_req) {
+    gcm::stream_protocol::socket server_sock(ioc);
+    gcm::stream_protocol::socket client_sock(ioc);
+    gcm::asio::local::connect_pair(server_sock, client_sock);
+
+    auto sess = std::make_shared<gcm::HttpSession>(
+        std::move(server_sock), ioc.get_executor(), store, hub, cfg, limiter);
+    sess->start();
+
+    gcm::asio::write(client_sock, gcm::asio::buffer(raw_req));
+    ioc.restart();
+    ioc.run();
+
+    return read_available(client_sock);
+}
+
+std::pair<gcm::stream_protocol::socket, std::string> open_sse_client(
+    gcm::asio::io_context &ioc, gcm::Store &store, gcm::SseHub &hub,
+    const gcm::ServerConfig &cfg, gcm::TokenBucket &limiter,
+    const std::string &bearer, const std::string &last_event_id = "") {
+    gcm::stream_protocol::socket server_sock(ioc);
+    gcm::stream_protocol::socket client_sock(ioc);
+    gcm::asio::local::connect_pair(server_sock, client_sock);
+
+    auto sess = std::make_shared<gcm::HttpSession>(
+        std::move(server_sock), ioc.get_executor(), store, hub, cfg, limiter);
+    sess->start();
+
+    std::string req =
+        "GET /v1/events HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "X-Control-Secret: " + cfg.control_secret + "\r\n"
+        "Authorization: Bearer " + bearer + "\r\n";
+    if (!last_event_id.empty()) {
+        req += "Last-Event-ID: " + last_event_id + "\r\n";
+    }
+    req += "\r\n";
+    gcm::asio::write(client_sock, gcm::asio::buffer(req));
+
+    ioc.restart();
+    for (int i = 0; i < 64 && ioc.poll_one() > 0; ++i) {
+    }
+    std::string initial = read_available(client_sock);
+    return {std::move(client_sock), std::move(initial)};
+}
+
+void test_store_get_snapshot_optional_tokens() {
+    TempDb tmp;
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
+
+    gcm::Store store;
+    CHECK(store.open(tmp.db_path, subnet, &err));
+    CHECK(store.get_snapshot_calls() == 0);
+
+    for (unsigned int i = 1; i <= 3; ++i) {
+        auto r = store.register_device("dev-" + std::to_string(i),
+                                       make_wg_pubkey(i), std::nullopt,
+                                       std::nullopt);
+        CHECK(r.ok);
+    }
+
+    auto with_tokens = store.get_snapshot(true);
+    CHECK(with_tokens.has_value());
+    CHECK(store.get_snapshot_calls() == 1);
+    CHECK(with_tokens->peers.size() == 3);
+    CHECK(with_tokens->active_token_hashes.size() == 3);
+
+    auto without_tokens = store.get_snapshot(false);
+    CHECK(without_tokens.has_value());
+    CHECK(store.get_snapshot_calls() == 2);
+    CHECK(without_tokens->revision == with_tokens->revision);
+    CHECK(without_tokens->peers.size() == 3);
+    CHECK(without_tokens->active_token_hashes.empty());
+}
+
+void test_static_shared_frames() {
+    const auto &p1 = gcm::sse_ping_frame();
+    const auto &p2 = gcm::sse_ping_frame();
+    CHECK(p1 != nullptr);
+    CHECK(p1.get() == p2.get());
+    CHECK(*p1 == ": ping\n\n");
+
+    const auto &c1 = gcm::sse_connected_frame();
+    const auto &c2 = gcm::sse_connected_frame();
+    CHECK(c1 != nullptr);
+    CHECK(c1.get() == c2.get());
+    CHECK(*c1 == ": connected\n\n");
+}
+
+void test_hub_cache_hit_and_invalidation() {
+    TempDb tmp;
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
+
+    gcm::Store store;
+    CHECK(store.open(tmp.db_path, subnet, &err));
+    auto r1 = store.register_device("dev-1", make_wg_pubkey(1),
+                                    std::string("198.51.100.1"), 51820);
+    CHECK(r1.ok);
+
+    gcm::asio::io_context ioc(1);
+    gcm::ServerConfig cfg = make_cfg();
+    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+
+    auto snap1 = store.get_snapshot(false);
+    CHECK(snap1.has_value());
+    CHECK(!hub.cached_revision().has_value());
+    CHECK(hub.cached_frame_for_revision(snap1->revision) == nullptr);
+
+    auto f1 = hub.get_or_cache_snapshot_frame(*snap1);
+    auto f2 = hub.get_or_cache_snapshot_frame(*snap1);
+    CHECK(f1 != nullptr);
+    CHECK(f1.get() == f2.get());
+    CHECK(hub.cached_revision() == snap1->revision);
+    CHECK(hub.cached_frame_for_revision(snap1->revision).get() == f1.get());
+    CHECK(f1->find("id: " + std::to_string(snap1->revision) + "\n") == 0);
+    CHECK(f1->find("event: snapshot\ndata: ") != std::string::npos);
+    CHECK(f1->size() >= 2 && f1->substr(f1->size() - 2) == "\n\n");
+
+    auto r2 = store.register_device("dev-2", make_wg_pubkey(2),
+                                    std::string("198.51.100.2"), 51821);
+    CHECK(r2.ok);
+    auto snap2 = store.get_snapshot(false);
+    CHECK(snap2.has_value());
+    CHECK(snap2->revision > snap1->revision);
+
+    auto f3 = hub.get_or_cache_snapshot_frame(*snap2);
+    CHECK(f3 != nullptr);
+    CHECK(f3.get() != f1.get());
+    CHECK(hub.cached_revision() == snap2->revision);
+    CHECK(hub.cached_frame_for_revision(snap1->revision) == nullptr);
+    CHECK(hub.cached_frame_for_revision(snap2->revision).get() == f3.get());
+
+    hub.note_revision(snap2->revision + 1);
+    CHECK(!hub.cached_revision().has_value());
+    CHECK(hub.cached_frame_for_revision(snap2->revision) == nullptr);
+}
+
+void test_http_events_cache_last_event_id_and_revoked_token() {
+    TempDb tmp;
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
+
+    gcm::Store store;
+    CHECK(store.open(tmp.db_path, subnet, &err));
+
+    std::vector<std::string> tokens;
+    for (unsigned int i = 1; i <= 4; ++i) {
+        auto r = store.register_device("dev-" + std::to_string(i),
+                                       make_wg_pubkey(i),
+                                       std::string("198.51.100." + std::to_string(i)),
+                                       51820 + static_cast<int>(i));
+        CHECK(r.ok);
+        tokens.push_back(r.bearer_token);
+    }
+
+    gcm::asio::io_context ioc(1);
+    gcm::ServerConfig cfg = make_cfg();
+    gcm::TokenBucket limiter(0.0, 100.0);
+    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+
+    auto rev = store.current_revision();
+    CHECK(rev.has_value());
+    CHECK(store.get_snapshot_calls() == 0);
+
+    // Last-Event-ID match on empty cache -> ": connected\n\n" with 0 get_snapshot calls.
+    auto [sock_match, resp_match] = open_sse_client(
+        ioc, store, hub, cfg, limiter, tokens[3], std::to_string(*rev));
+    CHECK(resp_match.find("HTTP/1.1 200 OK\r\n") == 0);
+    CHECK(resp_match.find("\r\n\r\n: connected\n\n") != std::string::npos);
+    CHECK(store.get_snapshot_calls() == 0);
+    CHECK(hub.client_count() == 1);
+
+    // First full-snapshot connect populates cache (1 get_snapshot call).
+    auto [sock1, resp1] = open_sse_client(ioc, store, hub, cfg, limiter, tokens[0]);
+    CHECK(resp1.find("HTTP/1.1 200 OK\r\n") == 0);
+    CHECK(resp1.find("event: snapshot\ndata: ") != std::string::npos);
+    CHECK(store.get_snapshot_calls() == 1);
+    auto cached = hub.cached_frame_for_revision(*rev);
+    CHECK(cached != nullptr);
+
+    // Subsequent connects at same revision reuse cached frame (0 additional get_snapshot calls).
+    auto [sock2, resp2] = open_sse_client(ioc, store, hub, cfg, limiter, tokens[1]);
+    auto [sock3, resp3] = open_sse_client(ioc, store, hub, cfg, limiter, tokens[2]);
+    CHECK(store.get_snapshot_calls() == 1);
+    CHECK(hub.cached_frame_for_revision(*rev).get() == cached.get());
+    auto pos1 = resp1.find("\r\n\r\n");
+    auto pos2 = resp2.find("\r\n\r\n");
+    auto pos3 = resp3.find("\r\n\r\n");
+    CHECK(pos1 != std::string::npos && pos2 != std::string::npos &&
+          pos3 != std::string::npos);
+    CHECK(resp1.substr(pos1 + 4) == *cached);
+    CHECK(resp2.substr(pos2 + 4) == *cached);
+    CHECK(resp3.substr(pos3 + 4) == *cached);
+
+    // Removed device token rejected on /v1/events with 401 invalid_token.
+    auto rm = store.remove_device("dev-4");
+    CHECK(rm.ok);
+    std::size_t count_before = hub.client_count();
+    auto [sock_revoked, resp_revoked] = open_sse_client(
+        ioc, store, hub, cfg, limiter, tokens[3]);
+    CHECK(resp_revoked.find("HTTP/1.1 401 Unauthorized\r\n") == 0);
+    CHECK(resp_revoked.find("\"invalid_token\"") != std::string::npos);
+    CHECK(hub.client_count() == count_before);
+
+    hub.stop_all();
+    sock_match.close();
+    sock1.close();
+    sock2.close();
+    sock3.close();
+    sock_revoked.close();
+}
+
+void test_zero_client_mutation_skip() {
+    TempDb tmp;
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
+
+    gcm::Store store;
+    CHECK(store.open(tmp.db_path, subnet, &err));
+    auto r1 = store.register_device("dev-1", make_wg_pubkey(1),
+                                    std::string("198.51.100.1"), 51820);
+    auto r2 = store.register_device("dev-2", make_wg_pubkey(2),
+                                    std::string("198.51.100.2"), 51821);
+    CHECK(r1.ok && r2.ok);
+
+    gcm::asio::io_context ioc(1);
+    gcm::ServerConfig cfg = make_cfg();
+    gcm::TokenBucket limiter(0.0, 100.0);
+    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+
+    // Pre-populate cache to verify invalidation on zero-client mutation.
+    auto pre_snap = store.get_snapshot(false);
+    CHECK(pre_snap.has_value());
+    hub.get_or_cache_snapshot_frame(*pre_snap);
+    CHECK(hub.cached_revision() == pre_snap->revision);
+    std::uint64_t calls_before = store.get_snapshot_calls();
+    CHECK(hub.client_count() == 0);
+
+    // POST /v1/endpoint with 0 SSE clients -> 200 OK, 0 get_snapshot calls, cache invalidated.
+    std::string ep_body =
+        R"({"endpoint_ip":"198.51.100.99","endpoint_port":55555})";
+    std::string ep_req =
+        "POST /v1/endpoint HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Connection: close\r\n"
+        "X-Control-Secret: " + cfg.control_secret + "\r\n"
+        "Authorization: Bearer " + r1.bearer_token + "\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: " + std::to_string(ep_body.size()) + "\r\n\r\n" +
+        ep_body;
+    std::string ep_resp =
+        run_http_request(ioc, store, hub, cfg, limiter, ep_req);
+    CHECK(ep_resp.find("HTTP/1.1 200 OK\r\n") == 0);
+    CHECK(store.get_snapshot_calls() == calls_before);
+    CHECK(!hub.cached_revision().has_value());
+
+    // POST /v1/unregister with 0 SSE clients -> 200 OK, 0 get_snapshot calls.
+    std::string unreg_req =
+        "POST /v1/unregister HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Connection: close\r\n"
+        "X-Control-Secret: " + cfg.control_secret + "\r\n"
+        "Authorization: Bearer " + r2.bearer_token + "\r\n"
+        "Content-Length: 0\r\n\r\n";
+    std::string unreg_resp =
+        run_http_request(ioc, store, hub, cfg, limiter, unreg_req);
+    CHECK(unreg_resp.find("HTTP/1.1 200 OK\r\n") == 0);
+    CHECK(store.get_snapshot_calls() == calls_before);
+
+    // Now connect 1 SSE client and send POST /v1/endpoint -> 1 get_snapshot call + broadcast delivered.
+    auto [sse_sock, initial] =
+        open_sse_client(ioc, store, hub, cfg, limiter, r1.bearer_token);
+    CHECK(initial.find("event: snapshot\n") != std::string::npos);
+    std::uint64_t calls_after_connect = store.get_snapshot_calls();
+
+    std::string ep_body2 =
+        R"({"endpoint_ip":"198.51.100.100","endpoint_port":55556})";
+    std::string ep_req2 =
+        "POST /v1/endpoint HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Connection: close\r\n"
+        "X-Control-Secret: " + cfg.control_secret + "\r\n"
+        "Authorization: Bearer " + r1.bearer_token + "\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: " + std::to_string(ep_body2.size()) + "\r\n\r\n" +
+        ep_body2;
+    {
+        gcm::stream_protocol::socket server_sock(ioc);
+        gcm::stream_protocol::socket client_sock(ioc);
+        gcm::asio::local::connect_pair(server_sock, client_sock);
+        auto sess = std::make_shared<gcm::HttpSession>(
+            std::move(server_sock), ioc.get_executor(), store, hub, cfg,
+            limiter);
+        sess->start();
+        gcm::asio::write(client_sock, gcm::asio::buffer(ep_req2));
+        ioc.restart();
+        for (int i = 0; i < 64 && ioc.poll_one() > 0; ++i) {
+        }
+        std::string ep_resp2 = read_available(client_sock);
+        CHECK(ep_resp2.find("HTTP/1.1 200 OK\r\n") == 0);
+    }
+    CHECK(store.get_snapshot_calls() == calls_after_connect + 1);
+    std::string pushed = read_available(sse_sock);
+    CHECK(pushed.find("198.51.100.100") != std::string::npos);
+
+    hub.stop_all();
+    sse_sock.close();
+}
+
+void test_broadcast_shares_single_frame_across_many_sessions() {
+    TempDb tmp;
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
+
+    gcm::Store store;
+    CHECK(store.open(tmp.db_path, subnet, &err));
+
+    constexpr unsigned int kPeers = 128;
+    constexpr std::size_t kClients = 64;
+    std::vector<std::string> tokens;
+    tokens.reserve(kPeers);
+    for (unsigned int i = 1; i <= kPeers; ++i) {
+        auto r = store.register_device(
+            "peer-" + std::to_string(i), make_wg_pubkey(i),
+            std::string("198.51.100." + std::to_string((i % 200) + 1)),
+            10000 + static_cast<int>(i));
+        CHECK(r.ok);
+        tokens.push_back(r.bearer_token);
+    }
+
+    gcm::asio::io_context ioc(1);
+    gcm::ServerConfig cfg = make_cfg();
+    gcm::TokenBucket limiter(0.0, 100.0);
+    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+
+    std::vector<gcm::stream_protocol::socket> client_socks;
+    client_socks.reserve(kClients);
+    for (std::size_t i = 0; i < kClients; ++i) {
+        auto [sock, initial] = open_sse_client(
+            ioc, store, hub, cfg, limiter, tokens[i]);
+        CHECK(initial.find("event: snapshot\n") != std::string::npos);
+        client_socks.push_back(std::move(sock));
+    }
+    // Reconnect storm of 64 clients should have performed exactly 1 get_snapshot call!
+    CHECK(store.get_snapshot_calls() == 1);
+
+    auto ep = store.update_endpoint("peer-1", gcm::sha256_hex(tokens[0]),
+                                    std::nullopt, std::string("198.51.100.250"),
+                                    44444);
+    CHECK(ep.ok && ep.changed);
+    auto snap = store.get_snapshot(false);
+    CHECK(snap.has_value());
+    hub.broadcast_snapshot(*snap);
+
+    auto cached = hub.cached_frame_for_revision(snap->revision);
+    CHECK(cached != nullptr);
+
+    ioc.restart();
+    for (int i = 0; i < 512 && ioc.poll_one() > 0; ++i) {
+    }
+    for (auto &sock : client_socks) {
+        std::string pushed = read_available(sock);
+        CHECK(pushed == *cached);
+    }
+
+    hub.stop_all();
+    for (auto &sock : client_socks) {
+        sock.close();
+    }
+}
+
+} // namespace
+
+int main() {
+    test_store_get_snapshot_optional_tokens();
+    test_static_shared_frames();
+    test_hub_cache_hit_and_invalidation();
+    test_http_events_cache_last_event_id_and_revoked_token();
+    test_zero_client_mutation_skip();
+    test_broadcast_shares_single_frame_across_many_sessions();
+    std::cout << "All test_sse_hub_asan checks passed.\n";
+    return 0;
+}

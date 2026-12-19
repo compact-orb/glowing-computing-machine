@@ -230,6 +230,18 @@ void cleanse_string(std::string *s) {
 
 } // namespace
 
+const SharedFrame &sse_ping_frame() {
+    static const SharedFrame kPing =
+        std::make_shared<const std::string>(": ping\n\n");
+    return kPing;
+}
+
+const SharedFrame &sse_connected_frame() {
+    static const SharedFrame kConnected =
+        std::make_shared<const std::string>(": connected\n\n");
+    return kConnected;
+}
+
 ServerConfig::~ServerConfig() {
     if (!control_secret.empty()) {
         OPENSSL_cleanse(control_secret.data(), control_secret.size());
@@ -284,18 +296,50 @@ void SseHub::remove_session(SseSession *sess) {
     }
 }
 
+SharedFrame SseHub::cached_frame_for_revision(std::int64_t revision) const {
+    if (cached_revision_.has_value() && *cached_revision_ == revision &&
+        cached_frame_ != nullptr) {
+        return cached_frame_;
+    }
+    return nullptr;
+}
+
+SharedFrame SseHub::get_or_cache_snapshot_frame(const Snapshot &snap) {
+    if (auto cached = cached_frame_for_revision(snap.revision);
+        cached != nullptr) {
+        return cached;
+    }
+    auto frame = std::make_shared<const std::string>(
+        format_snapshot_frame(snap, cfg_.dns, cfg_.p2p_port));
+    if (!cached_revision_.has_value() || snap.revision >= *cached_revision_) {
+        cached_revision_ = snap.revision;
+        cached_frame_ = frame;
+    }
+    return frame;
+}
+
+void SseHub::note_revision(std::int64_t revision) {
+    if (revision > last_seen_revision_) {
+        last_seen_revision_ = revision;
+    }
+    if (cached_revision_.has_value() && revision > *cached_revision_) {
+        cached_revision_.reset();
+        cached_frame_.reset();
+    }
+}
+
 void SseHub::broadcast_snapshot(const Snapshot &snap) {
     if (stopped_) {
+        return;
+    }
+    if (sessions_.empty()) {
+        note_revision(snap.revision);
         return;
     }
     if (snap.revision > last_seen_revision_) {
         last_seen_revision_ = snap.revision;
     }
-    if (sessions_.empty()) {
-        return;
-    }
-    std::string frame =
-        format_snapshot_frame(snap, cfg_.dns, cfg_.p2p_port);
+    SharedFrame frame = get_or_cache_snapshot_frame(snap);
     std::vector<std::shared_ptr<SseSession>> targets(sessions_.begin(),
                                                      sessions_.end());
     for (const auto &sess : targets) {
@@ -342,7 +386,7 @@ void SseHub::sync_from_db() {
         auto rev = store_.current_revision();
         std::optional<Snapshot> snap;
         if (rev.has_value() && has_sessions && *rev != expected_rev) {
-            snap = store_.get_snapshot();
+            snap = store_.get_snapshot(true);
         }
         asio::post(io_exec_, [this, rev, snap = std::move(snap)]() mutable {
             sync_in_flight_ = false;
@@ -352,7 +396,7 @@ void SseHub::sync_from_db() {
             }
             if (rev.has_value()) {
                 if (sessions_.empty()) {
-                    last_seen_revision_ = *rev;
+                    note_revision(*rev);
                 } else if (snap.has_value()) {
                     if (snap->revision > last_seen_revision_) {
                         std::vector<std::shared_ptr<SseSession>> current(
@@ -369,8 +413,10 @@ void SseHub::sync_from_db() {
                                 sess->close();
                             }
                         }
-                        last_seen_revision_ = snap->revision;
-                        if (!sessions_.empty()) {
+                        if (sessions_.empty()) {
+                            note_revision(snap->revision);
+                        } else {
+                            last_seen_revision_ = snap->revision;
                             broadcast_snapshot(*snap);
                         }
                     }
@@ -390,6 +436,8 @@ void SseHub::stop_all() {
     stopped_ = true;
     sync_pending_ = false;
     poll_timer_.cancel();
+    cached_revision_.reset();
+    cached_frame_.reset();
     std::vector<std::shared_ptr<SseSession>> current(sessions_.begin(),
                                                      sessions_.end());
     sessions_.clear();
@@ -432,10 +480,11 @@ SseSession::SseSession(stream_protocol::socket socket,
       ping_timer_(socket_.get_executor()),
       max_age_timer_(socket_.get_executor()) {}
 
-void SseSession::start(Snapshot initial_snap) {
-    hub_.add_session(shared_from_this(), initial_snap.revision);
+void SseSession::start(std::int64_t initial_revision,
+                       SharedFrame initial_frame) {
+    hub_.add_session(shared_from_this(), initial_revision);
 
-    std::string hdr =
+    auto hdr = std::make_shared<const std::string>(
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream\r\n"
         "Cache-Control: no-store, no-cache\r\n"
@@ -443,16 +492,16 @@ void SseSession::start(Snapshot initial_snap) {
         "X-Accel-Buffering: no\r\n"
         "Connection: close\r\n"
         "X-Request-Id: " +
-        request_id_ + "\r\n\r\n";
+        request_id_ + "\r\n\r\n");
     enqueue_frame(std::move(hdr));
 
     if (!closed_) {
-        if (!last_event_id_.has_value() ||
-            *last_event_id_ != initial_snap.revision) {
-            enqueue_frame(
-                format_snapshot_frame(initial_snap, cfg_.dns, cfg_.p2p_port));
+        if (initial_frame != nullptr &&
+            (!last_event_id_.has_value() ||
+             *last_event_id_ != initial_revision)) {
+            enqueue_frame(std::move(initial_frame));
         } else {
-            enqueue_frame(": connected\n\n");
+            enqueue_frame(sse_connected_frame());
         }
     }
     if (!closed_) {
@@ -461,15 +510,15 @@ void SseSession::start(Snapshot initial_snap) {
     }
 }
 
-void SseSession::enqueue_frame(std::string frame) {
-    if (closed_) {
+void SseSession::enqueue_frame(SharedFrame frame) {
+    if (closed_ || !frame) {
         return;
     }
-    if (queued_bytes_ + frame.size() > cfg_.max_sse_queue_bytes) {
+    if (queued_bytes_ + frame->size() > cfg_.max_sse_queue_bytes) {
         close();
         return;
     }
-    queued_bytes_ += frame.size();
+    queued_bytes_ += frame->size();
     write_queue_.push_back(std::move(frame));
     if (!writing_) {
         do_write();
@@ -521,7 +570,7 @@ void SseSession::schedule_ping() {
                                    s->close();
                                    return;
                                }
-                               s->enqueue_frame(": ping\n\n");
+                               s->enqueue_frame(sse_ping_frame());
                                s->schedule_ping();
                            });
                        });
@@ -548,18 +597,21 @@ void SseSession::do_write() {
         return;
     }
     writing_ = true;
+    SharedFrame frame = write_queue_.front();
     asio::async_write(
-        socket_, asio::buffer(write_queue_.front()),
-        [self = shared_from_this()](const beast::error_code &ec,
-                                    std::size_t bytes_written) {
+        socket_, asio::buffer(*frame),
+        [self = shared_from_this(), frame](const beast::error_code &ec,
+                                           std::size_t bytes_written) {
             (void)bytes_written;
             if (ec || self->closed_) {
                 self->writing_ = false;
                 self->close();
                 return;
             }
-            std::size_t done = self->write_queue_.front().size();
-            self->write_queue_.pop_front();
+            std::size_t done = frame->size();
+            if (!self->write_queue_.empty()) {
+                self->write_queue_.pop_front();
+            }
             self->queued_bytes_ = (self->queued_bytes_ >= done)
                                       ? (self->queued_bytes_ - done)
                                       : 0;
@@ -1020,6 +1072,7 @@ void HttpSession::handle_endpoint(const http::request<http::string_body> &req,
 
     auto self = shared_from_this();
     auto io_exec = socket_.get_executor();
+    const bool had_clients = hub_.client_count() > 0;
 
     asio::post(
         db_exec_,
@@ -1027,7 +1080,8 @@ void HttpSession::handle_endpoint(const http::request<http::string_body> &req,
          pre_device_err = std::move(pre_device_err),
          post_device_err = std::move(post_device_err),
          req_device_id = std::move(req_device_id), ep_mode,
-         ep_ip = std::move(ep_ip), ep_port, req_id, keep_alive]() mutable {
+         ep_ip = std::move(ep_ip), ep_port, had_clients, req_id,
+         keep_alive]() mutable {
             AuthResult auth = self->store_.authenticate_token(bearer_token);
             cleanse_string(&bearer_token);
 
@@ -1053,8 +1107,8 @@ void HttpSession::handle_endpoint(const http::request<http::string_body> &req,
                 if (!res.ok) {
                     err = HttpError{static_cast<http::status>(res.http_status),
                                     res.error_code, res.error_message};
-                } else if (res.changed) {
-                    snap = self->store_.get_snapshot();
+                } else if (res.changed && had_clients) {
+                    snap = self->store_.get_snapshot(false);
                 }
             }
 
@@ -1071,8 +1125,14 @@ void HttpSession::handle_endpoint(const http::request<http::string_body> &req,
                                          req_id, keep_alive);
                         return;
                     }
-                    if (snap.has_value()) {
-                        self->hub_.broadcast_snapshot(*snap);
+                    if (res.changed) {
+                        if (snap.has_value()) {
+                            self->hub_.broadcast_snapshot(*snap);
+                        } else if (self->hub_.client_count() > 0) {
+                            self->hub_.sync_from_db();
+                        } else {
+                            self->hub_.note_revision(res.revision);
+                        }
                     }
                     nlohmann::json resp = {
                         {"schema_version", 1},
@@ -1120,16 +1180,87 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
 
     auto self = shared_from_this();
     auto io_exec = socket_.get_executor();
+    const std::optional<std::int64_t> cached_rev = hub_.cached_revision();
+
+    auto retry_snapshot = [self, io_exec, last_event_id,
+                           req_id](AuthResult retry_auth) mutable {
+        asio::post(
+            self->db_exec_,
+            [self, io_exec, auth = std::move(retry_auth), last_event_id,
+             req_id]() mutable {
+                auto retry_snap = self->store_.get_snapshot(false);
+                std::optional<bool> active;
+                if (retry_snap.has_value()) {
+                    active = self->store_.is_token_active(auth.device_id,
+                                                          auth.token_hash);
+                }
+                asio::post(
+                    io_exec,
+                    [self, auth = std::move(auth),
+                     retry_snap = std::move(retry_snap), active, last_event_id,
+                     req_id]() mutable {
+                        if (self->closed_ || self->hub_.is_stopped()) {
+                            return;
+                        }
+                        if (!retry_snap.has_value()) {
+                            self->send_error(
+                                http::status::internal_server_error,
+                                "db_error", "Failed to read snapshot", req_id,
+                                false);
+                            return;
+                        }
+                        if (!active.has_value()) {
+                            self->send_error(
+                                http::status::internal_server_error,
+                                "db_error", "Failed to verify bearer token",
+                                req_id, false);
+                            return;
+                        }
+                        if (!*active) {
+                            self->send_error(http::status::unauthorized,
+                                             "invalid_token",
+                                             "Invalid or removed bearer token",
+                                             req_id, false);
+                            return;
+                        }
+                        if (self->hub_.client_count() >=
+                                self->cfg_.max_sse_clients ||
+                            self->hub_.device_client_count(auth.device_id) >=
+                                2) {
+                            self->send_error(http::status::service_unavailable,
+                                             "too_many_clients",
+                                             "Maximum SSE client limit reached",
+                                             req_id, false);
+                            return;
+                        }
+                        std::int64_t rev = retry_snap->revision;
+                        SharedFrame frame;
+                        if (!last_event_id.has_value() ||
+                            *last_event_id != rev) {
+                            frame = self->hub_.get_or_cache_snapshot_frame(
+                                *retry_snap);
+                        }
+                        auto sess = std::make_shared<SseSession>(
+                            std::move(self->socket_), self->db_exec_,
+                            self->hub_, self->store_, self->cfg_,
+                            std::move(auth.device_id),
+                            std::move(auth.token_hash), req_id, last_event_id);
+                        sess->start(rev, std::move(frame));
+                    });
+            });
+    };
 
     asio::post(
         db_exec_,
-        [self, io_exec, bearer_token = std::move(bearer_token), last_event_id,
-         bad_last_event_id, req_id, keep_alive]() mutable {
+        [self, io_exec, retry_snapshot = std::move(retry_snapshot),
+         bearer_token = std::move(bearer_token), last_event_id,
+         bad_last_event_id, cached_rev, req_id, keep_alive]() mutable {
             AuthResult auth = self->store_.authenticate_token(bearer_token);
             cleanse_string(&bearer_token);
 
             std::optional<HttpError> err;
             bool err_keep_alive = false;
+            std::int64_t initial_revision = 0;
             std::optional<Snapshot> snap;
 
             if (!auth.ok) {
@@ -1140,27 +1271,51 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
                                 "Invalid Last-Event-ID header"};
                 err_keep_alive = keep_alive;
             } else {
-                snap = self->store_.get_snapshot();
-                if (!snap.has_value()) {
+                auto rev = self->store_.current_revision();
+                if (!rev.has_value()) {
                     err = HttpError{http::status::internal_server_error,
                                     "db_error", "Failed to read snapshot"};
                 } else {
-                    auto tok_it =
-                        snap->active_token_hashes.find(auth.device_id);
-                    if (tok_it == snap->active_token_hashes.end() ||
-                        !constant_time_equal(auth.token_hash, tok_it->second)) {
-                        err = HttpError{http::status::unauthorized,
-                                        "invalid_token",
-                                        "Invalid or removed bearer token"};
-                        snap.reset();
+                    initial_revision = *rev;
+                    const bool need_frame =
+                        !last_event_id.has_value() ||
+                        *last_event_id != initial_revision;
+                    const bool cache_hit_expected =
+                        cached_rev.has_value() &&
+                        *cached_rev == initial_revision;
+                    if (need_frame && !cache_hit_expected) {
+                        snap = self->store_.get_snapshot(false);
+                        if (!snap.has_value()) {
+                            err = HttpError{http::status::internal_server_error,
+                                            "db_error",
+                                            "Failed to read snapshot"};
+                        } else {
+                            initial_revision = snap->revision;
+                        }
+                    }
+                    if (!err.has_value()) {
+                        auto active = self->store_.is_token_active(
+                            auth.device_id, auth.token_hash);
+                        if (!active.has_value()) {
+                            err = HttpError{http::status::internal_server_error,
+                                            "db_error",
+                                            "Failed to verify bearer token"};
+                            snap.reset();
+                        } else if (!*active) {
+                            err = HttpError{http::status::unauthorized,
+                                            "invalid_token",
+                                            "Invalid or removed bearer token"};
+                            snap.reset();
+                        }
                     }
                 }
             }
 
             asio::post(
                 io_exec,
-                [self, err = std::move(err), err_keep_alive,
-                 auth = std::move(auth), snap = std::move(snap), last_event_id,
+                [self, retry_snapshot = std::move(retry_snapshot),
+                 err = std::move(err), err_keep_alive, auth = std::move(auth),
+                 initial_revision, snap = std::move(snap), last_event_id,
                  req_id]() mutable {
                     if (self->closed_ || self->hub_.is_stopped()) {
                         return;
@@ -1179,11 +1334,29 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
                                          req_id, false);
                         return;
                     }
+                    const bool need_frame =
+                        !last_event_id.has_value() ||
+                        *last_event_id != initial_revision;
+                    SharedFrame initial_frame;
+                    if (need_frame) {
+                        if (snap.has_value()) {
+                            initial_frame =
+                                self->hub_.get_or_cache_snapshot_frame(*snap);
+                        } else {
+                            initial_frame =
+                                self->hub_.cached_frame_for_revision(
+                                    initial_revision);
+                        }
+                        if (!initial_frame) {
+                            retry_snapshot(std::move(auth));
+                            return;
+                        }
+                    }
                     auto sess = std::make_shared<SseSession>(
                         std::move(self->socket_), self->db_exec_, self->hub_,
                         self->store_, self->cfg_, std::move(auth.device_id),
                         std::move(auth.token_hash), req_id, last_event_id);
-                    sess->start(std::move(*snap));
+                    sess->start(initial_revision, std::move(initial_frame));
                 });
         });
 }
@@ -1228,12 +1401,13 @@ void HttpSession::handle_unregister(
 
     auto self = shared_from_this();
     auto io_exec = socket_.get_executor();
+    const bool had_clients = hub_.client_count() > 0;
 
     asio::post(
         db_exec_,
         [self, io_exec, bearer_token = std::move(bearer_token),
          pre_device_err = std::move(pre_device_err),
-         req_device_id = std::move(req_device_id), req_id,
+         req_device_id = std::move(req_device_id), had_clients, req_id,
          keep_alive]() mutable {
             AuthResult auth = self->store_.authenticate_token(bearer_token);
             cleanse_string(&bearer_token);
@@ -1257,8 +1431,8 @@ void HttpSession::handle_unregister(
                 if (!res.ok) {
                     err = HttpError{static_cast<http::status>(res.http_status),
                                     res.error_code, res.error_message};
-                } else {
-                    snap = self->store_.get_snapshot();
+                } else if (had_clients) {
+                    snap = self->store_.get_snapshot(false);
                 }
             }
 
@@ -1278,6 +1452,10 @@ void HttpSession::handle_unregister(
                     self->hub_.evict_device_sessions(device_id, std::nullopt);
                     if (snap.has_value()) {
                         self->hub_.broadcast_snapshot(*snap);
+                    } else if (self->hub_.client_count() > 0) {
+                        self->hub_.sync_from_db();
+                    } else {
+                        self->hub_.note_revision(res.revision);
                     }
                     std::cerr << "unregister req=" << req_id
                               << " device=" << device_id

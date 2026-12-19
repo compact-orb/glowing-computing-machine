@@ -5,8 +5,9 @@
 readonly _GCM_UNBOUND_DNS_LOADED=1
 
 readonly GCM_UNBOUND_ADDR="127.0.53.1"
-readonly GCM_UNBOUND_CONF="${GCM_UNBOUND_CONF:-/run/gcm/unbound.conf}"
-readonly GCM_UPLINK_LINKS_FILE="/run/gcm/uplink_dns_links"
+: "${GCM_UNBOUND_CONF:=${GCM_RUN_DIR:-/run/gcm}/unbound.conf}"
+: "${GCM_UPLINK_LINKS_FILE:=${GCM_RUN_DIR:-/run/gcm}/uplink_dns_links}"
+readonly GCM_UNBOUND_CONF GCM_UPLINK_LINKS_FILE
 
 _dns_effective_policy() {
     local _dep_peers="${1:-}"
@@ -209,21 +210,24 @@ _unbound_wait_listen() {
     return 1
 }
 
+_dns_active_uplinks() {
+    ip -o link show up 2>/dev/null | awk -F': ' '{print $2}' |
+        awk -F'@' '{print $1}' |
+        grep -Ev '^(lo|ws-inet|ws-p2p|wg-p2p|vp_.*)$' | LC_ALL=C sort || true
+}
+
 _dns_set_uplinks_default_route() {
     local allow="$1"
     if [[ "${allow}" == "no" ]]; then
         local -a uplinks=()
-        mapfile -t uplinks < <(
-            ip -o link show up 2>/dev/null | awk -F': ' '{print $2}' |
-                awk -F'@' '{print $1}' |
-                grep -Ev '^(lo|ws-inet|ws-p2p|wg-p2p|vp_.*)$' || true
-        )
+        mapfile -t uplinks < <(_dns_active_uplinks)
         local body="" u
         for u in "${uplinks[@]}"; do
+            [[ -n "${u}" ]] || continue
             resolvectl default-route "${u}" no 2>/dev/null || true
             body+="${u}"$'\n'
         done
-        create_directory /run/gcm
+        create_directory "${GCM_RUN_DIR:-/run/gcm}"
         write_file_atomic "${GCM_UPLINK_LINKS_FILE}" "0644" "${body}"
     elif [[ -r "${GCM_UPLINK_LINKS_FILE}" ]]; then
         local u=""
@@ -261,7 +265,7 @@ unbound_dns_apply() {
         changed=0
     fi
     if ((changed == 1)); then
-        create_directory /run/gcm
+        create_directory "${GCM_RUN_DIR:-/run/gcm}"
         if command -v unbound-checkconf >/dev/null 2>&1; then
             local chk_dir chk_f
             gcm_mktemp_dir chk_dir
@@ -292,6 +296,19 @@ unbound_dns_apply() {
             log_warn "gcm-unbound.service did not bind ${GCM_UNBOUND_ADDR}:53."
     fi
 
+    local uplinks_list="" conf_hash fp
+    if [[ "${iface}" != "wg-p2p" ]]; then
+        uplinks_list="$(_dns_active_uplinks)"
+    fi
+    conf_hash="$(_gcm_fp_hash "${conf_body}")"
+    fp="$(_gcm_fp_hash "${iface}" "${domain}" "${conf_hash}" \
+        "${uplinks_list}" "1")"
+    if ((changed == 0 && was_active == 1)) &&
+        _gcm_fp_matches "dns_apply" "${fp}"; then
+        log_debug "DNS/uplink fingerprint unchanged; skipping resolvectl."
+        return 0
+    fi
+
     log_debug "resolvectl dns ${iface} ${GCM_UNBOUND_ADDR}"
     resolvectl dns "${iface}" "${GCM_UNBOUND_ADDR}"
     if [[ "${iface}" == "wg-p2p" ]]; then
@@ -304,6 +321,7 @@ unbound_dns_apply() {
     fi
     resolvectl dnssec "${iface}" no
     resolvectl dnsovertls "${iface}" no
+    _gcm_fp_write "dns_apply" "${fp}"
 }
 
 unbound_dns_revert() {
@@ -314,4 +332,5 @@ unbound_dns_revert() {
     if [[ "${iface}" != "wg-p2p" ]]; then
         _dns_set_uplinks_default_route "yes"
     fi
+    _gcm_fp_clear dns_apply
 }
