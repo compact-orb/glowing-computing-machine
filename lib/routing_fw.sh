@@ -472,10 +472,26 @@ fw_teardown() {
 }
 
 _del_rules_for_prefs() {
-    local pref
+    (($# > 0)) || return 0
+    local fam batch pref prefs=""
     for pref in "$@"; do
-        while _run_ip -4 rule del pref "${pref}" 2>/dev/null; do :; done
-        while _run_ip -6 rule del pref "${pref}" 2>/dev/null; do :; done
+        prefs+="${prefs:+ }${pref}"
+    done
+
+    for fam in -4 -6; do
+        batch="$(
+            { _run_ip "${fam}" rule list 2>/dev/null || true; } |
+                awk -F: -v prefs="${prefs}" '
+                    BEGIN {
+                        n = split(prefs, a, " ")
+                        for (i = 1; i <= n; i++) want[a[i]] = 1
+                    }
+                    NF >= 2 && ($1 in want) { print "rule del pref " $1 }
+                '
+        )"
+        if [[ -n "${batch}" ]]; then
+            _run_ip "${fam}" -force -batch - <<<"${batch}" 2>/dev/null || true
+        fi
     done
 }
 
