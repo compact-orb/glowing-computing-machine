@@ -5,6 +5,9 @@ import argparse
 import base64
 import hashlib
 import json
+import threading
+import time
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -13,8 +16,11 @@ ASCII_ART_B64 = base64.b64encode(b"\x1b[32m9421\x1b[0m\r\n").decode()
 
 
 class MockState:
-    def __init__(self, large_inventory=False):
+    def __init__(self, large_inventory=False, delay_ms=0, fail_endpoints=None):
         self.large_inventory = large_inventory
+        self.delay_ms = delay_ms
+        self.fail_endpoints = dict(fail_endpoints or {})
+        self.lock = threading.Lock()
         self.active_sessions = {"valid-sess-hash": 1}
         self.retry_1310_seen = set()
         self.used_slots = set()
@@ -23,6 +29,7 @@ class MockState:
         self.issued_tokens = set()
         self.token_seq = 0
         self.calls = []
+        self.path_counts = Counter()
 
 
 def make_handler(state: MockState):
@@ -58,15 +65,54 @@ def make_handler(state: MockState):
         def _bearer(self):
             return self.headers.get("Authorization", "")[7:]
 
+        def _record_call(self, method, path, params):
+            with state.lock:
+                state.calls.append((method, path, dict(params)))
+                state.path_counts[path] += 1
+
+        def _maybe_delay_and_fault(self, path):
+            if state.delay_ms > 0:
+                time.sleep(state.delay_ms / 1000.0)
+            fault = state.fail_endpoints.get(path)
+            if fault == "close":
+                self.close_connection = True
+                return True
+            if fault == "invalid_json":
+                body = b"not-json{"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return True
+            if fault == "701":
+                self._send_json(
+                    200, {"errorCode": 701, "errorMessage": "Session expired"}
+                )
+                return True
+            if fault == "error500":
+                self._send_json(
+                    200, {"errorCode": 500, "errorMessage": "Injected error"}
+                )
+                return True
+            return False
+
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length).decode()
+            path = urlparse(self.path).path
+            if path == "/_mock/reset":
+                with state.lock:
+                    state.calls.clear()
+                    state.path_counts.clear()
+                return self._send_json(200, {"ok": True})
             params = {
                 k: v[0]
                 for k, v in parse_qs(raw, keep_blank_values=True).items()
             }
-            path = urlparse(self.path).path
-            state.calls.append(("POST", path, dict(params)))
+            self._record_call("POST", path, params)
+            if self._maybe_delay_and_fault(path):
+                return
 
             err = self._check_headers(expect_form=True)
             if err:
@@ -204,8 +250,16 @@ def make_handler(state: MockState):
         def do_GET(self):
             parsed = urlparse(self.path)
             path = parsed.path
+            if path == "/_mock/stats":
+                with state.lock:
+                    counts = dict(state.path_counts)
+                return self._send_json(
+                    200, {"counts": counts, "total": sum(counts.values())}
+                )
             params = {k: v[0] for k, v in parse_qs(parsed.query).items()}
-            state.calls.append(("GET", path, dict(params)))
+            self._record_call("GET", path, params)
+            if self._maybe_delay_and_fault(path):
+                return
 
             err = self._check_headers(expect_form=False)
             if err:
@@ -630,13 +684,25 @@ def make_handler(state: MockState):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--delay-ms", type=int, default=0)
+    parser.add_argument("--fail-endpoint", action="append", default=[])
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--large-inventory", action="store_true")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--port-file", default="")
     args = parser.parse_args()
 
-    state = MockState(large_inventory=args.large_inventory)
+    fail_map = {}
+    for spec in args.fail_endpoint:
+        if ":" in spec:
+            ep, mode = spec.rsplit(":", 1)
+            fail_map[ep] = mode
+
+    state = MockState(
+        large_inventory=args.large_inventory,
+        delay_ms=args.delay_ms,
+        fail_endpoints=fail_map,
+    )
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(state))
     actual_port = srv.server_address[1]
     if args.port_file:

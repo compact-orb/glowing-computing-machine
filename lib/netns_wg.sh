@@ -1128,6 +1128,8 @@ _init_ws_p2p_transport() {
     local tmp_dir="$2"
     local _out_line="$3"
     local awg_json="${4:-}"
+    local inv_dir="${5:-}"
+    local pre_init_p2p="${6:-}"
     local p2p_cfg="${cfg_dir}/p2p"
     config_load_auth "${p2p_cfg}"
     [[ -n "${SESSION_AUTH_HASH}" && -r "${p2p_cfg}/wg_inet.key" ]] ||
@@ -1135,19 +1137,44 @@ _init_ws_p2p_transport() {
             "run 'gcm p2p login'."
     local node_p2p="${tmp_dir}/node_p2p.json"
     local init_p2p="${tmp_dir}/init_p2p.json"
-    ws_select_node "${SESSION_AUTH_HASH}" "${WS_P2P_LOCATION}" 1 \
-        "${WS_IS_PREMIUM:-0}" "${WS_PORT}" "${node_p2p}"
-    ws_wg_init "${SESSION_AUTH_HASH}" \
-        "$(<"${p2p_cfg}/wg_inet.pub")" "${DEVICE_ID_INET}" 0 \
-        "${init_p2p}"
+    local awg_pre_f="" awg_meta_f=""
+    local need_awg=0
     if [[ "${WS_PROTOCOL:-wireguard}" == "amneziawg" &&
         (-z "${awg_json}" || ! -r "${awg_json}") ]]; then
         _awg_preflight
+        need_awg=1
+    fi
+    if [[ -n "${inv_dir}" ]]; then
+        if [[ -n "${pre_init_p2p}" && -r "${pre_init_p2p}" ]]; then
+            init_p2p="${pre_init_p2p}"
+        else
+            ws_wg_init "${SESSION_AUTH_HASH}" \
+                "$(<"${p2p_cfg}/wg_inet.pub")" "${DEVICE_ID_INET}" 0 \
+                "${init_p2p}"
+        fi
+        ws_select_node "${SESSION_AUTH_HASH}" "${WS_P2P_LOCATION}" 1 \
+            "${WS_IS_PREMIUM:-0}" "${WS_PORT}" "${node_p2p}" "${inv_dir}"
+    else
+        inv_dir="${tmp_dir}/inv_p2p"
+        local awg_st=""
+        if ((need_awg == 1)); then
+            awg_st="${GCM_STATE_DIR}"
+            awg_pre_f="${tmp_dir}/p2p_awg_presets.json"
+            awg_meta_f="${tmp_dir}/p2p_awg_meta.txt"
+        fi
+        ws_prefetch_tunnel_api "${SESSION_AUTH_HASH}" "${inv_dir}" \
+            "$(<"${p2p_cfg}/wg_inet.pub")" "${DEVICE_ID_INET}" \
+            "${init_p2p}" "${awg_st}" "${awg_pre_f}" "${awg_meta_f}"
+        ws_select_node "${SESSION_AUTH_HASH}" "${WS_P2P_LOCATION}" 1 \
+            "${WS_IS_PREMIUM:-0}" "${WS_PORT}" "${node_p2p}" "${inv_dir}"
+    fi
+    if ((need_awg == 1)); then
         local p2p_hint
         p2p_hint="$(jq -r '.amneziawg_config_id // ""' "${node_p2p}")"
         awg_json="${tmp_dir}/next_awg.json"
         ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${GCM_STATE_DIR}" \
-            "${WS_AWG_PRESET:-}" "${p2p_hint}" "${awg_json}" 1
+            "${WS_AWG_PRESET:-}" "${p2p_hint}" "${awg_json}" 1 \
+            "${awg_pre_f}" "${awg_meta_f}"
     fi
     local line
     line="$(
@@ -1324,22 +1351,46 @@ _reconcile_init_impl() {
     _recover_begin api_ips "${state_dir}" "" "" "" "10.255.255.1" 0 0 \
         "${tmp_dir}"
 
+    local inv_dir="${tmp_dir}/inv"
     local node_inet="${tmp_dir}/node_inet.json"
     local init_inet="${tmp_dir}/init_inet.json"
-    ws_select_node "${SESSION_AUTH_HASH}" "${WS_LOCATION}" 0 \
-        "${WS_IS_PREMIUM:-0}" "${WS_PORT}" "${node_inet}"
-    ws_wg_init "${SESSION_AUTH_HASH}" "$(<"${cfg_dir}/wg_inet.pub")" \
-        "${DEVICE_ID_INET}" 0 "${init_inet}"
-
-    local awg_json="" awg_s4=0 cfg_hash
+    local init_p2p="" p2p_init_pid=""
+    local awg_json="" awg_s4=0 cfg_hash awg_st="" awg_pre_f="" awg_meta_f=""
     cfg_hash="$(config_awg_fingerprint)"
     if [[ "${WS_PROTOCOL:-wireguard}" == "amneziawg" ]]; then
         _awg_preflight
+        awg_st="${state_dir}"
+        awg_pre_f="${tmp_dir}/awg_presets.json"
+        awg_meta_f="${tmp_dir}/awg_meta.txt"
+    fi
+    if ((WS_P2P_ENABLED == 1)); then
+        init_p2p="${tmp_dir}/init_p2p.json"
+        (
+            gcm_init_traps
+            local p2p_cfg="${cfg_dir}/p2p"
+            config_load_auth "${p2p_cfg}"
+            [[ -n "${SESSION_AUTH_HASH}" && -r "${p2p_cfg}/wg_inet.key" ]] ||
+                die "WS_P2P_ENABLED=1 requires P2P Windscribe auth;" \
+                    "run 'gcm p2p login'."
+            ws_wg_init "${SESSION_AUTH_HASH}" \
+                "$(<"${p2p_cfg}/wg_inet.pub")" "${DEVICE_ID_INET}" 0 \
+                "${init_p2p}"
+        ) &
+        p2p_init_pid=$!
+    fi
+    ws_prefetch_tunnel_api "${SESSION_AUTH_HASH}" "${inv_dir}" \
+        "$(<"${cfg_dir}/wg_inet.pub")" "${DEVICE_ID_INET}" "${init_inet}" \
+        "${awg_st}" "${awg_pre_f}" "${awg_meta_f}" "${p2p_init_pid}"
+    ws_select_node "${SESSION_AUTH_HASH}" "${WS_LOCATION}" 0 \
+        "${WS_IS_PREMIUM:-0}" "${WS_PORT}" "${node_inet}" "${inv_dir}"
+
+    if [[ "${WS_PROTOCOL:-wireguard}" == "amneziawg" ]]; then
         local inet_hint
         inet_hint="$(jq -r '.amneziawg_config_id // ""' "${node_inet}")"
         awg_json="${tmp_dir}/next_awg.json"
         ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${state_dir}" \
-            "${WS_AWG_PRESET:-}" "${inet_hint}" "${awg_json}" 1
+            "${WS_AWG_PRESET:-}" "${inet_hint}" "${awg_json}" 1 \
+            "${awg_pre_f}" "${awg_meta_f}"
         awg_s4="$(jq -r '.s4 // 0' "${awg_json}")"
     fi
 
@@ -1355,7 +1406,8 @@ _reconcile_init_impl() {
     local has_ws_p2p=0 p_c4="" p_ep="" p_port="" p_key="" p_v4="" p_mtu=""
     local p2p_line=""
     if ((WS_P2P_ENABLED == 1)); then
-        _init_ws_p2p_transport "${cfg_dir}" "${tmp_dir}" p2p_line "${awg_json}"
+        _init_ws_p2p_transport "${cfg_dir}" "${tmp_dir}" p2p_line \
+            "${awg_json}" "${inv_dir}" "${init_p2p}"
         IFS='|' read -r p_ep p_port p_key p_v4 p_c4 p_mtu <<<"${p2p_line}"
         has_ws_p2p=1
     fi
@@ -1492,22 +1544,30 @@ _reconcile_inet_only_impl() {
         "${wg_p2p_v4}" "${prev_dns}" "${prev_wsp2p}" "${prev_wgp2p}" \
         "${tmp_dir}"
 
+    local inv_dir="${tmp_dir}/inv"
     local node_inet="${tmp_dir}/node_inet.json"
     local init_inet="${tmp_dir}/init_inet.json"
-    ws_select_node "${SESSION_AUTH_HASH}" "${WS_LOCATION}" 0 \
-        "${WS_IS_PREMIUM:-0}" "${WS_PORT}" "${node_inet}"
-    ws_wg_init "${SESSION_AUTH_HASH}" "$(<"${cfg_dir}/wg_inet.pub")" \
-        "${DEVICE_ID_INET}" 0 "${init_inet}"
-
-    local awg_json="" cfg_hash
+    local awg_json="" cfg_hash awg_st="" awg_pre_f="" awg_meta_f=""
     cfg_hash="$(config_awg_fingerprint)"
     if [[ "${WS_PROTOCOL:-wireguard}" == "amneziawg" ]]; then
         _awg_preflight
+        awg_st="${state_dir}"
+        awg_pre_f="${tmp_dir}/awg_presets.json"
+        awg_meta_f="${tmp_dir}/awg_meta.txt"
+    fi
+    ws_prefetch_tunnel_api "${SESSION_AUTH_HASH}" "${inv_dir}" \
+        "$(<"${cfg_dir}/wg_inet.pub")" "${DEVICE_ID_INET}" "${init_inet}" \
+        "${awg_st}" "${awg_pre_f}" "${awg_meta_f}"
+    ws_select_node "${SESSION_AUTH_HASH}" "${WS_LOCATION}" 0 \
+        "${WS_IS_PREMIUM:-0}" "${WS_PORT}" "${node_inet}" "${inv_dir}"
+
+    if [[ "${WS_PROTOCOL:-wireguard}" == "amneziawg" ]]; then
         local inet_hint
         inet_hint="$(jq -r '.amneziawg_config_id // ""' "${node_inet}")"
         awg_json="${tmp_dir}/next_awg.json"
         ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${state_dir}" \
-            "${WS_AWG_PRESET:-}" "${inet_hint}" "${awg_json}" 1
+            "${WS_AWG_PRESET:-}" "${inet_hint}" "${awg_json}" 1 \
+            "${awg_pre_f}" "${awg_meta_f}"
     fi
 
     local i_ep i_port i_key i_sv6 i_dns i_v4 i_v6 i_c4 i_mtu inet_line
