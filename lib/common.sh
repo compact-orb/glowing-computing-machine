@@ -80,8 +80,8 @@ curl_config_escape() {
 curl_tls_args() {
     local _ct_url="${1-}"
     local -n _ct_args="$2"
-    if [[ "${_ct_url}" != http://127.0.0.1* &&
-        "${_ct_url}" != http://localhost* ]]; then
+    local _ct_loopback_re='^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/|$)'
+    if [[ ! "${_ct_url}" =~ ${_ct_loopback_re} ]]; then
         _ct_args+=(--proto "=https" --tlsv1.3)
     fi
 }
