@@ -46,6 +46,7 @@ test:
 	./tests/unit_hashed_cidr.sh
 	./tests/test_windscribe_api.sh
 	./tests/test_p2p_control.sh
+	./tests/test_lock_contention.sh
 	python3 -m unittest tests/test_control_server.py -v
 
 install: control-server

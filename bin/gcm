@@ -79,10 +79,9 @@ _cmd_login() {
     require_commands curl jq openssl base64 wg
     config_load "${GCM_CONFIG_DIR}"
     local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
-    with_flock "${rec_lock}" \
-        with_flock "${GCM_STATE_DIR}/state.lock" \
-        ws_login_interactive "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
-        "${username}" "${force_init}"
+    ws_login_interactive "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
+        "${username}" "${force_init}" \
+        "${rec_lock}" "${GCM_STATE_DIR}/state.lock"
 }
 
 _cmd_logout() {
