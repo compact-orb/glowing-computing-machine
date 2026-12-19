@@ -254,6 +254,220 @@ presets_out="$(ws_list_awg_presets "${presets_cfg}" "${awg_st}")"
     "${presets_out}" == *"Effective:"* ]] ||
     die "ws_list_awg_presets output missing expected rows: ${presets_out}"
 
+# 5c. AmneziaWG preset ASCII validation edge cases & O(1) jq invocation count.
+awg_srv_dir="${tmp_dir}/awg_custom"
+create_directory "${awg_srv_dir}"
+awg_srv_port_f="${awg_srv_dir}/port"
+awg_srv_body="${awg_srv_dir}/body.json"
+printf '{"data":{"params":[]}}\n' >"${awg_srv_body}"
+awg_srv_pid=""
+_stop_awg_srv() {
+    if [[ -n "${awg_srv_pid}" ]]; then
+        kill "${awg_srv_pid}" 2>/dev/null || true
+        wait "${awg_srv_pid}" 2>/dev/null || true
+    fi
+}
+gcm_push_trap "_stop_awg_srv"
+python3 - "${awg_srv_port_f}" "${awg_srv_body}" <<'PY' &
+import http.server
+import pathlib
+import socketserver
+import sys
+
+port_path = pathlib.Path(sys.argv[1])
+body_path = pathlib.Path(sys.argv[2])
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        data = body_path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+port_path.write_text(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+awg_srv_pid="$!"
+for ((_i = 0; _i < 50; _i++)); do
+    if [[ -s "${awg_srv_port_f}" ]]; then
+        break
+    fi
+    sleep 0.05
+done
+[[ -s "${awg_srv_port_f}" ]] || die "Custom AWG test server failed to start"
+awg_srv_url="http://127.0.0.1:$(<"${awg_srv_port_f}")"
+
+python3 - "${awg_srv_body}" <<'PY'
+import json
+import pathlib
+import sys
+
+payload = {
+    "data": {
+        "params": [
+            {"id": 123, "title": "NonStringId"},
+            {"id": "non_str_title", "title": None},
+            {
+                "id": "ok_4096",
+                "title": "Exact4096",
+                "H1": "100",
+                "I4": "a" * 4096,
+            },
+            {
+                "id": "",
+                "title": "",
+                "H1": "",
+                "I1": "",
+            },
+            {
+                "id": "bad_embed",
+                "title": "EmbedNL",
+                "I1": "bad\nline",
+            },
+            {
+                "id": "bad_trail",
+                "title": "TrailNL",
+                "H1": "100-200\n",
+            },
+            {
+                "id": "bad_utf8",
+                "title": "NonAscii",
+                "I2": "caf\u00e9",
+            },
+            {
+                "id": "bad_4097",
+                "title": "TooLong",
+                "I3": "a" * 4097,
+            },
+            {
+                "id": "bad\tid",
+                "title": "BadIdTitle",
+                "H1": "1",
+            },
+            {
+                "id": "bad_title_id",
+                "title": "bad\rtitle",
+                "I1": "also\nbad",
+            },
+        ]
+    }
+}
+pathlib.Path(sys.argv[1]).write_text(json.dumps(payload))
+PY
+
+awg_edge_out="${awg_srv_dir}/edge_out.json"
+awg_edge_warn="${awg_srv_dir}/edge_warn.log"
+awg_edge_err=""
+WS_API_BASE="${awg_srv_url}" \
+    ws_fetch_awg_params "${SESSION_AUTH_HASH}" "${awg_edge_out}" \
+    awg_edge_err 2>"${awg_edge_warn}"
+_assert_eq "" "${awg_edge_err}" "edge fetch err empty"
+_assert_eq "2" "$(jq -r '.params | length' "${awg_edge_out}")" \
+    "edge fetch keeps 4096-byte and empty-string presets"
+_assert_eq "ok_4096" "$(jq -r '.params[0].id' "${awg_edge_out}")" \
+    "4096-byte preset kept"
+_assert_eq "" "$(jq -r '.params[1].id' "${awg_edge_out}")" \
+    "empty-string preset kept"
+
+expected_warns="$(
+    cat <<EOF
+[${0##*/}] WARNING: Dropping AWG preset 'EmbedNL' (non-printable I1).
+[${0##*/}] WARNING: Dropping AWG preset 'TrailNL' (non-printable H1).
+[${0##*/}] WARNING: Dropping AWG preset 'NonAscii' (non-printable I2).
+[${0##*/}] WARNING: Dropping AWG preset 'TooLong' (non-printable I3).
+[${0##*/}] WARNING: Dropping AWG preset (non-printable ID).
+[${0##*/}] WARNING: Dropping AWG preset (non-printable TITLE).
+EOF
+)"
+_assert_eq "${expected_warns}" "$(<"${awg_edge_warn}")" \
+    "edge fetch warnings match exact format and order"
+
+# All-invalid payload fails with expected error string.
+printf '{"data":{"params":[{"id":"x","title":"y","I1":"a\\nb"}]}}\n' \
+    >"${awg_srv_body}"
+awg_empty_err=""
+if WS_API_BASE="${awg_srv_url}" \
+    ws_fetch_awg_params "${SESSION_AUTH_HASH}" \
+    "${awg_srv_dir}/empty_out.json" awg_empty_err 2>/dev/null; then
+    die "Expected all-invalid AWG preset payload to fail"
+fi
+_assert_eq "no valid AmneziaWG presets returned" "${awg_empty_err}" \
+    "all-invalid AWG payload error"
+
+# O(1) jq invocation count regression test across 5 vs 25 presets.
+jq_wrap_dir="${awg_srv_dir}/jq_wrap"
+create_directory "${jq_wrap_dir}"
+real_jq="$(command -v jq)"
+jq_count_file="${awg_srv_dir}/jq_calls.log"
+cat >"${jq_wrap_dir}/jq" <<SH
+#!/usr/bin/env bash
+printf '1\n' >>'${jq_count_file}'
+exec '${real_jq}' "\$@"
+SH
+set_permissions 0755 "${jq_wrap_dir}/jq"
+
+_count_awg_jq_calls() {
+    local n_presets="$1"
+    python3 - "${awg_srv_body}" "${n_presets}" <<'PY'
+import json
+import pathlib
+import sys
+
+n = int(sys.argv[2])
+params = [
+    {
+        "id": f"p{i}",
+        "title": f"Preset {i}",
+        "countries": ["US"],
+        "Jc": 4,
+        "Jmin": 40,
+        "Jmax": 70,
+        "S1": 15,
+        "S2": 30,
+        "S3": 10,
+        "S4": 16,
+        "H1": "100-200",
+        "H2": "300-400",
+        "H3": "500-600",
+        "H4": "700-800",
+        "I1": "<b 0xc600>",
+        "I2": "<t>",
+    }
+    for i in range(1, n + 1)
+]
+pathlib.Path(sys.argv[1]).write_text(json.dumps({"data": {"params": params}}))
+PY
+    : >"${jq_count_file}"
+    local out_f="${awg_srv_dir}/cnt_${n_presets}.json"
+    local err_v=""
+    PATH="${jq_wrap_dir}:${PATH}" WS_API_BASE="${awg_srv_url}" \
+        ws_fetch_awg_params "${SESSION_AUTH_HASH}" "${out_f}" err_v
+    _assert_eq "" "${err_v}" "jq count fetch (${n_presets})"
+    local out_len
+    out_len="$("${real_jq}" -r '.params | length' "${out_f}")"
+    _assert_eq "${n_presets}" "${out_len}" \
+        "jq count output length (${n_presets})"
+    wc -l <"${jq_count_file}"
+}
+
+jq_calls_5="$(_count_awg_jq_calls 5)"
+jq_calls_25="$(_count_awg_jq_calls 25)"
+_assert_eq "${jq_calls_5}" "${jq_calls_25}" \
+    "jq invocation count stays constant across 5 and 25 presets"
+if ((jq_calls_25 > 5)); then
+    die "Expected O(1) jq calls (<=5), got ${jq_calls_25}"
+fi
+_stop_awg_srv
+awg_srv_pid=""
+
 # 6. Test tunnels.json persistence and DELETE /Session logout + purge.
 sample_tj='{"schema_version":1,"api_ips":["198.51.100.5"],"ws_inet":null}'
 tunnels_state_write "${st_a}" "${sample_tj}"
