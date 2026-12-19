@@ -613,11 +613,13 @@ _app_down() {
 _app_reconcile_active() {
     local cfg_dir="${1:-${GCM_CONFIG_DIR:-/etc/gcm}}"
     [[ -d "${GCM_APPS_RUN_DIR}" ]] || return 0
+    compgen -G "${GCM_APPS_RUN_DIR}/*.json" >/dev/null || return 0
     local p2p_mtu="" want_proto="${WS_PROTOCOL:-wireguard}" want_hash=""
     want_hash="$(config_awg_fingerprint)"
     if _wg_link_exists "${GCM_IF_P2P}"; then
         _wg_get_iface_mtu "${GCM_IF_P2P}" "" p2p_mtu
     fi
+    local p2p_fwd_checked=0
     local f
     for f in "${GCM_APPS_RUN_DIR}/"*.json; do
         [[ -r "${f}" ]] || continue
@@ -634,15 +636,23 @@ _app_reconcile_active() {
             <<<"${info}"
         [[ -n "${name}" && -n "${ns}" && -n "${vp_if}" ]] || continue
         slot="${vp_if#vp_}"
-        if [[ "${allow_p2p}" == "1" ]] && [[ -n "${p2p_mtu}" ]]; then
-            sysctl -w "net.ipv4.conf.${GCM_IF_P2P}.forwarding=1" >/dev/null \
-                2>&1 || true
+        if ((p2p_fwd_checked == 0)) && [[ "${allow_p2p}" == "1" ]] &&
+            [[ -n "${p2p_mtu}" ]]; then
+            p2p_fwd_checked=1
+            local proc_sys="${GCM_PROC_SYS_DIR:-/proc/sys}"
+            local fwd_proc="${proc_sys}/net/ipv4/conf/${GCM_IF_P2P}/forwarding"
+            local fwd_val=""
+            [[ -r "${fwd_proc}" ]] && fwd_val="$(<"${fwd_proc}")"
+            if [[ "${fwd_val}" != "1" ]]; then
+                sysctl -w "net.ipv4.conf.${GCM_IF_P2P}.forwarding=1" \
+                    >/dev/null 2>&1 || true
+            fi
         fi
         live_kind="$(_wg_link_kind ws-pf "${ns}")"
         if [[ -z "${live_kind}" || "${live_kind}" != "${want_proto}" ||
             (-n "${prev_hash}" && "${prev_hash}" != "${want_hash}") ]] ||
             wg_has_stale_handshake "${HANDSHAKE_STALE_SEC:-180}" \
-                ws-pf "${ns}"; then
+                ws-pf "${ns}" "" "${live_kind}"; then
             log_warn "App '${name}' ws-pf missing, changed, or stale;" \
                 "restarting."
             local rc=0
@@ -694,7 +704,7 @@ _app_status() {
                 kind="$(_wg_link_kind ws-pf "${ns}")"
                 _wg_get_iface_mtu ws-pf "${ns}" mtu
                 IFS=$'\t' read -r _ hs_ts \
-                    < <(_wg_latest_handshakes ws-pf "${ns}") || true
+                    < <(_wg_latest_handshakes ws-pf "${ns}" "${kind}") || true
                 if [[ "${hs_ts}" =~ ^[0-9]+$ ]] && ((hs_ts > 0)); then
                     hs_age="$((now_s - hs_ts))"
                 fi

@@ -488,8 +488,10 @@ wg_apply_peers() {
 _wg_latest_handshakes() {
     local iface="$1"
     local netns_name="${2:-}"
-    local kind
-    kind="$(_wg_link_kind "${iface}" "${netns_name}")"
+    local kind="${3:-}"
+    if [[ -z "${kind}" ]]; then
+        kind="$(_wg_link_kind "${iface}" "${netns_name}")"
+    fi
     if [[ -n "${netns_name}" ]]; then
         _ns_wg_kind "${netns_name}" "${kind:-wireguard}" \
             show "${iface}" latest-handshakes 2>/dev/null || true
@@ -510,6 +512,7 @@ wg_has_stale_handshake() {
     local iface="${2:?missing iface}"
     local netns_name="${3:-}"
     local expected_peer="${4:-}"
+    local link_kind="${5:-}"
     local now
     printf -v now '%(%s)T' -1
     local pub ts
@@ -521,7 +524,7 @@ wg_has_stale_handshake() {
         if ((ts == 0 || now - ts >= stale_sec)); then
             return 0
         fi
-    done < <(_wg_latest_handshakes "${iface}" "${netns_name}")
+    done < <(_wg_latest_handshakes "${iface}" "${netns_name}" "${link_kind}")
     return 1
 }
 
@@ -1105,11 +1108,23 @@ _build_ws_p2p_json() {
 
 _refresh_ws_p2p_mtu() {
     local prev_json="${1:-}"
-    [[ -n "${prev_json}" ]] || return 0
-    local ep_wsp2p wan_mtu_p2p cur_mtu_p2p="" awg_s4=0
-    ep_wsp2p="$(jq -r '.ws_p2p.endpoint_ip // empty' <<<"${prev_json}")"
+    local ep_wsp2p="${2:-}"
+    local awg_s4="${3:-}"
+    if (($# < 2)); then
+        [[ -n "${prev_json}" ]] || return 0
+        local info=""
+        info="$(
+            jq -r '[(.ws_p2p.endpoint_ip // ""),
+                ((.ws_p2p.awg_s4 // .awg.s4 // 0) | tostring)] | join("|")' \
+                <<<"${prev_json}" 2>/dev/null || true
+        )"
+        if [[ -n "${info}" ]]; then
+            IFS='|' read -r ep_wsp2p awg_s4 <<<"${info}"
+        fi
+    fi
     [[ -n "${ep_wsp2p}" ]] || return 0
-    awg_s4="$(jq -r '.ws_p2p.awg_s4 // .awg.s4 // 0' <<<"${prev_json}")"
+    [[ -n "${awg_s4}" ]] || awg_s4=0
+    local wan_mtu_p2p cur_mtu_p2p=""
     wan_mtu_p2p="$(wg_compute_outer_mtu "${ep_wsp2p}" "${MARK_P2P}" \
         "${awg_s4}")"
     _wg_get_iface_mtu "${GCM_IF_WSP2P}" "${GCM_P2P_NS}" cur_mtu_p2p
@@ -1759,20 +1774,32 @@ _reconcile_delta_impl() {
     fi
 
     if ((WS_INET_ENABLED == 0)); then
-        local prev_json="" prev_hash="" wsp2p_kind=""
+        local prev_json="" prev_hash="" ep_wsp2p="" wsp2p_s4=0 wsp2p_kind=""
         prev_json="$(tunnels_state_read "${state_dir}" || true)"
-        [[ -n "${prev_json}" ]] &&
-            prev_hash="$(jq -r '.config_hash // ""' <<<"${prev_json}")"
+        if [[ -n "${prev_json}" ]]; then
+            local prev_info=""
+            prev_info="$(
+                jq -r '[
+                    (.config_hash // ""),
+                    (.ws_p2p.endpoint_ip // ""),
+                    ((.ws_p2p.awg_s4 // .awg.s4 // 0) | tostring)
+                ] | join("|")' <<<"${prev_json}" 2>/dev/null || true
+            )"
+            if [[ -n "${prev_info}" ]]; then
+                IFS='|' read -r prev_hash ep_wsp2p wsp2p_s4 <<<"${prev_info}"
+                [[ -n "${wsp2p_s4}" ]] || wsp2p_s4=0
+            fi
+        fi
         wsp2p_kind="$(_wg_link_kind "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
         if [[ -z "${wsp2p_kind}" || "${wsp2p_kind}" != "${want_proto}" ||
             (-n "${prev_hash}" && "${prev_hash}" != "${want_hash}") ||
             (-z "${prev_hash}" && "${want_proto}" == "amneziawg") ]] ||
             wg_has_stale_handshake "${HANDSHAKE_STALE_SEC}" \
-                "${GCM_IF_WSP2P}" "${GCM_P2P_NS}"; then
+                "${GCM_IF_WSP2P}" "${GCM_P2P_NS}" "" "${wsp2p_kind}"; then
             _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}"
             return 0
         fi
-        _refresh_ws_p2p_mtu "${prev_json}"
+        _refresh_ws_p2p_mtu "${prev_json}" "${ep_wsp2p}" "${wsp2p_s4}"
         config_load_p2p "${cfg_dir}"
         local peers_f=""
         peers_f="$(find_peers_json || true)"
@@ -1815,10 +1842,30 @@ _reconcile_delta_impl() {
         return 0
     fi
 
-    local prev_json="" prev_hash="" inet_kind="" wsp2p_kind=""
+    local prev_json="" prev_hash="" ep_inet="" prev_v6=""
+    local cur_dns="10.255.255.1" awg_s4=0 ep_wsp2p="" wsp2p_s4=0
+    local inet_kind="" wsp2p_kind=""
     prev_json="$(tunnels_state_read "${state_dir}" || true)"
-    [[ -n "${prev_json}" ]] &&
-        prev_hash="$(jq -r '.config_hash // ""' <<<"${prev_json}")"
+    if [[ -n "${prev_json}" ]]; then
+        local prev_info=""
+        prev_info="$(
+            jq -r '[
+                (.config_hash // ""),
+                (.ws_inet.endpoint_ip // ""),
+                (.ws_inet.ipv6 // ""),
+                (.ws_inet.dns // "10.255.255.1"),
+                ((.awg.s4 // 0) | tostring),
+                (.ws_p2p.endpoint_ip // ""),
+                ((.ws_p2p.awg_s4 // .awg.s4 // 0) | tostring)
+            ] | join("|")' <<<"${prev_json}" 2>/dev/null || true
+        )"
+        if [[ -n "${prev_info}" ]]; then
+            IFS='|' read -r prev_hash ep_inet prev_v6 cur_dns awg_s4 \
+                ep_wsp2p wsp2p_s4 <<<"${prev_info}"
+            [[ -n "${awg_s4}" ]] || awg_s4=0
+            [[ -n "${wsp2p_s4}" ]] || wsp2p_s4=0
+        fi
+    fi
     inet_kind="$(_wg_link_kind "${GCM_IF_INET}")"
     if [[ "${inet_kind}" != "${want_proto}" ||
         (-n "${prev_hash}" && "${prev_hash}" != "${want_hash}") ||
@@ -1829,14 +1876,15 @@ _reconcile_delta_impl() {
     fi
 
     local stale_inet=0 stale_p2p=0
-    if wg_has_stale_handshake "${HANDSHAKE_STALE_SEC}" "${GCM_IF_INET}"; then
+    if wg_has_stale_handshake "${HANDSHAKE_STALE_SEC}" "${GCM_IF_INET}" \
+        "" "" "${inet_kind}"; then
         stale_inet=1
     fi
     if ((WS_P2P_ENABLED == 1)); then
         wsp2p_kind="$(_wg_link_kind "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
         if [[ -z "${wsp2p_kind}" || "${wsp2p_kind}" != "${want_proto}" ]] ||
             wg_has_stale_handshake "${HANDSHAKE_STALE_SEC}" \
-                "${GCM_IF_WSP2P}" "${GCM_P2P_NS}"; then
+                "${GCM_IF_WSP2P}" "${GCM_P2P_NS}" "" "${wsp2p_kind}"; then
             stale_p2p=1
         fi
     fi
@@ -1854,10 +1902,7 @@ _reconcile_delta_impl() {
     fi
 
     if [[ -n "${prev_json}" ]]; then
-        local ep_inet wan_mtu_inet cur_mtu_inet="" awg_s4=0 prev_v6=""
-        ep_inet="$(jq -r '.ws_inet.endpoint_ip // empty' <<<"${prev_json}")"
-        prev_v6="$(jq -r '.ws_inet.ipv6 // empty' <<<"${prev_json}")"
-        awg_s4="$(jq -r '.awg.s4 // 0' <<<"${prev_json}")"
+        local wan_mtu_inet cur_mtu_inet=""
         if [[ -n "${ep_inet}" ]]; then
             wan_mtu_inet="$(wg_compute_outer_mtu "${ep_inet}" "${MARK_INET}" \
                 "${awg_s4}")"
@@ -1874,17 +1919,13 @@ _reconcile_delta_impl() {
             fi
         fi
         if ((WS_P2P_ENABLED == 1)); then
-            _refresh_ws_p2p_mtu "${prev_json}"
+            _refresh_ws_p2p_mtu "${prev_json}" "${ep_wsp2p}" "${wsp2p_s4}"
         fi
     fi
 
-    local peers_f="" cur_dns="10.255.255.1" has_v6=0
+    local peers_f="" has_v6=0
     peers_f="$(find_peers_json || true)"
-    if [[ -n "${prev_json}" ]]; then
-        cur_dns="$(jq -r '.ws_inet.dns // "10.255.255.1"' <<<"${prev_json}")"
-        [[ -n "$(jq -r '.ws_inet.ipv6 // empty' <<<"${prev_json}")" ]] &&
-            has_v6=1
-    fi
+    [[ -n "${prev_v6}" ]] && has_v6=1
 
     config_load_p2p "${cfg_dir}"
     if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&

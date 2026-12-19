@@ -19,14 +19,14 @@ _dns_effective_policy() {
     local _dep_ups=""
 
     if [[ -n "${_dep_peers}" && -r "${_dep_peers}" ]]; then
-        local _dep_srv_dom _dep_srv_ups
-        _dep_srv_dom="$(
-            jq -r '.dns.domain // empty' "${_dep_peers}" 2>/dev/null || true
-        )"
-        _dep_srv_ups="$(
-            jq -r '(.dns.upstreams // []) | join(",")' "${_dep_peers}" \
-                2>/dev/null || true
-        )"
+        local _dep_srv_dom="" _dep_srv_ups=""
+        {
+            IFS= read -r _dep_srv_dom || true
+            IFS= read -r _dep_srv_ups || true
+        } < <(
+            jq -r '(.dns.domain // ""), ((.dns.upstreams // []) | join(","))' \
+                "${_dep_peers}" 2>/dev/null || true
+        )
         if [[ -n "${_dep_srv_dom}" ]]; then
             is_valid_dns_domain "${_dep_srv_dom}" ||
                 die "Invalid .dns.domain '${_dep_srv_dom}' in ${_dep_peers}"
@@ -211,9 +211,35 @@ _unbound_wait_listen() {
 }
 
 _dns_active_uplinks() {
-    ip -o link show up 2>/dev/null | awk -F': ' '{print $2}' |
-        awk -F'@' '{print $1}' |
-        grep -Ev '^(lo|ws-inet|ws-p2p|wg-p2p|vp_.*)$' | LC_ALL=C sort || true
+    local LC_ALL=C
+    local raw="" line ifname
+    local -a uplinks=()
+    raw="$(ip -o link show up 2>/dev/null || true)"
+    while IFS= read -r line; do
+        [[ "${line}" == *": "* ]] || continue
+        ifname="${line#*: }"
+        ifname="${ifname%%: *}"
+        ifname="${ifname%%@*}"
+        case "${ifname}" in
+        "" | lo | ws-inet | ws-p2p | wg-p2p | vp_*)
+            continue
+            ;;
+        esac
+        uplinks+=("${ifname}")
+    done <<<"${raw}"
+    local i j key
+    for ((i = 1; i < ${#uplinks[@]}; i++)); do
+        key="${uplinks[i]}"
+        j=$((i - 1))
+        while ((j >= 0)) && [[ "${uplinks[j]}" > "${key}" ]]; do
+            uplinks[j + 1]="${uplinks[j]}"
+            j=$((j - 1))
+        done
+        uplinks[j + 1]="${key}"
+    done
+    if ((${#uplinks[@]} > 0)); then
+        printf '%s\n' "${uplinks[@]}"
+    fi
 }
 
 _dns_set_uplinks_default_route() {
@@ -250,14 +276,52 @@ unbound_dns_apply() {
         return 0
     fi
 
+    local cfg_dir="${GCM_CONFIG_DIR:-/etc/gcm}"
+    local uplinks_list="" p2p_env_tag="0:" peers_tag="0:" conf_tag="0:"
+    local input_fp="" was_active=0 stored_in_fp="" stored_out_fp=""
+    if ((${GCM_SKIP_RESOLVECTL:-0} == 0)); then
+        if [[ "${iface}" != "wg-p2p" ]]; then
+            uplinks_list="$(_dns_active_uplinks)"
+        fi
+        local p2p_env_f="${cfg_dir}/p2p.env"
+        if [[ -r "${p2p_env_f}" ]]; then
+            p2p_env_tag="1:$(<"${p2p_env_f}")"
+        fi
+        if [[ -n "${peers_f}" && -r "${peers_f}" ]]; then
+            peers_tag="1:$(<"${peers_f}")"
+        fi
+        if [[ -r "${GCM_UNBOUND_CONF}" ]]; then
+            conf_tag="1:$(<"${GCM_UNBOUND_CONF}")"
+        fi
+        input_fp="$(_gcm_fp_hash "${iface}" "${robert_dns}" "${has_v6}" \
+            "${WS_INET_ENABLED:-1}" "${uplinks_list}" "${p2p_env_tag}" \
+            "${peers_tag}" "${conf_tag}")"
+        if systemctl is-active --quiet gcm-unbound.service 2>/dev/null; then
+            was_active=1
+        fi
+        local fp_path stored_fp=""
+        fp_path="$(_gcm_fp_path "dns_apply")"
+        if ((${GCM_FORCE_REFRESH:-0} == 0)) && [[ -r "${fp_path}" ]]; then
+            stored_fp="$(<"${fp_path}")"
+            stored_fp="${stored_fp//[$'\n\r ']/}"
+            stored_in_fp="${stored_fp%%:*}"
+            [[ "${stored_fp}" == *:* ]] && stored_out_fp="${stored_fp#*:}"
+        fi
+        if ((${GCM_FORCE_REFRESH:-0} == 0 && was_active == 1)) &&
+            [[ -r "${GCM_UNBOUND_CONF}" && -n "${stored_in_fp}" &&
+                "${stored_in_fp}" == "${input_fp}" ]]; then
+            log_debug "DNS inputs unchanged; skipping unbound and resolvectl."
+            return 0
+        fi
+    fi
+
     local mode="" domain="" upstreams=""
     _dns_effective_policy "${peers_f}" mode domain upstreams
 
     local conf_body
     conf_body="$(
         _unbound_render_conf "${mode}" "${domain}" "${upstreams}" \
-            "${has_v6}" "${robert_dns}" "${GCM_CONFIG_DIR:-/etc/gcm}" \
-            "${peers_f}"
+            "${has_v6}" "${robert_dns}" "${cfg_dir}" "${peers_f}"
     )"
     local changed=1
     if [[ -r "${GCM_UNBOUND_CONF}" ]] &&
@@ -282,10 +346,6 @@ unbound_dns_apply() {
         return 0
     fi
 
-    local was_active=0
-    if systemctl is-active --quiet gcm-unbound.service 2>/dev/null; then
-        was_active=1
-    fi
     if ((changed == 1 || was_active == 0)); then
         if ((was_active == 1)); then
             systemctl reload-or-restart gcm-unbound.service
@@ -296,15 +356,13 @@ unbound_dns_apply() {
             log_warn "gcm-unbound.service did not bind ${GCM_UNBOUND_ADDR}:53."
     fi
 
-    local uplinks_list="" conf_hash fp
-    if [[ "${iface}" != "wg-p2p" ]]; then
-        uplinks_list="$(_dns_active_uplinks)"
-    fi
-    conf_hash="$(_gcm_fp_hash "${conf_body}")"
-    fp="$(_gcm_fp_hash "${iface}" "${domain}" "${conf_hash}" \
+    local render_fp
+    render_fp="$(_gcm_fp_hash "${iface}" "${domain}" "${conf_body}" \
         "${uplinks_list}" "1")"
-    if ((changed == 0 && was_active == 1)) &&
-        _gcm_fp_matches "dns_apply" "${fp}"; then
+    if ((changed == 0 && was_active == 1 && ${GCM_FORCE_REFRESH:-0} == 0)) &&
+        [[ -n "${stored_out_fp}" &&
+            "${stored_out_fp}" == "${render_fp}" ]]; then
+        _gcm_fp_write "dns_apply" "${input_fp}:${render_fp}"
         log_debug "DNS/uplink fingerprint unchanged; skipping resolvectl."
         return 0
     fi
@@ -321,7 +379,13 @@ unbound_dns_apply() {
     fi
     resolvectl dnssec "${iface}" no
     resolvectl dnsovertls "${iface}" no
-    _gcm_fp_write "dns_apply" "${fp}"
+    if ((changed == 1)); then
+        conf_tag="1:${conf_body}"
+        input_fp="$(_gcm_fp_hash "${iface}" "${robert_dns}" "${has_v6}" \
+            "${WS_INET_ENABLED:-1}" "${uplinks_list}" "${p2p_env_tag}" \
+            "${peers_tag}" "${conf_tag}")"
+    fi
+    _gcm_fp_write "dns_apply" "${input_fp}:${render_fp}"
 }
 
 unbound_dns_revert() {
