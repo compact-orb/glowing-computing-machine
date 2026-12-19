@@ -127,6 +127,29 @@ ansi_raw=$'\033[1;32m1234\033[0m\r\n\033[31mABCD\033[0m'
 ansi_clean="$(printf '%s' "${ansi_raw}" | strip_ansi)"
 _assert_eq $'1234\nABCD' "${ansi_clean}" "strip_ansi"
 
+ansi_osc_bel="$(printf 'A\033]0;title\007B' | strip_ansi)"
+_assert_eq 'AB' "${ansi_osc_bel}" "strip_ansi OSC BEL"
+
+ansi_osc_st="$(printf 'A\033]2;title\033\\B' | strip_ansi)"
+_assert_eq 'AB' "${ansi_osc_st}" "strip_ansi OSC ST"
+
+ansi_dcs="$(printf 'A\033Pdcs\033\\\033Xsos\033\\\033^pm\033\\\033_apc\033\\B' |
+    strip_ansi)"
+_assert_eq 'AB' "${ansi_dcs}" "strip_ansi DCS/SOS/PM/APC"
+
+ansi_esc2="$(printf 'A\0337\0338\033M\033c\033(BB' | strip_ansi)"
+_assert_eq 'AB' "${ansi_esc2}" "strip_ansi 2-byte/nF ESC"
+
+ansi_c1="$(printf '\23331mRED\2330m\2350;osc\234\220dcs\234' | strip_ansi)"
+_assert_eq 'RED' "${ansi_c1}" "strip_ansi 8-bit C1 sequences"
+
+ansi_unterm="$(printf 'L1\033]0;unterm\nL2\033Pdcs_unterm\nL3\033' |
+    strip_ansi)"
+_assert_eq $'L1\nL2\nL3' "${ansi_unterm}" "strip_ansi unterminated and raw ESC"
+
+ansi_ctrl="$(printf 'A\000\001\010\177\200\205\377\tB\n  !~#' | strip_ansi)"
+_assert_eq $'A\tB\n  !~#' "${ansi_ctrl}" "strip_ansi NUL/BS/DEL/C1/tabs/ASCII"
+
 _assert_eq '<unset>' "$(redact_secret '')" "redact empty"
 _assert_eq '[REDACTED:6]' "$(redact_secret 'secret')" "redact short"
 _assert_eq 'abcd...[REDACTED:12]' "$(redact_secret 'abcdefghijkl')" \

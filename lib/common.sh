@@ -427,16 +427,26 @@ generate_uuid() {
 }
 
 strip_ansi() {
-    local line=""
-    # Match ECMA-48 / ANSI CSI escape sequences (<ESC>[ ... <final byte>).
-    local re=$'\x1b\\[[0-9;?]*[ -/]*[@-~]'
-    while IFS= read -r line || [[ -n "${line}" ]]; do
-        line="${line//$'\r'/}"
-        while [[ "${line}" =~ ${re} ]]; do
-            line="${line//"${BASH_REMATCH[0]}"/}"
-        done
-        printf '%s\n' "${line}"
-    done
+    # Strip 7-bit/8-bit OSC, DCS/SOS/PM/APC, CSI, and 2-byte/nF ESC sequences,
+    # then drop remaining C0 (except \t and \n), DEL, C1, and non-ASCII bytes.
+    LC_ALL=C tr -d '\000' | LC_ALL=C awk '
+        BEGIN {
+            osc = "(\033\\]|\235)" \
+                "([^\007\033\234]|\033+[^\\\\\007\033\234])*" \
+                "(\033*\007|\033+\\\\|\033*\234|\033*$)"
+            str = "(\033[PX^_]|[\220\230\236\237])" \
+                "([^\033\234]|\033+[^\\\\\033\234])*" \
+                "(\033+\\\\|\033*\234|\033*$)"
+            csi = "(\033\\[|\233)[0-?]*[ -/]*[@-~]"
+            esc = "\033[ -/]*[0-~]"
+            seq = osc "|" str "|" csi "|" esc
+        }
+        {
+            gsub(seq, "")
+            gsub(/[\001-\010\013-\037\177-\377]/, "")
+            print
+        }
+    '
 }
 
 write_file_atomic() {
