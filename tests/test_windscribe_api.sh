@@ -278,4 +278,200 @@ if (ws_http_call GET "Session" $'bad"header' \
     die "Should reject quote in auth token"
 fi
 
+# 8. Test inventory reuse via optional inv_dir argument (zero extra fetches).
+_mock_reset() {
+    local base_url="$1"
+    curl --request POST --silent "${base_url}/_mock/reset" >/dev/null
+}
+
+_mock_count() {
+    local base_url="$1"
+    local path="$2"
+    curl --silent "${base_url}/_mock/stats" |
+        jq -r --arg p "${path}" '.counts[$p] // 0'
+}
+
+_now_ms() {
+    python3 -c 'import time; print(int(time.monotonic() * 1000))'
+}
+
+_start_extra_mock() {
+    local pf="$1"
+    local pid_var="$2"
+    shift 2
+    python3 "${REPO_ROOT}/tests/mock_windscribe_api.py" \
+        --port-file "${pf}" "$@" &
+    local pid="$!"
+    printf -v "${pid_var}" '%s' "${pid}"
+    local i
+    for ((i = 0; i < 50; i++)); do
+        if [[ -s "${pf}" ]]; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    kill "${pid}" 2>/dev/null || true
+    wait "${pid}" 2>/dev/null || true
+    die "Extra mock Windscribe API failed to bind port"
+}
+
+_stop_pid() {
+    local pid="$1"
+    if [[ -n "${pid}" ]]; then
+        kill "${pid}" 2>/dev/null || true
+        wait "${pid}" 2>/dev/null || true
+    fi
+}
+
+shared_inv="${tmp_dir}/shared_inv"
+_mock_reset "${WS_API_BASE}"
+ws_fetch_inventory_dir "valid-sess-hash" "${shared_inv}"
+_assert_eq "1" "$(_mock_count "${WS_API_BASE}" "/PortMap")" \
+    "shared inv PortMap count"
+_assert_eq "1" "$(_mock_count "${WS_API_BASE}" "/Inventory/locations")" \
+    "shared inv locations count"
+_assert_eq "1" "$(_mock_count "${WS_API_BASE}" "/Inventory/servers")" \
+    "shared inv servers count"
+[[ ! -e "${shared_inv}/portmap.json.hc" &&
+    ! -e "${shared_inv}/locs.json.hc" &&
+    ! -e "${shared_inv}/srvs.json.hc" ]] ||
+    die "Sidecar .hc files leaked after _ws_fetch_inventory"
+
+reuse_inet="${tmp_dir}/reuse_inet.json"
+reuse_p2p="${tmp_dir}/reuse_p2p.json"
+ws_select_node "valid-sess-hash" "" 0 1 "" "${reuse_inet}" "${shared_inv}"
+ws_select_node "valid-sess-hash" "US" 1 1 "" "${reuse_p2p}" "${shared_inv}"
+_assert_eq "1" "$(_mock_count "${WS_API_BASE}" "/PortMap")" \
+    "reuse PortMap count unchanged"
+_assert_eq "1" "$(_mock_count "${WS_API_BASE}" "/Inventory/locations")" \
+    "reuse locations count unchanged"
+_assert_eq "1" "$(_mock_count "${WS_API_BASE}" "/Inventory/servers")" \
+    "reuse servers count unchanged"
+
+fresh_inet="${tmp_dir}/fresh_inet.json"
+fresh_p2p="${tmp_dir}/fresh_p2p.json"
+ws_select_node "valid-sess-hash" "" 0 1 "" "${fresh_inet}"
+ws_select_node "valid-sess-hash" "US" 1 1 "" "${fresh_p2p}"
+_assert_eq "$(<"${fresh_inet}")" "$(<"${reuse_inet}")" \
+    "ws-inet output identical with inv_dir"
+_assert_eq "$(<"${fresh_p2p}")" "$(<"${reuse_p2p}")" \
+    "ws-p2p output identical with inv_dir"
+
+if (ws_select_node "valid-sess-hash" "US" 1 1 "" "${tmp_dir}/bad_sel.json" \
+    "${tmp_dir}/missing_inv" 2>/dev/null); then
+    die "ws_select_node should fail on missing inv_dir files"
+fi
+
+# 9. Parallel latency benchmark & dual-tunnel prefetch overlap (--delay-ms 250).
+delay_pf="${tmp_dir}/delay.port"
+delay_pid=""
+_start_extra_mock "${delay_pf}" delay_pid --delay-ms 250
+gcm_push_trap "_stop_pid ${delay_pid}"
+delay_base="http://127.0.0.1:$(<"${delay_pf}")"
+
+t0="$(_now_ms)"
+WS_API_BASE="${delay_base}" _ws_fetch_inventory "valid-sess-hash" \
+    "${tmp_dir}/par_pm.json" "${tmp_dir}/par_lo.json" "${tmp_dir}/par_sr.json"
+t1="$(_now_ms)"
+par_inv_ms=$((t1 - t0))
+printf 'Benchmark: parallel _ws_fetch_inventory (250ms/req) = %d ms\n' \
+    "${par_inv_ms}"
+if ((par_inv_ms >= 700)); then
+    die "Parallel _ws_fetch_inventory too slow (${par_inv_ms}ms >= 700ms);" \
+        "likely reverted to sequential execution"
+fi
+
+# Test dual-tunnel + cold AWG overlap in one parallel batch.
+_mock_reset "${delay_base}"
+bundle_st="${tmp_dir}/bundle_st"
+create_directory "${bundle_st}"
+bundle_inv="${tmp_dir}/bundle_inv"
+bundle_awg_pre="${tmp_dir}/bundle_awg_pre.json"
+bundle_awg_meta="${tmp_dir}/bundle_awg_meta.txt"
+t0="$(_now_ms)"
+(
+    gcm_init_traps
+    WS_API_BASE="${delay_base}" ws_wg_init "valid-sess-hash" "${pub_test}" \
+        "p2p-slot" 0 "${tmp_dir}/bundle_p2p_init.json"
+) &
+p2p_bg_pid=$!
+WS_API_BASE="${delay_base}" ws_prefetch_tunnel_api "valid-sess-hash" \
+    "${bundle_inv}" "${pub_test}" "inet-slot" \
+    "${tmp_dir}/bundle_inet_init.json" "${bundle_st}" \
+    "${bundle_awg_pre}" "${bundle_awg_meta}" "${p2p_bg_pid}"
+WS_API_BASE="${delay_base}" ws_select_node "valid-sess-hash" "" 0 1 "" \
+    "${tmp_dir}/bundle_inet_node.json" "${bundle_inv}"
+WS_API_BASE="${delay_base}" ws_select_node "valid-sess-hash" "US" 1 1 "" \
+    "${tmp_dir}/bundle_p2p_node.json" "${bundle_inv}"
+b_hint="$(jq -r '.amneziawg_config_id // ""' \
+    "${tmp_dir}/bundle_inet_node.json")"
+WS_API_BASE="${delay_base}" ws_resolve_awg_preset "valid-sess-hash" \
+    "${bundle_st}" "" "${b_hint}" "${tmp_dir}/bundle_awg_res.json" 1 \
+    "${bundle_awg_pre}" "${bundle_awg_meta}"
+t1="$(_now_ms)"
+bundle_ms=$((t1 - t0))
+printf 'Benchmark: parallel dual-tunnel+awg (250ms/req) = %d ms\n' \
+    "${bundle_ms}"
+if ((bundle_ms >= 1500)); then
+    die "Parallel dual-tunnel+awg too slow (${bundle_ms}ms >= 1500ms)"
+fi
+_assert_eq "1" "$(_mock_count "${delay_base}" "/PortMap")" \
+    "dual-tunnel PortMap count"
+_assert_eq "1" "$(_mock_count "${delay_base}" "/Inventory/locations")" \
+    "dual-tunnel locations count"
+_assert_eq "1" "$(_mock_count "${delay_base}" "/Inventory/servers")" \
+    "dual-tunnel servers count"
+_assert_eq "2" "$(_mock_count "${delay_base}" "/WgConfigs/init")" \
+    "dual-tunnel WgConfigs/init count"
+_assert_eq "1" "$(_mock_count "${delay_base}" "/UnblockParams/amneziawg")" \
+    "dual-tunnel cold AWG count"
+_assert_eq "api" "$(jq -r '.source' "${tmp_dir}/bundle_awg_res.json")" \
+    "prefetched AWG source=api"
+_assert_eq "p2" "$(jq -r '.id' "${tmp_dir}/bundle_awg_res.json")" \
+    "prefetched AWG hinted preset"
+
+# Warm AWG cache should skip UnblockParams/amneziawg during prefetch.
+WS_API_BASE="${delay_base}" ws_prefetch_tunnel_api "valid-sess-hash" \
+    "${tmp_dir}/bundle_inv2" "${pub_test}" "inet-slot" \
+    "${tmp_dir}/bundle_inet_init2.json" "${bundle_st}" \
+    "${tmp_dir}/bundle_awg_pre2.json" "${tmp_dir}/bundle_awg_meta2.txt"
+_assert_eq "1" "$(_mock_count "${delay_base}" "/UnblockParams/amneziawg")" \
+    "warm AWG cache skips prefetch network call"
+_stop_pid "${delay_pid}"
+gcm_pop_trap
+
+# 10. Deterministic single-endpoint error diagnostics in _ws_fetch_inventory.
+_assert_inv_fault() {
+    local spec="$1"
+    local expected_substr="$2"
+    local label="$3"
+    local f_pf="${tmp_dir}/fault_${label}.port"
+    local f_pid=""
+    _start_extra_mock "${f_pf}" f_pid --fail-endpoint "${spec}"
+    local f_base="http://127.0.0.1:$(<"${f_pf}")"
+    local err_out="" rc=0
+    err_out="$(
+        WS_API_BASE="${f_base}" _ws_fetch_inventory "valid-sess-hash" \
+            "${tmp_dir}/f_${label}_pm.json" \
+            "${tmp_dir}/f_${label}_lo.json" \
+            "${tmp_dir}/f_${label}_sr.json" 2>&1
+    )" || rc=$?
+    _stop_pid "${f_pid}"
+    if ((rc == 0)); then
+        die "Expected _ws_fetch_inventory to fail for ${label}"
+    fi
+    if [[ "${err_out}" != *"${expected_substr}"* ]]; then
+        die "Fault [${label}] wrong diagnostic: ${err_out}"
+    fi
+}
+
+_assert_inv_fault "/PortMap:close" \
+    "PortMap request failed (curl exit" "transport"
+_assert_inv_fault "/Inventory/locations:invalid_json" \
+    "Invalid JSON returned from f_json_lo.json" "json"
+_assert_inv_fault "/Inventory/servers:701" \
+    "Windscribe session expired (701)" "err701"
+_assert_inv_fault "/Inventory/servers:error500" \
+    "Inventory fetch failed on f_err500_sr.json (500): Injected error" "err500"
+
 printf 'All test_windscribe_api.sh tests passed.\n'

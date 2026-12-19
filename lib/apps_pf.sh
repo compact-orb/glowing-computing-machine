@@ -379,24 +379,30 @@ _app_up() {
 
     local tmp_dir
     gcm_mktemp_dir tmp_dir
+    local inv_dir="${tmp_dir}/inv"
     local node_f="${tmp_dir}/node.json"
     local init_f="${tmp_dir}/init.json"
     local awg_json="" awg_s4=0 proto="${WS_PROTOCOL:-wireguard}" cfg_hash
+    local awg_st="" awg_pre_f="" awg_meta_f=""
     cfg_hash="$(config_awg_fingerprint)"
     if [[ "${proto}" == "amneziawg" ]]; then
         _awg_preflight
+        awg_st="${GCM_STATE_DIR:-/var/lib/gcm}"
+        awg_pre_f="${tmp_dir}/awg_presets.json"
+        awg_meta_f="${tmp_dir}/awg_meta.txt"
     fi
+    ws_prefetch_tunnel_api "${SESSION_AUTH_HASH}" "${inv_dir}" \
+        "$(<"${app_dir}/wg_inet.pub")" "${DEVICE_ID_INET}" "${init_f}" \
+        "${awg_st}" "${awg_pre_f}" "${awg_meta_f}"
     ws_select_node "${SESSION_AUTH_HASH}" "${app_loc}" 1 \
-        "${WS_IS_PREMIUM:-0}" "${app_port}" "${node_f}"
-    ws_wg_init "${SESSION_AUTH_HASH}" "$(<"${app_dir}/wg_inet.pub")" \
-        "${DEVICE_ID_INET}" 0 "${init_f}"
+        "${WS_IS_PREMIUM:-0}" "${app_port}" "${node_f}" "${inv_dir}"
     if [[ "${proto}" == "amneziawg" ]]; then
         local app_hint
         app_hint="$(jq -r '.amneziawg_config_id // ""' "${node_f}")"
         awg_json="${tmp_dir}/next_awg.json"
         ws_resolve_awg_preset "${SESSION_AUTH_HASH}" \
             "${GCM_STATE_DIR:-/var/lib/gcm}" "${WS_AWG_PRESET:-}" \
-            "${app_hint}" "${awg_json}" 1
+            "${app_hint}" "${awg_json}" 1 "${awg_pre_f}" "${awg_meta_f}"
         awg_s4="$(jq -r '.s4 // 0' "${awg_json}")"
     fi
 
