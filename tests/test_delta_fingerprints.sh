@@ -20,6 +20,8 @@ fi
 
 REAL_JQ="$(command -v jq)"
 REAL_REALPATH="$(command -v realpath)"
+REAL_CMP="$(command -v cmp)"
+REAL_AWK="$(command -v awk)"
 
 # shellcheck source=../lib/common.sh
 source "${REPO_ROOT}/lib/common.sh"
@@ -50,7 +52,7 @@ export GCM_DRY_RUN=0
 export GCM_FORCE_REFRESH=0
 export MOCK_CALL_LOG="${call_log}"
 export MOCK_STATE_DIR="${state_mock}"
-export REAL_JQ REAL_REALPATH
+export REAL_JQ REAL_REALPATH REAL_CMP REAL_AWK
 
 cat >"${stub_bin}/wg" <<'EOF'
 #!/usr/bin/env bash
@@ -156,6 +158,7 @@ if [[ "${1:-}" == "-o" && "${2:-}" == "link" && "${3:-}" == "show" ]]; then
     exit 0
 fi
 if [[ "${1:-}" == "-j" && "${2:-}" == "-d" && "${3:-}" == "link" ]]; then
+    printf 'ip_link_kind %s\n' "${6:-}" >>"${MOCK_CALL_LOG}"
     printf '[{"linkinfo":{"info_kind":"wireguard"}}]\n'
     exit 0
 fi
@@ -228,7 +231,23 @@ EOF
 
 cat >"${stub_bin}/sysctl" <<'EOF'
 #!/usr/bin/env bash
+set -euo pipefail
+printf 'sysctl %s\n' "$*" >>"${MOCK_CALL_LOG}"
 exit 0
+EOF
+
+cat >"${stub_bin}/cmp" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'cmp %s\n' "$*" >>"${MOCK_CALL_LOG}"
+exec "${REAL_CMP}" "$@"
+EOF
+
+cat >"${stub_bin}/awk" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'awk %s\n' "$*" >>"${MOCK_CALL_LOG}"
+exec "${REAL_AWK}" "$@"
 EOF
 
 cat >"${stub_bin}/unbound-checkconf" <<'EOF'
@@ -245,11 +264,24 @@ EOF
 cat >"${stub_bin}/jq" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+is_app_call=0
 for arg in "$@"; do
     if [[ "${arg}" == "${GCM_APPS_RUN_DIR}/"*.json ]]; then
         printf 'jq_app %s\n' "${arg##*/}" >>"${MOCK_CALL_LOG}"
+        is_app_call=1
+    elif [[ "${arg}" == *"/peers.json" ]]; then
+        printf 'jq_peers\n' >>"${MOCK_CALL_LOG}"
     fi
 done
+if ((is_app_call == 0)); then
+    for arg in "$@"; do
+        if [[ "${arg}" == *".config_hash"* || "${arg}" == *".ws_inet."* ||
+            "${arg}" == *".ws_p2p."* ]]; then
+            printf 'jq_prev_json\n' >>"${MOCK_CALL_LOG}"
+            break
+        fi
+    done
+fi
 exec "${REAL_JQ}" "$@"
 EOF
 
@@ -654,5 +686,174 @@ printf 'BENCH (%d ticks): uncached=%dms (%d calls) cached=%dms (%d calls)\n' \
     "${cached_ms}" "${cached_calls}"
 _assert_gt "${cached_calls}" "${uncached_calls}" \
     "cached ticks invoke fewer subprocesses"
+
+# === Test 9: Probe consolidation, single prev_json jq, and sysctl gating ===
+proc_sys_mock="${tmp_dir}/proc-sys"
+create_directory "${proc_sys_mock}/net/ipv4/conf/wg-p2p"
+printf '1\n' >"${proc_sys_mock}/net/ipv4/conf/wg-p2p/forwarding"
+export GCM_PROC_SYS_DIR="${proc_sys_mock}"
+
+cat >"${cfg_dir}/config.env" <<'EOF'
+P2P_SUBNET=198.19.240.0/24
+WS_INET_ENABLED=1
+WS_P2P_ENABLED=1
+EOF
+: >"${state_mock}/link_ws_inet"
+: >"${state_mock}/link_ws_p2p"
+: >"${state_mock}/link_wg_p2p"
+config_load "${cfg_dir}"
+cfg_hash="$(config_awg_fingerprint)"
+cat >"${state_dir}/tunnels.json" <<EOF
+{
+    "schema_version": 1,
+    "p2p_mode": "ws_p2p",
+    "protocol": "wireguard",
+    "config_hash": "${cfg_hash}",
+    "awg": null,
+    "api_ips": ["198.51.100.1"],
+    "ws_inet": {
+        "endpoint_ip": "198.51.100.10",
+        "dns": "10.255.255.1",
+        "ipv6": ""
+    },
+    "ws_p2p": {
+        "endpoint_ip": "198.51.100.11",
+        "awg_s4": 0
+    }
+}
+EOF
+_write_app_json "8080"
+cat >"${apps_dir}/app2.json" <<EOF
+{
+    "name": "app2",
+    "ns": "ns_app_app2",
+    "vp_if": "vp_2",
+    "host_ip": "169.254.240.9",
+    "app_ip": "169.254.240.10",
+    "allow_p2p": 1,
+    "ports": "9090",
+    "endpoint": "198.51.100.21:443",
+    "awg_s4": 0,
+    "config_hash": "${cfg_hash}"
+}
+EOF
+_reconcile_delta_impl
+_reset_log
+_reconcile_delta_impl
+_assert_eq 1 "$(_count_calls '^jq_prev_json$')" \
+    "single jq parse on prev_json"
+_assert_eq 4 "$(_count_calls '^ip_link_kind ')" \
+    "single _wg_link_kind probe per interface (ws-inet, ws-p2p, 2 apps)"
+_assert_eq 0 "$(_count_calls '^sysctl ')" \
+    "zero sysctl calls when wg-p2p forwarding is already 1"
+_assert_eq 0 "$(_count_calls '^awk ')" \
+    "zero awk calls in pure-Bash _dns_active_uplinks"
+
+printf '0\n' >"${proc_sys_mock}/net/ipv4/conf/wg-p2p/forwarding"
+_reset_log
+_app_reconcile_active "${cfg_dir}"
+_assert_eq 1 "$(_count_calls '^sysctl ')" \
+    "single sysctl call per tick across multiple apps when forwarding is 0"
+printf '1\n' >"${proc_sys_mock}/net/ipv4/conf/wg-p2p/forwarding"
+rm -f "${apps_dir}/app2.json"
+
+# === Test 10: Early unbound_dns_apply gate & invalidation matrix ===
+python3 - "${peers_file}" <<'PY'
+import json
+import sys
+
+peers = [
+    {
+        "device_id": f"peer-{i:03d}",
+        "wg_p2p_pubkey": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+        "assigned_ip": f"198.19.240.{(i % 200) + 2}",
+        "endpoint_ip": "203.0.113.2",
+        "endpoint_port": 51820,
+    }
+    for i in range(200)
+]
+doc = {
+    "revision": 10,
+    "p2p_port": 51820,
+    "dns": {
+        "domain": "gcm.internal",
+        "upstreams": ["1.1.1.1@853#cloudflare-dns.com"],
+    },
+    "peers": peers,
+}
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    json.dump(doc, fh)
+PY
+
+_gcm_fp_clear dns_apply
+_reset_log
+unbound_dns_apply "ws-inet" "10.255.255.1" 0 "${peers_file}"
+_assert_gt 0 "$(_count_calls '^jq_peers$')" \
+    "cold unbound_dns_apply parses peers.json"
+_assert_gt 0 "$(_count_calls '^resolvectl ')" \
+    "cold unbound_dns_apply applies resolvectl"
+
+_reset_log
+unbound_dns_apply "ws-inet" "10.255.255.1" 0 "${peers_file}"
+_assert_eq 0 "$(_count_calls '^jq_peers$')" \
+    "no-op unbound_dns_apply skips _dns_effective_policy and render"
+_assert_eq 0 "$(_count_calls '^cmp ')" \
+    "no-op unbound_dns_apply skips cmp"
+_assert_eq 0 "$(_count_calls '^resolvectl ')" \
+    "no-op unbound_dns_apply skips resolvectl"
+
+# 10a: Modifying p2p.env invalidates early gate
+cat >"${cfg_dir}/p2p.env" <<'EOF'
+P2P_ASSIGNED_IP=198.19.240.9
+P2P_DEVICE_ID=host-a
+EOF
+_reset_log
+unbound_dns_apply "ws-inet" "10.255.255.1" 0 "${peers_file}"
+_assert_gt 0 "$(_count_calls '^jq_peers$')" \
+    "p2p.env change invalidates early DNS gate"
+_assert_gt 0 "$(_count_calls '^resolvectl ')" \
+    "p2p.env change reapplies resolvectl"
+
+# 10b: Modifying GCM_UNBOUND_CONF on disk invalidates early gate
+printf '# tampered\n' >>"${GCM_UNBOUND_CONF}"
+_reset_log
+unbound_dns_apply "ws-inet" "10.255.255.1" 0 "${peers_file}"
+_assert_gt 0 "$(_count_calls '^cmp ')" \
+    "GCM_UNBOUND_CONF change invalidates early DNS gate"
+_assert_gt 0 "$(_count_calls '^systemctl reload-or-restart ')" \
+    "GCM_UNBOUND_CONF change reloads unbound"
+_assert_gt 0 "$(_count_calls '^resolvectl ')" \
+    "GCM_UNBOUND_CONF change reapplies resolvectl"
+
+# 10c: Stopping gcm-unbound.service invalidates early gate
+rm -f "${state_mock}/unbound_active"
+_reset_log
+unbound_dns_apply "ws-inet" "10.255.255.1" 0 "${peers_file}"
+_assert_eq 1 "$(_count_calls '^systemctl start gcm-unbound\.service$')" \
+    "stopped unbound invalidates early DNS gate"
+_assert_gt 0 "$(_count_calls '^resolvectl ')" \
+    "stopped unbound reapplies resolvectl"
+
+# 10d: Changing active uplinks invalidates early gate
+printf 'eth0\nwlan0\nenp3s0\n' >"${state_mock}/uplinks"
+_reset_log
+unbound_dns_apply "ws-inet" "10.255.255.1" 0 "${peers_file}"
+_assert_gt 0 "$(_count_calls '^resolvectl ')" \
+    "uplink change invalidates early DNS gate"
+
+# === Test 11: Backward-compatible legacy function signatures ===
+_reset_log
+_wg_latest_handshakes "ws-inet" >/dev/null
+_assert_eq 1 "$(_count_calls '^ip_link_kind ws-inet$')" \
+    "legacy _wg_latest_handshakes probes link kind when omitted"
+_reset_log
+wg_has_stale_handshake 180 "ws-inet" && exit 1 || true
+_assert_eq 1 "$(_count_calls '^ip_link_kind ws-inet$')" \
+    "legacy wg_has_stale_handshake probes link kind when omitted"
+_reset_log
+prev_sample="$(<"${state_dir}/tunnels.json")"
+_refresh_ws_p2p_mtu "${prev_sample}"
+_assert_eq 1 "$(_count_calls '^jq_prev_json$')" \
+    "legacy 1-arg _refresh_ws_p2p_mtu parses prev_json in one jq call"
 
 printf 'PASS: delta reconcile fingerprint gating and benchmark verified.\n'
