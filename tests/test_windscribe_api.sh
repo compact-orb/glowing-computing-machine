@@ -163,6 +163,64 @@ loc_p2p_auth="$(ws_list_locations "${cfg_p2p_only}" 0 "ash")"
 [[ "${loc_p2p_auth}" == *"us-east-good.windscribe.com"* ]] ||
     die "ws_list_locations should fall back to p2p auth.env"
 
+# 4b. Test location/DC/server filters, tie-breaking, and dc_id edge cases.
+node_de="${tmp_dir}/node_de.json"
+for filt in "DE" "de-c" "Germany" "fra" "Frankfurt" "FRA"; do
+    ws_select_node "${SESSION_AUTH_HASH}" "${filt}" 1 1 "" "${node_de}"
+    _assert_eq "de-fra-hiw.windscribe.com" \
+        "$(jq -r '.host' "${node_de}")" \
+        "Location/DC match and weight tie-break (${filt})"
+done
+
+ws_select_node "${SESSION_AUTH_HASH}" "ber" 1 1 "" "${node_de}"
+_assert_eq "de-ber-a.windscribe.com" \
+    "$(jq -r '.host' "${node_de}")" "Host tie-break on equal load and weight"
+
+ws_select_node "${SESSION_AUTH_HASH}" "de-fra-b.windscribe.com" \
+    1 1 "" "${node_de}"
+_assert_eq "de-fra-b.windscribe.com" \
+    "$(jq -r '.host' "${node_de}")" "Server host filter"
+
+ws_select_node "${SESSION_AUTH_HASH}" "198.51.100.43" 1 1 "" "${node_de}"
+_assert_eq "de-fra-a.windscribe.com" \
+    "$(jq -r '.host' "${node_de}")" "Server ping IP filter"
+
+ws_select_node "${SESSION_AUTH_HASH}" "198.51.100.51" 1 1 "" "${node_de}"
+_assert_eq "de-fra-heavy.windscribe.com" \
+    "$(jq -r '.host' "${node_de}")" "Server WireGuard IP filter"
+
+[[ "${loc_all}" != *"null-dc.windscribe.com"* &&
+    "${loc_all}" != *"str-dc.windscribe.com"* ]] ||
+    die "ws_list_locations should ignore null and mismatched-type dc_id"
+
+loc_de_hosts="$(ws_list_locations "${cfg_b}" 0 "germany" |
+    awk 'NR > 1 { print $4 }')"
+expected_de_hosts=$'de-ber-a.windscribe.com\nde-ber-z.windscribe.com'
+expected_de_hosts+=$'\nde-fra-a.windscribe.com\nde-fra-b.windscribe.com'
+expected_de_hosts+=$'\nde-fra-hiw.windscribe.com\nde-fra-heavy.windscribe.com'
+_assert_eq "${expected_de_hosts}" "${loc_de_hosts}" \
+    "ws_list_locations sort order (cc, city, nick, load, host)"
+
+for pair in \
+    "de-fra-b.windscribe.com:de-fra-b.windscribe.com" \
+    "198.51.100.43:de-fra-a.windscribe.com" \
+    "198.51.100.51:de-fra-heavy.windscribe.com"; do
+    filt="${pair%%:*}"
+    exp_h="${pair#*:}"
+    got_h="$(ws_list_locations "${cfg_b}" 0 "${filt}" |
+        awk 'NR > 1 { print $4 }')"
+    _assert_eq "${exp_h}" "${got_h}" "ws_list_locations filter (${filt})"
+done
+
+if (ws_select_node "${SESSION_AUTH_HASH}" "bos" 1 1 "" \
+    "${tmp_dir}/node_empty.json") 2>/dev/null; then
+    die "Expected datacenter with no servers to fail selection"
+fi
+if (ws_select_node "${SESSION_AUTH_HASH}" "no-such-loc" 1 1 "" \
+    "${tmp_dir}/node_none.json") 2>/dev/null; then
+    die "Expected unknown location filter to fail selection"
+fi
+
 # 5. Test WgConfigs/init 1310 single retry and 1313 -> force_init=1 flow.
 pub_test="$(<"${cfg_a}/wg_inet.pub")"
 wgi_out="${tmp_dir}/wgi_retry.json"
