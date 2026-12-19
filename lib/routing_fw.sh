@@ -92,6 +92,7 @@ fw_temp_allow_boot_dns() {
         _run_nft insert rule "${GCM_NFT_TABLE}" output \
             'meta l4proto { tcp, udp } th dport 53 counter accept'
     fi
+    _gcm_fp_clear dns_guard
 }
 
 _join_nft_elements() {
@@ -178,6 +179,13 @@ fw_sync_dns_guard() {
     _join_nft_elements d4_str "${dns4[@]}"
     _join_nft_elements d6_str "${dns6[@]}"
 
+    local fp
+    fp="$(_gcm_fp_hash "${has_v6}" "${dns_mode}" "${d4_str}" "${d6_str}")"
+    if _gcm_fp_matches "dns_guard" "${fp}"; then
+        log_debug "dns_guard fingerprint unchanged; skipping nft flush."
+        return 0
+    fi
+
     {
         printf '%s\n' \
             "flush set ${GCM_NFT_TABLE} dns_upstreams_v4" \
@@ -192,6 +200,7 @@ fw_sync_dns_guard() {
         _fw_emit_dns_guard_rules "${dns_mode}" "${has_v6}" \
             "${#dns4[@]}" "${#dns6[@]}"
     } | _run_nft -f -
+    _gcm_fp_write "dns_guard" "${fp}"
 }
 
 fw_render_ruleset() {
@@ -446,6 +455,7 @@ fw_apply_ruleset() {
 
     fw_render_ruleset "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}" \
         "${api_port}" "${api_ips[@]}" | _run_nft -f -
+    _gcm_fp_clear dns_guard
 }
 
 fw_flush_api_ips() {
@@ -458,6 +468,7 @@ fw_teardown() {
     if _run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1; then
         _run_nft delete table "${GCM_NFT_TABLE}"
     fi
+    _gcm_fp_clear dns_guard
 }
 
 _del_rules_for_prefs() {

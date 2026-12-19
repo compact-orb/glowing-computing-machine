@@ -368,6 +368,21 @@ wg_apply_peers() {
         done <<<"${cur_peers_raw}"
     fi
 
+    local norm_port="0" peers_hash="" fp
+    if is_valid_port "${listen_port}"; then
+        norm_port="${listen_port}"
+    fi
+    if [[ -n "${peers_json_file}" && -r "${peers_json_file}" ]]; then
+        peers_hash="$(openssl dgst -sha256 -r "${peers_json_file}")"
+        peers_hash="${peers_hash%% *}"
+    fi
+    fp="$(_gcm_fp_hash "${iface}" "${own_pub}" "${norm_port}" \
+        "${P2P_SUBNET:-}" "${peers_hash}")"
+    if ((cur_count > 0)) && _gcm_fp_matches "wg_peers" "${fp}"; then
+        log_debug "wg_peers fingerprint unchanged; skipping wg syncconf."
+        return 0
+    fi
+
     local tmp_dir cfg_file priv_key
     gcm_mktemp_dir tmp_dir
     cfg_file="${tmp_dir}/${iface}.conf"
@@ -429,6 +444,7 @@ wg_apply_peers() {
     else
         _run_wg syncconf "${iface}" "${cfg_file}"
     fi
+    _gcm_fp_write "wg_peers" "${fp}"
     force_remove "${tmp_dir}"
     gcm_pop_trap
 }
@@ -1192,6 +1208,7 @@ _reconcile_p2p_only_cleanup() {
 _reconcile_init_p2p_only() {
     local cfg_dir="$1"
     local state_dir="$2"
+    _gcm_fp_clear
     local rt_mode cfg_hash
     rt_mode="$(gcm_runtime_mode)"
     cfg_hash="$(config_awg_fingerprint)"
@@ -1327,6 +1344,7 @@ _reconcile_init_impl() {
         _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}"
         return 0
     fi
+    _gcm_fp_clear
 
     dns_require_resolved
     config_load_auth "${cfg_dir}"
@@ -1881,6 +1899,7 @@ _teardown_system_impl() {
         systemctl stop gcm-unbound.service 2>/dev/null || true
     fi
     force_remove "${GCM_UNBOUND_CONF}" "${GCM_STATE_DIR}/p2p_endpoint"
+    _gcm_fp_clear
     rules_teardown
     fw_teardown
     _run_ip link del "${GCM_IF_INET}" 2>/dev/null || true

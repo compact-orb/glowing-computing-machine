@@ -7,6 +7,7 @@ readonly _GCM_COMMON_LOADED=1
 declare -a _GCM_CLEANUP_STACK=()
 declare -gA _GCM_HELD_LOCKS=()
 _GCM_TRAP_OWNER_PID=""
+: "${GCM_RUN_DIR:=/run/gcm}"
 
 # === Logging ===
 
@@ -476,7 +477,14 @@ write_file_atomic() {
         force_remove "${tmp}"
         return 1
     fi
-    sync -- "${tmp}"
+    local resolved_parent
+    resolved_parent="$(
+        realpath "${parent}" 2>/dev/null || printf '%s' "${parent}"
+    )"
+    if [[ "${resolved_parent}" != "/run" &&
+        "${resolved_parent}" != /run/* ]]; then
+        sync -- "${tmp}"
+    fi
     mv --force -- "${tmp}" "${dest}"
     gcm_pop_trap
 }
@@ -486,6 +494,49 @@ write_secret_file() {
     local mode="${2:?missing mode}"
     local content="${3-}"
     write_file_atomic "${dest}" "${mode}" "${content}"
+}
+
+_gcm_fp_hash() {
+    local _digest
+    _digest="$(printf '%s\0' "$@" | openssl dgst -sha256 -r)"
+    printf '%s\n' "${_digest%% *}"
+}
+
+_gcm_fp_path() {
+    local name="${1:?missing fingerprint name}"
+    printf '%s/fp_%s\n' "${GCM_RUN_DIR:-/run/gcm}" "${name}"
+}
+
+_gcm_fp_matches() {
+    local name="${1:?missing fingerprint name}"
+    local want="${2:?missing fingerprint}"
+    ((${GCM_FORCE_REFRESH:-0} == 1)) && return 1
+    local path cur=""
+    path="$(_gcm_fp_path "${name}")"
+    [[ -r "${path}" ]] || return 1
+    cur="$(<"${path}")"
+    cur="${cur//[$'\n\r ']/}"
+    [[ -n "${cur}" && "${cur}" == "${want}" ]]
+}
+
+_gcm_fp_write() {
+    local name="${1:?missing fingerprint name}"
+    local fp="${2:?missing fingerprint}"
+    local path
+    path="$(_gcm_fp_path "${name}")"
+    write_file_atomic "${path}" "0600" "${fp}"$'\n'
+}
+
+_gcm_fp_clear() {
+    local -a names=("$@")
+    if ((${#names[@]} == 0)); then
+        names=(wg_peers dns_guard dns_apply apps_nft)
+    fi
+    local name path
+    for name in "${names[@]}"; do
+        path="$(_gcm_fp_path "${name}")"
+        force_remove "${path}"
+    done
 }
 
 ensure_wg_keypair() {
