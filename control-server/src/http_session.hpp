@@ -81,8 +81,10 @@ class SseSession;
 
 class SseHub {
 public:
-    SseHub(asio::io_context &ioc, Store &store, const ServerConfig &cfg);
+    SseHub(asio::io_context &ioc, asio::any_io_executor db_exec, Store &store,
+           const ServerConfig &cfg);
 
+    bool is_stopped() const { return stopped_; }
     std::size_t client_count() const { return sessions_.size(); }
     std::size_t device_client_count(const std::string &device_id) const;
     void add_session(const std::shared_ptr<SseSession> &sess,
@@ -106,6 +108,8 @@ public:
 private:
     void arm_poll_timer();
 
+    asio::any_io_executor io_exec_;
+    asio::any_io_executor db_exec_;
     Store &store_;
     const ServerConfig &cfg_;
     asio::steady_timer poll_timer_;
@@ -113,13 +117,17 @@ private:
     std::optional<std::int64_t> cached_revision_;
     SharedFrame cached_frame_;
     std::set<std::shared_ptr<SseSession>> sessions_;
+    bool sync_in_flight_ = false;
+    bool sync_pending_ = false;
+    bool stopped_ = false;
 };
 
 class SseSession : public std::enable_shared_from_this<SseSession> {
 public:
-    SseSession(stream_protocol::socket socket, SseHub &hub, Store &store,
-               const ServerConfig &cfg, std::string device_id,
-               std::string token_hash, std::string request_id,
+    SseSession(stream_protocol::socket socket, asio::any_io_executor db_exec,
+               SseHub &hub, Store &store, const ServerConfig &cfg,
+               std::string device_id, std::string token_hash,
+               std::string request_id,
                std::optional<std::int64_t> last_event_id);
 
     void start(std::int64_t initial_revision, SharedFrame initial_frame);
@@ -134,6 +142,7 @@ private:
     void do_write();
 
     stream_protocol::socket socket_;
+    asio::any_io_executor db_exec_;
     SseHub &hub_;
     Store &store_;
     const ServerConfig &cfg_;
@@ -151,8 +160,9 @@ private:
 
 class HttpSession : public std::enable_shared_from_this<HttpSession> {
 public:
-    HttpSession(stream_protocol::socket socket, Store &store, SseHub &hub,
-                const ServerConfig &cfg, TokenBucket &limiter,
+    HttpSession(stream_protocol::socket socket, asio::any_io_executor db_exec,
+                Store &store, SseHub &hub, const ServerConfig &cfg,
+                TokenBucket &limiter,
                 std::shared_ptr<std::size_t> active_sessions = {});
     ~HttpSession();
 
@@ -182,6 +192,7 @@ private:
                     bool keep_alive);
 
     stream_protocol::socket socket_;
+    asio::any_io_executor db_exec_;
     Store &store_;
     SseHub &hub_;
     const ServerConfig &cfg_;
@@ -191,6 +202,7 @@ private:
     std::shared_ptr<std::size_t> active_sessions_;
     beast::flat_buffer buffer_;
     std::optional<http::request_parser<http::string_body>> parser_;
+    bool closed_ = false;
 };
 
 } // namespace gcm

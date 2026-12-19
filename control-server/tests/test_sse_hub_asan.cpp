@@ -103,7 +103,7 @@ std::string run_http_request(gcm::asio::io_context &ioc, gcm::Store &store,
     gcm::asio::local::connect_pair(server_sock, client_sock);
 
     auto sess = std::make_shared<gcm::HttpSession>(
-        std::move(server_sock), store, hub, cfg, limiter);
+        std::move(server_sock), ioc.get_executor(), store, hub, cfg, limiter);
     sess->start();
 
     gcm::asio::write(client_sock, gcm::asio::buffer(raw_req));
@@ -122,7 +122,7 @@ std::pair<gcm::stream_protocol::socket, std::string> open_sse_client(
     gcm::asio::local::connect_pair(server_sock, client_sock);
 
     auto sess = std::make_shared<gcm::HttpSession>(
-        std::move(server_sock), store, hub, cfg, limiter);
+        std::move(server_sock), ioc.get_executor(), store, hub, cfg, limiter);
     sess->start();
 
     std::string req =
@@ -202,7 +202,7 @@ void test_hub_cache_hit_and_invalidation() {
 
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
-    gcm::SseHub hub(ioc, store, cfg);
+    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
 
     auto snap1 = store.get_snapshot(false);
     CHECK(snap1.has_value());
@@ -260,7 +260,7 @@ void test_http_events_cache_last_event_id_and_revoked_token() {
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
     gcm::TokenBucket limiter(0.0, 100.0);
-    gcm::SseHub hub(ioc, store, cfg);
+    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
 
     auto rev = store.current_revision();
     CHECK(rev.has_value());
@@ -331,7 +331,7 @@ void test_zero_client_mutation_skip() {
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
     gcm::TokenBucket limiter(0.0, 100.0);
-    gcm::SseHub hub(ioc, store, cfg);
+    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
 
     // Pre-populate cache to verify invalidation on zero-client mutation.
     auto pre_snap = store.get_snapshot(false);
@@ -394,7 +394,8 @@ void test_zero_client_mutation_skip() {
         gcm::stream_protocol::socket client_sock(ioc);
         gcm::asio::local::connect_pair(server_sock, client_sock);
         auto sess = std::make_shared<gcm::HttpSession>(
-            std::move(server_sock), store, hub, cfg, limiter);
+            std::move(server_sock), ioc.get_executor(), store, hub, cfg,
+            limiter);
         sess->start();
         gcm::asio::write(client_sock, gcm::asio::buffer(ep_req2));
         ioc.restart();
@@ -436,7 +437,7 @@ void test_broadcast_shares_single_frame_across_many_sessions() {
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
     gcm::TokenBucket limiter(0.0, 100.0);
-    gcm::SseHub hub(ioc, store, cfg);
+    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
 
     std::vector<gcm::stream_protocol::socket> client_socks;
     client_socks.reserve(kClients);

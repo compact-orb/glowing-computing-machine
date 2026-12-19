@@ -12,6 +12,7 @@ import socket
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -1395,6 +1396,216 @@ class TestControlServer(unittest.TestCase):
         f_ext.close()
         s_ext.close()
         self.fix.stop()
+
+    def test_event_loop_responsive_during_sqlite_lock_contention(self) -> None:
+        self.fix = DaemonFixture(
+            extra_args=["--rate-limit-rps", "0", "--ping-interval-sec", "0"]
+        )
+        self.fix.start()
+
+        st, _, r1 = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": "lock-dev-1", "wg_p2p_pubkey": make_pubkey(71)},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 200)
+        st, _, r2 = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": "lock-dev-2", "wg_p2p_pubkey": make_pubkey(72)},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 200)
+
+        st, _, sse_sock, sse_fp = self.fix.open_sse(r1["bearer_token"])
+        self.assertEqual(st, 200)
+        read_sse_event(sse_fp, timeout_sec=2.0)
+
+        # Hold an external SQLite write lock so the server's DB write waits.
+        lock_conn = sqlite3.connect(
+            self.fix.db_path, isolation_level=None, check_same_thread=False
+        )
+        lock_conn.execute("BEGIN IMMEDIATE;")
+        write_result: Dict[str, object] = {}
+
+        def run_blocking_write() -> None:
+            try:
+                wst, _, wbody = self.fix.request(
+                    "POST",
+                    "/v1/endpoint",
+                    body={
+                        "endpoint_ip": "198.51.100.88",
+                        "endpoint_port": 41234,
+                    },
+                    bearer=r2["bearer_token"],
+                )
+                write_result["status"] = wst
+                write_result["body"] = wbody
+            except Exception as exc:  # pragma: no cover - surfaced by assert
+                write_result["error"] = exc
+
+        writer = threading.Thread(target=run_blocking_write)
+        writer.start()
+        time.sleep(0.15)
+
+        try:
+            # While the DB worker is blocked on SQLite's write lock, the
+            # io_context event loop must stay responsive for non-DB work.
+            t0 = time.monotonic()
+            st, _, _ = self.fix.request(
+                "POST",
+                "/v1/register",
+                body=b"{}",
+                control_secret="wrong-secret",
+            )
+            self.assertEqual(st, 403)
+            st, _, _ = self.fix.request(
+                "POST",
+                "/v1/register",
+                body={"device_id": "x", "wg_p2p_pubkey": make_pubkey(73)},
+                bearer="wrong-boot",
+            )
+            self.assertEqual(st, 403)
+            st, _, _ = self.fix.request(
+                "GET", "/v1/unknown", bearer="irrelevant"
+            )
+            self.assertEqual(st, 404)
+            st, _, _ = self.fix.request(
+                "GET", "/v1/register", bearer=self.fix.boot_secret
+            )
+            self.assertEqual(st, 405)
+            elapsed = time.monotonic() - t0
+            self.assertLess(
+                elapsed,
+                0.35,
+                f"Event loop stalled ({elapsed:.3f}s) during SQLite lock wait",
+            )
+
+            # Exercise SIGHUP sync_from_db coalescing while worker is busy.
+            self.assertIsNotNone(self.fix.proc)
+            self.fix.proc.send_signal(signal.SIGHUP)
+            self.fix.proc.send_signal(signal.SIGHUP)
+        finally:
+            lock_conn.execute("COMMIT;")
+            lock_conn.close()
+
+        writer.join(timeout=5.0)
+        self.assertFalse(writer.is_alive())
+        self.assertNotIn("error", write_result)
+        self.assertEqual(write_result.get("status"), 200)
+
+        # Confirm the SSE client receives the broadcast after lock release.
+        _, ev_name, snap, is_ping = read_sse_event(sse_fp, timeout_sec=3.0)
+        self.assertFalse(is_ping)
+        self.assertEqual(ev_name, "snapshot")
+        peers = {p["device_id"]: p for p in snap["peers"]}
+        self.assertEqual(peers["lock-dev-2"]["endpoint_ip"], "198.51.100.88")
+        self.assertEqual(peers["lock-dev-2"]["endpoint_port"], 41234)
+
+        sse_fp.close()
+        sse_sock.close()
+        self.fix.stop()
+
+    def test_sigterm_shutdown_with_inflight_db_and_active_sse(self) -> None:
+        self.fix = DaemonFixture(
+            extra_args=["--ping-interval-sec", "1", "--rate-limit-rps", "0"]
+        )
+        self.fix.start()
+
+        st, _, r1 = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": "shut-dev-1", "wg_p2p_pubkey": make_pubkey(81)},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 200)
+        st, _, r2 = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": "shut-dev-2", "wg_p2p_pubkey": make_pubkey(82)},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 200)
+
+        st, _, s1, f1 = self.fix.open_sse(r1["bearer_token"])
+        self.assertEqual(st, 200)
+        read_sse_event(f1, timeout_sec=2.0)
+
+        st, _, s2, f2 = self.fix.open_sse(r2["bearer_token"])
+        self.assertEqual(st, 200)
+        read_sse_event(f2, timeout_sec=2.0)
+
+        lock_conn = sqlite3.connect(
+            self.fix.db_path, isolation_level=None, check_same_thread=False
+        )
+        lock_conn.execute("BEGIN IMMEDIATE;")
+
+        def fire_inflight(fn) -> None:
+            try:
+                fn()
+            except Exception:
+                pass
+
+        threads = [
+            threading.Thread(
+                target=fire_inflight,
+                args=(
+                    lambda: self.fix.request(
+                        "POST",
+                        "/v1/endpoint",
+                        body={
+                            "endpoint_ip": "198.51.100.90",
+                            "endpoint_port": 41235,
+                        },
+                        bearer=r1["bearer_token"],
+                    ),
+                ),
+            ),
+            threading.Thread(
+                target=fire_inflight,
+                args=(
+                    lambda: self.fix.request(
+                        "POST",
+                        "/v1/register",
+                        body={
+                            "device_id": "shut-dev-3",
+                            "wg_p2p_pubkey": make_pubkey(83),
+                        },
+                        bearer=self.fix.boot_secret,
+                    ),
+                ),
+            ),
+            threading.Thread(
+                target=fire_inflight,
+                args=(
+                    lambda: (
+                        lambda res: (res[3].close(), res[2].close())
+                    )(self.fix.open_sse(r2["bearer_token"])),
+                ),
+            ),
+        ]
+        for t in threads:
+            t.start()
+        time.sleep(0.15)
+
+        def release_soon() -> None:
+            time.sleep(0.2)
+            lock_conn.execute("COMMIT;")
+            lock_conn.close()
+
+        releaser = threading.Thread(target=release_soon)
+        releaser.start()
+
+        # Daemon must drain worker thread and exit 0 cleanly under ASan/UBSan.
+        self.fix.stop()
+        releaser.join(timeout=3.0)
+        for t in threads:
+            t.join(timeout=3.0)
+        f1.close()
+        s1.close()
+        f2.close()
+        s2.close()
 
     def test_sse_shared_frame_cache_reconnect_and_zero_client_mutations(
         self,

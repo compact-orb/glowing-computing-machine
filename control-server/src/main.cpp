@@ -341,10 +341,12 @@ bool load_secrets(const CliOptions &opts, gcm::ServerConfig *cfg,
 class Listener {
 public:
     Listener(gcm::asio::io_context &ioc,
+             gcm::asio::any_io_executor db_exec,
              gcm::stream_protocol::acceptor acceptor, gcm::Store &store,
              gcm::SseHub &hub, const gcm::ServerConfig &cfg,
              gcm::TokenBucket &limiter)
-        : acceptor_(std::move(acceptor)),
+        : db_exec_(std::move(db_exec)),
+          acceptor_(std::move(acceptor)),
           store_(store),
           hub_(hub),
           cfg_(cfg),
@@ -400,7 +402,7 @@ private:
                                        }),
                         sessions_.end());
                     auto sess = std::make_shared<gcm::HttpSession>(
-                        std::move(sock), store_, hub_, cfg_, limiter_,
+                        std::move(sock), db_exec_, store_, hub_, cfg_, limiter_,
                         active_sessions_);
                     sessions_.push_back(sess);
                     sess->start();
@@ -409,6 +411,7 @@ private:
             });
     }
 
+    gcm::asio::any_io_executor db_exec_;
     gcm::stream_protocol::acceptor acceptor_;
     gcm::Store &store_;
     gcm::SseHub &hub_;
@@ -520,6 +523,7 @@ int main(int argc, char **argv) {
     }
 
     gcm::asio::io_context ioc(1);
+    gcm::asio::thread_pool db_pool(1);
     gcm::asio::signal_set sighup_sig(ioc, SIGHUP);
     gcm::asio::signal_set stop_sig(ioc, SIGINT, SIGTERM);
 
@@ -554,8 +558,9 @@ int main(int argc, char **argv) {
     }
 
     gcm::TokenBucket limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
-    gcm::SseHub hub(ioc, store, cfg);
-    Listener listener(ioc, std::move(acceptor), store, hub, cfg, limiter);
+    gcm::SseHub hub(ioc, db_pool.get_executor(), store, cfg);
+    Listener listener(ioc, db_pool.get_executor(), std::move(acceptor), store,
+                      hub, cfg, limiter);
     listener.start();
 
     std::function<void()> arm_sighup;
@@ -605,6 +610,9 @@ int main(int argc, char **argv) {
         sighup_sig.cancel();
     });
 
+    ioc.run();
+    db_pool.join();
+    ioc.restart();
     ioc.run();
     ::unlink(opts.socket_path.c_str());
     return 0;
