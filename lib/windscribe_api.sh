@@ -574,97 +574,99 @@ ws_fetch_awg_params() {
         return 1
     fi
 
-    local now_s count=0
+    local now_s
     printf -v now_s '%(%s)T' -1
-    local valid_lines="${tmp_dir}/valid.jsonl"
-    if ! : >"${valid_lines}"; then
-        force_remove "${tmp_dir}"
-        gcm_pop_trap
-        _ws_fa_fail "${_fa_errvar}" "failed to initialize temp presets file"
-        return 1
-    fi
-    local row_json
-    while IFS= read -r row_json || [[ -n "${row_json}" ]]; do
-        [[ -n "${row_json}" ]] || continue
-        local title bad=0 fk fv
-        if ! title="$(
-            printf '%s' "${row_json}" | jq -r '(.title // "") + "X"' 2>/dev/null
-        )"; then
-            log_warn "Dropping AWG preset (failed to parse title)."
-            continue
-        fi
-        title="${title%X}"
-        for fk in id title h1 h2 h3 h4 i1 i2 i3 i4 i5; do
-            if ! fv="$(
-                printf '%s' "${row_json}" |
-                    jq -r --arg k "${fk}" '(.[$k] // "") + "X"' 2>/dev/null
-            )"; then
-                log_warn "Dropping AWG preset (failed to parse ${fk^^})."
-                bad=1
-                break
-            fi
-            fv="${fv%X}"
-            if [[ -n "${fv}" ]] &&
-                ! is_printable_single_line_ascii "${fv}" 4096; then
-                if [[ "${fk}" == "id" || "${fk}" == "title" ]]; then
-                    log_warn "Dropping AWG preset" \
-                        "(non-printable ${fk^^})."
-                else
-                    log_warn "Dropping AWG preset '${title}'" \
-                        "(non-printable ${fk^^})."
-                fi
-                bad=1
-                break
-            fi
-        done
-        if ((bad == 0)); then
-            if ! printf '%s\n' "${row_json}" >>"${valid_lines}"; then
-                force_remove "${tmp_dir}"
-                gcm_pop_trap
-                _ws_fa_fail "${_fa_errvar}" "failed to append preset row"
-                return 1
-            fi
-            count=$((count + 1))
-        fi
-    done < <(jq -c '
-        (.data.params // [])[] |
-        select((.id | type == "string") and (.title | type == "string")) |
-        {
-            id: .id,
-            title: .title,
-            countries: (if (.countries | type == "array")
-                        then [.countries[] | tostring] else [] end),
-            jc: ((.Jc // 0) | tonumber? // 0),
-            jmin: ((.Jmin // 0) | tonumber? // 0),
-            jmax: ((.Jmax // 0) | tonumber? // 0),
-            s1: ((.S1 // 0) | tonumber? // 0),
-            s2: ((.S2 // 0) | tonumber? // 0),
-            s3: ((.S3 // 0) | tonumber? // 0),
-            s4: ((.S4 // 0) | tonumber? // 0),
-            h1: (.H1 // "" | tostring),
-            h2: (.H2 // "" | tostring),
-            h3: (.H3 // "" | tostring),
-            h4: (.H4 // "" | tostring),
-            i1: (.I1 // "" | tostring),
-            i2: (.I2 // "" | tostring),
-            i3: (.I3 // "" | tostring),
-            i4: (.I4 // "" | tostring),
-            i5: (.I5 // "" | tostring)
-        }
-    ' "${raw_f}" 2>/dev/null || true)
-
-    if ((count < 1)); then
+    local parsed_f="${tmp_dir}/parsed.json"
+    if ! jq '
+        def valid_ascii:
+            . == "" or (
+                (utf8bytelength <= 4096) and
+                test("\\A[\u0020-\u007e]+\\z")
+            );
+        def check_fields:
+            [
+                "id", "title", "h1", "h2", "h3", "h4",
+                "i1", "i2", "i3", "i4", "i5"
+            ];
+        reduce (
+            (if (.data? | type == "object") and
+                (.data.params? | type == "array")
+             then .data.params else [] end)[] |
+            select(
+                (type == "object") and
+                (.id | type == "string") and
+                (.title | type == "string")
+            ) |
+            {
+                id: .id,
+                title: .title,
+                countries: (if (.countries | type == "array")
+                            then [.countries[] | tostring] else [] end),
+                jc: ((.Jc // 0) | tonumber? // 0),
+                jmin: ((.Jmin // 0) | tonumber? // 0),
+                jmax: ((.Jmax // 0) | tonumber? // 0),
+                s1: ((.S1 // 0) | tonumber? // 0),
+                s2: ((.S2 // 0) | tonumber? // 0),
+                s3: ((.S3 // 0) | tonumber? // 0),
+                s4: ((.S4 // 0) | tonumber? // 0),
+                h1: (.H1 // "" | tostring),
+                h2: (.H2 // "" | tostring),
+                h3: (.H3 // "" | tostring),
+                h4: (.H4 // "" | tostring),
+                i1: (.I1 // "" | tostring),
+                i2: (.I2 // "" | tostring),
+                i3: (.I3 // "" | tostring),
+                i4: (.I4 // "" | tostring),
+                i5: (.I5 // "" | tostring)
+            }
+        ) as $p (
+            {params: [], warnings: []};
+            (check_fields |
+                map(select(($p[.] | valid_ascii) | not)) | .[0]) as $bad |
+            if $bad == null then
+                .params += [$p]
+            elif ($bad == "id" or $bad == "title") then
+                .warnings += [
+                    "Dropping AWG preset" +
+                    " (non-printable \($bad | ascii_upcase))."
+                ]
+            else
+                .warnings += [
+                    "Dropping AWG preset \u0027\($p.title)\u0027" +
+                    " (non-printable \($bad | ascii_upcase))."
+                ]
+            end
+        )
+    ' "${raw_f}" >"${parsed_f}" 2>/dev/null; then
         force_remove "${tmp_dir}"
         gcm_pop_trap
         _ws_fa_fail "${_fa_errvar}" "no valid AmneziaWG presets returned"
         return 1
     fi
 
-    if ! jq --slurp \
+    local count=0 warn_msg
+    {
+        IFS= read -r count || count=0
+        while IFS= read -r warn_msg; do
+            if [[ -n "${warn_msg}" ]]; then
+                log_warn "${warn_msg}"
+            fi
+        done
+    } < <(jq -r '(.params | length), .warnings[]' "${parsed_f}" 2>/dev/null ||
+        true)
+
+    if ! [[ "${count}" =~ ^[0-9]+$ ]] || ((count < 1)); then
+        force_remove "${tmp_dir}"
+        gcm_pop_trap
+        _ws_fa_fail "${_fa_errvar}" "no valid AmneziaWG presets returned"
+        return 1
+    fi
+
+    if ! jq \
         --arg ver "${WS_AWG_VER}" \
         --argjson ts "${now_s}" \
-        '{awg_version: $ver, fetched_at: $ts, params: .}' \
-        "${valid_lines}" >"${_fa_out}"; then
+        '{awg_version: $ver, fetched_at: $ts, params: .params}' \
+        "${parsed_f}" >"${_fa_out}"; then
         force_remove "${tmp_dir}"
         gcm_pop_trap
         _ws_fa_fail "${_fa_errvar}" "failed to write normalized presets"
