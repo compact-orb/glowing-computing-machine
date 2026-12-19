@@ -113,6 +113,21 @@ _app_sync_root_nft() {
         if nft list table "${GCM_APPS_NFT_TABLE}" >/dev/null 2>&1; then
             nft delete table "${GCM_APPS_NFT_TABLE}"
         fi
+        _gcm_fp_clear apps_nft
+        return 0
+    fi
+    if ((${#state_files[@]} > 1)); then
+        mapfile -t state_files < <(
+            printf '%s\n' "${state_files[@]}" | LC_ALL=C sort
+        )
+    fi
+
+    local app_hashes fp
+    app_hashes="$(openssl dgst -sha256 -r "${state_files[@]}")"
+    fp="$(_gcm_fp_hash "${p2p_self}" "${P2P_SUBNET}" "${app_hashes}")"
+    if _gcm_fp_matches "apps_nft" "${fp}" &&
+        nft list table "${GCM_APPS_NFT_TABLE}" >/dev/null 2>&1; then
+        log_debug "App nftables fingerprint unchanged; skipping flush."
         return 0
     fi
 
@@ -132,12 +147,17 @@ _app_sync_root_nft() {
     batch+="flush chain ${GCM_APPS_NFT_TABLE} nat_post"$'\n'
 
     for f in "${state_files[@]}"; do
-        local vp_if host_ip app_ip allow_p2p ports_csv
-        vp_if="$(jq -r '.vp_if' "${f}")"
-        host_ip="$(jq -r '.host_ip' "${f}")"
-        app_ip="$(jq -r '.app_ip' "${f}")"
-        allow_p2p="$(jq -r '.allow_p2p' "${f}")"
-        ports_csv="$(jq -r '.ports // ""' "${f}")"
+        local app_info vp_if app_ip allow_p2p ports_csv
+        app_info="$(
+            jq -r '[(.vp_if // ""), (.app_ip // ""),
+                ((.allow_p2p // "") | tostring), (.ports // "")] |
+                if any(.[]; test("[|\\r\\n]")) then
+                    error("delimiter")
+                else
+                    join("|")
+                end' "${f}"
+        )"
+        IFS='|' read -r vp_if app_ip allow_p2p ports_csv <<<"${app_info}"
 
         if [[ "${allow_p2p}" == "1" ]]; then
             batch+="add rule ${GCM_APPS_NFT_TABLE} forward"
@@ -187,6 +207,7 @@ _app_sync_root_nft() {
     done
 
     nft -f - <<<"${batch}"
+    _gcm_fp_write "apps_nft" "${fp}"
 }
 
 _app_apply_ns_nft() {
@@ -379,24 +400,30 @@ _app_up() {
 
     local tmp_dir
     gcm_mktemp_dir tmp_dir
+    local inv_dir="${tmp_dir}/inv"
     local node_f="${tmp_dir}/node.json"
     local init_f="${tmp_dir}/init.json"
     local awg_json="" awg_s4=0 proto="${WS_PROTOCOL:-wireguard}" cfg_hash
+    local awg_st="" awg_pre_f="" awg_meta_f=""
     cfg_hash="$(config_awg_fingerprint)"
     if [[ "${proto}" == "amneziawg" ]]; then
         _awg_preflight
+        awg_st="${GCM_STATE_DIR:-/var/lib/gcm}"
+        awg_pre_f="${tmp_dir}/awg_presets.json"
+        awg_meta_f="${tmp_dir}/awg_meta.txt"
     fi
+    ws_prefetch_tunnel_api "${SESSION_AUTH_HASH}" "${inv_dir}" \
+        "$(<"${app_dir}/wg_inet.pub")" "${DEVICE_ID_INET}" "${init_f}" \
+        "${awg_st}" "${awg_pre_f}" "${awg_meta_f}"
     ws_select_node "${SESSION_AUTH_HASH}" "${app_loc}" 1 \
-        "${WS_IS_PREMIUM:-0}" "${app_port}" "${node_f}"
-    ws_wg_init "${SESSION_AUTH_HASH}" "$(<"${app_dir}/wg_inet.pub")" \
-        "${DEVICE_ID_INET}" 0 "${init_f}"
+        "${WS_IS_PREMIUM:-0}" "${app_port}" "${node_f}" "${inv_dir}"
     if [[ "${proto}" == "amneziawg" ]]; then
         local app_hint
         app_hint="$(jq -r '.amneziawg_config_id // ""' "${node_f}")"
         awg_json="${tmp_dir}/next_awg.json"
         ws_resolve_awg_preset "${SESSION_AUTH_HASH}" \
             "${GCM_STATE_DIR:-/var/lib/gcm}" "${WS_AWG_PRESET:-}" \
-            "${app_hint}" "${awg_json}" 1
+            "${app_hint}" "${awg_json}" 1 "${awg_pre_f}" "${awg_meta_f}"
         awg_s4="$(jq -r '.s4 // 0' "${awg_json}")"
     fi
 

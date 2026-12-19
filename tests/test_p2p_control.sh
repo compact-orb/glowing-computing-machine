@@ -502,6 +502,150 @@ if _p2p_validate_and_filter_snapshot "${bad_dns_snap}" "" \
     die "Should reject .local domain in snapshot dns"
 fi
 
+# Check ipv4_host_mask outvar and /0, /32 subnet handling.
+hm_val=""
+ipv4_host_mask 0 hm_val
+_assert_eq "4294967295" "${hm_val}" "ipv4_host_mask /0 outvar"
+_assert_eq "4294967295" "$(ipv4_host_mask 0)" "ipv4_host_mask /0 stdout"
+ipv4_host_mask 15 hm_val
+_assert_eq "131071" "${hm_val}" "ipv4_host_mask /15 outvar"
+ipv4_host_mask 32 hm_val
+_assert_eq "0" "${hm_val}" "ipv4_host_mask /32 outvar"
+_assert_eq "0" "$(ipv4_host_mask 32)" "ipv4_host_mask /32 stdout"
+
+_p2p_ip_in_subnet "0.0.0.0" "0.0.0.0/0" ||
+    die "0.0.0.0 should be in 0.0.0.0/0"
+_p2p_ip_in_subnet "255.255.255.255" "0.0.0.0/0" ||
+    die "255.255.255.255 should be in 0.0.0.0/0"
+_p2p_ip_in_subnet "198.19.240.9" "198.19.240.9/32" ||
+    die "198.19.240.9 should be in 198.19.240.9/32"
+if _p2p_ip_in_subnet "198.19.240.10" "198.19.240.9/32"; then
+    die "198.19.240.10 should not be in 198.19.240.9/32"
+fi
+
+slash0_snap="$(
+    jq -n -c --arg k "${peer_b_pub}" \
+        '{schema_version:1,revision:7,peers:[
+            {device_id:"p0",wg_p2p_pubkey:$k,assigned_ip:"0.0.0.0",
+             endpoint_ip:null,endpoint_port:null},
+            {device_id:"p1",wg_p2p_pubkey:$k,assigned_ip:"255.255.255.255",
+             endpoint_ip:null,endpoint_port:null}
+        ]}'
+)"
+_p2p_validate_and_filter_snapshot "${slash0_snap}" "" "0.0.0.0/0" >/dev/null ||
+    die "Should accept /0 subnet snapshot"
+
+slash32_ok="$(
+    jq -n -c --arg k "${peer_b_pub}" \
+        '{schema_version:1,revision:7,peers:[
+            {device_id:"p32",wg_p2p_pubkey:$k,assigned_ip:"198.19.240.9",
+             endpoint_ip:"198.51.100.44",endpoint_port:11135}
+        ]}'
+)"
+_p2p_validate_and_filter_snapshot "${slash32_ok}" "" \
+    "198.19.240.9/32" >/dev/null ||
+    die "Should accept matching /32 subnet snapshot"
+
+slash32_bad="$(
+    jq -n -c --arg k "${peer_b_pub}" \
+        '{schema_version:1,revision:7,peers:[
+            {device_id:"p32",wg_p2p_pubkey:$k,assigned_ip:"198.19.240.10",
+             endpoint_ip:null,endpoint_port:null}
+        ]}'
+)"
+if _p2p_validate_and_filter_snapshot "${slash32_bad}" "" \
+    "198.19.240.9/32" >/dev/null 2>&1; then
+    die "Should reject non-matching /32 subnet snapshot"
+fi
+
+# Reject non-unicast endpoint_ip values.
+for bad_ep in 0.1.2.3 127.0.0.1 169.254.1.1 224.0.0.1 255.255.255.255; do
+    bad_ep_snap="$(
+        jq -n -c --arg k "${peer_b_pub}" --arg ep "${bad_ep}" \
+            '{schema_version:1,revision:7,peers:[
+                {device_id:"peer-b",wg_p2p_pubkey:$k,
+                 assigned_ip:"198.19.240.9",endpoint_ip:$ep,
+                 endpoint_port:11135}
+            ]}'
+    )"
+    if _p2p_validate_and_filter_snapshot "${bad_ep_snap}" "" \
+        "198.19.240.0/24" >/dev/null 2>&1; then
+        die "Should reject non-unicast endpoint_ip ${bad_ep}"
+    fi
+done
+
+# Reject leading-zero octets, non-object dns, newlines, and partial endpoints.
+while IFS= read -r bad_case; do
+    if _p2p_validate_and_filter_snapshot "${bad_case}" "" \
+        "198.19.240.0/24" >/dev/null 2>&1; then
+        die "Should reject invalid snapshot edge case: ${bad_case}"
+    fi
+done < <(
+    jq -n -c --arg k "${peer_b_pub}" '
+        {schema_version:1,revision:7,peers:[{device_id:"peer-b",
+            wg_p2p_pubkey:$k,assigned_ip:"198.19.240.09",
+            endpoint_ip:null,endpoint_port:null}]},
+        {schema_version:1,revision:7,dns:"bad",peers:[]},
+        {schema_version:1,revision:7,dns:123,peers:[]},
+        {schema_version:1,revision:7,dns:[],peers:[]},
+        {schema_version:1,revision:7,dns:false,peers:[]},
+        {schema_version:1,revision:7,
+            dns:{domain:"corp.internal\nevil"},peers:[]},
+        {schema_version:1,revision:7,
+            dns:{upstreams:["1.1.1.1@853#cloudflare-dns.com\nevil"]},
+            peers:[]},
+        {schema_version:1,revision:7,peers:[{device_id:"peer-b\n",
+            wg_p2p_pubkey:$k,assigned_ip:"198.19.240.9",
+            endpoint_ip:null,endpoint_port:null}]},
+        {schema_version:1,revision:7,peers:[{device_id:"peer-b",
+            wg_p2p_pubkey:$k,assigned_ip:"198.19.240.9",
+            endpoint_ip:"198.51.100.44",endpoint_port:null}]},
+        {schema_version:1,revision:7,peers:[{device_id:"peer-b",
+            wg_p2p_pubkey:$k,assigned_ip:"198.19.240.9",
+            endpoint_ip:null,endpoint_port:11135}]}
+    '
+)
+
+# 200-peer snapshot validation latency check (baseline ~739 ms).
+bench_snap="$(
+    python3 -c '
+import base64, json
+peers = []
+for i in range(1, 201):
+    k = base64.b64encode(bytes([i % 256]) * 32).decode()
+    peers.append({
+        "device_id": f"peer-{i}",
+        "wg_p2p_pubkey": k,
+        "assigned_ip": f"198.18.{i // 250}.{i % 250 + 1}",
+        "endpoint_ip": f"198.51.100.{(i % 250) + 1}",
+        "endpoint_port": 10000 + i,
+    })
+print(json.dumps({
+    "schema_version": 1,
+    "revision": 42,
+    "dns": {
+        "domain": "corp.internal",
+        "upstreams": ["1.1.1.1@853#cloudflare-dns.com"],
+    },
+    "p2p_port": 41234,
+    "peers": peers,
+}))
+'
+)"
+bench_t0="${EPOCHREALTIME}"
+bench_out="$(
+    _p2p_validate_and_filter_snapshot "${bench_snap}" "" "198.18.0.0/15"
+)"
+bench_t1="${EPOCHREALTIME}"
+_assert_eq "200" "$(jq -r '.peers | length' <<<"${bench_out}")" \
+    "200-peer snapshot validated"
+bench_ms="$(
+    python3 -c \
+        "print(int((float('${bench_t1}') - float('${bench_t0}')) * 1000))"
+)"
+((bench_ms < 500)) ||
+    die "200-peer snapshot validation too slow: ${bench_ms} ms"
+
 # 6) NetworkManager dispatcher hook behavior checks.
 disp_log="${tmp_dir}/disp_systemctl.log"
 disp_script="${REPO_ROOT}/systemd/90-gcm-dispatcher.sh"

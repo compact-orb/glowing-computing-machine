@@ -163,6 +163,64 @@ loc_p2p_auth="$(ws_list_locations "${cfg_p2p_only}" 0 "ash")"
 [[ "${loc_p2p_auth}" == *"us-east-good.windscribe.com"* ]] ||
     die "ws_list_locations should fall back to p2p auth.env"
 
+# 4b. Test location/DC/server filters, tie-breaking, and dc_id edge cases.
+node_de="${tmp_dir}/node_de.json"
+for filt in "DE" "de-c" "Germany" "fra" "Frankfurt" "FRA"; do
+    ws_select_node "${SESSION_AUTH_HASH}" "${filt}" 1 1 "" "${node_de}"
+    _assert_eq "de-fra-hiw.windscribe.com" \
+        "$(jq -r '.host' "${node_de}")" \
+        "Location/DC match and weight tie-break (${filt})"
+done
+
+ws_select_node "${SESSION_AUTH_HASH}" "ber" 1 1 "" "${node_de}"
+_assert_eq "de-ber-a.windscribe.com" \
+    "$(jq -r '.host' "${node_de}")" "Host tie-break on equal load and weight"
+
+ws_select_node "${SESSION_AUTH_HASH}" "de-fra-b.windscribe.com" \
+    1 1 "" "${node_de}"
+_assert_eq "de-fra-b.windscribe.com" \
+    "$(jq -r '.host' "${node_de}")" "Server host filter"
+
+ws_select_node "${SESSION_AUTH_HASH}" "198.51.100.43" 1 1 "" "${node_de}"
+_assert_eq "de-fra-a.windscribe.com" \
+    "$(jq -r '.host' "${node_de}")" "Server ping IP filter"
+
+ws_select_node "${SESSION_AUTH_HASH}" "198.51.100.51" 1 1 "" "${node_de}"
+_assert_eq "de-fra-heavy.windscribe.com" \
+    "$(jq -r '.host' "${node_de}")" "Server WireGuard IP filter"
+
+[[ "${loc_all}" != *"null-dc.windscribe.com"* &&
+    "${loc_all}" != *"str-dc.windscribe.com"* ]] ||
+    die "ws_list_locations should ignore null and mismatched-type dc_id"
+
+loc_de_hosts="$(ws_list_locations "${cfg_b}" 0 "germany" |
+    awk 'NR > 1 { print $4 }')"
+expected_de_hosts=$'de-ber-a.windscribe.com\nde-ber-z.windscribe.com'
+expected_de_hosts+=$'\nde-fra-a.windscribe.com\nde-fra-b.windscribe.com'
+expected_de_hosts+=$'\nde-fra-hiw.windscribe.com\nde-fra-heavy.windscribe.com'
+_assert_eq "${expected_de_hosts}" "${loc_de_hosts}" \
+    "ws_list_locations sort order (cc, city, nick, load, host)"
+
+for pair in \
+    "de-fra-b.windscribe.com:de-fra-b.windscribe.com" \
+    "198.51.100.43:de-fra-a.windscribe.com" \
+    "198.51.100.51:de-fra-heavy.windscribe.com"; do
+    filt="${pair%%:*}"
+    exp_h="${pair#*:}"
+    got_h="$(ws_list_locations "${cfg_b}" 0 "${filt}" |
+        awk 'NR > 1 { print $4 }')"
+    _assert_eq "${exp_h}" "${got_h}" "ws_list_locations filter (${filt})"
+done
+
+if (ws_select_node "${SESSION_AUTH_HASH}" "bos" 1 1 "" \
+    "${tmp_dir}/node_empty.json") 2>/dev/null; then
+    die "Expected datacenter with no servers to fail selection"
+fi
+if (ws_select_node "${SESSION_AUTH_HASH}" "no-such-loc" 1 1 "" \
+    "${tmp_dir}/node_none.json") 2>/dev/null; then
+    die "Expected unknown location filter to fail selection"
+fi
+
 # 5. Test WgConfigs/init 1310 single retry and 1313 -> force_init=1 flow.
 pub_test="$(<"${cfg_a}/wg_inet.pub")"
 wgi_out="${tmp_dir}/wgi_retry.json"
@@ -254,6 +312,220 @@ presets_out="$(ws_list_awg_presets "${presets_cfg}" "${awg_st}")"
     "${presets_out}" == *"Effective:"* ]] ||
     die "ws_list_awg_presets output missing expected rows: ${presets_out}"
 
+# 5c. AmneziaWG preset ASCII validation edge cases & O(1) jq invocation count.
+awg_srv_dir="${tmp_dir}/awg_custom"
+create_directory "${awg_srv_dir}"
+awg_srv_port_f="${awg_srv_dir}/port"
+awg_srv_body="${awg_srv_dir}/body.json"
+printf '{"data":{"params":[]}}\n' >"${awg_srv_body}"
+awg_srv_pid=""
+_stop_awg_srv() {
+    if [[ -n "${awg_srv_pid}" ]]; then
+        kill "${awg_srv_pid}" 2>/dev/null || true
+        wait "${awg_srv_pid}" 2>/dev/null || true
+    fi
+}
+gcm_push_trap "_stop_awg_srv"
+python3 - "${awg_srv_port_f}" "${awg_srv_body}" <<'PY' &
+import http.server
+import pathlib
+import socketserver
+import sys
+
+port_path = pathlib.Path(sys.argv[1])
+body_path = pathlib.Path(sys.argv[2])
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        data = body_path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+port_path.write_text(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+awg_srv_pid="$!"
+for ((_i = 0; _i < 50; _i++)); do
+    if [[ -s "${awg_srv_port_f}" ]]; then
+        break
+    fi
+    sleep 0.05
+done
+[[ -s "${awg_srv_port_f}" ]] || die "Custom AWG test server failed to start"
+awg_srv_url="http://127.0.0.1:$(<"${awg_srv_port_f}")"
+
+python3 - "${awg_srv_body}" <<'PY'
+import json
+import pathlib
+import sys
+
+payload = {
+    "data": {
+        "params": [
+            {"id": 123, "title": "NonStringId"},
+            {"id": "non_str_title", "title": None},
+            {
+                "id": "ok_4096",
+                "title": "Exact4096",
+                "H1": "100",
+                "I4": "a" * 4096,
+            },
+            {
+                "id": "",
+                "title": "",
+                "H1": "",
+                "I1": "",
+            },
+            {
+                "id": "bad_embed",
+                "title": "EmbedNL",
+                "I1": "bad\nline",
+            },
+            {
+                "id": "bad_trail",
+                "title": "TrailNL",
+                "H1": "100-200\n",
+            },
+            {
+                "id": "bad_utf8",
+                "title": "NonAscii",
+                "I2": "caf\u00e9",
+            },
+            {
+                "id": "bad_4097",
+                "title": "TooLong",
+                "I3": "a" * 4097,
+            },
+            {
+                "id": "bad\tid",
+                "title": "BadIdTitle",
+                "H1": "1",
+            },
+            {
+                "id": "bad_title_id",
+                "title": "bad\rtitle",
+                "I1": "also\nbad",
+            },
+        ]
+    }
+}
+pathlib.Path(sys.argv[1]).write_text(json.dumps(payload))
+PY
+
+awg_edge_out="${awg_srv_dir}/edge_out.json"
+awg_edge_warn="${awg_srv_dir}/edge_warn.log"
+awg_edge_err=""
+WS_API_BASE="${awg_srv_url}" \
+    ws_fetch_awg_params "${SESSION_AUTH_HASH}" "${awg_edge_out}" \
+    awg_edge_err 2>"${awg_edge_warn}"
+_assert_eq "" "${awg_edge_err}" "edge fetch err empty"
+_assert_eq "2" "$(jq -r '.params | length' "${awg_edge_out}")" \
+    "edge fetch keeps 4096-byte and empty-string presets"
+_assert_eq "ok_4096" "$(jq -r '.params[0].id' "${awg_edge_out}")" \
+    "4096-byte preset kept"
+_assert_eq "" "$(jq -r '.params[1].id' "${awg_edge_out}")" \
+    "empty-string preset kept"
+
+expected_warns="$(
+    cat <<EOF
+[${0##*/}] WARNING: Dropping AWG preset 'EmbedNL' (non-printable I1).
+[${0##*/}] WARNING: Dropping AWG preset 'TrailNL' (non-printable H1).
+[${0##*/}] WARNING: Dropping AWG preset 'NonAscii' (non-printable I2).
+[${0##*/}] WARNING: Dropping AWG preset 'TooLong' (non-printable I3).
+[${0##*/}] WARNING: Dropping AWG preset (non-printable ID).
+[${0##*/}] WARNING: Dropping AWG preset (non-printable TITLE).
+EOF
+)"
+_assert_eq "${expected_warns}" "$(<"${awg_edge_warn}")" \
+    "edge fetch warnings match exact format and order"
+
+# All-invalid payload fails with expected error string.
+printf '{"data":{"params":[{"id":"x","title":"y","I1":"a\\nb"}]}}\n' \
+    >"${awg_srv_body}"
+awg_empty_err=""
+if WS_API_BASE="${awg_srv_url}" \
+    ws_fetch_awg_params "${SESSION_AUTH_HASH}" \
+    "${awg_srv_dir}/empty_out.json" awg_empty_err 2>/dev/null; then
+    die "Expected all-invalid AWG preset payload to fail"
+fi
+_assert_eq "no valid AmneziaWG presets returned" "${awg_empty_err}" \
+    "all-invalid AWG payload error"
+
+# O(1) jq invocation count regression test across 5 vs 25 presets.
+jq_wrap_dir="${awg_srv_dir}/jq_wrap"
+create_directory "${jq_wrap_dir}"
+real_jq="$(command -v jq)"
+jq_count_file="${awg_srv_dir}/jq_calls.log"
+cat >"${jq_wrap_dir}/jq" <<SH
+#!/usr/bin/env bash
+printf '1\n' >>'${jq_count_file}'
+exec '${real_jq}' "\$@"
+SH
+set_permissions 0755 "${jq_wrap_dir}/jq"
+
+_count_awg_jq_calls() {
+    local n_presets="$1"
+    python3 - "${awg_srv_body}" "${n_presets}" <<'PY'
+import json
+import pathlib
+import sys
+
+n = int(sys.argv[2])
+params = [
+    {
+        "id": f"p{i}",
+        "title": f"Preset {i}",
+        "countries": ["US"],
+        "Jc": 4,
+        "Jmin": 40,
+        "Jmax": 70,
+        "S1": 15,
+        "S2": 30,
+        "S3": 10,
+        "S4": 16,
+        "H1": "100-200",
+        "H2": "300-400",
+        "H3": "500-600",
+        "H4": "700-800",
+        "I1": "<b 0xc600>",
+        "I2": "<t>",
+    }
+    for i in range(1, n + 1)
+]
+pathlib.Path(sys.argv[1]).write_text(json.dumps({"data": {"params": params}}))
+PY
+    : >"${jq_count_file}"
+    local out_f="${awg_srv_dir}/cnt_${n_presets}.json"
+    local err_v=""
+    PATH="${jq_wrap_dir}:${PATH}" WS_API_BASE="${awg_srv_url}" \
+        ws_fetch_awg_params "${SESSION_AUTH_HASH}" "${out_f}" err_v
+    _assert_eq "" "${err_v}" "jq count fetch (${n_presets})"
+    local out_len
+    out_len="$("${real_jq}" -r '.params | length' "${out_f}")"
+    _assert_eq "${n_presets}" "${out_len}" \
+        "jq count output length (${n_presets})"
+    wc -l <"${jq_count_file}"
+}
+
+jq_calls_5="$(_count_awg_jq_calls 5)"
+jq_calls_25="$(_count_awg_jq_calls 25)"
+_assert_eq "${jq_calls_5}" "${jq_calls_25}" \
+    "jq invocation count stays constant across 5 and 25 presets"
+if ((jq_calls_25 > 5)); then
+    die "Expected O(1) jq calls (<=5), got ${jq_calls_25}"
+fi
+_stop_awg_srv
+awg_srv_pid=""
+
 # 6. Test tunnels.json persistence and DELETE /Session logout + purge.
 sample_tj='{"schema_version":1,"api_ips":["198.51.100.5"],"ws_inet":null}'
 tunnels_state_write "${st_a}" "${sample_tj}"
@@ -277,5 +549,201 @@ if (ws_http_call GET "Session" $'bad"header' \
     "${tmp_dir}/bad_tok.json" 2>/dev/null); then
     die "Should reject quote in auth token"
 fi
+
+# 8. Test inventory reuse via optional inv_dir argument (zero extra fetches).
+_mock_reset() {
+    local base_url="$1"
+    curl --request POST --silent "${base_url}/_mock/reset" >/dev/null
+}
+
+_mock_count() {
+    local base_url="$1"
+    local path="$2"
+    curl --silent "${base_url}/_mock/stats" |
+        jq -r --arg p "${path}" '.counts[$p] // 0'
+}
+
+_now_ms() {
+    python3 -c 'import time; print(int(time.monotonic() * 1000))'
+}
+
+_start_extra_mock() {
+    local pf="$1"
+    local pid_var="$2"
+    shift 2
+    python3 "${REPO_ROOT}/tests/mock_windscribe_api.py" \
+        --port-file "${pf}" "$@" &
+    local pid="$!"
+    printf -v "${pid_var}" '%s' "${pid}"
+    local i
+    for ((i = 0; i < 50; i++)); do
+        if [[ -s "${pf}" ]]; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    kill "${pid}" 2>/dev/null || true
+    wait "${pid}" 2>/dev/null || true
+    die "Extra mock Windscribe API failed to bind port"
+}
+
+_stop_pid() {
+    local pid="$1"
+    if [[ -n "${pid}" ]]; then
+        kill "${pid}" 2>/dev/null || true
+        wait "${pid}" 2>/dev/null || true
+    fi
+}
+
+shared_inv="${tmp_dir}/shared_inv"
+_mock_reset "${WS_API_BASE}"
+ws_fetch_inventory_dir "valid-sess-hash" "${shared_inv}"
+_assert_eq "1" "$(_mock_count "${WS_API_BASE}" "/PortMap")" \
+    "shared inv PortMap count"
+_assert_eq "1" "$(_mock_count "${WS_API_BASE}" "/Inventory/locations")" \
+    "shared inv locations count"
+_assert_eq "1" "$(_mock_count "${WS_API_BASE}" "/Inventory/servers")" \
+    "shared inv servers count"
+[[ ! -e "${shared_inv}/portmap.json.hc" &&
+    ! -e "${shared_inv}/locs.json.hc" &&
+    ! -e "${shared_inv}/srvs.json.hc" ]] ||
+    die "Sidecar .hc files leaked after _ws_fetch_inventory"
+
+reuse_inet="${tmp_dir}/reuse_inet.json"
+reuse_p2p="${tmp_dir}/reuse_p2p.json"
+ws_select_node "valid-sess-hash" "" 0 1 "" "${reuse_inet}" "${shared_inv}"
+ws_select_node "valid-sess-hash" "US" 1 1 "" "${reuse_p2p}" "${shared_inv}"
+_assert_eq "1" "$(_mock_count "${WS_API_BASE}" "/PortMap")" \
+    "reuse PortMap count unchanged"
+_assert_eq "1" "$(_mock_count "${WS_API_BASE}" "/Inventory/locations")" \
+    "reuse locations count unchanged"
+_assert_eq "1" "$(_mock_count "${WS_API_BASE}" "/Inventory/servers")" \
+    "reuse servers count unchanged"
+
+fresh_inet="${tmp_dir}/fresh_inet.json"
+fresh_p2p="${tmp_dir}/fresh_p2p.json"
+ws_select_node "valid-sess-hash" "" 0 1 "" "${fresh_inet}"
+ws_select_node "valid-sess-hash" "US" 1 1 "" "${fresh_p2p}"
+_assert_eq "$(<"${fresh_inet}")" "$(<"${reuse_inet}")" \
+    "ws-inet output identical with inv_dir"
+_assert_eq "$(<"${fresh_p2p}")" "$(<"${reuse_p2p}")" \
+    "ws-p2p output identical with inv_dir"
+
+if (ws_select_node "valid-sess-hash" "US" 1 1 "" "${tmp_dir}/bad_sel.json" \
+    "${tmp_dir}/missing_inv" 2>/dev/null); then
+    die "ws_select_node should fail on missing inv_dir files"
+fi
+
+# 9. Parallel latency benchmark & dual-tunnel prefetch overlap (--delay-ms 250).
+delay_pf="${tmp_dir}/delay.port"
+delay_pid=""
+_start_extra_mock "${delay_pf}" delay_pid --delay-ms 250
+gcm_push_trap "_stop_pid ${delay_pid}"
+delay_base="http://127.0.0.1:$(<"${delay_pf}")"
+
+t0="$(_now_ms)"
+WS_API_BASE="${delay_base}" _ws_fetch_inventory "valid-sess-hash" \
+    "${tmp_dir}/par_pm.json" "${tmp_dir}/par_lo.json" "${tmp_dir}/par_sr.json"
+t1="$(_now_ms)"
+par_inv_ms=$((t1 - t0))
+printf 'Benchmark: parallel _ws_fetch_inventory (250ms/req) = %d ms\n' \
+    "${par_inv_ms}"
+if ((par_inv_ms >= 700)); then
+    die "Parallel _ws_fetch_inventory too slow (${par_inv_ms}ms >= 700ms);" \
+        "likely reverted to sequential execution"
+fi
+
+# Test dual-tunnel + cold AWG overlap in one parallel batch.
+_mock_reset "${delay_base}"
+bundle_st="${tmp_dir}/bundle_st"
+create_directory "${bundle_st}"
+bundle_inv="${tmp_dir}/bundle_inv"
+bundle_awg_pre="${tmp_dir}/bundle_awg_pre.json"
+bundle_awg_meta="${tmp_dir}/bundle_awg_meta.txt"
+t0="$(_now_ms)"
+(
+    gcm_init_traps
+    WS_API_BASE="${delay_base}" ws_wg_init "valid-sess-hash" "${pub_test}" \
+        "p2p-slot" 0 "${tmp_dir}/bundle_p2p_init.json"
+) &
+p2p_bg_pid=$!
+WS_API_BASE="${delay_base}" ws_prefetch_tunnel_api "valid-sess-hash" \
+    "${bundle_inv}" "${pub_test}" "inet-slot" \
+    "${tmp_dir}/bundle_inet_init.json" "${bundle_st}" \
+    "${bundle_awg_pre}" "${bundle_awg_meta}" "${p2p_bg_pid}"
+WS_API_BASE="${delay_base}" ws_select_node "valid-sess-hash" "" 0 1 "" \
+    "${tmp_dir}/bundle_inet_node.json" "${bundle_inv}"
+WS_API_BASE="${delay_base}" ws_select_node "valid-sess-hash" "US" 1 1 "" \
+    "${tmp_dir}/bundle_p2p_node.json" "${bundle_inv}"
+b_hint="$(jq -r '.amneziawg_config_id // ""' \
+    "${tmp_dir}/bundle_inet_node.json")"
+WS_API_BASE="${delay_base}" ws_resolve_awg_preset "valid-sess-hash" \
+    "${bundle_st}" "" "${b_hint}" "${tmp_dir}/bundle_awg_res.json" 1 \
+    "${bundle_awg_pre}" "${bundle_awg_meta}"
+t1="$(_now_ms)"
+bundle_ms=$((t1 - t0))
+printf 'Benchmark: parallel dual-tunnel+awg (250ms/req) = %d ms\n' \
+    "${bundle_ms}"
+if ((bundle_ms >= 1500)); then
+    die "Parallel dual-tunnel+awg too slow (${bundle_ms}ms >= 1500ms)"
+fi
+_assert_eq "1" "$(_mock_count "${delay_base}" "/PortMap")" \
+    "dual-tunnel PortMap count"
+_assert_eq "1" "$(_mock_count "${delay_base}" "/Inventory/locations")" \
+    "dual-tunnel locations count"
+_assert_eq "1" "$(_mock_count "${delay_base}" "/Inventory/servers")" \
+    "dual-tunnel servers count"
+_assert_eq "2" "$(_mock_count "${delay_base}" "/WgConfigs/init")" \
+    "dual-tunnel WgConfigs/init count"
+_assert_eq "1" "$(_mock_count "${delay_base}" "/UnblockParams/amneziawg")" \
+    "dual-tunnel cold AWG count"
+_assert_eq "api" "$(jq -r '.source' "${tmp_dir}/bundle_awg_res.json")" \
+    "prefetched AWG source=api"
+_assert_eq "p2" "$(jq -r '.id' "${tmp_dir}/bundle_awg_res.json")" \
+    "prefetched AWG hinted preset"
+
+# Warm AWG cache should skip UnblockParams/amneziawg during prefetch.
+WS_API_BASE="${delay_base}" ws_prefetch_tunnel_api "valid-sess-hash" \
+    "${tmp_dir}/bundle_inv2" "${pub_test}" "inet-slot" \
+    "${tmp_dir}/bundle_inet_init2.json" "${bundle_st}" \
+    "${tmp_dir}/bundle_awg_pre2.json" "${tmp_dir}/bundle_awg_meta2.txt"
+_assert_eq "1" "$(_mock_count "${delay_base}" "/UnblockParams/amneziawg")" \
+    "warm AWG cache skips prefetch network call"
+_stop_pid "${delay_pid}"
+gcm_pop_trap
+
+# 10. Deterministic single-endpoint error diagnostics in _ws_fetch_inventory.
+_assert_inv_fault() {
+    local spec="$1"
+    local expected_substr="$2"
+    local label="$3"
+    local f_pf="${tmp_dir}/fault_${label}.port"
+    local f_pid=""
+    _start_extra_mock "${f_pf}" f_pid --fail-endpoint "${spec}"
+    local f_base="http://127.0.0.1:$(<"${f_pf}")"
+    local err_out="" rc=0
+    err_out="$(
+        WS_API_BASE="${f_base}" _ws_fetch_inventory "valid-sess-hash" \
+            "${tmp_dir}/f_${label}_pm.json" \
+            "${tmp_dir}/f_${label}_lo.json" \
+            "${tmp_dir}/f_${label}_sr.json" 2>&1
+    )" || rc=$?
+    _stop_pid "${f_pid}"
+    if ((rc == 0)); then
+        die "Expected _ws_fetch_inventory to fail for ${label}"
+    fi
+    if [[ "${err_out}" != *"${expected_substr}"* ]]; then
+        die "Fault [${label}] wrong diagnostic: ${err_out}"
+    fi
+}
+
+_assert_inv_fault "/PortMap:close" \
+    "PortMap request failed (curl exit" "transport"
+_assert_inv_fault "/Inventory/locations:invalid_json" \
+    "Invalid JSON returned from f_json_lo.json" "json"
+_assert_inv_fault "/Inventory/servers:701" \
+    "Windscribe session expired (701)" "err701"
+_assert_inv_fault "/Inventory/servers:error500" \
+    "Inventory fetch failed on f_err500_sr.json (500): Injected error" "err500"
 
 printf 'All test_windscribe_api.sh tests passed.\n'
