@@ -72,6 +72,11 @@ private:
     std::chrono::steady_clock::time_point last_;
 };
 
+using SharedFrame = std::shared_ptr<const std::string>;
+
+const SharedFrame &sse_ping_frame();
+const SharedFrame &sse_connected_frame();
+
 class SseSession;
 
 class SseHub {
@@ -83,6 +88,13 @@ public:
     void add_session(const std::shared_ptr<SseSession> &sess,
                      std::int64_t initial_revision);
     void remove_session(SseSession *sess);
+
+    std::optional<std::int64_t> cached_revision() const {
+        return cached_revision_;
+    }
+    SharedFrame cached_frame_for_revision(std::int64_t revision) const;
+    SharedFrame get_or_cache_snapshot_frame(const Snapshot &snap);
+    void note_revision(std::int64_t revision);
 
     void broadcast_snapshot(const Snapshot &snap);
     void evict_device_sessions(
@@ -98,6 +110,8 @@ private:
     const ServerConfig &cfg_;
     asio::steady_timer poll_timer_;
     std::int64_t last_seen_revision_ = 0;
+    std::optional<std::int64_t> cached_revision_;
+    SharedFrame cached_frame_;
     std::set<std::shared_ptr<SseSession>> sessions_;
 };
 
@@ -108,8 +122,8 @@ public:
                std::string token_hash, std::string request_id,
                std::optional<std::int64_t> last_event_id);
 
-    void start(Snapshot initial_snap);
-    void enqueue_frame(std::string frame);
+    void start(std::int64_t initial_revision, SharedFrame initial_frame);
+    void enqueue_frame(SharedFrame frame);
     void close();
     const std::string &device_id() const { return device_id_; }
     const std::string &token_hash() const { return token_hash_; }
@@ -129,7 +143,7 @@ private:
     std::optional<std::int64_t> last_event_id_;
     asio::steady_timer ping_timer_;
     asio::steady_timer max_age_timer_;
-    std::deque<std::string> write_queue_;
+    std::deque<SharedFrame> write_queue_;
     std::size_t queued_bytes_ = 0;
     bool writing_ = false;
     bool closed_ = false;

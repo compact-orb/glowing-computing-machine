@@ -1396,6 +1396,128 @@ class TestControlServer(unittest.TestCase):
         s_ext.close()
         self.fix.stop()
 
+    def test_sse_shared_frame_cache_reconnect_and_zero_client_mutations(
+        self,
+    ) -> None:
+        self.fix = DaemonFixture(
+            extra_args=[
+                "--rate-limit-rps",
+                "0",
+                "--ping-interval-sec",
+                "0",
+            ]
+        )
+        self.fix.start()
+
+        tokens = []
+        for idx in range(1, 7):
+            st, _, reg = self.fix.request(
+                "POST",
+                "/v1/register",
+                body={
+                    "device_id": f"cache-peer-{idx}",
+                    "wg_p2p_pubkey": make_pubkey(100 + idx),
+                    "endpoint_ip": f"198.51.100.{idx}",
+                    "endpoint_port": 40000 + idx,
+                },
+                bearer=self.fix.boot_secret,
+            )
+            self.assertEqual(st, 200)
+            tokens.append(reg["bearer_token"])
+
+        # Mutations with zero SSE clients succeed and advance revision.
+        st, _, ep0 = self.fix.request(
+            "POST",
+            "/v1/endpoint",
+            body={
+                "endpoint_ip": "198.51.100.50",
+                "endpoint_port": 45000,
+            },
+            bearer=tokens[0],
+        )
+        self.assertEqual(st, 200)
+        rev_after_ep = ep0["revision"]
+
+        st, _, unreg = self.fix.request(
+            "POST",
+            "/v1/unregister",
+            bearer=tokens[5],
+        )
+        self.assertEqual(st, 200)
+        rev_cur = unreg["revision"]
+        self.assertGreater(rev_cur, rev_after_ep)
+
+        # Unregistered token is rejected on /v1/events.
+        st, _, s_bad, f_bad = self.fix.open_sse(tokens[5])
+        self.assertEqual(st, 401)
+        f_bad.close()
+        s_bad.close()
+
+        # Reconnect storm at unchanged revision returns identical snapshots.
+        streams = []
+        snapshots = []
+        for tok in tokens[:4]:
+            st, _, sock, fp = self.fix.open_sse(tok)
+            self.assertEqual(st, 200)
+            eid, ename, payload, is_comment = read_sse_event(
+                fp, timeout_sec=2.0
+            )
+            self.assertFalse(is_comment)
+            self.assertEqual(eid, rev_cur)
+            self.assertEqual(ename, "snapshot")
+            snapshots.append(payload)
+            streams.append((sock, fp))
+
+        for payload in snapshots[1:]:
+            self.assertEqual(payload, snapshots[0])
+        self.assertEqual(len(snapshots[0]["peers"]), 5)
+
+        # Matching Last-Event-ID returns ': connected\n\n'.
+        st, _, sock_match, fp_match = self.fix.open_sse(
+            tokens[4], last_event_id=str(rev_cur)
+        )
+        self.assertEqual(st, 200)
+        eid, ename, payload, is_comment = read_sse_event(
+            fp_match, timeout_sec=2.0
+        )
+        self.assertTrue(is_comment)
+        self.assertIsNone(eid)
+        self.assertIsNone(ename)
+        self.assertIsNone(payload)
+        streams.append((sock_match, fp_match))
+
+        # Subsequent endpoint update invalidates cache and broadcasts to all.
+        st, _, ep1 = self.fix.request(
+            "POST",
+            "/v1/endpoint",
+            body={
+                "endpoint_ip": "198.51.100.51",
+                "endpoint_port": 45001,
+            },
+            bearer=tokens[0],
+        )
+        self.assertEqual(st, 200)
+        new_rev = ep1["revision"]
+        self.assertGreater(new_rev, rev_cur)
+
+        for _, fp in streams:
+            eid, ename, payload, is_comment = read_sse_event(
+                fp, timeout_sec=2.0
+            )
+            self.assertFalse(is_comment)
+            self.assertEqual(eid, new_rev)
+            self.assertEqual(ename, "snapshot")
+            by_id = {p["device_id"]: p for p in payload["peers"]}
+            self.assertEqual(
+                by_id["cache-peer-1"]["endpoint_ip"], "198.51.100.51"
+            )
+            self.assertEqual(by_id["cache-peer-1"]["endpoint_port"], 45001)
+
+        for sock, fp in streams:
+            fp.close()
+            sock.close()
+        self.fix.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
