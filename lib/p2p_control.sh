@@ -38,11 +38,13 @@ _p2p_ip_in_subnet() {
     local cidr="${2:?missing cidr}"
     local net_str="${cidr%/*}"
     local prefix="${cidr#*/}"
+    [[ "${cidr}" == */* && "${prefix}" =~ ^[0-9]+$ ]] || return 1
+    ((10#${prefix} >= 0 && 10#${prefix} <= 32)) || return 1
     local ip_int net_int
     ipv4_to_int "${ip_str}" ip_int || return 1
     ipv4_to_int "${net_str}" net_int || return 1
     local host_mask
-    host_mask="$(ipv4_host_mask "${prefix}")"
+    ipv4_host_mask "${prefix}" host_mask
     local mask=$(((~host_mask) & 0xFFFFFFFF))
     (((ip_int & mask) == (net_int & mask)))
 }
@@ -311,17 +313,88 @@ _p2p_validate_and_filter_snapshot() {
     local own_pub="${2:-}"
     local p2p_subnet="${3:?missing p2p subnet}"
 
-    local filtered
-    filtered="$(
-        jq -c --arg own "${own_pub}" '
+    local net_str="${p2p_subnet%/*}"
+    local prefix="${p2p_subnet#*/}"
+    [[ "${p2p_subnet}" == */* && "${prefix}" =~ ^[0-9]+$ ]] || return 1
+    ((10#${prefix} >= 0 && 10#${prefix} <= 32)) || return 1
+    local net_int host_mask host_size
+    ipv4_to_int "${net_str}" net_int || return 1
+    ipv4_host_mask "${prefix}" host_mask
+    host_size=$((host_mask + 1))
+
+    local jq_out
+    jq_out="$(
+        jq -e -r -s \
+            --arg own "${own_pub}" \
+            --argjson net_int "${net_int}" \
+            --argjson host_size "${host_size}" '
+            def parse_ipv4:
+                if (type == "string") and test(
+                    "\\A(0|[1-9][0-9]{0,2})(\\.(0|[1-9][0-9]{0,2})){3}\\z"
+                ) then
+                    (split(".") | map(tonumber)) as $o |
+                    if ($o | all(. <= 255)) then $o else null end
+                else null end;
+            def ipv4_int:
+                (.[0] * 16777216) + (.[1] * 65536) + (.[2] * 256) + .[3];
+            def is_unicast:
+                .[0] != 0 and .[0] != 127 and .[0] < 224 and
+                ((.[0] == 169 and .[1] == 254) | not);
+            def valid_port:
+                if type == "number" then
+                    (floor == .) and . >= 1 and . <= 65535
+                elif type == "string" then
+                    test("\\A[0-9]+\\z") and
+                    (tonumber | . >= 1 and . <= 65535)
+                else false end;
+            def valid_peer:
+                type == "object" and
+                (.device_id | type == "string" and test(
+                    "\\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\z"
+                )) and
+                (.wg_p2p_pubkey | type == "string" and test(
+                    "\\A[A-Za-z0-9+/]{43}=\\z"
+                )) and
+                ((.assigned_ip | parse_ipv4) as $ai |
+                    $ai != null and
+                    ((($ai | ipv4_int) / $host_size) | floor) ==
+                    (($net_int / $host_size) | floor)) and
+                (
+                    ((.endpoint_ip == null or .endpoint_ip == "") and
+                     (.endpoint_port == null or .endpoint_port == "")) or
+                    ((.endpoint_ip | parse_ipv4) as $ei |
+                        $ei != null and ($ei | is_unicast) and
+                        (.endpoint_port | valid_port))
+                );
+            select(length == 1) | .[0] |
             select(
                 type == "object" and
                 .schema_version == 1 and
                 (.revision | type) == "number" and
                 (.revision | floor) == .revision and
                 .revision >= 0 and
-                (.revision | tostring | test("^[0-9]+$")) and
-                (.peers | type) == "array"
+                (.revision | tostring | test("\\A[0-9]+\\z")) and
+                (.p2p_port == null or (
+                    (.p2p_port | type) == "number" and
+                    (.p2p_port | floor) == .p2p_port and
+                    .p2p_port >= 1 and
+                    .p2p_port <= 65535
+                )) and
+                (.dns == null or (
+                    (.dns | type) == "object" and
+                    (.dns.domain == null or (
+                        (.dns.domain | type) == "string" and
+                        (.dns.domain | test("[\\r\\n]") | not)
+                    )) and
+                    (.dns.upstreams == null or (
+                        (.dns.upstreams | type) == "array" and
+                        all(.dns.upstreams[];
+                            type == "string" and length > 0 and
+                            (test("[\\r\\n]") | not))
+                    ))
+                )) and
+                (.peers | type) == "array" and
+                all(.peers[]; type == "object")
             ) |
             {
                 schema_version: 1,
@@ -329,76 +402,27 @@ _p2p_validate_and_filter_snapshot() {
                 dns: (.dns // null),
                 p2p_port: (.p2p_port // null),
                 peers: [.peers[] | select((.wg_p2p_pubkey // "") != $own)]
-            }
+            } |
+            select(all(.peers[]; valid_peer)) |
+            tojson,
+            (.dns.domain // ""),
+            ((.dns.upstreams // [])[])
         ' <<<"${raw_json}" 2>/dev/null
     )" || return 1
-    [[ -n "${filtered}" ]] || return 1
 
-    local p2p_port_val
-    p2p_port_val="$(
-        jq -r 'if .p2p_port == null then empty
-               elif (.p2p_port | type) == "number" and
-                    (.p2p_port | floor) == .p2p_port then
-                   (.p2p_port | tostring)
-               else "bad" end' <<<"${filtered}" 2>/dev/null
-    )" || return 1
-    if [[ -n "${p2p_port_val}" ]]; then
-        is_valid_port "${p2p_port_val}" || return 1
-    fi
-
-    local dns_dom
-    dns_dom="$(jq -r '.dns.domain // empty' <<<"${filtered}" 2>/dev/null)" ||
-        return 1
-    if [[ -n "${dns_dom}" ]]; then
-        is_valid_dns_domain "${dns_dom}" || return 1
-    fi
-    local ups_lines up_entry
-    ups_lines="$(
-        jq -r '(.dns.upstreams // [])[]? // empty' <<<"${filtered}" \
-            2>/dev/null
-    )" || return 1
-    while IFS= read -r up_entry; do
-        [[ -n "${up_entry}" ]] || continue
-        _validate_dns_upstream_entry "${up_entry}" || return 1
-    done <<<"${ups_lines}"
-
-    local peer_count rows
-    peer_count="$(jq -r '.peers | length' <<<"${filtered}" 2>/dev/null)" ||
-        return 1
-    if ((peer_count > 0)); then
-        rows="$(
-            jq -r '
-                .peers[] |
-                [
-                    (.device_id // ""),
-                    (.wg_p2p_pubkey // ""),
-                    (.assigned_ip // ""),
-                    (.endpoint_ip // ""),
-                    ((.endpoint_port // "") | tostring)
-                ] |
-                if any(.[]; test("[|\\r\\n]")) then
-                    error("delimiter")
-                else
-                    join("|")
-                end
-            ' <<<"${filtered}" 2>/dev/null
-        )" || return 1
-
-        local did pub aip ep_ip ep_port
-        while IFS='|' read -r did pub aip ep_ip ep_port; do
-            [[ -n "${did}${pub}${aip}${ep_ip}${ep_port}" ]] || continue
-            _p2p_is_valid_device_id "${did}" || return 1
-            is_valid_b64_key "${pub}" || return 1
-            [[ "${aip}" != */* ]] || return 1
-            is_valid_ipv4 "${aip}" || return 1
-            _p2p_ip_in_subnet "${aip}" "${p2p_subnet}" || return 1
-            if [[ -n "${ep_ip}" || -n "${ep_port}" ]]; then
-                [[ -n "${ep_ip}" && -n "${ep_port}" ]] || return 1
-                _p2p_is_valid_unicast_ipv4 "${ep_ip}" || return 1
-                is_valid_port "${ep_port}" || return 1
-            fi
-        done <<<"${rows}"
-    fi
+    local filtered="" dns_dom="" up_entry=""
+    {
+        IFS= read -r filtered || return 1
+        [[ -n "${filtered}" ]] || return 1
+        IFS= read -r dns_dom || true
+        if [[ -n "${dns_dom}" ]]; then
+            is_valid_dns_domain "${dns_dom}" || return 1
+        fi
+        while IFS= read -r up_entry; do
+            [[ -n "${up_entry}" ]] || continue
+            _validate_dns_upstream_entry "${up_entry}" || return 1
+        done
+    } <<<"${jq_out}"
 
     printf '%s\n' "${filtered}"
 }

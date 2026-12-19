@@ -719,9 +719,13 @@ std::optional<std::vector<PeerRecord>> Store::fetch_active_peers_locked(
     }
     StmtGuard st;
     const char *sql =
-        "SELECT device_id, wg_p2p_pubkey, assigned_ip, endpoint_ip, "
-        "endpoint_port, token_hash FROM devices WHERE revoked = 0 "
-        "ORDER BY assigned_ip ASC;";
+        token_hashes != nullptr
+            ? "SELECT device_id, wg_p2p_pubkey, assigned_ip, endpoint_ip, "
+              "endpoint_port, token_hash FROM devices WHERE revoked = 0 "
+              "ORDER BY assigned_ip ASC;"
+            : "SELECT device_id, wg_p2p_pubkey, assigned_ip, endpoint_ip, "
+              "endpoint_port FROM devices WHERE revoked = 0 "
+              "ORDER BY assigned_ip ASC;";
     if (sqlite3_prepare_v2(db_, sql, -1, &st.stmt, nullptr) != SQLITE_OK) {
         return std::nullopt;
     }
@@ -751,14 +755,16 @@ std::optional<std::int64_t> Store::current_revision() {
     return read_revision_locked();
 }
 
-std::optional<Snapshot> Store::get_snapshot() {
+std::optional<Snapshot> Store::get_snapshot(bool include_token_hashes) {
+    ++get_snapshot_calls_;
     Snapshot snap;
     TxGuard tx(db_);
     if (!tx.begin(nullptr, true)) {
         return std::nullopt;
     }
     auto rev = read_revision_locked();
-    auto peers = fetch_active_peers_locked(&snap.active_token_hashes);
+    auto peers = fetch_active_peers_locked(
+        include_token_hashes ? &snap.active_token_hashes : nullptr);
     if (!rev.has_value() || !peers.has_value() || !tx.commit(nullptr)) {
         return std::nullopt;
     }

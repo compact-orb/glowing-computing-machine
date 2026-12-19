@@ -339,25 +339,63 @@ _ws_fetch_inventory() {
     local pmap_f="$2"
     local locs_f="$3"
     local srvs_f="$4"
-    local rc=0 hc=""
 
-    hc="$(ws_http_call GET "PortMap" "${session_hash}" "${pmap_f}" \
-        --data-urlencode "version=6")" || rc=$?
-    ((rc == 0)) ||
-        die "PortMap request failed (curl exit ${rc}, HTTP ${hc:-000})."
-    hc="$(ws_http_call GET "Inventory/locations" "${session_hash}" \
-        "${locs_f}")" || rc=$?
-    ((rc == 0)) ||
-        die "Inventory/locations failed (curl exit ${rc}, HTTP ${hc:-000})."
-    hc="$(ws_http_call GET "Inventory/servers" "${session_hash}" \
-        "${srvs_f}")" || rc=$?
-    ((rc == 0)) ||
-        die "Inventory/servers failed (curl exit ${rc}, HTTP ${hc:-000})."
+    local pmap_hc_f="${pmap_f}.hc"
+    local locs_hc_f="${locs_f}.hc"
+    local srvs_hc_f="${srvs_f}.hc"
+    local pmap_pid="" locs_pid="" srvs_pid=""
+    local pmap_rc=0 locs_rc=0 srvs_rc=0
+    local pmap_hc="" locs_hc="" srvs_hc=""
+
+    ws_http_call GET "PortMap" "${session_hash}" "${pmap_f}" \
+        --data-urlencode "version=6" >"${pmap_hc_f}" &
+    pmap_pid=$!
+    ws_http_call GET "Inventory/locations" "${session_hash}" \
+        "${locs_f}" >"${locs_hc_f}" &
+    locs_pid=$!
+    ws_http_call GET "Inventory/servers" "${session_hash}" \
+        "${srvs_f}" >"${srvs_hc_f}" &
+    srvs_pid=$!
+
+    wait "${pmap_pid}" || pmap_rc=$?
+    wait "${locs_pid}" || locs_rc=$?
+    wait "${srvs_pid}" || srvs_rc=$?
+
+    if [[ -r "${pmap_hc_f}" ]]; then
+        pmap_hc="$(<"${pmap_hc_f}")"
+    fi
+    if [[ -r "${locs_hc_f}" ]]; then
+        locs_hc="$(<"${locs_hc_f}")"
+    fi
+    if [[ -r "${srvs_hc_f}" ]]; then
+        srvs_hc="$(<"${srvs_hc_f}")"
+    fi
+    force_remove "${pmap_hc_f}" "${locs_hc_f}" "${srvs_hc_f}"
+
+    ((pmap_rc == 0)) ||
+        die "PortMap request failed" \
+            "(curl exit ${pmap_rc}, HTTP ${pmap_hc:-000})."
+    ((locs_rc == 0)) ||
+        die "Inventory/locations failed" \
+            "(curl exit ${locs_rc}, HTTP ${locs_hc:-000})."
+    ((srvs_rc == 0)) ||
+        die "Inventory/servers failed" \
+            "(curl exit ${srvs_rc}, HTTP ${srvs_hc:-000})."
 
     local f
     for f in "${pmap_f}" "${locs_f}" "${srvs_f}"; do
         _ws_check_api_json "${f}"
     done
+}
+
+ws_fetch_inventory_dir() {
+    local session_hash="${1:?missing session hash}"
+    local inv_dir="${2:?missing inventory dir}"
+    create_directory "${inv_dir}"
+    _ws_fetch_inventory "${session_hash}" \
+        "${inv_dir}/portmap.json" \
+        "${inv_dir}/locs.json" \
+        "${inv_dir}/srvs.json"
 }
 
 ws_select_node() {
@@ -367,13 +405,23 @@ ws_select_node() {
     local is_prem="${4:-0}"
     local port_override="${5:-}"
     local out_file="${6:?missing out file}"
+    local inv_dir="${7:-}"
 
-    local tmp_dir
-    gcm_mktemp_dir tmp_dir
-    local pmap_f="${tmp_dir}/portmap.json"
-    local locs_f="${tmp_dir}/locs.json"
-    local srvs_f="${tmp_dir}/srvs.json"
-    _ws_fetch_inventory "${session_hash}" "${pmap_f}" "${locs_f}" "${srvs_f}"
+    local tmp_dir="" pmap_f="" locs_f="" srvs_f=""
+    if [[ -n "${inv_dir}" ]]; then
+        pmap_f="${inv_dir}/portmap.json"
+        locs_f="${inv_dir}/locs.json"
+        srvs_f="${inv_dir}/srvs.json"
+        [[ -r "${pmap_f}" && -r "${locs_f}" && -r "${srvs_f}" ]] ||
+            die "Pre-fetched inventory directory missing required JSON files."
+    else
+        gcm_mktemp_dir tmp_dir
+        pmap_f="${tmp_dir}/portmap.json"
+        locs_f="${tmp_dir}/locs.json"
+        srvs_f="${tmp_dir}/srvs.json"
+        _ws_fetch_inventory "${session_hash}" "${pmap_f}" "${locs_f}" \
+            "${srvs_f}"
+    fi
 
     jq \
         --arg loc_f "${location_filter}" \
@@ -389,8 +437,21 @@ ws_select_node() {
         (if $port_ovr != "" then ($port_ovr | tonumber)
          else ($wg.ports[0] | tonumber) end) as $port |
         ($loc_f | ascii_downcase) as $lf |
+        (reduce (
+          $srvs_a[0].data.servers[] |
+          select(
+            .dc_id != null and
+            ((.fd // 0) == 0) and
+            ((.[$use] // "") != "")
+          )
+        ) as $s ({}; .[($s.dc_id | tostring)] += [$s])) as $srv_by_dc |
         [
           $locs_a[0].data.locations[] as $l |
+          ($lf == "" or
+            (($l.country_code // "" | ascii_downcase) == $lf) or
+            (($l.short_name // "" | ascii_downcase) == $lf) or
+            (($l.name // "" | ascii_downcase) == $lf)
+          ) as $loc_match |
           $l.datacenters[] as $d |
           select(
             ($d.status == 1) and
@@ -398,21 +459,18 @@ ws_select_node() {
             ($is_prem == 1 or ($d.premium // 0) == 0) and
             (($d.wg_pubkey // "") != "")
           ) |
-          ($srvs_a[0].data.servers[] |
+          ($loc_match or
+            (($d.nick // "" | ascii_downcase) == $lf) or
+            (($d.city // "" | ascii_downcase) == $lf) or
+            (($d.iata // "" | ascii_downcase) == $lf)
+          ) as $dc_match |
+          (($srv_by_dc[($d.id | tostring)] // [])[] |
             select(
               .dc_id == $d.id and
-              ((.fd // 0) == 0) and
-              ((.[$use] // "") != "") and
-              ($lf == "" or
+              ($dc_match or
                 ((.host // "" | ascii_downcase) == $lf) or
                 ((.ip // "" | ascii_downcase) == $lf) or
-                ((.[$use] // "" | ascii_downcase) == $lf) or
-                (($d.nick // "" | ascii_downcase) == $lf) or
-                (($d.city // "" | ascii_downcase) == $lf) or
-                (($d.iata // "" | ascii_downcase) == $lf) or
-                (($l.country_code // "" | ascii_downcase) == $lf) or
-                (($l.short_name // "" | ascii_downcase) == $lf) or
-                (($l.name // "" | ascii_downcase) == $lf))
+                ((.[$use] // "" | ascii_downcase) == $lf))
             )
           ) as $s |
           {
@@ -450,8 +508,10 @@ ws_select_node() {
     is_valid_b64_key "${sel_pub}" || die "Invalid wg_pubkey from API."
     [[ "${sel_sv6}" =~ ^[01]$ ]] ||
         die "Invalid srv_ipv6 from API: ${sel_sv6}"
-    force_remove "${tmp_dir}"
-    gcm_pop_trap
+    if [[ -n "${tmp_dir}" ]]; then
+        force_remove "${tmp_dir}"
+        gcm_pop_trap
+    fi
 }
 
 _ws_is_valid_awg_h() {
@@ -574,97 +634,99 @@ ws_fetch_awg_params() {
         return 1
     fi
 
-    local now_s count=0
+    local now_s
     printf -v now_s '%(%s)T' -1
-    local valid_lines="${tmp_dir}/valid.jsonl"
-    if ! : >"${valid_lines}"; then
-        force_remove "${tmp_dir}"
-        gcm_pop_trap
-        _ws_fa_fail "${_fa_errvar}" "failed to initialize temp presets file"
-        return 1
-    fi
-    local row_json
-    while IFS= read -r row_json || [[ -n "${row_json}" ]]; do
-        [[ -n "${row_json}" ]] || continue
-        local title bad=0 fk fv
-        if ! title="$(
-            printf '%s' "${row_json}" | jq -r '(.title // "") + "X"' 2>/dev/null
-        )"; then
-            log_warn "Dropping AWG preset (failed to parse title)."
-            continue
-        fi
-        title="${title%X}"
-        for fk in id title h1 h2 h3 h4 i1 i2 i3 i4 i5; do
-            if ! fv="$(
-                printf '%s' "${row_json}" |
-                    jq -r --arg k "${fk}" '(.[$k] // "") + "X"' 2>/dev/null
-            )"; then
-                log_warn "Dropping AWG preset (failed to parse ${fk^^})."
-                bad=1
-                break
-            fi
-            fv="${fv%X}"
-            if [[ -n "${fv}" ]] &&
-                ! is_printable_single_line_ascii "${fv}" 4096; then
-                if [[ "${fk}" == "id" || "${fk}" == "title" ]]; then
-                    log_warn "Dropping AWG preset" \
-                        "(non-printable ${fk^^})."
-                else
-                    log_warn "Dropping AWG preset '${title}'" \
-                        "(non-printable ${fk^^})."
-                fi
-                bad=1
-                break
-            fi
-        done
-        if ((bad == 0)); then
-            if ! printf '%s\n' "${row_json}" >>"${valid_lines}"; then
-                force_remove "${tmp_dir}"
-                gcm_pop_trap
-                _ws_fa_fail "${_fa_errvar}" "failed to append preset row"
-                return 1
-            fi
-            count=$((count + 1))
-        fi
-    done < <(jq -c '
-        (.data.params // [])[] |
-        select((.id | type == "string") and (.title | type == "string")) |
-        {
-            id: .id,
-            title: .title,
-            countries: (if (.countries | type == "array")
-                        then [.countries[] | tostring] else [] end),
-            jc: ((.Jc // 0) | tonumber? // 0),
-            jmin: ((.Jmin // 0) | tonumber? // 0),
-            jmax: ((.Jmax // 0) | tonumber? // 0),
-            s1: ((.S1 // 0) | tonumber? // 0),
-            s2: ((.S2 // 0) | tonumber? // 0),
-            s3: ((.S3 // 0) | tonumber? // 0),
-            s4: ((.S4 // 0) | tonumber? // 0),
-            h1: (.H1 // "" | tostring),
-            h2: (.H2 // "" | tostring),
-            h3: (.H3 // "" | tostring),
-            h4: (.H4 // "" | tostring),
-            i1: (.I1 // "" | tostring),
-            i2: (.I2 // "" | tostring),
-            i3: (.I3 // "" | tostring),
-            i4: (.I4 // "" | tostring),
-            i5: (.I5 // "" | tostring)
-        }
-    ' "${raw_f}" 2>/dev/null || true)
-
-    if ((count < 1)); then
+    local parsed_f="${tmp_dir}/parsed.json"
+    if ! jq '
+        def valid_ascii:
+            . == "" or (
+                (utf8bytelength <= 4096) and
+                test("\\A[\u0020-\u007e]+\\z")
+            );
+        def check_fields:
+            [
+                "id", "title", "h1", "h2", "h3", "h4",
+                "i1", "i2", "i3", "i4", "i5"
+            ];
+        reduce (
+            (if (.data? | type == "object") and
+                (.data.params? | type == "array")
+             then .data.params else [] end)[] |
+            select(
+                (type == "object") and
+                (.id | type == "string") and
+                (.title | type == "string")
+            ) |
+            {
+                id: .id,
+                title: .title,
+                countries: (if (.countries | type == "array")
+                            then [.countries[] | tostring] else [] end),
+                jc: ((.Jc // 0) | tonumber? // 0),
+                jmin: ((.Jmin // 0) | tonumber? // 0),
+                jmax: ((.Jmax // 0) | tonumber? // 0),
+                s1: ((.S1 // 0) | tonumber? // 0),
+                s2: ((.S2 // 0) | tonumber? // 0),
+                s3: ((.S3 // 0) | tonumber? // 0),
+                s4: ((.S4 // 0) | tonumber? // 0),
+                h1: (.H1 // "" | tostring),
+                h2: (.H2 // "" | tostring),
+                h3: (.H3 // "" | tostring),
+                h4: (.H4 // "" | tostring),
+                i1: (.I1 // "" | tostring),
+                i2: (.I2 // "" | tostring),
+                i3: (.I3 // "" | tostring),
+                i4: (.I4 // "" | tostring),
+                i5: (.I5 // "" | tostring)
+            }
+        ) as $p (
+            {params: [], warnings: []};
+            (check_fields |
+                map(select(($p[.] | valid_ascii) | not)) | .[0]) as $bad |
+            if $bad == null then
+                .params += [$p]
+            elif ($bad == "id" or $bad == "title") then
+                .warnings += [
+                    "Dropping AWG preset" +
+                    " (non-printable \($bad | ascii_upcase))."
+                ]
+            else
+                .warnings += [
+                    "Dropping AWG preset \u0027\($p.title)\u0027" +
+                    " (non-printable \($bad | ascii_upcase))."
+                ]
+            end
+        )
+    ' "${raw_f}" >"${parsed_f}" 2>/dev/null; then
         force_remove "${tmp_dir}"
         gcm_pop_trap
         _ws_fa_fail "${_fa_errvar}" "no valid AmneziaWG presets returned"
         return 1
     fi
 
-    if ! jq --slurp \
+    local count=0 warn_msg
+    {
+        IFS= read -r count || count=0
+        while IFS= read -r warn_msg; do
+            if [[ -n "${warn_msg}" ]]; then
+                log_warn "${warn_msg}"
+            fi
+        done
+    } < <(jq -r '(.params | length), .warnings[]' "${parsed_f}" 2>/dev/null ||
+        true)
+
+    if ! [[ "${count}" =~ ^[0-9]+$ ]] || ((count < 1)); then
+        force_remove "${tmp_dir}"
+        gcm_pop_trap
+        _ws_fa_fail "${_fa_errvar}" "no valid AmneziaWG presets returned"
+        return 1
+    fi
+
+    if ! jq \
         --arg ver "${WS_AWG_VER}" \
         --argjson ts "${now_s}" \
-        '{awg_version: $ver, fetched_at: $ts, params: .}' \
-        "${valid_lines}" >"${_fa_out}"; then
+        '{awg_version: $ver, fetched_at: $ts, params: .params}' \
+        "${parsed_f}" >"${_fa_out}"; then
         force_remove "${tmp_dir}"
         gcm_pop_trap
         _ws_fa_fail "${_fa_errvar}" "failed to write normalized presets"
@@ -685,6 +747,86 @@ _ws_awg_cache_valid() {
     jq --exit-status \
         '(.params | type == "array") and ((.params | length) >= 1)' \
         "${cache_file}" >/dev/null 2>&1
+}
+
+_ws_awg_cache_is_fresh() {
+    local cache_file="${1:?missing cache file}"
+    _ws_awg_cache_valid "${cache_file}" || return 1
+    local now_s fetched_at age
+    printf -v now_s '%(%s)T' -1
+    fetched_at="$(jq -r '.fetched_at // 0' "${cache_file}" 2>/dev/null ||
+        printf '0')"
+    [[ "${fetched_at}" =~ ^[0-9]+$ ]] && ((fetched_at > 0)) || return 1
+    age=$((now_s - fetched_at))
+    ((age >= 0 && age < 300))
+}
+
+ws_prefetch_awg_presets() {
+    local sess_tok="${1:?missing session hash}"
+    local state_dir="${2:?missing state dir}"
+    local out_presets="${3:?missing out presets}"
+    local out_meta="${4:?missing out meta}"
+    local allow_reuse="${5:-1}"
+    local cache_file="${state_dir}/awg_presets.json"
+    local lock_file="${state_dir}/awg_presets.lock"
+
+    # Strict leaf lock: never acquire another lock inside awg_presets.lock.
+    with_flock "${lock_file}" _ws_awg_load_presets_locked \
+        "${sess_tok}" "${cache_file}" "${out_presets}" "${out_meta}" \
+        "${allow_reuse}"
+}
+
+ws_prefetch_tunnel_api() {
+    local session_hash="${1:?missing session hash}"
+    local inv_dir="${2:?missing inventory dir}"
+    local wg_pubkey="${3:?missing wg pubkey}"
+    local device_id="${4:?missing device id}"
+    local init_out="${5:?missing init output file}"
+    local state_dir="${6:-}"
+    local awg_presets_out="${7:-}"
+    local awg_meta_out="${8:-}"
+    local extra_pid="${9:-}"
+
+    local inv_pid="" init_pid="" awg_pid=""
+    local inv_rc=0 init_rc=0 awg_rc=0 extra_rc=0
+
+    (
+        gcm_init_traps
+        ws_fetch_inventory_dir "${session_hash}" "${inv_dir}"
+    ) &
+    inv_pid=$!
+
+    (
+        gcm_init_traps
+        ws_wg_init "${session_hash}" "${wg_pubkey}" "${device_id}" 0 \
+            "${init_out}"
+    ) &
+    init_pid=$!
+
+    if [[ -n "${state_dir}" && -n "${awg_presets_out}" &&
+        -n "${awg_meta_out}" ]] &&
+        ! _ws_awg_cache_is_fresh "${state_dir}/awg_presets.json"; then
+        (
+            gcm_init_traps
+            ws_prefetch_awg_presets "${session_hash}" "${state_dir}" \
+                "${awg_presets_out}" "${awg_meta_out}" 1
+        ) &
+        awg_pid=$!
+    fi
+
+    wait "${inv_pid}" || inv_rc=$?
+    wait "${init_pid}" || init_rc=$?
+    if [[ -n "${awg_pid}" ]]; then
+        wait "${awg_pid}" || awg_rc=$?
+    fi
+    if [[ -n "${extra_pid}" ]]; then
+        wait "${extra_pid}" || extra_rc=$?
+    fi
+
+    ((inv_rc == 0)) || return "${inv_rc}"
+    ((init_rc == 0)) || return "${init_rc}"
+    ((awg_rc == 0)) || return "${awg_rc}"
+    ((extra_rc == 0)) || return "${extra_rc}"
 }
 
 _ws_awg_load_presets_locked() {
@@ -744,18 +886,21 @@ ws_resolve_awg_preset() {
     local config_id_hint="${4:-}"
     local out_json="${5:?missing out json}"
     local allow_reuse="${6:-1}"
+    local pre_presets="${7:-}"
+    local pre_meta="${8:-}"
 
     local tmp_dir presets_f meta_f
     gcm_mktemp_dir tmp_dir
-    presets_f="${tmp_dir}/presets.json"
-    meta_f="${tmp_dir}/meta.txt"
-    local cache_file="${state_dir}/awg_presets.json"
-    local lock_file="${state_dir}/awg_presets.lock"
-
-    # Strict leaf lock: never acquire another lock inside awg_presets.lock.
-    with_flock "${lock_file}" _ws_awg_load_presets_locked \
-        "${sess_tok}" "${cache_file}" "${presets_f}" "${meta_f}" \
-        "${allow_reuse}"
+    if [[ -n "${pre_presets}" && -r "${pre_presets}" &&
+        -n "${pre_meta}" && -r "${pre_meta}" ]]; then
+        presets_f="${pre_presets}"
+        meta_f="${pre_meta}"
+    else
+        presets_f="${tmp_dir}/presets.json"
+        meta_f="${tmp_dir}/meta.txt"
+        ws_prefetch_awg_presets "${sess_tok}" "${state_dir}" \
+            "${presets_f}" "${meta_f}" "${allow_reuse}"
+    fi
 
     local source="" fetch_err=""
     {
@@ -1030,8 +1175,21 @@ ws_list_locations() {
         ($pmap_a[0].data.portmap[] | select(.heading == "WireGuard")) as $wg |
         ($wg.use // "") as $use |
         ($loc_f | ascii_downcase) as $lf |
+        (reduce (
+          $srvs_a[0].data.servers[] |
+          select(
+            .dc_id != null and
+            ((.fd // 0) == 0) and
+            ((.[$use] // "") != "")
+          )
+        ) as $s ({}; .[($s.dc_id | tostring)] += [$s])) as $srv_by_dc |
         [
           $locs_a[0].data.locations[] as $l |
+          ($lf == "" or
+            (($l.country_code // "" | ascii_downcase) == $lf) or
+            (($l.short_name // "" | ascii_downcase) == $lf) or
+            (($l.name // "" | ascii_downcase) == $lf)
+          ) as $loc_match |
           $l.datacenters[] as $d |
           select(
             ($d.status == 1) and
@@ -1039,21 +1197,18 @@ ws_list_locations() {
             ($is_prem == 1 or ($d.premium // 0) == 0) and
             (($d.wg_pubkey // "") != "")
           ) |
-          ($srvs_a[0].data.servers[] |
+          ($loc_match or
+            (($d.nick // "" | ascii_downcase) == $lf) or
+            (($d.city // "" | ascii_downcase) == $lf) or
+            (($d.iata // "" | ascii_downcase) == $lf)
+          ) as $dc_match |
+          (($srv_by_dc[($d.id | tostring)] // [])[] |
             select(
               .dc_id == $d.id and
-              ((.fd // 0) == 0) and
-              ((.[$use] // "") != "") and
-              ($lf == "" or
+              ($dc_match or
                 ((.host // "" | ascii_downcase) == $lf) or
                 ((.ip // "" | ascii_downcase) == $lf) or
-                ((.[$use] // "" | ascii_downcase) == $lf) or
-                (($d.nick // "" | ascii_downcase) == $lf) or
-                (($d.city // "" | ascii_downcase) == $lf) or
-                (($d.iata // "" | ascii_downcase) == $lf) or
-                (($l.country_code // "" | ascii_downcase) == $lf) or
-                (($l.short_name // "" | ascii_downcase) == $lf) or
-                (($l.name // "" | ascii_downcase) == $lf))
+                ((.[$use] // "" | ascii_downcase) == $lf))
             )
           ) as $s |
           {
