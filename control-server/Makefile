@@ -15,6 +15,8 @@ LDLIBS := -lsqlite3 -lcrypto -lpthread
 BIN := gcm-control
 TEST_BIN := test_store_asan
 UNIT_BIN := test_store
+SSE_TEST_BIN := test_sse_hub_asan
+SSE_UNIT_BIN := test_sse_hub
 SRCS := src/main.cpp src/store.cpp src/http_session.cpp
 OBJS := $(SRCS:.cpp=.o)
 SAN_OBJS := $(SRCS:.cpp=.asan.o)
@@ -44,11 +46,21 @@ $(UNIT_BIN): tests/test_store_asan.cpp src/store.o
 	$(CXX) $(CPPFLAGS) $(BASE_CXXFLAGS) $(CXXFLAGS) $(LDFLAGS) -Isrc \
 		-o $@ $^ $(LDLIBS)
 
-test: $(TEST_BIN) asan-bin
-	./$(TEST_BIN)
+$(SSE_TEST_BIN): tests/test_sse_hub_asan.cpp src/store.asan.o src/http_session.asan.o
+	$(CXX) $(CPPFLAGS) $(SAN_FLAGS) -Isrc -o $@ $^ $(LDLIBS)
 
-test-unit: $(UNIT_BIN)
+$(SSE_UNIT_BIN): tests/test_sse_hub_asan.cpp src/store.o src/http_session.o
+	$(CXX) $(CPPFLAGS) $(BASE_CXXFLAGS) $(CXXFLAGS) $(LDFLAGS) -Isrc \
+		-o $@ $^ $(LDLIBS)
+
+test: $(TEST_BIN) $(SSE_TEST_BIN) asan-bin
+	./$(TEST_BIN)
+	./$(SSE_TEST_BIN)
+
+test-unit: $(UNIT_BIN) $(SSE_UNIT_BIN)
 	./$(UNIT_BIN)
+	./$(SSE_UNIT_BIN)
 
 clean:
-	rm -f $(OBJS) $(SAN_OBJS) $(BIN) $(BIN)-asan $(TEST_BIN) $(UNIT_BIN)
+	rm -f $(OBJS) $(SAN_OBJS) $(BIN) $(BIN)-asan $(TEST_BIN) $(UNIT_BIN) \
+		$(SSE_TEST_BIN) $(SSE_UNIT_BIN)
