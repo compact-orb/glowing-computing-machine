@@ -230,6 +230,7 @@ class DaemonFixture:
         last_event_id: Optional[str] = None,
         request_id: Optional[str] = None,
         rcvbuf: Optional[int] = None,
+        headers: Optional[Dict[str, str]] = None,
     ) -> Tuple[int, Dict[str, str], socket.socket, object]:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         if rcvbuf is not None:
@@ -247,6 +248,9 @@ class DaemonFixture:
             lines.append(f"Last-Event-ID: {last_event_id}")
         if request_id is not None:
             lines.append(f"X-Request-Id: {request_id}")
+        if headers:
+            for k, v in headers.items():
+                lines.append(f"{k}: {v}")
         raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
         sock.sendall(raw_req)
 
@@ -739,21 +743,75 @@ class TestControlServer(unittest.TestCase):
         slow_sock.close()
         self.fix.cleanup()
 
-        # 3) Rate limiter triggers 429.
+        # 3) Rate limiter triggers 429 per client without starving other peers.
         self.fix = DaemonFixture(
-            extra_args=["--rate-limit-rps", "0.5", "--rate-limit-burst", "2"]
+            extra_args=["--rate-limit-rps", "0.5", "--rate-limit-burst", "3"]
         )
         self.fix.start()
+        st, _, reg_a = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": "rl-dev-a", "wg_p2p_pubkey": make_pubkey(91)},
+            headers={"X-Real-IP": "198.51.100.11"},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 200)
+        st, _, reg_b = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": "rl-dev-b", "wg_p2p_pubkey": make_pubkey(92)},
+            headers={"X-Real-IP": "198.51.100.22"},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 200)
+
         statuses = []
-        for _ in range(5):
+        for n in range(5):
             st, _, _ = self.fix.request(
                 "POST",
-                "/v1/register",
-                body=b"{",
-                bearer=self.fix.boot_secret,
+                "/v1/endpoint",
+                body={
+                    "endpoint_ip": "198.51.100.11",
+                    "endpoint_port": 52000 + n,
+                },
+                headers={"X-Real-IP": "198.51.100.11"},
+                bearer=reg_a["bearer_token"],
             )
             statuses.append(st)
         self.assertIn(429, statuses)
+
+        # Client A rotating X-Real-IP still hits per-device 429 after burst.
+        rot_statuses = []
+        for n in range(4):
+            st, _, _ = self.fix.request(
+                "POST",
+                "/v1/endpoint",
+                body={
+                    "endpoint_ip": "198.51.100.11",
+                    "endpoint_port": 52100 + n,
+                },
+                headers={"X-Real-IP": f"198.51.100.{50 + n}"},
+                bearer=reg_a["bearer_token"],
+            )
+            rot_statuses.append(st)
+        self.assertIn(429, rot_statuses)
+
+        # Client B remains unaffected on /v1/endpoint and /v1/events.
+        st, _, _ = self.fix.request(
+            "POST",
+            "/v1/endpoint",
+            body={"endpoint_ip": "198.51.100.22", "endpoint_port": 52200},
+            headers={"X-Real-IP": "198.51.100.22"},
+            bearer=reg_b["bearer_token"],
+        )
+        self.assertEqual(st, 200)
+        st, _, sse_sock, sse_fp = self.fix.open_sse(
+            reg_b["bearer_token"],
+            headers={"X-Real-IP": "198.51.100.22"},
+        )
+        self.assertEqual(st, 200)
+        sse_fp.close()
+        sse_sock.close()
         self.fix.stop()
 
     def test_security_depth_methods_chunked_and_last_event_id(self) -> None:

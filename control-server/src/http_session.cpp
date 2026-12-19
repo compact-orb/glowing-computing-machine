@@ -215,6 +215,43 @@ bool parse_x_real_ip_ipv4(const http::request<http::string_body> &req,
     return true;
 }
 
+std::optional<std::string_view> extract_rate_limit_ip(
+    const http::request<http::string_body> &req) {
+    if (req.count("X-Real-IP") != 1) {
+        return std::nullopt;
+    }
+    auto it = req.find("X-Real-IP");
+    if (it == req.end()) {
+        return std::nullopt;
+    }
+    std::string_view raw = to_sv(it->value());
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) {
+        raw.remove_suffix(1);
+    }
+    constexpr std::size_t kMaxRateLimitIpBytes = 64;
+    if (raw.empty() || raw.size() > kMaxRateLimitIpBytes) {
+        return std::nullopt;
+    }
+    constexpr std::string_view kV4Mapped = "::ffff:";
+    if (raw.size() > kV4Mapped.size()) {
+        bool match = true;
+        for (std::size_t i = 0; i < kV4Mapped.size(); ++i) {
+            if (std::tolower(static_cast<unsigned char>(raw[i])) !=
+                kV4Mapped[i]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            raw.remove_prefix(kV4Mapped.size());
+        }
+    }
+    return raw;
+}
+
 struct HttpError {
     http::status status;
     std::string code;
@@ -622,7 +659,7 @@ void SseSession::do_write() {
 HttpSession::HttpSession(stream_protocol::socket socket,
                          asio::any_io_executor db_exec, Store &store,
                          SseHub &hub, const ServerConfig &cfg,
-                         TokenBucket &limiter,
+                         KeyedRateLimiter &limiter,
                          std::shared_ptr<std::size_t> active_sessions)
     : socket_(std::move(socket)),
       db_exec_(std::move(db_exec)),
@@ -801,7 +838,7 @@ void HttpSession::handle_request(http::request<http::string_body> req) {
     const std::string req_id = sanitize_request_id(to_sv(req["X-Request-Id"]));
     const bool keep_alive = req.keep_alive();
 
-    if (!limiter_.consume()) {
+    if (!limiter_.consume_ip(extract_rate_limit_ip(req))) {
         send_error(http::status::too_many_requests, "rate_limited",
                    "Too many requests", req_id, keep_alive);
         return;
@@ -1092,6 +1129,9 @@ void HttpSession::handle_endpoint(const http::request<http::string_body> &req,
             if (!auth.ok) {
                 err = HttpError{http::status::unauthorized, "invalid_token",
                                 "Invalid or removed bearer token"};
+            } else if (!self->limiter_.consume_device(auth.device_id)) {
+                err = HttpError{http::status::too_many_requests, "rate_limited",
+                                "Too many requests"};
             } else if (pre_device_err.has_value()) {
                 err = std::move(pre_device_err);
             } else if (req_device_id.has_value() &&
@@ -1266,6 +1306,9 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
             if (!auth.ok) {
                 err = HttpError{http::status::unauthorized, "invalid_token",
                                 "Invalid or removed bearer token"};
+            } else if (!self->limiter_.consume_device(auth.device_id)) {
+                err = HttpError{http::status::too_many_requests, "rate_limited",
+                                "Too many requests"};
             } else if (bad_last_event_id) {
                 err = HttpError{http::status::bad_request, "bad_request",
                                 "Invalid Last-Event-ID header"};
@@ -1419,6 +1462,9 @@ void HttpSession::handle_unregister(
             if (!auth.ok) {
                 err = HttpError{http::status::unauthorized, "invalid_token",
                                 "Invalid or removed bearer token"};
+            } else if (!self->limiter_.consume_device(auth.device_id)) {
+                err = HttpError{http::status::too_many_requests, "rate_limited",
+                                "Too many requests"};
             } else if (pre_device_err.has_value()) {
                 err = std::move(pre_device_err);
             } else if (req_device_id.has_value() &&

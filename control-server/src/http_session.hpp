@@ -15,6 +15,7 @@
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 
+#include "rate_limiter.hpp"
 #include "store.hpp"
 
 namespace gcm {
@@ -40,36 +41,8 @@ struct ServerConfig {
     std::size_t max_sse_queue_bytes = 256 * 1024;
     int ping_interval_sec = 20;
     int sse_max_age_sec = 0;
-    double rate_limit_rps = 50.0;
-    double rate_limit_burst = 100.0;
-};
-
-class TokenBucket {
-public:
-    TokenBucket(double rps, double burst)
-        : rps_(rps), burst_(burst), tokens_(burst),
-          last_(std::chrono::steady_clock::now()) {}
-
-    bool consume() {
-        if (rps_ <= 0.0) {
-            return true;
-        }
-        auto now = std::chrono::steady_clock::now();
-        double elapsed = std::chrono::duration<double>(now - last_).count();
-        last_ = now;
-        tokens_ = std::min(burst_, tokens_ + elapsed * rps_);
-        if (tokens_ < 1.0) {
-            return false;
-        }
-        tokens_ -= 1.0;
-        return true;
-    }
-
-private:
-    double rps_;
-    double burst_;
-    double tokens_;
-    std::chrono::steady_clock::time_point last_;
+    double rate_limit_rps = 10.0;
+    double rate_limit_burst = 30.0;
 };
 
 using SharedFrame = std::shared_ptr<const std::string>;
@@ -162,7 +135,7 @@ class HttpSession : public std::enable_shared_from_this<HttpSession> {
 public:
     HttpSession(stream_protocol::socket socket, asio::any_io_executor db_exec,
                 Store &store, SseHub &hub, const ServerConfig &cfg,
-                TokenBucket &limiter,
+                KeyedRateLimiter &limiter,
                 std::shared_ptr<std::size_t> active_sessions = {});
     ~HttpSession();
 
@@ -196,7 +169,7 @@ private:
     Store &store_;
     SseHub &hub_;
     const ServerConfig &cfg_;
-    TokenBucket &limiter_;
+    KeyedRateLimiter &limiter_;
     asio::steady_timer read_timer_;
     std::uint64_t read_gen_ = 0;
     std::shared_ptr<std::size_t> active_sessions_;
