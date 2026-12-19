@@ -526,6 +526,235 @@ fi
 _stop_awg_srv
 awg_srv_pid=""
 
+# 5d. jq spawn-count & NUL-delimiter edge-case regression tests.
+awg_reg_dir="${tmp_dir}/awg_reg"
+create_directory "${awg_reg_dir}"
+reg_presets="${awg_reg_dir}/presets.json"
+reg_meta="${awg_reg_dir}/meta.txt"
+printf 'api\n\n' >"${reg_meta}"
+cat >"${reg_presets}" <<'JSON'
+{
+  "fetched_at": 1700000000,
+  "params": [
+    {
+      "id": "p_edge",
+      "title": "Spaced  Title",
+      "jc": 4,
+      "jmin": 40,
+      "jmax": 70,
+      "s1": 15,
+      "s2": 30,
+      "s3": 0,
+      "s4": 16,
+      "h1": "100-200",
+      "h2": "",
+      "h3": "300-400",
+      "h4": "",
+      "i1": "",
+      "i2": "  <r 4>  ",
+      "i3": "",
+      "i4": "",
+      "i5": "<t>"
+    }
+  ]
+}
+JSON
+
+reg_out_no_ovr="${awg_reg_dir}/res_no_ovr.json"
+: >"${jq_count_file}"
+PATH="${jq_wrap_dir}:${PATH}" \
+    ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${awg_reg_dir}" \
+    "p_edge" "" "${reg_out_no_ovr}" 1 "${reg_presets}" "${reg_meta}"
+reg_cnt_no_ovr="$(wc -l <"${jq_count_file}")"
+if ((reg_cnt_no_ovr > 2)); then
+    die "Expected <=2 jq calls in ws_resolve_awg_preset (no ovr), got" \
+        "${reg_cnt_no_ovr}"
+fi
+_assert_eq "Spaced  Title" "$("${real_jq}" -r '.title' "${reg_out_no_ovr}")" \
+    "title with spaces preserved"
+_assert_eq "" "$("${real_jq}" -r '.h2' "${reg_out_no_ovr}")" \
+    "empty h2 preserved"
+_assert_eq "300-400" "$("${real_jq}" -r '.h3' "${reg_out_no_ovr}")" \
+    "h3 after empty h2 not shifted"
+_assert_eq "" "$("${real_jq}" -r '.i1' "${reg_out_no_ovr}")" \
+    "empty i1 preserved"
+_assert_eq "  <r 4>  " "$("${real_jq}" -r '.i2' "${reg_out_no_ovr}")" \
+    "i2 with leading/trailing spaces preserved"
+_assert_eq "<t>" "$("${real_jq}" -r '.i5' "${reg_out_no_ovr}")" \
+    "i5 after empty i3/i4 not shifted"
+_assert_eq "[]" "$("${real_jq}" -c '.overrides' "${reg_out_no_ovr}")" \
+    "empty overrides array"
+
+reg_out_ovr="${awg_reg_dir}/res_ovr.json"
+: >"${jq_count_file}"
+PATH="${jq_wrap_dir}:${PATH}" \
+    WS_AWG_JC=7 WS_AWG_I1="<r 8>" WS_AWG_I5="<c>" \
+    ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${awg_reg_dir}" \
+    "p_edge" "" "${reg_out_ovr}" 1 "${reg_presets}" "${reg_meta}"
+reg_cnt_ovr="$(wc -l <"${jq_count_file}")"
+if ((reg_cnt_ovr > 2)); then
+    die "Expected <=2 jq calls in ws_resolve_awg_preset (ovr), got" \
+        "${reg_cnt_ovr}"
+fi
+_assert_eq '["WS_AWG_JC","WS_AWG_I1","WS_AWG_I5"]' \
+    "$("${real_jq}" -c '.overrides' "${reg_out_ovr}")" \
+    "overrides array order and values preserved"
+_assert_eq "7" "$("${real_jq}" -r '.jc' "${reg_out_ovr}")" \
+    "overridden jc preserved"
+_assert_eq "<r 8>" "$("${real_jq}" -r '.i1' "${reg_out_ovr}")" \
+    "overridden i1 preserved"
+_assert_eq "<c>" "$("${real_jq}" -r '.i5' "${reg_out_ovr}")" \
+    "overridden i5 preserved"
+
+# _apply_outer_wg_link jq spawn count, config output, and combined counts.
+reg_priv="${awg_reg_dir}/priv.key"
+reg_psk="${awg_reg_dir}/psk.key"
+printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n' >"${reg_priv}"
+printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\n' >"${reg_psk}"
+reg_peer="CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC="
+reg_conf_cap="${awg_reg_dir}/captured.conf"
+
+(
+    gcm_init_traps
+    # shellcheck source=../lib/netns_wg.sh
+    source "${REPO_ROOT}/lib/netns_wg.sh"
+    _run_wg_kind() {
+        cp -- "${4}" "${reg_conf_cap}"
+        return 0
+    }
+
+    : >"${jq_count_file}"
+    PATH="${jq_wrap_dir}:${PATH}" \
+        _apply_outer_wg_link "ws-inet" "amneziawg" "0x51801" \
+        "${reg_priv}" "${reg_psk}" "${reg_peer}" \
+        "198.51.100.1" "51820" "0.0.0.0/0" "${reg_out_ovr}"
+    apply_cnt="$(wc -l <"${jq_count_file}")"
+    _assert_eq "1" "${apply_cnt}" "_apply_outer_wg_link spawns exactly 1 jq"
+
+    : >"${jq_count_file}"
+    PATH="${jq_wrap_dir}:${PATH}" \
+        WS_AWG_JC=7 WS_AWG_I1="<r 8>" WS_AWG_I5="<c>" \
+        ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${awg_reg_dir}" \
+        "p_edge" "" "${reg_out_ovr}" 1 "${reg_presets}" "${reg_meta}"
+    PATH="${jq_wrap_dir}:${PATH}" \
+        _apply_outer_wg_link "ws-inet" "amneziawg" "0x51801" \
+        "${reg_priv}" "${reg_psk}" "${reg_peer}" \
+        "198.51.100.1" "51820" "0.0.0.0/0" "${reg_out_ovr}"
+    single_cnt="$(wc -l <"${jq_count_file}")"
+    _assert_eq "3" "${single_cnt}" "single-tunnel bringup spawns 3 jq"
+
+    PATH="${jq_wrap_dir}:${PATH}" \
+        _apply_outer_wg_link "ws-p2p" "amneziawg" "0x51802" \
+        "${reg_priv}" "${reg_psk}" "${reg_peer}" \
+        "198.51.100.2" "51820" "0.0.0.0/0" "${reg_out_ovr}"
+    dual_cnt="$(wc -l <"${jq_count_file}")"
+    _assert_eq "4" "${dual_cnt}" "dual-tunnel init spawns 4 jq"
+)
+
+reg_conf_txt="$(<"${reg_conf_cap}")"
+[[ "${reg_conf_txt}" == *$'Jc = 7\n'* &&
+    "${reg_conf_txt}" == *$'H1 = 100-200\n'* &&
+    "${reg_conf_txt}" == *$'H3 = 300-400\n'* &&
+    "${reg_conf_txt}" == *$'I1 = <r 8>\n'* &&
+    "${reg_conf_txt}" == *$'I2 =   <r 4>  \n'* &&
+    "${reg_conf_txt}" == *$'I5 = <c>\n'* &&
+    "${reg_conf_txt}" != *$'H2 ='* &&
+    "${reg_conf_txt}" != *$'I3 ='* ]] ||
+    die "Captured AWG config missing expected fields: ${reg_conf_txt}"
+
+# Delimiter edge cases: embedded/trailing newlines, tabs, and NUL rejection.
+reg_bad_nl="${awg_reg_dir}/bad_nl.json"
+printf '%s\n' \
+    '{"params":[{"id":"p1","title":"NL","jc":4,"jmin":40,"jmax":70,' \
+    '"i2":"line1\nline2","i3":"ok"}]}' >"${reg_bad_nl}"
+reg_err_log="${awg_reg_dir}/err.log"
+if (ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${awg_reg_dir}" \
+    "p1" "" "${awg_reg_dir}/bad.out" 1 "${reg_bad_nl}" "${reg_meta}") \
+    2>"${reg_err_log}"; then
+    die "ws_resolve_awg_preset should reject embedded newline in i2"
+fi
+[[ "$(<"${reg_err_log}")" == *"Invalid AWG I2"* ]] ||
+    die "Unexpected error for embedded newline: $(<"${reg_err_log}")"
+
+reg_bad_trail="${awg_reg_dir}/bad_trail.json"
+printf '%s\n' \
+    '{"params":[{"id":"p1","title":"Trail","jc":4,"jmin":40,"jmax":70,' \
+    '"i1":"<t>\n"}]}' >"${reg_bad_trail}"
+if (ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${awg_reg_dir}" \
+    "p1" "" "${awg_reg_dir}/bad.out" 1 "${reg_bad_trail}" "${reg_meta}") \
+    2>"${reg_err_log}"; then
+    die "ws_resolve_awg_preset should reject trailing newline in i1"
+fi
+[[ "$(<"${reg_err_log}")" == *"Invalid AWG I1"* ]] ||
+    die "Unexpected error for trailing newline: $(<"${reg_err_log}")"
+
+reg_bad_tab="${awg_reg_dir}/bad_tab.json"
+printf '%s\n' \
+    '{"params":[{"id":"p1","title":"Tab","jc":4,"jmin":40,"jmax":70,' \
+    '"i2":"a\tb","i3":"ok"}]}' >"${reg_bad_tab}"
+if (ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${awg_reg_dir}" \
+    "p1" "" "${awg_reg_dir}/bad.out" 1 "${reg_bad_tab}" "${reg_meta}") \
+    2>"${reg_err_log}"; then
+    die "ws_resolve_awg_preset should reject tab in i2"
+fi
+[[ "$(<"${reg_err_log}")" == *"Invalid AWG I2"* ]] ||
+    die "Unexpected error for tab in i2: $(<"${reg_err_log}")"
+
+reg_bad_nul="${awg_reg_dir}/bad_nul.json"
+printf '%s\n' \
+    '{"params":[{"id":"p1","title":"Nul","jc":4,"jmin":40,"jmax":70,' \
+    '"i3":"abc\u0000def"}]}' >"${reg_bad_nul}"
+if (ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${awg_reg_dir}" \
+    "p1" "" "${awg_reg_dir}/bad.out" 1 "${reg_bad_nul}" "${reg_meta}") \
+    2>"${reg_err_log}"; then
+    die "ws_resolve_awg_preset should reject embedded NUL byte"
+fi
+[[ "$(<"${reg_err_log}")" == *"NUL byte in AWG field"* ]] ||
+    die "Unexpected error for NUL byte: $(<"${reg_err_log}")"
+
+# _apply_outer_wg_link rejects embedded/trailing newlines & NUL before mktemp.
+reg_apply_tmp="${awg_reg_dir}/apply_tmp"
+create_directory "${reg_apply_tmp}"
+reg_apply_nl="${awg_reg_dir}/apply_nl.json"
+printf '{"jc":4,"jmin":40,"jmax":70,"i2":"line1\\nline2","i3":"ok"}\n' \
+    >"${reg_apply_nl}"
+if (
+    gcm_init_traps
+    # shellcheck source=../lib/netns_wg.sh
+    source "${REPO_ROOT}/lib/netns_wg.sh"
+    _run_wg_kind() { return 0; }
+    TMPDIR="${reg_apply_tmp}" \
+        _apply_outer_wg_link "ws-inet" "amneziawg" "0x51801" \
+        "${reg_priv}" "${reg_psk}" "${reg_peer}" \
+        "198.51.100.1" "51820" "0.0.0.0/0" "${reg_apply_nl}"
+) 2>"${reg_err_log}"; then
+    die "_apply_outer_wg_link should reject embedded newline in i2"
+fi
+[[ "$(<"${reg_err_log}")" == *"Non-printable AmneziaWG field I2"* ]] ||
+    die "Unexpected _apply_outer_wg_link NL error: $(<"${reg_err_log}")"
+_assert_eq "" "$(ls -A "${reg_apply_tmp}")" \
+    "no temp dir leaked on _apply_outer_wg_link NL error"
+
+reg_apply_nul="${awg_reg_dir}/apply_nul.json"
+printf '{"jc":4,"jmin":40,"jmax":70,"i3":"abc\\u0000def"}\n' \
+    >"${reg_apply_nul}"
+if (
+    gcm_init_traps
+    # shellcheck source=../lib/netns_wg.sh
+    source "${REPO_ROOT}/lib/netns_wg.sh"
+    _run_wg_kind() { return 0; }
+    TMPDIR="${reg_apply_tmp}" \
+        _apply_outer_wg_link "ws-inet" "amneziawg" "0x51801" \
+        "${reg_priv}" "${reg_psk}" "${reg_peer}" \
+        "198.51.100.1" "51820" "0.0.0.0/0" "${reg_apply_nul}"
+) 2>"${reg_err_log}"; then
+    die "_apply_outer_wg_link should reject embedded NUL byte"
+fi
+[[ "$(<"${reg_err_log}")" == *"NUL byte in AWG field"* ]] ||
+    die "Unexpected _apply_outer_wg_link NUL error: $(<"${reg_err_log}")"
+_assert_eq "" "$(ls -A "${reg_apply_tmp}")" \
+    "no temp dir leaked on _apply_outer_wg_link NUL error"
+
 # 6. Test tunnels.json persistence and DELETE /Session logout + purge.
 sample_tj='{"schema_version":1,"api_ips":["198.51.100.5"],"ws_inet":null}'
 tunnels_state_write "${st_a}" "${sample_tj}"

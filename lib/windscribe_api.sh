@@ -925,56 +925,90 @@ ws_resolve_awg_preset() {
         IFS= read -r fetch_err || true
     } <"${meta_f}"
 
-    local chosen_f="${tmp_dir}/chosen.json"
+    local use_sel=0
     if [[ -n "${preset_sel}" && "${source}" != "fallback" ]]; then
-        jq --arg sel "${preset_sel}" '
-            (.params) as $ps |
-            ([$ps[] | select(.id == $sel)][0] //
-             [$ps[] | select(.title == $sel)][0] //
-             [$ps[] | select((.title | ascii_downcase) ==
-                 ($sel | ascii_downcase))][0] //
-             empty)
-        ' "${presets_f}" >"${chosen_f}"
-        if [[ ! -s "${chosen_f}" ]]; then
+        use_sel=1
+    elif [[ -n "${preset_sel}" && "${source}" == "fallback" ]]; then
+        log_warn "Ignoring WS_AWG_PRESET='${preset_sel}' while using" \
+            "static fallback."
+    fi
+
+    local fields_f="${tmp_dir}/fields.nul"
+    jq -j \
+        --arg use_sel "${use_sel}" \
+        --arg sel "${preset_sel}" \
+        --arg hint "${config_id_hint}" '
+        (.params) as $ps |
+        (if $use_sel == "1" then
+            [$ps[] | select(.id == $sel)][0] //
+            [$ps[] | select(.title == $sel)][0] //
+            [$ps[] | select((.title | ascii_downcase) ==
+                ($sel | ascii_downcase))][0] //
+            empty
+         else
+            (if $hint != "" then [$ps[] | select(.id == $hint)][0]
+             else null end)
+            // $ps[0] // empty
+         end) |
+        [
+            (.id // ""),
+            (.title // ""),
+            (.jc // 0),
+            (.jmin // 0),
+            (.jmax // 0),
+            (.s1 // 0),
+            (.s2 // 0),
+            (.s3 // 0),
+            (.s4 // 0),
+            (.h1 // ""),
+            (.h2 // ""),
+            (.h3 // ""),
+            (.h4 // ""),
+            (.i1 // ""),
+            (.i2 // ""),
+            (.i3 // ""),
+            (.i4 // ""),
+            (.i5 // "")
+        ] | map(
+            tostring |
+            if contains("\u0000") then
+                error("NUL byte in AWG field")
+            else . end
+        ) | .[] | . + "\u0000"
+    ' "${presets_f}" >"${fields_f}" ||
+        die "Failed to parse AmneziaWG preset data."
+    if [[ ! -s "${fields_f}" ]]; then
+        if ((use_sel == 1)); then
             local avail
             avail="$(jq -r '.params | map("\(.id): \(.title)") | join(", ")' \
                 "${presets_f}")"
             die "Unknown WS_AWG_PRESET '${preset_sel}'. Available: ${avail}"
         fi
-    else
-        if [[ -n "${preset_sel}" && "${source}" == "fallback" ]]; then
-            log_warn "Ignoring WS_AWG_PRESET='${preset_sel}' while using" \
-                "static fallback."
-        fi
-        jq --arg hint "${config_id_hint}" '
-            (.params) as $ps |
-            (if $hint != "" then [$ps[] | select(.id == $hint)][0]
-             else null end)
-            // $ps[0] // empty
-        ' "${presets_f}" >"${chosen_f}"
+        die "No AmneziaWG preset available."
     fi
-    [[ -s "${chosen_f}" ]] || die "No AmneziaWG preset available."
 
     local -a ovr_keys=()
     local jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5 pid ptitle
-    pid="$(jq -r '.id' "${chosen_f}")"
-    ptitle="$(jq -r '.title' "${chosen_f}")"
-    jc="$(jq -r '.jc // 0' "${chosen_f}")"
-    jmin="$(jq -r '.jmin // 0' "${chosen_f}")"
-    jmax="$(jq -r '.jmax // 0' "${chosen_f}")"
-    s1="$(jq -r '.s1 // 0' "${chosen_f}")"
-    s2="$(jq -r '.s2 // 0' "${chosen_f}")"
-    s3="$(jq -r '.s3 // 0' "${chosen_f}")"
-    s4="$(jq -r '.s4 // 0' "${chosen_f}")"
-    h1="$(jq -r '.h1 // ""' "${chosen_f}")"
-    h2="$(jq -r '.h2 // ""' "${chosen_f}")"
-    h3="$(jq -r '.h3 // ""' "${chosen_f}")"
-    h4="$(jq -r '.h4 // ""' "${chosen_f}")"
-    i1="$(jq -r '.i1 // ""' "${chosen_f}")"
-    i2="$(jq -r '.i2 // ""' "${chosen_f}")"
-    i3="$(jq -r '.i3 // ""' "${chosen_f}")"
-    i4="$(jq -r '.i4 // ""' "${chosen_f}")"
-    i5="$(jq -r '.i5 // ""' "${chosen_f}")"
+    {
+        IFS= read -r -d '' pid &&
+            IFS= read -r -d '' ptitle &&
+            IFS= read -r -d '' jc &&
+            IFS= read -r -d '' jmin &&
+            IFS= read -r -d '' jmax &&
+            IFS= read -r -d '' s1 &&
+            IFS= read -r -d '' s2 &&
+            IFS= read -r -d '' s3 &&
+            IFS= read -r -d '' s4 &&
+            IFS= read -r -d '' h1 &&
+            IFS= read -r -d '' h2 &&
+            IFS= read -r -d '' h3 &&
+            IFS= read -r -d '' h4 &&
+            IFS= read -r -d '' i1 &&
+            IFS= read -r -d '' i2 &&
+            IFS= read -r -d '' i3 &&
+            IFS= read -r -d '' i4 &&
+            IFS= read -r -d '' i5
+    } <"${fields_f}" || die "Failed to read AmneziaWG preset fields."
 
     if [[ -n "${WS_AWG_JC:-}" ]]; then
         jc="${WS_AWG_JC}"
@@ -1030,11 +1064,6 @@ ws_resolve_awg_preset() {
         die "Merged AmneziaWG preset has no active obfuscation parameters."
     fi
 
-    local ovr_json="[]"
-    if ((${#ovr_keys[@]} > 0)); then
-        ovr_json="$(printf '%s\n' "${ovr_keys[@]}" |
-            jq -R . | jq -s .)"
-    fi
     local cfg_hash
     cfg_hash="$(config_awg_fingerprint)"
     jq --null-input \
@@ -1053,7 +1082,6 @@ ws_resolve_awg_preset() {
         --arg h1 "${h1}" --arg h2 "${h2}" --arg h3 "${h3}" --arg h4 "${h4}" \
         --arg i1 "${i1}" --arg i2 "${i2}" --arg i3 "${i3}" --arg i4 "${i4}" \
         --arg i5 "${i5}" \
-        --argjson overrides "${ovr_json}" \
         --arg config_hash "${cfg_hash}" \
         '{
             id: $id, title: $title, source: $source,
@@ -1062,8 +1090,8 @@ ws_resolve_awg_preset() {
             s1: $s1, s2: $s2, s3: $s3, s4: $s4,
             h1: $h1, h2: $h2, h3: $h3, h4: $h4,
             i1: $i1, i2: $i2, i3: $i3, i4: $i4, i5: $i5,
-            overrides: $overrides, config_hash: $config_hash
-        }' >"${out_json}"
+            overrides: $ARGS.positional, config_hash: $config_hash
+        }' --args "${ovr_keys[@]}" >"${out_json}"
     set_permissions 0600 "${out_json}"
     force_remove "${tmp_dir}"
     gcm_pop_trap
