@@ -444,6 +444,120 @@ _assert_fails "reject duplicate port in GCM_APPS_RUN_DIR" bash -c '
     _app_check_unique_slot "$3" "other" 3 "1080"
 ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
 
+# Caller APP_* and WS_* variables are preserved across apps.d/*.conf scans.
+cat >"${cfg_dir}/apps.d/beta.conf" <<'EOF'
+APP_SLOT=5
+APP_ALLOW_P2P=0
+APP_LOCAL_PORTS=7000
+WS_LOCATION=US
+WS_PORT=443
+EOF
+APP_ALLOW_P2P="1"
+APP_LOCAL_PORTS="8080,9090"
+APP_SLOT="1"
+WS_LOCATION="CA"
+WS_PORT="1194"
+_app_check_unique_slot "${cfg_dir}" "qbittorrent" 1 "8080,9090"
+_assert_eq "1" "${APP_ALLOW_P2P}" "preserve caller APP_ALLOW_P2P"
+_assert_eq "8080,9090" "${APP_LOCAL_PORTS}" "preserve caller APP_LOCAL_PORTS"
+_assert_eq "1" "${APP_SLOT}" "preserve caller APP_SLOT"
+_assert_eq "CA" "${WS_LOCATION}" "preserve caller WS_LOCATION"
+_assert_eq "1194" "${WS_PORT}" "preserve caller WS_PORT"
+rm -f -- "${cfg_dir}/apps.d/beta.conf"
+
+# Exact collision messages across .conf, .json, and .pending files.
+_assert_fails_msg() {
+    local label="$1"
+    local expected="$2"
+    shift 2
+    local out="" rc=0
+    out="$("$@" 2>&1)" || rc=$?
+    if ((rc == 0)); then
+        printf 'FAIL [%s]: expected non-zero exit\n' "${label}" >&2
+        exit 1
+    fi
+    if [[ "${out}" != *"${expected}"* ]]; then
+        printf 'FAIL [%s]: expected %q in %q\n' \
+            "${label}" "${expected}" "${out}" >&2
+        exit 1
+    fi
+}
+
+_assert_fails_msg "exact .conf slot msg" \
+    "Duplicate APP_SLOT=1 in ${cfg_dir}/apps.d/qbittorrent.conf" \
+    _app_check_unique_slot "${cfg_dir}" "other" 1 "3000"
+_assert_fails_msg "exact .conf port msg" \
+    "Duplicate APP_LOCAL_PORTS=8080 in ${cfg_dir}/apps.d/qbittorrent.conf" \
+    _app_check_unique_slot "${cfg_dir}" "other" 3 "8080"
+
+printf '{"name":"inflight","vp_if":"vp_4","ports":"4040"}\n' \
+    >"${apps_run_d}/inflight.pending"
+_assert_fails_msg "exact .json slot msg" \
+    "Duplicate APP_SLOT=2 in ${apps_run_d}/stale.json" \
+    bash -c '
+        export GCM_APPS_RUN_DIR="$2"
+        source "$1/lib/common.sh"
+        source "$1/lib/config.sh"
+        source "$1/lib/apps_pf.sh"
+        _app_check_unique_slot "$3" "other" 2 "3000"
+    ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
+_assert_fails_msg "exact .json port msg" \
+    "Duplicate APP_LOCAL_PORTS=1080 in ${apps_run_d}/stale.json" \
+    bash -c '
+        export GCM_APPS_RUN_DIR="$2"
+        source "$1/lib/common.sh"
+        source "$1/lib/config.sh"
+        source "$1/lib/apps_pf.sh"
+        _app_check_unique_slot "$3" "other" 3 "1080"
+    ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
+_assert_fails_msg "exact .pending slot msg" \
+    "Duplicate APP_SLOT=4 in ${apps_run_d}/inflight.pending" \
+    bash -c '
+        export GCM_APPS_RUN_DIR="$2"
+        source "$1/lib/common.sh"
+        source "$1/lib/config.sh"
+        source "$1/lib/apps_pf.sh"
+        _app_check_unique_slot "$3" "other" 4 "3000"
+    ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
+_assert_fails_msg "exact .pending port msg" \
+    "Duplicate APP_LOCAL_PORTS=4040 in ${apps_run_d}/inflight.pending" \
+    bash -c '
+        export GCM_APPS_RUN_DIR="$2"
+        source "$1/lib/common.sh"
+        source "$1/lib/config.sh"
+        source "$1/lib/apps_pf.sh"
+        _app_check_unique_slot "$3" "other" 3 "4040"
+    ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
+
+# Malformed JSON falls back to per-file jq without skipping valid files.
+printf '{malformed json\n' >"${apps_run_d}/zz_broken.json"
+_assert_fails_msg "malformed fallback preserves .json collision" \
+    "Duplicate APP_SLOT=2 in ${apps_run_d}/stale.json" \
+    bash -c '
+        export GCM_APPS_RUN_DIR="$2"
+        source "$1/lib/common.sh"
+        source "$1/lib/config.sh"
+        source "$1/lib/apps_pf.sh"
+        _app_check_unique_slot "$3" "other" 2 "3000"
+    ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
+_assert_fails_msg "malformed fallback preserves .pending collision" \
+    "Duplicate APP_LOCAL_PORTS=4040 in ${apps_run_d}/inflight.pending" \
+    bash -c '
+        export GCM_APPS_RUN_DIR="$2"
+        source "$1/lib/common.sh"
+        source "$1/lib/config.sh"
+        source "$1/lib/apps_pf.sh"
+        _app_check_unique_slot "$3" "other" 3 "4040"
+    ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
+bash -c '
+    export GCM_APPS_RUN_DIR="$2"
+    source "$1/lib/common.sh"
+    source "$1/lib/config.sh"
+    source "$1/lib/apps_pf.sh"
+    _app_check_unique_slot "$3" "fresh" 9 "9999"
+' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
+rm -f -- "${apps_run_d}/zz_broken.json" "${apps_run_d}/inflight.pending"
+
 # F-19: DoT with only IPv6 upstreams when has_v6=0 falls back to Robert @53.
 ub_v6only="$(
     WS_INET_ENABLED=1 _unbound_render_conf "dot" "gcm.internal" \

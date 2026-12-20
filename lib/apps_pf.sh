@@ -66,33 +66,63 @@ _app_check_unique_slot() {
         done
     fi
 
+    local saved_allow_p2p="${APP_ALLOW_P2P:-}"
+    local saved_local_ports="${APP_LOCAL_PORTS:-}"
+    local saved_slot="${APP_SLOT:-}"
+    local saved_ws_location="${WS_LOCATION:-}"
+    local saved_ws_port="${WS_PORT:-}"
+
     local f app_n prev_info prev_slot prev_ports
     for f in "${cfg_dir}/apps.d/"*.conf; do
         [[ -e "${f}" ]] || continue
         app_n="${f##*/}"
         app_n="${app_n%.conf}"
-        prev_info="$(
-            config_load_app "${f}" >/dev/null
-            printf '%s|%s' "${APP_SLOT:-}" "${APP_LOCAL_PORTS:-}"
-        )"
-        IFS='|' read -r prev_slot prev_ports <<<"${prev_info}"
+        config_load_app "${f}" >/dev/null
+        prev_slot="${APP_SLOT:-}"
+        prev_ports="${APP_LOCAL_PORTS:-}"
         _app_check_collision_entry "${f}" "${app_n}" "${target_name}" \
             "${target_slot}" "${prev_slot}" "${prev_ports}" used_ports
     done
+    APP_ALLOW_P2P="${saved_allow_p2p}"
+    APP_LOCAL_PORTS="${saved_local_ports}"
+    APP_SLOT="${saved_slot}"
+    WS_LOCATION="${saved_ws_location}"
+    WS_PORT="${saved_ws_port}"
+
     if [[ -d "${GCM_APPS_RUN_DIR}" ]]; then
-        local vp_if
+        local -a run_files=()
         for f in "${GCM_APPS_RUN_DIR}/"*.json \
             "${GCM_APPS_RUN_DIR}/"*.pending; do
-            [[ -r "${f}" ]] || continue
-            prev_info="$(
-                jq -r '[(.name // ""), (.vp_if // ""), (.ports // "")] |
-                    join("|")' "${f}" 2>/dev/null || true
-            )"
-            IFS='|' read -r app_n vp_if prev_ports <<<"${prev_info}"
-            prev_slot="${vp_if#vp_}"
-            _app_check_collision_entry "${f}" "${app_n}" "${target_name}" \
-                "${target_slot}" "${prev_slot}" "${prev_ports}" used_ports
+            [[ -r "${f}" ]] && run_files+=("${f}")
         done
+        if ((${#run_files[@]} > 0)); then
+            local jq_filter
+            jq_filter='[input_filename, (.name // ""),'
+            jq_filter+=' (.vp_if // ""), (.ports // "")] | join("|")'
+            local -a run_records=()
+            local batch_out=""
+            if batch_out="$(
+                jq -r "${jq_filter}" "${run_files[@]}" 2>/dev/null
+            )"; then
+                if [[ -n "${batch_out}" ]]; then
+                    mapfile -t run_records <<<"${batch_out}"
+                fi
+            else
+                local rec=""
+                for f in "${run_files[@]}"; do
+                    rec="$(jq -r "${jq_filter}" "${f}" 2>/dev/null || true)"
+                    [[ -n "${rec}" ]] && run_records+=("${rec}")
+                done
+            fi
+            local src vp_if
+            for prev_info in "${run_records[@]}"; do
+                IFS='|' read -r src app_n vp_if prev_ports <<<"${prev_info}"
+                prev_slot="${vp_if#vp_}"
+                _app_check_collision_entry "${src}" "${app_n}" \
+                    "${target_name}" "${target_slot}" "${prev_slot}" \
+                    "${prev_ports}" used_ports
+            done
+        fi
     fi
 }
 
@@ -147,17 +177,21 @@ _app_sync_root_nft() {
     batch+=" { type nat hook postrouting priority 100; }"$'\n'
     batch+="flush chain ${GCM_APPS_NFT_TABLE} nat_post"$'\n'
 
-    for f in "${state_files[@]}"; do
-        local app_info vp_if app_ip allow_p2p ports_csv
-        app_info="$(
-            jq -r '[(.vp_if // ""), (.app_ip // ""),
-                ((.allow_p2p // "") | tostring), (.ports // "")] |
-                if any(.[]; test("[|\\r\\n]")) then
-                    error("delimiter")
-                else
-                    join("|")
-                end' "${f}"
-        )"
+    local jq_filter
+    jq_filter='[(.vp_if // ""), (.app_ip // ""),'
+    jq_filter+=' ((.allow_p2p // "") | tostring), (.ports // "")] |'
+    jq_filter+=' if any(.[]; test("[|\\r\\n]")) then'
+    jq_filter+=' error("delimiter") else join("|") end'
+    local batch_out=""
+    batch_out="$(jq -r "${jq_filter}" "${state_files[@]}")" || return 1
+    local -a app_records=()
+    if [[ -n "${batch_out}" ]]; then
+        mapfile -t app_records <<<"${batch_out}"
+    fi
+
+    local app_info
+    for app_info in "${app_records[@]}"; do
+        local vp_if app_ip allow_p2p ports_csv
         IFS='|' read -r vp_if app_ip allow_p2p ports_csv <<<"${app_info}"
 
         if [[ "${allow_p2p}" == "1" ]]; then

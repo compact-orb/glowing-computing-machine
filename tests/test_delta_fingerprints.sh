@@ -123,6 +123,7 @@ elif [[ "${1:-}" == "-f" && "${2:-}" == "-" ]]; then
         : >"${MOCK_STATE_DIR}/nft_gcm"
     elif [[ "${body}" == *"inet gcm_apps"* ]]; then
         printf 'nft_apps_flush\n' >>"${MOCK_CALL_LOG}"
+        printf '%s\n' "${body}" >"${MOCK_STATE_DIR}/nft_apps_last"
         : >"${MOCK_STATE_DIR}/nft_gcm_apps"
     else
         printf 'nft_other\n' >>"${MOCK_CALL_LOG}"
@@ -304,7 +305,8 @@ cat >"${stub_bin}/jq" <<'EOF'
 set -euo pipefail
 is_app_call=0
 for arg in "$@"; do
-    if [[ "${arg}" == "${GCM_APPS_RUN_DIR}/"*.json ]]; then
+    if [[ "${arg}" == "${GCM_APPS_RUN_DIR}/"*.json ||
+        "${arg}" == "${GCM_APPS_RUN_DIR}/"*.pending ]]; then
         printf 'jq_app %s\n' "${arg##*/}" >>"${MOCK_CALL_LOG}"
         is_app_call=1
     elif [[ "${arg}" == *"/peers.json" ]]; then
@@ -1035,7 +1037,93 @@ _reset_log
 _app_reconcile_active "${cfg_dir}"
 _assert_eq 4 "$(_count_calls '^ip_link_kind ws-pf$')" \
     "malformed app json does not abort valid app reconciliation"
-rm -f "${apps_dir}/zz_broken.json" "${apps_dir}/app2.json" \
+rm -f "${apps_dir}/zz_broken.json"
+
+# === Test 14: Batched _app_sync_root_nft & _app_check_unique_slot ===
+_gcm_fp_clear apps_nft
+_reset_log
+_app_sync_root_nft "${cfg_dir}"
+_assert_eq 1 "$(_count_calls '^jq_app_exec$')" \
+    "multi-app _app_sync_root_nft parses all 4 *.json in one jq call"
+_assert_eq 1 "$(_count_calls '^nft_apps_flush$')" \
+    "multi-app _app_sync_root_nft applies nft batch once"
+
+# Verify byte-for-byte nft -f - batch parity across all 4 apps in LC_ALL=C order
+expected_nft="${tmp_dir}/expected_apps_nft"
+{
+    printf 'add table inet gcm_apps\n'
+    printf 'add chain inet gcm_apps forward'
+    printf ' { type filter hook forward priority -12; policy accept; }\n'
+    printf 'flush chain inet gcm_apps forward\n'
+    printf 'add chain inet gcm_apps nat_pre'
+    printf ' { type nat hook prerouting priority -100; }\n'
+    printf 'flush chain inet gcm_apps nat_pre\n'
+    printf 'add chain inet gcm_apps nat_out'
+    printf ' { type nat hook output priority -100; }\n'
+    printf 'flush chain inet gcm_apps nat_out\n'
+    printf 'add chain inet gcm_apps nat_post'
+    printf ' { type nat hook postrouting priority 100; }\n'
+    printf 'flush chain inet gcm_apps nat_post\n'
+    for slot in 1 2 3 4; do
+        a_ip="169.254.240.$((slot * 4 + 2))"
+        if ((slot == 1)); then
+            port="8080"
+        else
+            port="$((8000 + slot))"
+        fi
+        printf 'add rule inet gcm_apps forward iifname "vp_%d"' "${slot}"
+        printf ' oifname "wg-p2p" ip saddr %s ip daddr 198.19.240.0/24' \
+            "${a_ip}"
+        printf ' counter accept\n'
+        printf 'add rule inet gcm_apps forward iifname "wg-p2p"'
+        printf ' oifname "vp_%d" ip saddr 198.19.240.0/24 ip daddr %s' \
+            "${slot}" "${a_ip}"
+        printf ' counter accept\n'
+        printf 'add rule inet gcm_apps nat_post iifname "vp_%d"' "${slot}"
+        printf ' oifname "wg-p2p" ip saddr %s ip daddr 198.19.240.0/24' \
+            "${a_ip}"
+        printf ' snat ip to 198.19.240.9\n'
+        printf 'add rule inet gcm_apps forward iifname "vp_%d"' "${slot}"
+        printf ' counter drop\n'
+        printf 'add rule inet gcm_apps forward oifname "vp_%d"' "${slot}"
+        printf ' counter drop\n'
+        printf 'add rule inet gcm_apps nat_out ip daddr 127.0.0.1'
+        printf ' tcp dport %s dnat ip to %s:%s\n' "${port}" "${a_ip}" "${port}"
+        printf 'add rule inet gcm_apps nat_pre iifname "wg-p2p"'
+        printf ' ip daddr 198.19.240.9 tcp dport %s' "${port}"
+        printf ' dnat ip to %s:%s\n' "${a_ip}" "${port}"
+        printf 'add rule inet gcm_apps nat_out ip daddr 198.19.240.9'
+        printf ' tcp dport %s dnat ip to %s:%s\n' "${port}" "${a_ip}" "${port}"
+        printf 'add rule inet gcm_apps nat_post oifname "vp_%d"' "${slot}"
+        printf ' ip saddr != 198.19.240.0/24 ip daddr %s masquerade\n' \
+            "${a_ip}"
+    done
+} >"${expected_nft}"
+"${REAL_CMP}" -s "${expected_nft}" "${state_mock}/nft_apps_last" || {
+    printf 'FAIL [nft batch parity]: output differed\n' >&2
+    diff -u "${expected_nft}" "${state_mock}/nft_apps_last" >&2 || true
+    exit 1
+}
+
+# _app_check_unique_slot parses all 4 runtime files in 1 jq call
+_reset_log
+_app_check_unique_slot "${cfg_dir}" "app5" 5 "8005"
+_assert_eq 1 "$(_count_calls '^jq_app_exec$')" \
+    "multi-app _app_check_unique_slot parses 4 runtime files in one jq call"
+
+# _app_sync_root_nft fails fast on delimiter injection without calling nft
+printf '{"vp_if":"vp_9|bad","app_ip":"169.254.240.38","allow_p2p":1}\n' \
+    >"${apps_dir}/zz_delim.json"
+_gcm_fp_clear apps_nft
+_reset_log
+delim_rc=0
+(_app_sync_root_nft "${cfg_dir}") >/dev/null 2>&1 &
+wait "$!" || delim_rc=$?
+_assert_gt 0 "${delim_rc}" \
+    "_app_sync_root_nft exits non-zero on delimiter injection"
+_assert_eq 0 "$(_count_calls '^nft_apps_flush$')" \
+    "_app_sync_root_nft aborts before nft -f - on delimiter error"
+rm -f "${apps_dir}/zz_delim.json" "${apps_dir}/app2.json" \
     "${apps_dir}/app3.json" "${apps_dir}/app4.json"
 
 # wg_compute_outer_mtu reuses host MTU map and memoizes (endpoint, mark)
