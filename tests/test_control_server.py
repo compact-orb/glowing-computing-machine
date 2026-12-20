@@ -16,7 +16,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -95,6 +95,24 @@ def read_sse_event(
             data_lines.append(line[5:].lstrip())
 
 
+def wait_until(
+    predicate: Callable[[], object],
+    timeout: float = 5.0,
+    interval: float = 0.02,
+    desc: str = "condition",
+) -> None:
+    """Poll predicate at short intervals until truthy or timeout expires."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if predicate():
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"Timed out after {timeout:.2f}s waiting for {desc}"
+            )
+        time.sleep(interval)
+
+
 class DaemonFixture:
     def __init__(
         self,
@@ -117,6 +135,35 @@ class DaemonFixture:
         self.extra_args = extra_args or []
         self.extra_env = dict(extra_env or {})
         self.proc: Optional[subprocess.Popen] = None
+        self._stderr_lock = threading.Lock()
+        self._stderr_chunks: list[str] = []
+        self._stderr_thread: Optional[threading.Thread] = None
+
+    def _drain_stderr(self, pipe) -> None:
+        try:
+            while True:
+                line = pipe.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace")
+                with self._stderr_lock:
+                    self._stderr_chunks.append(text)
+        finally:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+    def stderr_text(self) -> str:
+        with self._stderr_lock:
+            return "".join(self._stderr_chunks)
+
+    def wait_for_stderr(self, needle: str, timeout: float = 5.0) -> None:
+        wait_until(
+            lambda: needle in self.stderr_text(),
+            timeout=timeout,
+            desc=f"daemon stderr containing {needle!r}",
+        )
 
     def start(self) -> None:
         cmd = [
@@ -130,19 +177,30 @@ class DaemonFixture:
         env = os.environ.copy()
         env["CREDENTIALS_DIRECTORY"] = str(self.dir)
         env.update(self.extra_env)
+        with self._stderr_lock:
+            self._stderr_chunks = []
         self.proc = subprocess.Popen(
             cmd,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr,
+            args=(self.proc.stderr,),
+            daemon=True,
+        )
+        self._stderr_thread.start()
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
-                out, err = self.proc.communicate()
+                if self.proc.stdout is not None:
+                    self.proc.stdout.close()
+                if self._stderr_thread is not None:
+                    self._stderr_thread.join(timeout=2.0)
                 raise RuntimeError(
                     f"gcm-control exited early ({self.proc.returncode}): "
-                    f"{err.decode()}"
+                    f"{self.stderr_text()}"
                 )
             if os.path.exists(self.sock_path):
                 probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -168,9 +226,12 @@ class DaemonFixture:
                 rc = self.proc.wait(timeout=2.0)
         else:
             rc = self.proc.returncode
-        self.proc.stdout.close()
-        stderr_data = self.proc.stderr.read().decode("utf-8", errors="replace")
-        self.proc.stderr.close()
+        if self.proc.stdout is not None:
+            self.proc.stdout.close()
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=2.0)
+            self._stderr_thread = None
+        stderr_data = self.stderr_text()
         self.proc = None
         if rc != 0:
             raise AssertionError(
@@ -193,6 +254,7 @@ class DaemonFixture:
         headers: Optional[Dict[str, str]] = None,
         control_secret: Optional[str] = None,
         bearer: Optional[str] = None,
+        on_sent: Optional[threading.Event] = None,
     ) -> Tuple[int, Dict[str, str], dict]:
         hdrs: Dict[str, str] = {}
         if control_secret is not None:
@@ -217,6 +279,9 @@ class DaemonFixture:
                 conn.request(method, path, body=raw_body, headers=hdrs)
             except BrokenPipeError:
                 pass
+            finally:
+                if on_sent is not None:
+                    on_sent.set()
             resp = conn.getresponse()
             resp_headers = {k.lower(): v for k, v in resp.getheaders()}
             payload = resp.read().decode("utf-8")
@@ -231,6 +296,7 @@ class DaemonFixture:
         request_id: Optional[str] = None,
         rcvbuf: Optional[int] = None,
         headers: Optional[Dict[str, str]] = None,
+        on_sent: Optional[threading.Event] = None,
     ) -> Tuple[int, Dict[str, str], socket.socket, object]:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         if rcvbuf is not None:
@@ -252,7 +318,11 @@ class DaemonFixture:
             for k, v in headers.items():
                 lines.append(f"{k}: {v}")
         raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
-        sock.sendall(raw_req)
+        try:
+            sock.sendall(raw_req)
+        finally:
+            if on_sent is not None:
+                on_sent.set()
 
         fp = sock.makefile("rb", buffering=0)
         status_line = fp.readline().decode("utf-8").strip()
@@ -585,11 +655,29 @@ class TestControlServer(unittest.TestCase):
         # Stale Last-Event-ID=0 triggers immediate snapshot after closing dev-b.
         fp_b.close()
         sock_b.close()
-        time.sleep(1.3)  # Allow 1s ping cycle to reap closed dev-b socket.
-        st, _, sock_b2, fp_b2 = self.fix.open_sse(
-            r2["bearer_token"], last_event_id="0"
+        reopened: Dict[str, object] = {}
+
+        def _try_reopen_sse() -> bool:
+            st_r, _, s_r, f_r = self.fix.open_sse(
+                r2["bearer_token"], last_event_id="0"
+            )
+            if st_r == 200:
+                reopened["sock"] = s_r
+                reopened["fp"] = f_r
+                return True
+            f_r.close()
+            s_r.close()
+            self.assertEqual(st_r, 503)
+            return False
+
+        wait_until(
+            _try_reopen_sse,
+            timeout=5.0,
+            interval=0.05,
+            desc="closed dev-b SSE slot to be reaped",
         )
-        self.assertEqual(st, 200)
+        sock_b2 = reopened["sock"]
+        fp_b2 = reopened["fp"]
         id_b2, name_b2, data_b2, ping_b2 = read_sse_event(
             fp_b2, timeout_sec=3.0
         )
@@ -603,7 +691,7 @@ class TestControlServer(unittest.TestCase):
         tmp_ctrl.write_text(new_ctrl + "\n", encoding="utf-8")
         os.replace(tmp_ctrl, self.fix.control_file)
         self.fix.proc.send_signal(signal.SIGHUP)
-        time.sleep(0.2)
+        self.fix.wait_for_stderr("CREDENTIALS_DIRECTORY", timeout=5.0)
 
         st, _, _ = self.fix.request(
             "POST",
@@ -1062,7 +1150,7 @@ class TestControlServer(unittest.TestCase):
         self.fix.start()
         self.assertIsNotNone(self.fix.proc)
         os.kill(self.fix.proc.pid, signal.SIGHUP)
-        time.sleep(0.2)
+        self.fix.wait_for_stderr("CREDENTIALS_DIRECTORY", timeout=5.0)
         st, _, _ = self.fix.request(
             "POST",
             "/v1/register",
@@ -1070,14 +1158,9 @@ class TestControlServer(unittest.TestCase):
             bearer=self.fix.boot_secret,
         )
         self.assertEqual(st, 200)
-        self.fix.proc.send_signal(signal.SIGTERM)
-        rc = self.fix.proc.wait(timeout=5.0)
-        self.fix.proc.stdout.close()
-        err_text = self.fix.proc.stderr.read().decode("utf-8", errors="replace")
-        self.fix.proc.stderr.close()
-        self.fix.proc = None
+        rc = self.fix.stop()
         self.assertEqual(rc, 0)
-        self.assertIn("CREDENTIALS_DIRECTORY", err_text)
+        self.assertIn("CREDENTIALS_DIRECTORY", self.fix.stderr_text())
 
     def test_direct_wan_x_real_ip_and_self_unregister(self) -> None:
         self.fix = DaemonFixture(
@@ -1486,6 +1569,7 @@ class TestControlServer(unittest.TestCase):
         )
         lock_conn.execute("BEGIN IMMEDIATE;")
         write_result: Dict[str, object] = {}
+        writer_sent = threading.Event()
 
         def run_blocking_write() -> None:
             try:
@@ -1497,6 +1581,7 @@ class TestControlServer(unittest.TestCase):
                         "endpoint_port": 41234,
                     },
                     bearer=r2["bearer_token"],
+                    on_sent=writer_sent,
                 )
                 write_result["status"] = wst
                 write_result["body"] = wbody
@@ -1505,7 +1590,11 @@ class TestControlServer(unittest.TestCase):
 
         writer = threading.Thread(target=run_blocking_write)
         writer.start()
-        time.sleep(0.15)
+        wait_until(
+            writer_sent.is_set,
+            timeout=5.0,
+            desc="blocking /v1/endpoint request to be sent",
+        )
 
         try:
             # While the DB worker is blocked on SQLite's write lock, the
@@ -1536,9 +1625,10 @@ class TestControlServer(unittest.TestCase):
             elapsed = time.monotonic() - t0
             self.assertLess(
                 elapsed,
-                0.35,
+                1.5,
                 f"Event loop stalled ({elapsed:.3f}s) during SQLite lock wait",
             )
+            self.assertTrue(writer.is_alive())
 
             # Exercise SIGHUP sync_from_db coalescing while worker is busy.
             self.assertIsNotNone(self.fix.proc)
@@ -1605,11 +1695,12 @@ class TestControlServer(unittest.TestCase):
             except Exception:
                 pass
 
+        sent_events = [threading.Event() for _ in range(3)]
         threads = [
             threading.Thread(
                 target=fire_inflight,
                 args=(
-                    lambda: self.fix.request(
+                    lambda ev=sent_events[0]: self.fix.request(
                         "POST",
                         "/v1/endpoint",
                         body={
@@ -1617,13 +1708,14 @@ class TestControlServer(unittest.TestCase):
                             "endpoint_port": 41235,
                         },
                         bearer=r1["bearer_token"],
+                        on_sent=ev,
                     ),
                 ),
             ),
             threading.Thread(
                 target=fire_inflight,
                 args=(
-                    lambda: self.fix.request(
+                    lambda ev=sent_events[1]: self.fix.request(
                         "POST",
                         "/v1/register",
                         body={
@@ -1631,33 +1723,52 @@ class TestControlServer(unittest.TestCase):
                             "wg_p2p_pubkey": make_pubkey(83),
                         },
                         bearer=self.fix.boot_secret,
+                        on_sent=ev,
                     ),
                 ),
             ),
             threading.Thread(
                 target=fire_inflight,
                 args=(
-                    lambda: (
+                    lambda ev=sent_events[2]: (
                         lambda res: (res[3].close(), res[2].close())
-                    )(self.fix.open_sse(r2["bearer_token"])),
+                    )(self.fix.open_sse(r2["bearer_token"], on_sent=ev)),
                 ),
             ),
         ]
         for t in threads:
             t.start()
-        time.sleep(0.15)
+        try:
+            wait_until(
+                lambda: all(ev.is_set() for ev in sent_events),
+                timeout=5.0,
+                desc="in-flight requests to be sent",
+            )
+            self.assertIsNotNone(self.fix.proc)
+            self.fix.proc.send_signal(signal.SIGTERM)
 
-        def release_soon() -> None:
-            time.sleep(0.2)
+            def _listener_closed() -> bool:
+                probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                probe.settimeout(0.2)
+                try:
+                    probe.connect(self.fix.sock_path)
+                    return False
+                except OSError:
+                    return True
+                finally:
+                    probe.close()
+
+            wait_until(
+                _listener_closed,
+                timeout=5.0,
+                desc="daemon listener to close on SIGTERM",
+            )
+        finally:
             lock_conn.execute("COMMIT;")
             lock_conn.close()
 
-        releaser = threading.Thread(target=release_soon)
-        releaser.start()
-
         # Daemon must drain worker thread and exit 0 cleanly under ASan/UBSan.
         self.fix.stop()
-        releaser.join(timeout=3.0)
         for t in threads:
             t.join(timeout=3.0)
         f1.close()

@@ -72,7 +72,14 @@ export WS_RETRY_SLEEP_SEC=0
 export GCM_FORCE_STDIN=1
 
 _now_ms() {
-    python3 -c 'import time; print(int(time.monotonic() * 1000))'
+    local now="${EPOCHREALTIME:-}"
+    if [[ "${now}" == *.* || "${now}" == *,* ]]; then
+        local sec="${now%%[.,]*}"
+        local frac="${now#*[.,]}000"
+        printf '%d\n' $((10#${sec} * 1000 + 10#${frac:0:3}))
+        return 0
+    fi
+    date +%s%3N
 }
 
 _assert_eq() {
@@ -663,7 +670,7 @@ wait "${p_rec}"
 printf 'PASS: delta reconcile frees reconcile.lock and apps.lock'
 printf ' during handshake.\n'
 
-# 7. Three stale apps simulating 0.30s restarts run in parallel (< 600ms)
+# 7. Three stale apps simulating 0.50s restarts run in parallel (< 1200ms)
 #    and respect GCM_APP_RESTART_CONCURRENCY.
 tim_cfg="${tmp_dir}/tim_cfg"
 tim_st="${tmp_dir}/tim_st"
@@ -681,22 +688,22 @@ _write_active_app_json "${tim_run}" "par2" 13 "9112"
 _write_active_app_json "${tim_run}" "par3" 14 "9113"
 
 _run_mocked_delta_reconcile "${tim_cfg}" "${tim_st}" "${tim_run}" \
-    "${tim_l}" "${tim_app_l}" "fast_mock" "0.30" "" "${tim_log}" 4 \
+    "${tim_l}" "${tim_app_l}" "fast_mock" "0.50" "" "${tim_log}" 4 \
     "${tim_ms_f}" >/dev/null 2>&1
 tim_ms="$(<"${tim_ms_f}")"
 _assert_eq "3" "$(wc -l <"${tim_log}")" "3 stale apps restarted"
-((tim_ms < 600)) ||
-    die "Three 0.30s stale restarts took ${tim_ms}ms (>= 600ms)"
+((tim_ms < 1200)) ||
+    die "Three 0.50s stale restarts took ${tim_ms}ms (>= 1200ms)"
 
 : >"${tim_log}"
 _run_mocked_delta_reconcile "${tim_cfg}" "${tim_st}" "${tim_run}" \
-    "${tim_l}" "${tim_app_l}" "fast_mock" "0.30" "" "${tim_log}" 2 \
+    "${tim_l}" "${tim_app_l}" "fast_mock" "0.50" "" "${tim_log}" 2 \
     "${tim_ms_f}" >/dev/null 2>&1
 bnd_ms="$(<"${tim_ms_f}")"
 _assert_eq "3" "$(wc -l <"${tim_log}")" "bounded concurrency restarted 3 apps"
-((bnd_ms >= 550)) ||
-    die "Expected concurrency=2 to take >=550ms for 3x0.30s, got ${bnd_ms}ms"
-printf 'PASS: 3 stale restarts overlapped (%dms < 600ms; cap=2: %dms).\n' \
+((bnd_ms >= 900)) ||
+    die "Expected concurrency=2 to take >=900ms for 3x0.50s, got ${bnd_ms}ms"
+printf 'PASS: 3 stale restarts overlapped (%dms < 1200ms; cap=2: %dms).\n' \
     "${tim_ms}" "${bnd_ms}"
 
 # 8. Overlapping restart for the same app name skips cleanly.

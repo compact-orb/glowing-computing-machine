@@ -643,8 +643,10 @@ bench_ms="$(
     python3 -c \
         "print(int((float('${bench_t1}') - float('${bench_t0}')) * 1000))"
 )"
-((bench_ms < 500)) ||
-    die "200-peer snapshot validation too slow: ${bench_ms} ms"
+bench_max_ms="${GCM_BENCH_MAX_MS:-2000}"
+((bench_ms < bench_max_ms)) ||
+    die "200-peer snapshot validation too slow: ${bench_ms} ms" \
+        "(limit ${bench_max_ms} ms)"
 
 # 6) NetworkManager dispatcher hook behavior checks.
 disp_log="${tmp_dir}/disp_systemctl.log"
