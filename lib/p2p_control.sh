@@ -601,7 +601,8 @@ p2p_register_device() {
 
     is_valid_ipv4 "${assigned_ip}" &&
         _p2p_ip_in_subnet "${assigned_ip}" "${P2P_SUBNET}" ||
-        die "Server returned assigned_ip outside ${P2P_SUBNET}: ${assigned_ip}"
+        die "Server returned assigned_ip outside ${P2P_SUBNET}:" \
+            "$(sanitize_log_value "${assigned_ip}")"
     [[ "${bearer_tok}" =~ ^[A-Za-z0-9._~+/=-]+$ &&
         "${rev}" =~ ^[0-9]+$ ]] ||
         die "Malformed registration response (invalid bearer_token/revision)."
@@ -772,6 +773,12 @@ p2p_publish_endpoint() {
     _pe_rev="$(jq -r '.revision // 0' "${_pe_resp}" 2>/dev/null || printf '0')"
     _pe_res_ip="$(jq -r '.endpoint_ip // empty' "${_pe_resp}" 2>/dev/null ||
         printf '')"
+    if [[ ! "${_pe_rev}" =~ ^[0-9]+$ ]]; then
+        log_warn "Endpoint response has invalid revision (req=${_pe_srid})."
+        force_remove "${_pe_tmp}"
+        gcm_pop_trap
+        return 1
+    fi
     if [[ "${_pe_mode}" == "direct" ]]; then
         if ! _p2p_is_valid_unicast_ipv4 "${_pe_res_ip}"; then
             log_warn "Direct endpoint response missing valid endpoint_ip" \
@@ -782,6 +789,13 @@ p2p_publish_endpoint() {
         fi
     else
         _pe_res_ip="${_pe_res_ip:-${_pe_ep_ip}}"
+        if ! _p2p_is_valid_unicast_ipv4 "${_pe_res_ip}"; then
+            log_warn "EPF endpoint response missing valid endpoint_ip" \
+                "(req=${_pe_srid})."
+            force_remove "${_pe_tmp}"
+            gcm_pop_trap
+            return 1
+        fi
     fi
     force_remove "${_pe_tmp}"
     gcm_pop_trap
