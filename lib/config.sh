@@ -314,7 +314,7 @@ config_load_excludes() {
         else
             local ex_addr="${line%/*}" ex_ip=0 ex_hmask=0 ex_start=0 ex_end=0
             ipv4_to_int "${ex_addr}" ex_ip
-            ex_hmask="$(ipv4_host_mask "${ex_prefix}")"
+            ipv4_host_mask "${ex_prefix}" ex_hmask
             ex_start=$((ex_ip & ((~ex_hmask) & 0xFFFFFFFF)))
             ex_end=$((ex_ip | ex_hmask))
             # Forbid overlapping Windscribe internal DNS 10.255.255.0/24.
