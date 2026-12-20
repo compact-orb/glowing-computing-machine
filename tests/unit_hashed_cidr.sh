@@ -150,6 +150,17 @@ _assert_eq $'L1\nL2\nL3' "${ansi_unterm}" "strip_ansi unterminated and raw ESC"
 ansi_ctrl="$(printf 'A\000\001\010\177\200\205\377\tB\n  !~#' | strip_ansi)"
 _assert_eq $'A\tB\n  !~#' "${ansi_ctrl}" "strip_ansi NUL/BS/DEL/C1/tabs/ASCII"
 
+_assert_eq '<empty>' "$(sanitize_log_value '')" "sanitize_log_value empty"
+_assert_eq '<redacted>' \
+    "$(sanitize_log_value $'\x1b]0;gcm-test-title\x07')" \
+    "sanitize_log_value OSC-only"
+_assert_eq 'bad 1' \
+    "$(sanitize_log_value $'bad\n\t\x1b[31m1\x1b[0m')" \
+    "sanitize_log_value CSI and whitespace"
+_assert_eq 'abcde...' \
+    "$(sanitize_log_value 'abcdefghij' 5)" \
+    "sanitize_log_value truncate"
+
 _assert_eq '<unset>' "$(redact_secret '')" "redact empty"
 _assert_eq '[REDACTED:6]' "$(redact_secret 'secret')" "redact short"
 _assert_eq 'abcd...[REDACTED:12]' "$(redact_secret 'abcdefghijkl')" \

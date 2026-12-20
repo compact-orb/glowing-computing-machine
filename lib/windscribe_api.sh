@@ -140,7 +140,7 @@ _derive_ipv4_from_hex() {
     local prefix="${cidr#*/}"
     local net_int
     ipv4_to_int "${net_ip}" net_int ||
-        die "Invalid IPv4 HashedCIDR: ${cidr}"
+        die "Invalid IPv4 HashedCIDR: $(sanitize_log_value "${cidr}")"
     local hash_u32=$((16#${digest_hex:0:8}))
     local host_mask
     ipv4_host_mask "${prefix}" host_mask
@@ -207,7 +207,7 @@ _derive_ipv6_from_hex() {
     local prefix="${cidr#*/}"
     local bytes_str
     ipv6_expand_bytes "${addr}" bytes_str ||
-        die "Invalid IPv6 HashedCIDRv6: ${cidr}"
+        die "Invalid IPv6 HashedCIDRv6: $(sanitize_log_value "${cidr}")"
 
     local -a net_bytes=() hash_bytes=()
     IFS=' ' read -r -a net_bytes <<<"${bytes_str}"
@@ -238,7 +238,8 @@ _derive_ipv6_from_hex() {
 derive_hashed_ip() {
     local wg_pubkey="${1:?missing wg pubkey}"
     local cidr="${2:?missing cidr}"
-    is_valid_cidr "${cidr}" || die "Invalid HashedCIDR value: ${cidr}"
+    is_valid_cidr "${cidr}" ||
+        die "Invalid HashedCIDR value: $(sanitize_log_value "${cidr}")"
     local digest_hex
     _ws_sha256_pubkey_hex "${wg_pubkey}" digest_hex
     if [[ "${cidr}" == *:* ]]; then
@@ -474,8 +475,8 @@ ws_select_node() {
             ($pmap_a[0].data.portmap[] |
               select(.heading == "WireGuard")) as $wg |
             ($wg.use // "") as $use |
-            (if $port_ovr != "" then ($port_ovr | tonumber)
-             else ($wg.ports[0] | tonumber) end) as $port |
+            (if $port_ovr != "" then ($port_ovr | tonumber? // $port_ovr)
+             else ($wg.ports[0] | tonumber? // .) end) as $port |
             ($loc_f | ascii_downcase) as $lf |
             ($lf | length) as $lflen |
             (reduce (
@@ -571,12 +572,16 @@ ws_select_node() {
     fi
     printf '%s\n' "${node_json}" >"${out_file}"
     [[ "${sel_host}" =~ ^[A-Za-z0-9._-]+$ ]] ||
-        die "Invalid server host from API: ${sel_host}"
-    is_valid_ipv4 "${sel_ip}" || die "Invalid endpoint_ip from API: ${sel_ip}"
-    is_valid_port "${sel_port}" || die "Invalid port from API: ${sel_port}"
+        die "Invalid server host from API:" \
+            "$(sanitize_log_value "${sel_host}")"
+    is_valid_ipv4 "${sel_ip}" ||
+        die "Invalid endpoint_ip from API:" \
+            "$(sanitize_log_value "${sel_ip}")"
+    is_valid_port "${sel_port}" ||
+        die "Invalid port from API: $(sanitize_log_value "${sel_port}")"
     is_valid_b64_key "${sel_pub}" || die "Invalid wg_pubkey from API."
     [[ "${sel_sv6}" =~ ^[01]$ ]] ||
-        die "Invalid srv_ipv6 from API: ${sel_sv6}"
+        die "Invalid srv_ipv6 from API: $(sanitize_log_value "${sel_sv6}")"
     if [[ -n "${tmp_dir}" ]]; then
         force_remove "${tmp_dir}"
         gcm_pop_trap

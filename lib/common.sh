@@ -449,6 +449,32 @@ strip_ansi() {
     '
 }
 
+sanitize_log_value() {
+    local _slv_val="${1-}"
+    local _slv_max="${2:-128}"
+    if [[ -z "${_slv_val}" ]]; then
+        printf '%s' '<empty>'
+        return 0
+    fi
+    local _slv_clean
+    _slv_clean="$(
+        printf '%s' "${_slv_val:0:2048}" |
+            strip_ansi |
+            LC_ALL=C tr '\n\t' '  ' |
+            LC_ALL=C tr -s ' '
+    )"
+    _slv_clean="${_slv_clean# }"
+    _slv_clean="${_slv_clean% }"
+    if [[ -z "${_slv_clean}" ]]; then
+        printf '%s' '<redacted>'
+        return 0
+    fi
+    if ((${#_slv_clean} > _slv_max)); then
+        _slv_clean="${_slv_clean:0:_slv_max}..."
+    fi
+    printf '%s' "${_slv_clean}"
+}
+
 write_file_atomic() {
     local dest="${1:?missing destination}"
     local mode="${2:-0600}"

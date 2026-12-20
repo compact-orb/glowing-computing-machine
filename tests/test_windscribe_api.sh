@@ -1541,6 +1541,69 @@ PY
     _assert_no_ctrl "${err_f}" \
         "DELETE Session rejected (errorCode=999 , errtail)" \
         "ws_logout_session HTTP 200 OSC sanitize"
+
+    # Regression: derive_hashed_ip & ws_select_node sanitize rejected values.
+    if (derive_hashed_ip "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" \
+        $'\x1b]0;gcm-test-title\x07') >"${err_f}" 2>&1; then
+        die "Expected derive_hashed_ip to reject OSC HashedCIDR"
+    fi
+    _assert_no_ctrl "${err_f}" "Invalid HashedCIDR value: <redacted>" \
+        "derive_hashed_ip OSC sanitize"
+
+    if (derive_hashed_ip "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" \
+        $'\x1b[31m10.0.0.0/99\x1b[0m') >"${err_f}" 2>&1; then
+        die "Expected derive_hashed_ip to reject CSI HashedCIDR"
+    fi
+    _assert_no_ctrl "${err_f}" "Invalid HashedCIDR value: 10.0.0.0/99" \
+        "derive_hashed_ip CSI sanitize"
+
+    ws_inv="${san_dir}/inv_ctrl"
+    create_directory "${ws_inv}"
+    cat >"${ws_inv}/portmap.json" <<'JSON'
+{"data":{"portmap":[{"heading":"WireGuard","use":"ip3","ports":["443"]}]}}
+JSON
+    cat >"${ws_inv}/locs.json" <<'JSON'
+{"data":{"locations":[{"country_code":"NL","short_name":"nl","name":"NL",
+"datacenters":[{"id":100,"city":"Amsterdam","nick":"ams","iata":"AMS",
+"status":1,"p2p":1,"premium":0,
+"wg_pubkey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}]}]}}
+JSON
+    printf '%s%s%s\n' \
+        '{"data":{"servers":[{"dc_id":100,' \
+        '"host":"\u001b]0;gcm-test-title\u0007",' \
+        '"ip":"198.51.100.1","ip3":"198.51.100.2","net_load":5,"fd":0}]}}' \
+        >"${ws_inv}/srvs.json"
+    if (ws_select_node "valid-sess-hash" "NL" 1 0 "" \
+        "${san_dir}/sel_out.json" "${ws_inv}") >"${err_f}" 2>&1; then
+        die "Expected ws_select_node to reject OSC host"
+    fi
+    _assert_no_ctrl "${err_f}" "Invalid server host from API: <redacted>" \
+        "ws_select_node OSC host sanitize"
+
+    printf '%s%s%s\n' \
+        '{"data":{"servers":[{"dc_id":100,"host":"nl-a.windscribe.com",' \
+        '"ip":"198.51.100.1","ip3":"\u001b]0;gcm-test-title\u0007",' \
+        '"net_load":5,"fd":0}]}}' >"${ws_inv}/srvs.json"
+    if (ws_select_node "valid-sess-hash" "NL" 1 0 "" \
+        "${san_dir}/sel_out.json" "${ws_inv}") >"${err_f}" 2>&1; then
+        die "Expected ws_select_node to reject OSC endpoint_ip"
+    fi
+    _assert_no_ctrl "${err_f}" "Invalid endpoint_ip from API: <redacted>" \
+        "ws_select_node OSC endpoint_ip sanitize"
+
+    printf '%s%s\n' \
+        '{"data":{"portmap":[{"heading":"WireGuard","use":"ip3",' \
+        '"ports":["\u001b[31m70000\u001b[0m"]}]}}' >"${ws_inv}/portmap.json"
+    printf '%s%s\n' \
+        '{"data":{"servers":[{"dc_id":100,"host":"nl-a.windscribe.com",' \
+        '"ip":"198.51.100.1","ip3":"198.51.100.2","net_load":5,"fd":0}]}}' \
+        >"${ws_inv}/srvs.json"
+    if (ws_select_node "valid-sess-hash" "NL" 1 0 "" \
+        "${san_dir}/sel_out.json" "${ws_inv}") >"${err_f}" 2>&1; then
+        die "Expected ws_select_node to reject CSI port"
+    fi
+    _assert_no_ctrl "${err_f}" "Invalid port from API: 70000" \
+        "ws_select_node CSI port sanitize"
 )
 
 printf 'All test_windscribe_api.sh tests passed.\n'

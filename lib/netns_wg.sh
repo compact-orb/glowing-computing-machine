@@ -669,17 +669,22 @@ _configure_ws_inet_dev() {
         awg_s4="$(jq -r '.s4 // 0' "${awg_json}")"
     fi
 
-    is_valid_ipv4 "${ep_ip}" || die "Invalid endpoint_ip from API: ${ep_ip}"
-    is_valid_port "${ep_port}" || die "Invalid port from API: ${ep_port}"
+    is_valid_ipv4 "${ep_ip}" ||
+        die "Invalid endpoint_ip from API: $(sanitize_log_value "${ep_ip}")"
+    is_valid_port "${ep_port}" ||
+        die "Invalid port from API: $(sanitize_log_value "${ep_port}")"
     is_valid_b64_key "${peer_key}" || die "Invalid wg_pubkey from API."
-    [[ "${srv_v6}" =~ ^[01]$ ]] || die "Invalid srv_ipv6 from API: ${srv_v6}"
+    [[ "${srv_v6}" =~ ^[01]$ ]] ||
+        die "Invalid srv_ipv6 from API: $(sanitize_log_value "${srv_v6}")"
     if [[ "${robert_dns}" == *:* ]]; then
         local _u
         ipv6_expand_bytes "${robert_dns}" _u ||
-            die "Invalid DNS IPv6 from API: ${robert_dns}"
+            die "Invalid DNS IPv6 from API:" \
+                "$(sanitize_log_value "${robert_dns}")"
     else
         is_valid_ipv4 "${robert_dns}" ||
-            die "Invalid DNS IPv4 from API: ${robert_dns}"
+            die "Invalid DNS IPv4 from API:" \
+                "$(sanitize_log_value "${robert_dns}")"
     fi
 
     local psk_file="${cfg_dir}/wg_inet.psk"
@@ -764,8 +769,10 @@ _configure_ws_p2p_dev() {
         -r "${awg_json}" ]]; then
         awg_s4="$(jq -r '.s4 // 0' "${awg_json}")"
     fi
-    is_valid_ipv4 "${ep_ip}" || die "Invalid P2P endpoint_ip: ${ep_ip}"
-    is_valid_port "${ep_port}" || die "Invalid P2P port: ${ep_port}"
+    is_valid_ipv4 "${ep_ip}" ||
+        die "Invalid P2P endpoint_ip: $(sanitize_log_value "${ep_ip}")"
+    is_valid_port "${ep_port}" ||
+        die "Invalid P2P port: $(sanitize_log_value "${ep_port}")"
     is_valid_b64_key "${peer_key}" || die "Invalid P2P wg_pubkey from API."
 
     local psk_file="${p2p_cfg_dir}/wg_inet.psk"
