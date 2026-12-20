@@ -793,7 +793,14 @@ _mock_count() {
 }
 
 _now_ms() {
-    python3 -c 'import time; print(int(time.monotonic() * 1000))'
+    local now="${EPOCHREALTIME:-}"
+    if [[ "${now}" == *.* || "${now}" == *,* ]]; then
+        local sec="${now%%[.,]*}"
+        local frac="${now#*[.,]}000"
+        printf '%d\n' $((10#${sec} * 1000 + 10#${frac:0:3}))
+        return 0
+    fi
+    date +%s%3N
 }
 
 _start_extra_mock() {
@@ -863,10 +870,10 @@ if (ws_select_node "valid-sess-hash" "US" 1 1 "" "${tmp_dir}/bad_sel.json" \
     die "ws_select_node should fail on missing inv_dir files"
 fi
 
-# 9. Parallel latency benchmark & dual-tunnel prefetch overlap (--delay-ms 250).
+# 9. Parallel latency benchmark & dual-tunnel prefetch overlap (--delay-ms 400).
 delay_pf="${tmp_dir}/delay.port"
 delay_pid=""
-_start_extra_mock "${delay_pf}" delay_pid --delay-ms 250
+_start_extra_mock "${delay_pf}" delay_pid --delay-ms 400
 gcm_push_trap "_stop_pid ${delay_pid}"
 delay_base="http://127.0.0.1:$(<"${delay_pf}")"
 
@@ -875,10 +882,10 @@ WS_API_BASE="${delay_base}" _ws_fetch_inventory "valid-sess-hash" \
     "${tmp_dir}/par_pm.json" "${tmp_dir}/par_lo.json" "${tmp_dir}/par_sr.json"
 t1="$(_now_ms)"
 par_inv_ms=$((t1 - t0))
-printf 'Benchmark: parallel _ws_fetch_inventory (250ms/req) = %d ms\n' \
+printf 'Benchmark: parallel _ws_fetch_inventory (400ms/req) = %d ms\n' \
     "${par_inv_ms}"
-if ((par_inv_ms >= 700)); then
-    die "Parallel _ws_fetch_inventory too slow (${par_inv_ms}ms >= 700ms);" \
+if ((par_inv_ms >= 1100)); then
+    die "Parallel _ws_fetch_inventory too slow (${par_inv_ms}ms >= 1100ms);" \
         "likely reverted to sequential execution"
 fi
 
@@ -911,10 +918,10 @@ WS_API_BASE="${delay_base}" ws_resolve_awg_preset "valid-sess-hash" \
     "${bundle_awg_pre}" "${bundle_awg_meta}"
 t1="$(_now_ms)"
 bundle_ms=$((t1 - t0))
-printf 'Benchmark: parallel dual-tunnel+awg (250ms/req) = %d ms\n' \
+printf 'Benchmark: parallel dual-tunnel+awg (400ms/req) = %d ms\n' \
     "${bundle_ms}"
-if ((bundle_ms >= 1500)); then
-    die "Parallel dual-tunnel+awg too slow (${bundle_ms}ms >= 1500ms)"
+if ((bundle_ms >= 2200)); then
+    die "Parallel dual-tunnel+awg too slow (${bundle_ms}ms >= 2200ms)"
 fi
 _assert_eq "1" "$(_mock_count "${delay_base}" "/PortMap")" \
     "dual-tunnel PortMap count"
