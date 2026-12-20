@@ -8,6 +8,7 @@ NM_DISPATCHERDIR ?= /usr/lib/NetworkManager/dispatcher.d
 PREFIX ?= /usr/local
 SYSCONFDIR ?= /etc
 SYSCTL_CONFDIR ?= $(SYSCONFDIR)/sysctl.d
+SYSTEMD_RUNTIME_DIR ?= /run/systemd/system
 SYSTEMD_UNITDIR ?= $(PREFIX)/lib/systemd/system
 SYSUSERSDIR ?= /usr/lib/sysusers.d
 
@@ -53,42 +54,52 @@ test:
 	./tests/test_rule_del_batch.sh
 	./tests/test_ipv4_host_mask_outvar.sh
 	./tests/test_status_doctor_jq.sh
+	./tests/test_makefile_install.sh
 	python3 -m unittest tests/test_control_server.py -v
 
 install: control-server
-	install -d -m 0755 $(DESTDIR)$(BINDIR) $(DESTDIR)$(LIBDIR) \
-		$(DESTDIR)$(SYSTEMD_UNITDIR) $(DESTDIR)$(SYSCTL_CONFDIR) \
-		$(DESTDIR)$(NM_CONFDIR) $(DESTDIR)$(NM_DISPATCHERDIR) \
-		$(DESTDIR)$(SYSUSERSDIR) \
-		$(DESTDIR)$(SYSTEMD_UNITDIR)/systemd-resolved.service.d
-	install -d -m 0750 $(DESTDIR)$(SYSCONFDIR)/gcm \
-		$(DESTDIR)$(SYSCONFDIR)/gcm/apps.d \
-		$(DESTDIR)$(SYSCONFDIR)/gcm/p2p \
-		$(DESTDIR)$(SYSCONFDIR)/gcm-control
-	install -d -m 0700 $(DESTDIR)$(LOCALSTATEDIR)/lib/gcm
-	sed 's|@LIBDIR@|$(LIBDIR)|g' bin/gcm > $(DESTDIR)$(BINDIR)/gcm
-	chmod 0755 $(DESTDIR)$(BINDIR)/gcm
+	install -d -m 0755 "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" \
+		"$(DESTDIR)$(SYSTEMD_UNITDIR)" "$(DESTDIR)$(SYSCTL_CONFDIR)" \
+		"$(DESTDIR)$(NM_CONFDIR)" "$(DESTDIR)$(NM_DISPATCHERDIR)" \
+		"$(DESTDIR)$(SYSUSERSDIR)" \
+		"$(DESTDIR)$(SYSTEMD_UNITDIR)/systemd-resolved.service.d"
+	install -d -m 0750 "$(DESTDIR)$(SYSCONFDIR)/gcm" \
+		"$(DESTDIR)$(SYSCONFDIR)/gcm/apps.d" \
+		"$(DESTDIR)$(SYSCONFDIR)/gcm/p2p" \
+		"$(DESTDIR)$(SYSCONFDIR)/gcm-control"
+	install -d -m 0700 "$(DESTDIR)$(LOCALSTATEDIR)/lib/gcm"
+	set -e; tmp=""; trap '[ -z "$$tmp" ] || rm -f "$$tmp"' EXIT; \
+		tmp="$$(mktemp "$(DESTDIR)$(BINDIR)/.gcm.tmp.XXXXXX")"; \
+		sed 's|@LIBDIR@|$(LIBDIR)|g' bin/gcm >"$$tmp"; \
+		chmod 0755 "$$tmp"; \
+		mv -f "$$tmp" "$(DESTDIR)$(BINDIR)/gcm"; \
+		tmp=""; trap - EXIT
 	install -m 0755 control-server/gcm-control \
-		$(DESTDIR)$(BINDIR)/gcm-control
+		"$(DESTDIR)$(BINDIR)/gcm-control"
 	set -e; for f in $(SHELL_LIBS); do \
 		install -m 0644 "$$f" "$(DESTDIR)$(LIBDIR)/$${f##*/}"; \
 	done
-	set -e; for u in $(SYSTEMD_UNITS); do \
-		sed -e 's|@BINDIR@|$(BINDIR)|g' \
-			-e 's|@CONTROL_GROUP@|$(CONTROL_GROUP)|g' \
-			"$$u" > "$(DESTDIR)$(SYSTEMD_UNITDIR)/$${u##*/}"; \
-		chmod 0644 "$(DESTDIR)$(SYSTEMD_UNITDIR)/$${u##*/}"; \
-	done
+	set -e; tmp=""; trap '[ -z "$$tmp" ] || rm -f "$$tmp"' EXIT; \
+		for u in $(SYSTEMD_UNITS); do \
+			tmp="$$(mktemp "$(DESTDIR)$(SYSTEMD_UNITDIR)/.$${u##*/}.tmp.XXXXXX")"; \
+			sed -e 's|@BINDIR@|$(BINDIR)|g' \
+				-e 's|@CONTROL_GROUP@|$(CONTROL_GROUP)|g' \
+				"$$u" >"$$tmp"; \
+			chmod 0644 "$$tmp"; \
+			mv -f "$$tmp" "$(DESTDIR)$(SYSTEMD_UNITDIR)/$${u##*/}"; \
+			tmp=""; \
+		done; \
+		trap - EXIT
 	install -m 0644 systemd/90-gcm.conf \
-		$(DESTDIR)$(SYSCTL_CONFDIR)/90-gcm.conf
+		"$(DESTDIR)$(SYSCTL_CONFDIR)/90-gcm.conf"
 	install -m 0644 systemd/90-glowing-computing-machine.conf \
-		$(DESTDIR)$(NM_CONFDIR)/90-glowing-computing-machine.conf
+		"$(DESTDIR)$(NM_CONFDIR)/90-glowing-computing-machine.conf"
 	install -m 0755 systemd/90-gcm-dispatcher.sh \
-		$(DESTDIR)$(NM_DISPATCHERDIR)/90-gcm
+		"$(DESTDIR)$(NM_DISPATCHERDIR)/90-gcm"
 	install -m 0644 systemd/gcm-control.sysusers \
-		$(DESTDIR)$(SYSUSERSDIR)/gcm-control.conf
+		"$(DESTDIR)$(SYSUSERSDIR)/gcm-control.conf"
 	install -m 0644 systemd/90-gcm-resolved.conf \
-		$(DESTDIR)$(SYSTEMD_UNITDIR)/systemd-resolved.service.d/90-gcm-resolved.conf
+		"$(DESTDIR)$(SYSTEMD_UNITDIR)/systemd-resolved.service.d/90-gcm-resolved.conf"
 	@if [ ! -e "$(DESTDIR)$(SYSCONFDIR)/gcm/config.env" ]; then \
 		install -m 0640 examples/config.env.example \
 			"$(DESTDIR)$(SYSCONFDIR)/gcm/config.env"; \
@@ -102,19 +113,28 @@ install: control-server
 	fi
 
 install-reload:
-	-systemd-sysusers >/dev/null 2>&1
-	-sysctl --load $(SYSCTL_CONFDIR)/90-gcm.conf >/dev/null 2>&1
-	-nmcli general reload >/dev/null 2>&1
-	-systemctl daemon-reload >/dev/null 2>&1
+	@if command -v systemd-sysusers >/dev/null 2>&1; then \
+		systemd-sysusers; \
+	fi
+	@if command -v sysctl >/dev/null 2>&1; then \
+		sysctl --load "$(SYSCTL_CONFDIR)/90-gcm.conf"; \
+	fi
+	@if command -v nmcli >/dev/null 2>&1; then \
+		nmcli general reload; \
+	fi
+	@if [ -d "$(SYSTEMD_RUNTIME_DIR)" ] && \
+		command -v systemctl >/dev/null 2>&1; then \
+		systemctl daemon-reload; \
+	fi
 
 uninstall:
-	rm -f $(DESTDIR)$(BINDIR)/gcm $(DESTDIR)$(BINDIR)/gcm-control
-	rm -rf $(DESTDIR)$(LIBDIR)
+	rm -f "$(DESTDIR)$(BINDIR)/gcm" "$(DESTDIR)$(BINDIR)/gcm-control"
+	rm -rf "$(DESTDIR)$(LIBDIR)"
 	set -e; for u in $(SYSTEMD_UNITS); do \
 		rm -f "$(DESTDIR)$(SYSTEMD_UNITDIR)/$${u##*/}"; \
 	done
-	rm -f $(DESTDIR)$(SYSCTL_CONFDIR)/90-gcm.conf \
-		$(DESTDIR)$(NM_CONFDIR)/90-glowing-computing-machine.conf \
-		$(DESTDIR)$(NM_DISPATCHERDIR)/90-gcm \
-		$(DESTDIR)$(SYSUSERSDIR)/gcm-control.conf \
-		$(DESTDIR)$(SYSTEMD_UNITDIR)/systemd-resolved.service.d/90-gcm-resolved.conf
+	rm -f "$(DESTDIR)$(SYSCTL_CONFDIR)/90-gcm.conf" \
+		"$(DESTDIR)$(NM_CONFDIR)/90-glowing-computing-machine.conf" \
+		"$(DESTDIR)$(NM_DISPATCHERDIR)/90-gcm" \
+		"$(DESTDIR)$(SYSUSERSDIR)/gcm-control.conf" \
+		"$(DESTDIR)$(SYSTEMD_UNITDIR)/systemd-resolved.service.d/90-gcm-resolved.conf"
