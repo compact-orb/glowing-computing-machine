@@ -94,7 +94,6 @@ login_cfg="${tmp_dir}/login_cfg"
 login_st="${tmp_dir}/login_st"
 rec_lock="${tmp_dir}/reconcile.lock"
 st_lock="${login_st}/state.lock"
-apps_lock="${tmp_dir}/apps.lock"
 create_directory "${login_cfg}" "${login_st}"
 
 login_fifo="${tmp_dir}/login.fifo"

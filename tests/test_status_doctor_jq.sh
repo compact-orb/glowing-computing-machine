@@ -288,6 +288,7 @@ _assert_eq "" "${DOC_OUT}" "empty payload emits no human output"
 
 # === Test 6: _collect_status_json nft_json single-pass and fallback ===
 MOCK_NFT_JSON=""
+# shellcheck disable=SC2034
 config_load() {
     WS_P2P_ENABLED=0
     WS_INET_ENABLED=1
