@@ -35,6 +35,9 @@ struct ServerConfig {
 
     std::string control_secret;
     std::string bootstrap_secret;
+    std::optional<Sha256Digest> control_secret_digest;
+    std::optional<Sha256Digest> bootstrap_secret_digest;
+    bool prepare_secret_digests();
     DnsPolicy dns;
     int p2p_port = 0;
     std::size_t max_sse_clients = 128;

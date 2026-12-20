@@ -20,7 +20,7 @@ readonly GCM_P2P_NS="ns_p2p"
 readonly GCM_IF_INET="ws-inet"
 readonly GCM_IF_WSP2P="ws-p2p"
 readonly GCM_IF_P2P="wg-p2p"
-readonly GCM_RECONCILE_LOCK="/run/gcm/reconcile.lock"
+readonly GCM_RECONCILE_LOCK="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
 readonly _GCM_WG_OVERHEAD=80
 readonly _GCM_MIN_MTU=1280
 
@@ -38,7 +38,7 @@ _ipv4_cidrs_overlap() {
         return 0
     fi
     local host_mask
-    host_mask="$(ipv4_host_mask "${min_p}")"
+    ipv4_host_mask "${min_p}" host_mask
     local mask=$(((~host_mask) & 0xFFFFFFFF))
     (((i1 & mask) == (i2 & mask)))
 }
@@ -65,6 +65,37 @@ wg_check_p2p_collision() {
         fi
     done < <(_run_ip -4 route show table main 2>/dev/null || true)
     return 0
+}
+
+declare -gA _GCM_HOST_LINK_MTU=()
+declare -gA _GCM_OUTER_WAN_MTU_CACHE=()
+_GCM_HOST_LINK_MTU_LOADED=0
+
+_wg_host_links_snapshot() {
+    _GCM_HOST_LINK_MTU=()
+    _GCM_OUTER_WAN_MTU_CACHE=()
+    _GCM_HOST_LINK_MTU_LOADED=1
+    local _hl_raw="" _hl_line _hl_name
+    local _hl_mtu_re='[[:space:]]mtu[[:space:]]+([0-9]+)'
+    _hl_raw="$(_run_ip -o link show 2>/dev/null || true)"
+    while IFS= read -r _hl_line; do
+        [[ "${_hl_line}" == *": "* ]] || continue
+        _hl_name="${_hl_line#*: }"
+        _hl_name="${_hl_name%%: *}"
+        _hl_name="${_hl_name%%@*}"
+        [[ -n "${_hl_name}" ]] || continue
+        if [[ "${_hl_line}" =~ ${_hl_mtu_re} ]]; then
+            _GCM_HOST_LINK_MTU["${_hl_name}"]="${BASH_REMATCH[1]}"
+        else
+            _GCM_HOST_LINK_MTU["${_hl_name}"]=""
+        fi
+    done <<<"${_hl_raw}"
+}
+
+_wg_host_links_clear() {
+    _GCM_HOST_LINK_MTU=()
+    _GCM_OUTER_WAN_MTU_CACHE=()
+    _GCM_HOST_LINK_MTU_LOADED=0
 }
 
 _wg_get_iface_mtu() {
@@ -98,18 +129,48 @@ _wg_link_exists() {
     fi
 }
 
-_wg_link_kind() {
-    local iface="${1:?missing iface}"
-    local ns="${2:-}"
-    local raw=""
-    if [[ -n "${ns}" ]]; then
-        raw="$(_ns_ip "${ns}" -j -d link show dev "${iface}" 2>/dev/null ||
-            true)"
+_wg_link_kind_mtu() {
+    local _lkm_iface="${1:?missing iface}"
+    local _lkm_ns="${2:-}"
+    local _lkm_kind_out="${3:-}"
+    local _lkm_mtu_out="${4:-}"
+    local _lkm_raw="" _lkm_kind="" _lkm_mtu=""
+    if [[ -n "${_lkm_ns}" ]]; then
+        _lkm_raw="$(
+            _ns_ip "${_lkm_ns}" -j -d link show dev "${_lkm_iface}" \
+                2>/dev/null || true
+        )"
     else
-        raw="$(_run_ip -j -d link show dev "${iface}" 2>/dev/null || true)"
+        _lkm_raw="$(
+            _run_ip -j -d link show dev "${_lkm_iface}" 2>/dev/null || true
+        )"
     fi
-    [[ -n "${raw}" ]] || return 0
-    jq -r '.[0].linkinfo.info_kind // empty' <<<"${raw}" 2>/dev/null || true
+    if [[ -n "${_lkm_raw}" ]]; then
+        local _lkm_kind_re='"info_kind"[[:space:]]*:[[:space:]]*"([^"]+)"'
+        local _lkm_mtu_re='"mtu"[[:space:]]*:[[:space:]]*([0-9]+)'
+        if [[ "${_lkm_raw}" =~ ${_lkm_kind_re} ]]; then
+            _lkm_kind="${BASH_REMATCH[1]}"
+        fi
+        if [[ "${_lkm_raw}" =~ ${_lkm_mtu_re} ]]; then
+            _lkm_mtu="${BASH_REMATCH[1]}"
+        fi
+    fi
+    if [[ -n "${_lkm_kind_out}" ]]; then
+        printf -v "${_lkm_kind_out}" '%s' "${_lkm_kind}"
+    fi
+    if [[ -n "${_lkm_mtu_out}" ]]; then
+        printf -v "${_lkm_mtu_out}" '%s' "${_lkm_mtu}"
+    fi
+    if [[ -z "${_lkm_kind_out}" && -z "${_lkm_mtu_out}" ]]; then
+        printf '%s|%s\n' "${_lkm_kind}" "${_lkm_mtu}"
+    fi
+}
+
+_wg_link_kind() {
+    local _lk_kind=""
+    _wg_link_kind_mtu "${1:?missing iface}" "${2:-}" _lk_kind
+    [[ -n "${_lk_kind}" ]] && printf '%s\n' "${_lk_kind}"
+    return 0
 }
 
 _wg_tool_for_kind() {
@@ -313,30 +374,53 @@ _apply_outer_wg_link() {
 }
 
 wg_compute_outer_mtu() {
-    local endpoint_ip="${1:?missing endpoint ip}"
-    local mark="${2:-${MARK_INET:-0x51801}}"
-    local extra_overhead="${3:-0}"
-    [[ "${extra_overhead}" =~ ^[0-9]+$ ]] || extra_overhead=0
-    local route_line="" wan_mtu=1500
-    IFS= read -r route_line < <(
-        _run_ip route get "${endpoint_ip}" mark "${mark}" 2>/dev/null || true
-    ) || true
-    local dev_re='[[:space:]]dev[[:space:]]+([^[:space:]]+)'
-    if [[ "${route_line}" =~ (^|[[:space:]])mtu[[:space:]]+([0-9]+) ]]; then
-        wan_mtu="${BASH_REMATCH[2]}"
-    elif [[ "${route_line}" =~ ${dev_re} ]]; then
-        local found_mtu=""
-        _wg_get_iface_mtu "${BASH_REMATCH[1]}" "" found_mtu
-        [[ -n "${found_mtu}" ]] && wan_mtu="${found_mtu}"
+    local _wco_ep_ip="${1:?missing endpoint ip}"
+    local _wco_mark="${2:-${MARK_INET:-0x51801}}"
+    local _wco_extra="${3:-0}"
+    local _wco_out="${4:-}"
+    [[ "${_wco_extra}" =~ ^[0-9]+$ ]] || _wco_extra=0
+    local _wco_key="${_wco_ep_ip}|${_wco_mark}"
+    local _wco_wan_mtu=""
+    if ((_GCM_HOST_LINK_MTU_LOADED == 1)) &&
+        [[ -n "${_GCM_OUTER_WAN_MTU_CACHE[${_wco_key}]:-}" ]]; then
+        _wco_wan_mtu="${_GCM_OUTER_WAN_MTU_CACHE[${_wco_key}]}"
+    else
+        local _wco_route_line=""
+        _wco_wan_mtu=1500
+        IFS= read -r _wco_route_line < <(
+            _run_ip route get "${_wco_ep_ip}" mark "${_wco_mark}" \
+                2>/dev/null || true
+        ) || true
+        local _wco_mtu_re='(^|[[:space:]])mtu[[:space:]]+([0-9]+)'
+        local _wco_dev_re='[[:space:]]dev[[:space:]]+([^[:space:]]+)'
+        if [[ "${_wco_route_line}" =~ ${_wco_mtu_re} ]]; then
+            _wco_wan_mtu="${BASH_REMATCH[2]}"
+        elif [[ "${_wco_route_line}" =~ ${_wco_dev_re} ]]; then
+            local _wco_dev="${BASH_REMATCH[1]}" _wco_found=""
+            if ((_GCM_HOST_LINK_MTU_LOADED == 1)) &&
+                [[ -n "${_GCM_HOST_LINK_MTU[${_wco_dev}]:-}" ]]; then
+                _wco_found="${_GCM_HOST_LINK_MTU[${_wco_dev}]}"
+            else
+                _wg_get_iface_mtu "${_wco_dev}" "" _wco_found
+            fi
+            [[ -n "${_wco_found}" ]] && _wco_wan_mtu="${_wco_found}"
+        fi
+        if ((_GCM_HOST_LINK_MTU_LOADED == 1)); then
+            _GCM_OUTER_WAN_MTU_CACHE["${_wco_key}"]="${_wco_wan_mtu}"
+        fi
     fi
-    local mtu=$((wan_mtu - _GCM_WG_OVERHEAD - 10#${extra_overhead}))
-    if ((10#${extra_overhead} == 0 && mtu < _GCM_MIN_MTU)); then
-        mtu="${_GCM_MIN_MTU}"
+    local _wco_mtu=$((_wco_wan_mtu - _GCM_WG_OVERHEAD - 10#${_wco_extra}))
+    if ((10#${_wco_extra} == 0 && _wco_mtu < _GCM_MIN_MTU)); then
+        _wco_mtu="${_GCM_MIN_MTU}"
     fi
-    ((mtu >= 576)) ||
-        die "Computed outer MTU ${mtu} (< 576) is unusable (wan=${wan_mtu}," \
-            "extra_overhead=${extra_overhead})."
-    printf '%d\n' "${mtu}"
+    ((_wco_mtu >= 576)) ||
+        die "Computed outer MTU ${_wco_mtu} (< 576) is unusable" \
+            "(wan=${_wco_wan_mtu}, extra_overhead=${_wco_extra})."
+    if [[ -n "${_wco_out}" ]]; then
+        printf -v "${_wco_out}" '%d' "${_wco_mtu}"
+    else
+        printf '%d\n' "${_wco_mtu}"
+    fi
 }
 
 wg_compute_direct_wan_mtu() {
@@ -502,9 +586,14 @@ _wg_latest_handshakes() {
 }
 
 _monotonic_sec() {
-    local up _rest
-    IFS='.' read -r up _rest </proc/uptime
-    printf '%s\n' "${up}"
+    local _ms_out="${1:-}"
+    local _ms_up _ms_rest
+    IFS='.' read -r _ms_up _ms_rest </proc/uptime
+    if [[ -n "${_ms_out}" ]]; then
+        printf -v "${_ms_out}" '%s' "${_ms_up}"
+    else
+        printf '%s\n' "${_ms_up}"
+    fi
 }
 
 wg_has_stale_handshake() {
@@ -533,10 +622,14 @@ wg_wait_handshake() {
     local wait_sec="${2:-15}"
     local netns_name="${3:-}"
     local expected_peer="${4:-}"
+    local link_kind="${5:-}"
     local now_sec
-    now_sec="$(_monotonic_sec)"
+    _monotonic_sec now_sec
     local deadline=$((now_sec + wait_sec))
     while true; do
+        if [[ -z "${link_kind}" ]]; then
+            link_kind="$(_wg_link_kind "${iface}" "${netns_name}")"
+        fi
         local pub ts
         while IFS=$'\t' read -r pub ts; do
             [[ -n "${pub}" && "${ts}" =~ ^[0-9]+$ ]] || continue
@@ -545,8 +638,9 @@ wg_wait_handshake() {
             if ((ts > 0)); then
                 return 0
             fi
-        done < <(_wg_latest_handshakes "${iface}" "${netns_name}")
-        now_sec="$(_monotonic_sec)"
+        done < <(_wg_latest_handshakes "${iface}" "${netns_name}" \
+            "${link_kind:-wireguard}")
+        _monotonic_sec now_sec
         if ((now_sec >= deadline)); then
             return 1
         fi
@@ -1347,7 +1441,7 @@ _reconcile_init_p2p_only() {
     fw_teardown
     rules_install_p2p_only "${has_ws_p2p}" "${has_wg_p2p}"
     if ! wg_wait_handshake "${GCM_IF_WSP2P}" "${HANDSHAKE_WAIT_SEC}" \
-        "${GCM_P2P_NS}" "${p_key}"; then
+        "${GCM_P2P_NS}" "${p_key}" "${WS_PROTOCOL:-wireguard}"; then
         die "Timed out waiting for ws-p2p handshake."
     fi
     if [[ -n "${awg_json}" && -r "${awg_json}" ]]; then
@@ -1506,13 +1600,13 @@ _reconcile_init_impl() {
     dns_apply "${GCM_IF_INET}" "${i_dns}" "${has_v6}" "${peers_f}"
 
     if ! wg_wait_handshake "${GCM_IF_INET}" "${HANDSHAKE_WAIT_SEC}" "" \
-        "${i_key}"; then
+        "${i_key}" "${WS_PROTOCOL:-wireguard}"; then
         die "Timed out after ${HANDSHAKE_WAIT_SEC}s waiting for ws-inet" \
             "handshake; check connectivity or HANDSHAKE_WAIT_SEC."
     fi
     if ((has_ws_p2p == 1)); then
         if ! wg_wait_handshake "${GCM_IF_WSP2P}" "${HANDSHAKE_WAIT_SEC}" \
-            "${GCM_P2P_NS}" "${p_key}"; then
+            "${GCM_P2P_NS}" "${p_key}" "${WS_PROTOCOL:-wireguard}"; then
             die "Timed out after ${HANDSHAKE_WAIT_SEC}s waiting for ws-p2p" \
                 "handshake; check connectivity or HANDSHAKE_WAIT_SEC."
         fi
@@ -1689,7 +1783,7 @@ _reconcile_inet_only_impl() {
     dns_apply "${GCM_IF_INET}" "${i_dns}" "${has_v6}" "${peers_f}"
 
     if ! wg_wait_handshake "${GCM_IF_INET}" "${HANDSHAKE_WAIT_SEC}" "" \
-        "${i_key}"; then
+        "${i_key}" "${WS_PROTOCOL:-wireguard}"; then
         die "Timed out after ${HANDSHAKE_WAIT_SEC}s waiting for ws-inet" \
             "handshake during --inet-only; check connectivity or" \
             "HANDSHAKE_WAIT_SEC."
@@ -1718,6 +1812,7 @@ _reconcile_inet_only_impl() {
 }
 
 _reconcile_delta_impl() {
+    local restart_list_var="${1:-}"
     local cfg_dir="${GCM_CONFIG_DIR}"
     local state_dir="${GCM_STATE_DIR}"
 
@@ -1768,7 +1863,7 @@ _reconcile_delta_impl() {
                 "${force_ep}" || true
         fi
         if declare -F _app_reconcile_active >/dev/null 2>&1; then
-            _app_reconcile_active "${cfg_dir}"
+            _app_reconcile_active "${cfg_dir}" "${restart_list_var}"
         fi
         return 0
     fi
@@ -1826,7 +1921,7 @@ _reconcile_delta_impl() {
                 "${force_ep}" || true
         fi
         if declare -F _app_reconcile_active >/dev/null 2>&1; then
-            _app_reconcile_active "${cfg_dir}"
+            _app_reconcile_active "${cfg_dir}" "${restart_list_var}"
         fi
         return 0
     fi
@@ -1954,7 +2049,7 @@ _reconcile_delta_impl() {
     fw_sync_dns_guard "${has_v6}"
     dns_apply "${GCM_IF_INET}" "${cur_dns}" "${has_v6}" "${peers_f}"
     if declare -F _app_reconcile_active >/dev/null 2>&1; then
-        _app_reconcile_active "${cfg_dir}"
+        _app_reconcile_active "${cfg_dir}" "${restart_list_var}"
     fi
     if compgen -G "${GCM_APPS_RUN_DIR:-/run/gcm/apps}/*.json" >/dev/null &&
         declare -F _app_sync_root_nft >/dev/null 2>&1; then
@@ -2018,7 +2113,15 @@ gcm_cmd_reconcile() {
     require_commands curl jq openssl base64 wg ip nft nsenter flock awk
     case "${mode}" in
     init) with_flock "${GCM_RECONCILE_LOCK}" _reconcile_init_impl ;;
-    delta) with_flock "${GCM_RECONCILE_LOCK}" _reconcile_delta_impl ;;
+    delta)
+        local -a _gcm_delta_restart_apps=()
+        with_flock "${GCM_RECONCILE_LOCK}" _reconcile_delta_impl \
+            _gcm_delta_restart_apps
+        if ((${#_gcm_delta_restart_apps[@]} > 0)) &&
+            declare -F _app_restart_batch >/dev/null 2>&1; then
+            _app_restart_batch "${_gcm_delta_restart_apps[@]}"
+        fi
+        ;;
     inet_only)
         with_flock "${GCM_RECONCILE_LOCK}" _reconcile_inet_only_impl
         ;;

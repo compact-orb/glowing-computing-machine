@@ -97,6 +97,48 @@ void test_validators_and_crypto() {
     CHECK(!gcm::constant_time_equal(std::string_view("a\0b", 3),
                                     std::string_view("a\0c", 3)));
 
+    const std::string h64 = gcm::sha256_hex("token-fixed-test");
+    CHECK(h64.size() == 64);
+    CHECK(gcm::constant_time_equal_fixed(h64, h64));
+    std::string h64_first = h64;
+    h64_first[0] = (h64_first[0] == 'a') ? 'b' : 'a';
+    CHECK(!gcm::constant_time_equal_fixed(h64, h64_first));
+    std::string h64_last = h64;
+    h64_last[63] = (h64_last[63] == 'a') ? 'b' : 'a';
+    CHECK(!gcm::constant_time_equal_fixed(h64, h64_last));
+    CHECK(!gcm::constant_time_equal_fixed(h64.substr(0, 63),
+                                          h64.substr(0, 63)));
+    CHECK(!gcm::constant_time_equal_fixed(h64 + "0", h64 + "0"));
+    CHECK(!gcm::constant_time_equal_fixed(h64, h64.substr(0, 63)));
+    CHECK(!gcm::constant_time_equal_fixed("", ""));
+    CHECK(!gcm::constant_time_equal_fixed("", "", 0));
+    CHECK(!gcm::constant_time_equal_fixed("", h64));
+    std::string nul_a(64, 'x');
+    nul_a[10] = '\0';
+    nul_a[50] = 'a';
+    std::string nul_b = nul_a;
+    std::string nul_c = nul_a;
+    nul_c[50] = 'b';
+    CHECK(gcm::constant_time_equal_fixed(nul_a, nul_b));
+    CHECK(!gcm::constant_time_equal_fixed(nul_a, nul_c));
+
+    gcm::Sha256Digest d_secret{};
+    CHECK(gcm::sha256_raw("secret123", &d_secret));
+    CHECK(gcm::constant_time_equal_prehashed("secret123", d_secret));
+    CHECK(!gcm::constant_time_equal_prehashed("secret124", d_secret));
+    CHECK(!gcm::constant_time_equal_prehashed("secret", d_secret));
+    CHECK(!gcm::constant_time_equal_prehashed("secret1234", d_secret));
+    CHECK(!gcm::constant_time_equal_prehashed("", d_secret));
+    gcm::Sha256Digest d_empty{};
+    CHECK(gcm::sha256_raw("", &d_empty));
+    CHECK(!gcm::constant_time_equal_prehashed("", d_empty));
+    gcm::Sha256Digest d_nul{};
+    CHECK(gcm::sha256_raw(std::string_view("a\0b", 3), &d_nul));
+    CHECK(gcm::constant_time_equal_prehashed(std::string_view("a\0b", 3),
+                                             d_nul));
+    CHECK(!gcm::constant_time_equal_prehashed(std::string_view("a\0c", 3),
+                                              d_nul));
+
     CHECK(gcm::sanitize_request_id("abc-123_XYZ.9") == "abc-123_XYZ.9");
     CHECK(gcm::sanitize_request_id("id\r\nX-Injected: bad") ==
           "idX-Injectedbad");
@@ -737,13 +779,23 @@ void test_prepared_statement_reuse_and_lifecycle() {
         const std::string bad_h = gcm::sha256_hex("not-a-valid-token");
 
         for (int i = 0; i < 5; ++i) {
-            // Alternate valid / invalid / empty tokens on authenticate_token.
+            // Alternate valid / invalid / empty tokens on authenticate_token
+            // and authenticate_token_with_revision.
             auto a1 = store.authenticate_token(r1.bearer_token);
             CHECK(a1.ok && a1.device_id == "dev-a" && a1.token_hash == h1);
             CHECK(!store.authenticate_token("bogus-token").ok);
             CHECK(!store.authenticate_token("").ok);
             auto a2 = store.authenticate_token(r2.bearer_token);
             CHECK(a2.ok && a2.device_id == "dev-b" && a2.token_hash == h2);
+
+            auto ar1 = store.authenticate_token_with_revision(r1.bearer_token);
+            CHECK(ar1.ok && ar1.device_id == "dev-a" && ar1.token_hash == h1 &&
+                  ar1.revision.has_value());
+            CHECK(!store.authenticate_token_with_revision("bogus-token").ok);
+            CHECK(!store.authenticate_token_with_revision("").ok);
+            auto ar2 = store.authenticate_token_with_revision(r2.bearer_token);
+            CHECK(ar2.ok && ar2.device_id == "dev-b" && ar2.token_hash == h2 &&
+                  ar2.revision == ar1.revision);
 
             // Alternate non-null endpoint, null endpoint, and invalid tokens on
             // authenticate_token_for_endpoint.
@@ -833,6 +885,7 @@ void test_prepared_statement_reuse_and_lifecycle() {
         // Methods on a closed Store fail cleanly without crashing.
         CHECK(!store.current_revision().has_value());
         CHECK(!store.authenticate_token(rb.bearer_token).ok);
+        CHECK(!store.authenticate_token_with_revision(rb.bearer_token).ok);
         CHECK(!store.authenticate_token_for_endpoint(rb.bearer_token).ok);
         CHECK(!store.is_token_active("dev-other", rb.token_hash).has_value());
         CHECK(!store.get_snapshot().has_value());
@@ -901,6 +954,109 @@ void test_prepared_statement_reuse_and_lifecycle() {
     ::rmdir(tmp_dir.c_str());
 }
 
+void test_authenticate_token_with_revision() {
+    char tmpl[] = "/tmp/gcm_store_sse_auth_XXXXXX";
+    char *dir = ::mkdtemp(tmpl);
+    CHECK(dir != nullptr);
+    const std::string tmp_dir(dir);
+    const std::string db_path = tmp_dir + "/control.db";
+
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
+
+    {
+        gcm::Store store;
+        CHECK(store.open(db_path, subnet, &err, 50));
+
+        auto reg = store.register_device(
+            "dev-sse", make_wg_pubkey(21), std::string("203.0.113.40"), 51820,
+            gcm::EndpointMode::kDirect);
+        CHECK(reg.ok);
+        const std::string tok = reg.bearer_token;
+        const std::string tok_hash = gcm::sha256_hex(tok);
+
+        // Valid token returns device_id, token_hash, and current revision.
+        auto auth = store.authenticate_token_with_revision(tok);
+        CHECK(auth.ok);
+        CHECK(auth.device_id == "dev-sse");
+        CHECK(auth.token_hash == tok_hash);
+        CHECK(auth.revision == std::optional<std::int64_t>(reg.revision));
+
+        // Empty and unknown tokens fail with no revision.
+        auto empty_auth = store.authenticate_token_with_revision("");
+        CHECK(!empty_auth.ok && !empty_auth.revision.has_value());
+        auto bad_auth = store.authenticate_token_with_revision("invalid-token");
+        CHECK(!bad_auth.ok && !bad_auth.revision.has_value());
+
+        // Verify query plan uses idx_devices_token_hash.
+        {
+            sqlite3 *raw = nullptr;
+            CHECK(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+            sqlite3_stmt *st = nullptr;
+            CHECK(sqlite3_prepare_v2(
+                      raw,
+                      "EXPLAIN QUERY PLAN SELECT device_id, token_hash, "
+                      "revoked, (SELECT CAST(value AS INTEGER) FROM meta "
+                      "WHERE key = 'revision') "
+                      "FROM devices WHERE token_hash = ?1;",
+                      -1, &st, nullptr) == SQLITE_OK);
+            std::string plan;
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                const unsigned char *detail = sqlite3_column_text(st, 3);
+                if (detail != nullptr) {
+                    plan.append(reinterpret_cast<const char *>(detail));
+                    plan.push_back('\n');
+                }
+            }
+            sqlite3_finalize(st);
+            sqlite3_close(raw);
+            CHECK(plan.find("SEARCH devices USING INDEX "
+                            "idx_devices_token_hash") != std::string::npos);
+        }
+
+        // Read-only query succeeds while another connection holds write lock.
+        sqlite3 *locker = nullptr;
+        CHECK(sqlite3_open(db_path.c_str(), &locker) == SQLITE_OK);
+        CHECK(sqlite3_exec(locker, "BEGIN IMMEDIATE;", nullptr, nullptr,
+                           nullptr) == SQLITE_OK);
+        auto auth_locked = store.authenticate_token_with_revision(tok);
+        CHECK(auth_locked.ok &&
+              auth_locked.revision ==
+                  std::optional<std::int64_t>(reg.revision));
+        CHECK(sqlite3_exec(locker, "ROLLBACK;", nullptr, nullptr, nullptr) ==
+              SQLITE_OK);
+
+        // Revoked token is rejected.
+        CHECK(sqlite3_exec(locker,
+                           "UPDATE devices SET revoked = 1 "
+                           "WHERE device_id = 'dev-sse';",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        auto rev_auth = store.authenticate_token_with_revision(tok);
+        CHECK(!rev_auth.ok && !rev_auth.revision.has_value());
+        CHECK(sqlite3_exec(locker,
+                           "UPDATE devices SET revoked = 0 "
+                           "WHERE device_id = 'dev-sse';",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+
+        // Missing meta.revision returns ok=true with std::nullopt revision.
+        CHECK(sqlite3_exec(locker, "DELETE FROM meta WHERE key = 'revision';",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        auto no_rev = store.authenticate_token_with_revision(tok);
+        CHECK(no_rev.ok && no_rev.device_id == "dev-sse" &&
+              no_rev.token_hash == tok_hash && !no_rev.revision.has_value());
+        CHECK(sqlite3_exec(locker,
+                           "INSERT INTO meta (key, value) VALUES "
+                           "('revision', '10');",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+
+        sqlite3_close(locker);
+    }
+
+    cleanup_db(db_path);
+    ::rmdir(tmp_dir.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -908,6 +1064,7 @@ int main() {
     test_store_ipam_and_lifecycle();
     test_endpoint_readonly_fast_path();
     test_prepared_statement_reuse_and_lifecycle();
+    test_authenticate_token_with_revision();
     std::cout << "All test_store_asan checks passed.\n";
     return 0;
 }

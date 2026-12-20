@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -70,6 +72,7 @@ struct AuthResult {
     bool ok = false;
     std::string device_id;
     std::string token_hash;
+    std::optional<std::int64_t> revision;
 };
 
 struct EndpointAuthResult {
@@ -100,9 +103,16 @@ struct SubnetRange {
     std::uint32_t last_host = 0;   // skips broadcast
 };
 
+using Sha256Digest = std::array<unsigned char, 32>;
+
+bool sha256_raw(std::string_view input, Sha256Digest *out);
 std::string sha256_hex(std::string_view input);
 std::string random_hex_token(std::size_t num_bytes = 32);
 bool constant_time_equal(std::string_view a, std::string_view b);
+bool constant_time_equal_fixed(std::string_view a, std::string_view b,
+                               std::size_t expected_len = 64);
+bool constant_time_equal_prehashed(std::string_view candidate,
+                                   const Sha256Digest &expected_digest);
 
 bool parse_ipv4(std::string_view text, std::uint32_t *out = nullptr);
 std::string format_ipv4(std::uint32_t ip);
@@ -146,6 +156,7 @@ public:
         EndpointMode endpoint_mode = EndpointMode::kEpf);
 
     AuthResult authenticate_token(std::string_view bearer_token);
+    AuthResult authenticate_token_with_revision(std::string_view bearer_token);
     EndpointAuthResult authenticate_token_for_endpoint(
         std::string_view bearer_token);
 
@@ -189,6 +200,7 @@ private:
     sqlite3_stmt *stmt_fetch_active_peers_with_tokens_ = nullptr;
     sqlite3_stmt *stmt_is_token_active_ = nullptr;
     sqlite3_stmt *stmt_authenticate_token_ = nullptr;
+    sqlite3_stmt *stmt_authenticate_token_with_revision_ = nullptr;
     sqlite3_stmt *stmt_authenticate_token_for_endpoint_ = nullptr;
     sqlite3_stmt *stmt_update_endpoint_precheck_ = nullptr;
     sqlite3_stmt *stmt_update_endpoint_select_ = nullptr;

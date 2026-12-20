@@ -65,6 +65,7 @@ gcm::ServerConfig make_cfg() {
     gcm::ServerConfig cfg;
     cfg.control_secret = "ctrl-secret-test";
     cfg.bootstrap_secret = "boot-secret-test";
+    CHECK(cfg.prepare_secret_digests());
     cfg.max_sse_clients = 128;
     cfg.max_sse_queue_bytes = 2 * 1024 * 1024;
     cfg.ping_interval_sec = 0;
@@ -591,7 +592,7 @@ void test_sse_ping_skips_db_and_hub_evicts_tokens() {
 
     const std::uint64_t active_calls_after_connect =
         store.is_token_active_calls();
-    CHECK(active_calls_after_connect == 3);
+    CHECK(active_calls_after_connect == 0);
 
     // Wait for at least one 1s keepalive ping across all three sessions and
     // verify zero additional Store::is_token_active calls are made.
@@ -669,6 +670,97 @@ void test_sse_ping_skips_db_and_hub_evicts_tokens() {
     sock3.close();
 }
 
+void test_secret_rotation_updates_prehashed_digests() {
+    TempDb tmp;
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
+
+    gcm::Store store;
+    CHECK(store.open(tmp.db_path, subnet, &err));
+
+    gcm::asio::io_context ioc(1);
+    gcm::ServerConfig cfg = make_cfg();
+    CHECK(cfg.control_secret_digest.has_value());
+    CHECK(cfg.bootstrap_secret_digest.has_value());
+    gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
+    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+
+    auto make_reg_req = [](const std::string &ctrl, const std::string &boot,
+                           const std::string &dev_id, const std::string &pk) {
+        std::string body =
+            std::string(R"({"device_id":")") + dev_id +
+            R"(","wg_p2p_pubkey":")" + pk + R"("})";
+        return "POST /v1/register HTTP/1.1\r\n"
+               "Host: localhost\r\n"
+               "Connection: close\r\n"
+               "X-Control-Secret: " + ctrl + "\r\n"
+               "Authorization: Bearer " + boot + "\r\n"
+               "Content-Type: application/json\r\n"
+               "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" +
+               body;
+    };
+
+    const std::string pk1 = make_wg_pubkey(11);
+    // Initial pre-hashed secrets succeed; mismatched secrets return 403.
+    std::string resp = run_http_request(
+        ioc, store, hub, cfg, limiter,
+        make_reg_req(cfg.control_secret, cfg.bootstrap_secret, "rot-dev", pk1));
+    CHECK(resp.find("HTTP/1.1 200 OK\r\n") == 0);
+
+    resp = run_http_request(
+        ioc, store, hub, cfg, limiter,
+        make_reg_req("wrong-ctrl", cfg.bootstrap_secret, "rot-dev", pk1));
+    CHECK(resp.find("HTTP/1.1 403 Forbidden\r\n") == 0);
+
+    resp = run_http_request(
+        ioc, store, hub, cfg, limiter,
+        make_reg_req(cfg.control_secret, "wrong-boot", "rot-dev", pk1));
+    CHECK(resp.find("HTTP/1.1 403 Forbidden\r\n") == 0);
+
+    // Rotate secrets and refresh pre-hashed digests.
+    const std::string old_ctrl = cfg.control_secret;
+    const std::string old_boot = cfg.bootstrap_secret;
+    cfg.control_secret = "ctrl-secret-rotated";
+    cfg.bootstrap_secret = "boot-secret-rotated";
+    CHECK(cfg.prepare_secret_digests());
+
+    resp = run_http_request(
+        ioc, store, hub, cfg, limiter,
+        make_reg_req(old_ctrl, cfg.bootstrap_secret, "rot-dev", pk1));
+    CHECK(resp.find("HTTP/1.1 403 Forbidden\r\n") == 0);
+
+    resp = run_http_request(
+        ioc, store, hub, cfg, limiter,
+        make_reg_req(cfg.control_secret, old_boot, "rot-dev", pk1));
+    CHECK(resp.find("HTTP/1.1 403 Forbidden\r\n") == 0);
+
+    resp = run_http_request(
+        ioc, store, hub, cfg, limiter,
+        make_reg_req(cfg.control_secret, cfg.bootstrap_secret, "rot-dev", pk1));
+    CHECK(resp.find("HTTP/1.1 200 OK\r\n") == 0);
+
+    // Unprepared ServerConfig (no pre-hashed digests) falls back cleanly.
+    gcm::ServerConfig fallback_cfg;
+    fallback_cfg.control_secret = "fallback-ctrl";
+    fallback_cfg.bootstrap_secret = "fallback-boot";
+    fallback_cfg.rate_limit_rps = 0.0;
+    CHECK(!fallback_cfg.control_secret_digest.has_value());
+    CHECK(!fallback_cfg.bootstrap_secret_digest.has_value());
+
+    resp = run_http_request(
+        ioc, store, hub, fallback_cfg, limiter,
+        make_reg_req("fallback-ctrl", "fallback-boot", "rot-dev", pk1));
+    CHECK(resp.find("HTTP/1.1 200 OK\r\n") == 0);
+
+    resp = run_http_request(
+        ioc, store, hub, fallback_cfg, limiter,
+        make_reg_req("wrong-ctrl", "fallback-boot", "rot-dev", pk1));
+    CHECK(resp.find("HTTP/1.1 403 Forbidden\r\n") == 0);
+
+    hub.stop_all();
+}
+
 } // namespace
 
 int main() {
@@ -680,6 +772,7 @@ int main() {
     test_broadcast_shares_single_frame_across_many_sessions();
     test_per_client_rate_limit_isolation();
     test_sse_ping_skips_db_and_hub_evicts_tokens();
+    test_secret_rotation_updates_prehashed_digests();
     std::cout << "All test_sse_hub_asan checks passed.\n";
     return 0;
 }
