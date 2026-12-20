@@ -20,7 +20,7 @@ readonly GCM_P2P_NS="ns_p2p"
 readonly GCM_IF_INET="ws-inet"
 readonly GCM_IF_WSP2P="ws-p2p"
 readonly GCM_IF_P2P="wg-p2p"
-readonly GCM_RECONCILE_LOCK="/run/gcm/reconcile.lock"
+readonly GCM_RECONCILE_LOCK="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
 readonly _GCM_WG_OVERHEAD=80
 readonly _GCM_MIN_MTU=1280
 
@@ -1718,6 +1718,7 @@ _reconcile_inet_only_impl() {
 }
 
 _reconcile_delta_impl() {
+    local restart_list_var="${1:-}"
     local cfg_dir="${GCM_CONFIG_DIR}"
     local state_dir="${GCM_STATE_DIR}"
 
@@ -1768,7 +1769,7 @@ _reconcile_delta_impl() {
                 "${force_ep}" || true
         fi
         if declare -F _app_reconcile_active >/dev/null 2>&1; then
-            _app_reconcile_active "${cfg_dir}"
+            _app_reconcile_active "${cfg_dir}" "${restart_list_var}"
         fi
         return 0
     fi
@@ -1826,7 +1827,7 @@ _reconcile_delta_impl() {
                 "${force_ep}" || true
         fi
         if declare -F _app_reconcile_active >/dev/null 2>&1; then
-            _app_reconcile_active "${cfg_dir}"
+            _app_reconcile_active "${cfg_dir}" "${restart_list_var}"
         fi
         return 0
     fi
@@ -1954,7 +1955,7 @@ _reconcile_delta_impl() {
     fw_sync_dns_guard "${has_v6}"
     dns_apply "${GCM_IF_INET}" "${cur_dns}" "${has_v6}" "${peers_f}"
     if declare -F _app_reconcile_active >/dev/null 2>&1; then
-        _app_reconcile_active "${cfg_dir}"
+        _app_reconcile_active "${cfg_dir}" "${restart_list_var}"
     fi
     if compgen -G "${GCM_APPS_RUN_DIR:-/run/gcm/apps}/*.json" >/dev/null &&
         declare -F _app_sync_root_nft >/dev/null 2>&1; then
@@ -2018,7 +2019,15 @@ gcm_cmd_reconcile() {
     require_commands curl jq openssl base64 wg ip nft nsenter flock awk
     case "${mode}" in
     init) with_flock "${GCM_RECONCILE_LOCK}" _reconcile_init_impl ;;
-    delta) with_flock "${GCM_RECONCILE_LOCK}" _reconcile_delta_impl ;;
+    delta)
+        local -a _gcm_delta_restart_apps=()
+        with_flock "${GCM_RECONCILE_LOCK}" _reconcile_delta_impl \
+            _gcm_delta_restart_apps
+        if ((${#_gcm_delta_restart_apps[@]} > 0)) &&
+            declare -F _app_restart_batch >/dev/null 2>&1; then
+            _app_restart_batch "${_gcm_delta_restart_apps[@]}"
+        fi
+        ;;
     inet_only)
         with_flock "${GCM_RECONCILE_LOCK}" _reconcile_inet_only_impl
         ;;
