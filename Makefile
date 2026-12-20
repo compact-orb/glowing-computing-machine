@@ -13,6 +13,18 @@ SYSTEMD_UNITDIR ?= $(PREFIX)/lib/systemd/system
 SYSUSERSDIR ?= /usr/lib/sysusers.d
 
 SHELL_LIBS := $(sort $(wildcard lib/*.sh))
+SHELL_TESTS := \
+	./tests/test_curl_tls_args.sh \
+	./tests/unit_hashed_cidr.sh \
+	./tests/test_delta_fingerprints.sh \
+	./tests/test_windscribe_api.sh \
+	./tests/test_p2p_control.sh \
+	./tests/test_sse_bounds.sh \
+	./tests/test_lock_contention.sh \
+	./tests/test_rule_del_batch.sh \
+	./tests/test_ipv4_host_mask_outvar.sh \
+	./tests/test_status_doctor_jq.sh \
+	./tests/test_makefile_install.sh
 SYSTEMD_UNITS := \
 	systemd/gcm-app@.service \
 	systemd/gcm-boot-killswitch.service \
@@ -44,17 +56,16 @@ lint:
 
 test:
 	$(MAKE) -C control-server test
-	./tests/test_curl_tls_args.sh
-	./tests/unit_hashed_cidr.sh
-	./tests/test_delta_fingerprints.sh
-	./tests/test_windscribe_api.sh
-	./tests/test_p2p_control.sh
-	./tests/test_sse_bounds.sh
-	./tests/test_lock_contention.sh
-	./tests/test_rule_del_batch.sh
-	./tests/test_ipv4_host_mask_outvar.sh
-	./tests/test_status_doctor_jq.sh
-	./tests/test_makefile_install.sh
+	@set -eu; for t in $(SHELL_TESTS); do \
+		echo "$$t"; \
+		rc=0; \
+		"$$t" || rc=$$?; \
+		if [ "$$rc" -eq 77 ]; then \
+			echo "SKIP (exit 77): $$t"; \
+		elif [ "$$rc" -ne 0 ]; then \
+			exit "$$rc"; \
+		fi; \
+	done
 	python3 -m unittest tests/test_control_server.py -v
 
 install: control-server
