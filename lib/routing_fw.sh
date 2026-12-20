@@ -511,9 +511,8 @@ fw_apply_boot_lock() {
 }
 
 rules_install() {
-    local has_ws_p2p="${1:-0}"
-    local has_wg_p2p="${2:-0}"
-    local has_v6="${3:-0}"
+    local has_wg_p2p="${1:-0}"
+    local has_v6="${2:-0}"
 
     if ((GCM_DRY_RUN == 1)); then
         log_info "Dry-run: would install ip rules (50..600)"

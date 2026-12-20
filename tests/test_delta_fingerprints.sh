@@ -793,7 +793,7 @@ _assert_eq 0 "$(_count_calls '^awk ')" \
 
 printf '0\n' >"${proc_sys_mock}/net/ipv4/conf/wg-p2p/forwarding"
 _reset_log
-_app_reconcile_active "${cfg_dir}"
+_app_reconcile_active
 _assert_eq 1 "$(_count_calls '^sysctl ')" \
     "single sysctl call per tick across multiple apps when forwarding is 0"
 printf '1\n' >"${proc_sys_mock}/net/ipv4/conf/wg-p2p/forwarding"
@@ -1021,7 +1021,7 @@ EOF
 done
 
 _reset_log
-_app_reconcile_active "${cfg_dir}"
+_app_reconcile_active
 _assert_eq 1 "$(_count_calls '^jq_app_exec$')" \
     "multi-app reconcile parses all *.json in one jq invocation"
 _assert_eq 1 "$(_count_calls '^ip_o_link_show all$')" \
@@ -1034,7 +1034,7 @@ _assert_eq 0 "$(_count_calls '^ip_link_show_dev ')" \
 # Malformed JSON falls back to per-file jq without aborting valid apps
 printf '{malformed json\n' >"${apps_dir}/zz_broken.json"
 _reset_log
-_app_reconcile_active "${cfg_dir}"
+_app_reconcile_active
 _assert_eq 4 "$(_count_calls '^ip_link_kind ws-pf$')" \
     "malformed app json does not abort valid app reconciliation"
 rm -f "${apps_dir}/zz_broken.json"
