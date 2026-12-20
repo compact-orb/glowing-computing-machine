@@ -335,6 +335,20 @@ bool load_secrets(const CliOptions &opts, gcm::ServerConfig *cfg,
     cfg->bootstrap_secret = bootstrap;
     OPENSSL_cleanse(ctrl_sec.data(), ctrl_sec.size());
     OPENSSL_cleanse(bootstrap.data(), bootstrap.size());
+    if (!cfg->prepare_secret_digests()) {
+        if (!cfg->control_secret.empty()) {
+            OPENSSL_cleanse(cfg->control_secret.data(),
+                            cfg->control_secret.size());
+            cfg->control_secret.clear();
+        }
+        if (!cfg->bootstrap_secret.empty()) {
+            OPENSSL_cleanse(cfg->bootstrap_secret.data(),
+                            cfg->bootstrap_secret.size());
+            cfg->bootstrap_secret.clear();
+        }
+        *err = "Failed to hash configured secrets";
+        return false;
+    }
     return true;
 }
 
@@ -586,8 +600,19 @@ int main(int argc, char **argv) {
                         OPENSSL_cleanse(cfg.bootstrap_secret.data(),
                                         cfg.bootstrap_secret.size());
                     }
+                    if (cfg.control_secret_digest.has_value()) {
+                        OPENSSL_cleanse(cfg.control_secret_digest->data(),
+                                        cfg.control_secret_digest->size());
+                    }
+                    if (cfg.bootstrap_secret_digest.has_value()) {
+                        OPENSSL_cleanse(cfg.bootstrap_secret_digest->data(),
+                                        cfg.bootstrap_secret_digest->size());
+                    }
                     cfg.control_secret = std::move(next_cfg.control_secret);
                     cfg.bootstrap_secret = std::move(next_cfg.bootstrap_secret);
+                    cfg.control_secret_digest = next_cfg.control_secret_digest;
+                    cfg.bootstrap_secret_digest =
+                        next_cfg.bootstrap_secret_digest;
                     std::cerr << "Reloaded secrets on SIGHUP\n";
                 } else {
                     std::cerr << "SIGHUP secret reload failed (keeping prior): "

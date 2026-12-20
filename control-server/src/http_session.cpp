@@ -286,6 +286,55 @@ ServerConfig::~ServerConfig() {
     if (!bootstrap_secret.empty()) {
         OPENSSL_cleanse(bootstrap_secret.data(), bootstrap_secret.size());
     }
+    if (control_secret_digest.has_value()) {
+        OPENSSL_cleanse(control_secret_digest->data(),
+                        control_secret_digest->size());
+    }
+    if (bootstrap_secret_digest.has_value()) {
+        OPENSSL_cleanse(bootstrap_secret_digest->data(),
+                        bootstrap_secret_digest->size());
+    }
+}
+
+bool ServerConfig::prepare_secret_digests() {
+    std::optional<Sha256Digest> next_ctrl;
+    if (!control_secret.empty()) {
+        Sha256Digest d{};
+        if (!sha256_raw(control_secret, &d)) {
+            return false;
+        }
+        next_ctrl = d;
+        OPENSSL_cleanse(d.data(), d.size());
+    }
+    std::optional<Sha256Digest> next_boot;
+    if (!bootstrap_secret.empty()) {
+        Sha256Digest d{};
+        if (!sha256_raw(bootstrap_secret, &d)) {
+            if (next_ctrl.has_value()) {
+                OPENSSL_cleanse(next_ctrl->data(), next_ctrl->size());
+            }
+            return false;
+        }
+        next_boot = d;
+        OPENSSL_cleanse(d.data(), d.size());
+    }
+    if (control_secret_digest.has_value()) {
+        OPENSSL_cleanse(control_secret_digest->data(),
+                        control_secret_digest->size());
+    }
+    if (bootstrap_secret_digest.has_value()) {
+        OPENSSL_cleanse(bootstrap_secret_digest->data(),
+                        bootstrap_secret_digest->size());
+    }
+    control_secret_digest = next_ctrl;
+    bootstrap_secret_digest = next_boot;
+    if (next_ctrl.has_value()) {
+        OPENSSL_cleanse(next_ctrl->data(), next_ctrl->size());
+    }
+    if (next_boot.has_value()) {
+        OPENSSL_cleanse(next_boot->data(), next_boot->size());
+    }
+    return true;
 }
 
 SseHub::SseHub(asio::io_context &ioc, asio::any_io_executor db_exec,
@@ -394,7 +443,7 @@ void SseHub::evict_device_sessions(
             continue;
         }
         if (keep_token_hash.has_value() &&
-            constant_time_equal(sess->token_hash(), *keep_token_hash)) {
+            constant_time_equal_fixed(sess->token_hash(), *keep_token_hash)) {
             continue;
         }
         std::cerr << "sse_evict device=" << device_id
@@ -442,8 +491,8 @@ void SseHub::sync_from_db() {
                             auto it = snap->active_token_hashes.find(
                                 sess->device_id());
                             if (it == snap->active_token_hashes.end() ||
-                                !constant_time_equal(sess->token_hash(),
-                                                     it->second)) {
+                                !constant_time_equal_fixed(sess->token_hash(),
+                                                           it->second)) {
                                 std::cerr << "sse_evict device="
                                           << sess->device_id()
                                           << " reason=token_inactive\n";
@@ -735,9 +784,15 @@ void HttpSession::do_read() {
             const std::string req_id =
                 sanitize_request_id(to_sv(hdrs["X-Request-Id"]));
             auto ctrl_it = hdrs.find("X-Control-Secret");
-            if (ctrl_it == hdrs.end() ||
-                !constant_time_equal(to_sv(ctrl_it->value()),
-                                     self->cfg_.control_secret)) {
+            const bool ctrl_ok =
+                ctrl_it != hdrs.end() &&
+                (self->cfg_.control_secret_digest.has_value()
+                     ? constant_time_equal_prehashed(
+                           to_sv(ctrl_it->value()),
+                           *self->cfg_.control_secret_digest)
+                     : constant_time_equal(to_sv(ctrl_it->value()),
+                                           self->cfg_.control_secret));
+            if (!ctrl_ok) {
                 self->cancel_read_timer();
                 self->send_error(http::status::forbidden, "forbidden",
                                  "Invalid X-Control-Secret", req_id, false);
@@ -840,8 +895,13 @@ void HttpSession::handle_register(const http::request<http::string_body> &req,
         return;
     }
     auto tok = extract_bearer_token(req);
-    if (!tok.has_value() ||
-        !constant_time_equal(*tok, cfg_.bootstrap_secret)) {
+    const bool boot_ok =
+        tok.has_value() &&
+        (cfg_.bootstrap_secret_digest.has_value()
+             ? constant_time_equal_prehashed(*tok,
+                                             *cfg_.bootstrap_secret_digest)
+             : constant_time_equal(*tok, cfg_.bootstrap_secret));
+    if (!boot_ok) {
         send_error(http::status::forbidden, "forbidden",
                    "Invalid bootstrap secret", req_id, keep_alive);
         return;

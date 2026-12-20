@@ -81,21 +81,6 @@ std::string to_hex(const unsigned char *buf, std::size_t len) {
     return out;
 }
 
-bool sha256_raw(std::string_view input,
-                std::array<unsigned char, 32> *out) {
-    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-    if (!ctx) {
-        return false;
-    }
-    unsigned int out_len = 0;
-    bool ok = EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1 &&
-              EVP_DigestUpdate(ctx, input.data(), input.size()) == 1 &&
-              EVP_DigestFinal_ex(ctx, out->data(), &out_len) == 1 &&
-              out_len == 32;
-    EVP_MD_CTX_free(ctx);
-    return ok;
-}
-
 void bind_optional_endpoint(sqlite3_stmt *stmt, int ip_col, int port_col,
                             const std::optional<std::string> &endpoint_ip,
                             const std::optional<int> &endpoint_port) {
@@ -149,8 +134,22 @@ bool validate_endpoint(const std::optional<std::string> &endpoint_ip,
     return true;
 }
 
+bool sha256_raw(std::string_view input, Sha256Digest *out) {
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx) {
+        return false;
+    }
+    unsigned int out_len = 0;
+    bool ok = EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1 &&
+              EVP_DigestUpdate(ctx, input.data(), input.size()) == 1 &&
+              EVP_DigestFinal_ex(ctx, out->data(), &out_len) == 1 &&
+              out_len == 32;
+    EVP_MD_CTX_free(ctx);
+    return ok;
+}
+
 std::string sha256_hex(std::string_view input) {
-    std::array<unsigned char, 32> digest{};
+    Sha256Digest digest{};
     if (!sha256_raw(input, &digest)) {
         return {};
     }
@@ -168,12 +167,39 @@ std::string random_hex_token(std::size_t num_bytes) {
 }
 
 bool constant_time_equal(std::string_view a, std::string_view b) {
-    std::array<unsigned char, 32> da{};
-    std::array<unsigned char, 32> db{};
+    Sha256Digest da{};
+    Sha256Digest db{};
     if (!sha256_raw(a, &da) || !sha256_raw(b, &db)) {
         return false;
     }
     return CRYPTO_memcmp(da.data(), db.data(), 32) == 0 && !a.empty();
+}
+
+bool constant_time_equal_fixed(std::string_view a, std::string_view b,
+                               std::size_t expected_len) {
+    if (expected_len == 0 || a.size() != expected_len ||
+        b.size() != expected_len) {
+        return false;
+    }
+    return CRYPTO_memcmp(a.data(), b.data(), expected_len) == 0;
+}
+
+bool constant_time_equal_prehashed(std::string_view candidate,
+                                   const Sha256Digest &expected_digest) {
+    if (candidate.empty()) {
+        return false;
+    }
+    Sha256Digest digest{};
+    unsigned int out_len = 0;
+    if (EVP_Digest(candidate.data(), candidate.size(), digest.data(), &out_len,
+                   EVP_sha256(), nullptr) != 1 ||
+        out_len != digest.size()) {
+        return false;
+    }
+    bool match = CRYPTO_memcmp(digest.data(), expected_digest.data(),
+                               digest.size()) == 0;
+    OPENSSL_cleanse(digest.data(), digest.size());
+    return match;
 }
 
 bool parse_ipv4(std::string_view text, std::uint32_t *out) {
@@ -795,7 +821,8 @@ std::optional<bool> Store::is_token_active(const std::string &device_id,
     if (rc == SQLITE_ROW) {
         auto db_hash = col_opt_text(st.stmt, 0).value_or("");
         int revoked = sqlite3_column_int(st.stmt, 1);
-        return revoked == 0 && constant_time_equal(token_hash, db_hash);
+        return revoked == 0 &&
+               constant_time_equal_fixed(token_hash, db_hash);
     }
     if (rc == SQLITE_DONE) {
         return false;
@@ -827,7 +854,7 @@ AuthResult Store::authenticate_token(std::string_view bearer_token) {
     }
     auto db_hash = col_opt_text(st.stmt, 1).value_or("");
     int revoked = sqlite3_column_int(st.stmt, 2);
-    if (revoked != 0 || !constant_time_equal(hash, db_hash)) {
+    if (revoked != 0 || !constant_time_equal_fixed(hash, db_hash)) {
         return res;
     }
     res.ok = true;
@@ -863,7 +890,7 @@ EndpointAuthResult Store::authenticate_token_for_endpoint(
     }
     auto db_hash = col_opt_text(st.stmt, 1).value_or("");
     int revoked = sqlite3_column_int(st.stmt, 5);
-    if (revoked != 0 || !constant_time_equal(hash, db_hash)) {
+    if (revoked != 0 || !constant_time_equal_fixed(hash, db_hash)) {
         return res;
     }
     res.ok = true;
@@ -1206,7 +1233,7 @@ EndpointResult Store::update_endpoint(
         std::string db_mode = col_opt_text(st.stmt, 3).value_or("epf");
         int revoked = sqlite3_column_int(st.stmt, 4);
         if (revoked != 0 ||
-            !constant_time_equal(auth_token_hash, db_tok_hash)) {
+            !constant_time_equal_fixed(auth_token_hash, db_tok_hash)) {
             out.http_status = 401;
             out.error_code = "invalid_token";
             out.error_message = "Invalid or removed bearer token";
@@ -1274,7 +1301,7 @@ EndpointResult Store::update_endpoint(
         db_mode = col_opt_text(st.stmt, 3).value_or("epf");
         int revoked = sqlite3_column_int(st.stmt, 4);
         if (revoked != 0 ||
-            !constant_time_equal(auth_token_hash, db_tok_hash)) {
+            !constant_time_equal_fixed(auth_token_hash, db_tok_hash)) {
             out.http_status = 401;
             out.error_code = "invalid_token";
             out.error_message = "Invalid or removed bearer token";
@@ -1401,7 +1428,7 @@ RemoveResult Store::remove_device(
     }
     if (required_token_hash.has_value() &&
         (revoked != 0 ||
-         !constant_time_equal(*required_token_hash, db_tok_hash))) {
+         !constant_time_equal_fixed(*required_token_hash, db_tok_hash))) {
         out.found = false;
         out.http_status = 401;
         out.error_code = "invalid_token";
