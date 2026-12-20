@@ -531,8 +531,8 @@ p2p_register_device() {
         return 0
     fi
 
-    local tmp_dir stage_dir resp_file hdr_file req_id
-    gcm_mktemp_dir tmp_dir
+    local tmp_dir tmp_trap="" stage_dir resp_file hdr_file req_id
+    gcm_mktemp_dir tmp_dir tmp_trap
     stage_dir="${tmp_dir}/stage"
     create_directory "${stage_dir}"
 
@@ -645,7 +645,7 @@ p2p_register_device() {
     with_flock "${state_dir}/state.lock" _p2p_register_commit
 
     force_remove "${tmp_dir}"
-    gcm_pop_trap
+    gcm_disarm_trap "${tmp_trap}"
 
     if command -v systemctl >/dev/null 2>&1 &&
         systemctl is-active --quiet gcm-tunnel.service 2>/dev/null; then
@@ -740,8 +740,8 @@ p2p_publish_endpoint() {
         )"
     fi
 
-    local _pe_tmp _pe_resp _pe_hdr _pe_req_id
-    gcm_mktemp_dir _pe_tmp
+    local _pe_tmp _pe_trap="" _pe_resp _pe_hdr _pe_req_id
+    gcm_mktemp_dir _pe_tmp _pe_trap
     _pe_resp="${_pe_tmp}/endpoint.json"
     _pe_hdr="${_pe_tmp}/endpoint.hdr"
     generate_uuid _pe_req_id
@@ -751,7 +751,7 @@ p2p_publish_endpoint() {
         "${_pe_payload}" "${_pe_resp}" "${_pe_hdr}" "${_pe_req_id}"; then
         log_warn "POST ${_pe_url} failed; will retry."
         force_remove "${_pe_tmp}"
-        gcm_pop_trap
+        gcm_disarm_trap "${_pe_trap}"
         return 1
     fi
 
@@ -767,7 +767,7 @@ p2p_publish_endpoint() {
         log_warn "Endpoint update returned HTTP ${_pe_hc}" \
             "(error=${_pe_ecode}, req=${_pe_srid}${_pe_emsg:+, ${_pe_emsg}})."
         force_remove "${_pe_tmp}"
-        gcm_pop_trap
+        gcm_disarm_trap "${_pe_trap}"
         return 1
     fi
     _pe_rev="$(jq -r '.revision // 0' "${_pe_resp}" 2>/dev/null || printf '0')"
@@ -776,7 +776,7 @@ p2p_publish_endpoint() {
     if [[ ! "${_pe_rev}" =~ ^[0-9]+$ ]]; then
         log_warn "Endpoint response has invalid revision (req=${_pe_srid})."
         force_remove "${_pe_tmp}"
-        gcm_pop_trap
+        gcm_disarm_trap "${_pe_trap}"
         return 1
     fi
     if [[ "${_pe_mode}" == "direct" ]]; then
@@ -784,7 +784,7 @@ p2p_publish_endpoint() {
             log_warn "Direct endpoint response missing valid endpoint_ip" \
                 "(req=${_pe_srid})."
             force_remove "${_pe_tmp}"
-            gcm_pop_trap
+            gcm_disarm_trap "${_pe_trap}"
             return 1
         fi
     else
@@ -793,12 +793,12 @@ p2p_publish_endpoint() {
             log_warn "EPF endpoint response missing valid endpoint_ip" \
                 "(req=${_pe_srid})."
             force_remove "${_pe_tmp}"
-            gcm_pop_trap
+            gcm_disarm_trap "${_pe_trap}"
             return 1
         fi
     fi
     force_remove "${_pe_tmp}"
-    gcm_pop_trap
+    gcm_disarm_trap "${_pe_trap}"
 
     if [[ -n "${_pe_out_ip}" ]]; then
         printf -v "${_pe_out_ip}" '%s' "${_pe_res_ip}"
@@ -904,8 +904,8 @@ p2p_sync_loop() {
     _p2p_curl_common_args extra_args "${events_url}"
 
     while true; do
-        local tmp_dir fifo hdr_file req_id rid_esc
-        gcm_mktemp_dir tmp_dir
+        local tmp_dir tmp_trap="" curl_trap="" fifo hdr_file req_id rid_esc
+        gcm_mktemp_dir tmp_dir tmp_trap
         fifo="${tmp_dir}/sse.fifo"
         hdr_file="${tmp_dir}/sse.hdr"
         generate_uuid req_id
@@ -936,7 +936,7 @@ p2p_sync_loop() {
             --speed-time 45 >"${fifo}" &
         curl_pid="$!"
         [[ "${curl_pid}" =~ ^[0-9]+$ ]] || die "Invalid curl PID '${curl_pid}'."
-        gcm_push_trap "kill ${curl_pid} 2>/dev/null || true"
+        gcm_push_trap "kill ${curl_pid} 2>/dev/null || true" curl_trap
 
         local sse_fd
         exec {sse_fd}<"${fifo}"
@@ -1047,7 +1047,7 @@ p2p_sync_loop() {
 
         exec {sse_fd}<&-
         wait "${curl_pid}" 2>/dev/null || true
-        gcm_pop_trap
+        gcm_disarm_trap "${curl_trap}"
 
         local exit_code srv_rid
         _p2p_parse_http_code "${hdr_file}" exit_code
@@ -1059,7 +1059,7 @@ p2p_sync_loop() {
             _p2p_write_sync_state "${run_dir}" "${last_rev}" "auth_error" \
                 "${exit_code}" "${srv_rid}"
             force_remove "${tmp_dir}"
-            gcm_pop_trap
+            gcm_disarm_trap "${tmp_trap}"
             return 78
         else
             log_warn "SSE disconnected (HTTP ${exit_code}, id=${srv_rid});" \
@@ -1069,7 +1069,7 @@ p2p_sync_loop() {
         fi
 
         force_remove "${tmp_dir}"
-        gcm_pop_trap
+        gcm_disarm_trap "${tmp_trap}"
 
         _p2p_backoff_sleep "${delay_sec}"
         delay_sec=$((delay_sec * 2))
@@ -1170,8 +1170,8 @@ _p2p_unregister_impl() {
         if [[ "$(gcm_runtime_mode)" == "direct_wan" ]]; then
             GCM_CURL_FORCE_IPV4=1
         fi
-        local tmp_dir resp_f hdr_f req_id
-        gcm_mktemp_dir tmp_dir
+        local tmp_dir tmp_trap="" resp_f hdr_f req_id
+        gcm_mktemp_dir tmp_dir tmp_trap
         resp_f="${tmp_dir}/unreg.json"
         hdr_f="${tmp_dir}/unreg.hdr"
         generate_uuid req_id
@@ -1179,7 +1179,7 @@ _p2p_unregister_impl() {
         if ! _p2p_http_post "${url}" "${ctrl_sec}" "${bearer_tok}" '{}' \
             "${resp_f}" "${hdr_f}" "${req_id}"; then
             force_remove "${tmp_dir}"
-            gcm_pop_trap
+            gcm_disarm_trap "${tmp_trap}"
             die "POST ${url} failed; local credentials preserved." \
                 "Use '--local-only' for offline cleanup."
         fi
@@ -1197,12 +1197,12 @@ _p2p_unregister_impl() {
             em="$(_p2p_extract_http_error "${resp_f}" \
                 '.message // .error // empty' 'error')"
             force_remove "${tmp_dir}"
-            gcm_pop_trap
+            gcm_disarm_trap "${tmp_trap}"
             die "Unregister rejected (HTTP ${hc}, req=${srid}): ${em}." \
                 "Local credentials preserved."
         fi
         force_remove "${tmp_dir}"
-        gcm_pop_trap
+        gcm_disarm_trap "${tmp_trap}"
     else
         log_warn "Local-only unregister: remove '${dev_label}' on the" \
             "control server via 'gcm-control --remove ${dev_label}'."

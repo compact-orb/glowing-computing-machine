@@ -874,7 +874,8 @@ fi
 delay_pf="${tmp_dir}/delay.port"
 delay_pid=""
 _start_extra_mock "${delay_pf}" delay_pid --delay-ms 400
-gcm_push_trap "_stop_pid ${delay_pid}"
+delay_trap=""
+gcm_push_trap "_stop_pid ${delay_pid}" delay_trap
 delay_base="http://127.0.0.1:$(<"${delay_pf}")"
 
 t0="$(_now_ms)"
@@ -946,7 +947,7 @@ WS_API_BASE="${delay_base}" ws_prefetch_tunnel_api "valid-sess-hash" \
 _assert_eq "1" "$(_mock_count "${delay_base}" "/UnblockParams/amneziawg")" \
     "warm AWG cache skips prefetch network call"
 _stop_pid "${delay_pid}"
-gcm_pop_trap
+gcm_disarm_trap "${delay_trap}"
 
 # 10. Deterministic single-endpoint error diagnostics in _ws_fetch_inventory.
 _assert_inv_fault() {

@@ -609,4 +609,132 @@ ub_v6only="$(
 [[ "${ub_v6only}" == *"forward-addr: 10.255.255.1@53"* ]] ||
     die "F-19 expected 10.255.255.1@53 fallback"
 
+# Handle-based trap disarming: out-of-order disarm, double-disarm, invalid.
+trap_ooo="${tmp_dir}/traps_ooo.log"
+trap_err="${tmp_dir}/traps_err.log"
+(
+    gcm_init_traps
+    h1="" h2="" h3="" td="" td_h=""
+    gcm_push_trap "printf 'first\n' >> '${trap_ooo}'" h1
+    gcm_push_trap "printf 'second\n' >> '${trap_ooo}'" h2
+    gcm_mktemp_dir td td_h
+    gcm_push_trap "printf 'third\n' >> '${trap_ooo}'" h3
+    [[ -n "${h1}" && -n "${h2}" && -n "${h3}" &&
+        "${h1}" != "${h2}" && "${h2}" != "${h3}" ]] || exit 9
+    # Disarm middle and temp dir out of order; double-disarm is a silent no-op.
+    GCM_STRICT_TRAPS=1 gcm_disarm_trap "${h2}"
+    GCM_STRICT_TRAPS=1 gcm_disarm_trap "${h2}"
+    force_remove "${td}"
+    GCM_STRICT_TRAPS=1 gcm_disarm_trap "${td_h}"
+    false
+) 2>"${trap_err}" || true
+_assert_eq $'third\nfirst' "$(<"${trap_ooo}")" "out-of-order disarm LIFO"
+_assert_eq "" "$(<"${trap_err}")" "double-disarm emits no warning"
+
+# Unknown and empty trap handles warn and fail under GCM_STRICT_TRAPS=1.
+inv_warn="$(gcm_disarm_trap "t_0_999" 2>&1)"
+[[ "${inv_warn}" == *"unknown or empty trap handle"* ]] ||
+    die "expected warning on unknown handle, got: ${inv_warn}"
+emp_warn="$(gcm_disarm_trap "" 2>&1)"
+[[ "${emp_warn}" == *"unknown or empty trap handle"* ]] ||
+    die "expected warning on empty handle, got: ${emp_warn}"
+_assert_fails "strict unknown handle" env GCM_STRICT_TRAPS=1 \
+    bash -c 'source "$1/lib/common.sh"; gcm_init_traps; gcm_disarm_trap bogus' \
+    _ "${REPO_ROOT}"
+_assert_fails "strict empty handle" env GCM_STRICT_TRAPS=1 \
+    bash -c 'source "$1/lib/common.sh"; gcm_init_traps; gcm_disarm_trap ""' \
+    _ "${REPO_ROOT}"
+
+# Logged rollback runner warns with step, exit code, and stderr, and continues.
+rb_trace="${tmp_dir}/rb_trace.log"
+rb_stderr="$(
+    (
+        _rb_fail() {
+            printf 'simulated stderr line\n' >&2
+            return 42
+        }
+        _rb_ok() {
+            printf 'after-fail\n' >>"${rb_trace}"
+            return 0
+        }
+        gcm_run_rollback_step "mock failing step" _rb_fail
+        gcm_run_rollback_step "mock ok step" _rb_ok
+    ) 2>&1
+)"
+[[ "${rb_stderr}" == *"Rollback step 'mock failing step' failed (exit 42)"* &&
+    "${rb_stderr}" == *"simulated stderr line"* ]] ||
+    die "rollback runner missing warning details: ${rb_stderr}"
+[[ "$(<"${rb_trace}")" == *"after-fail"* ]] ||
+    die "rollback runner did not continue after failure"
+
+# _recover_cleanup logs failed rollback steps and resets _GCM_RECOVER_CTX.
+rec_trace="${tmp_dir}/rec_trace.log"
+rec_err="${tmp_dir}/rec_err.log"
+bash -c '
+    set -euo pipefail
+    source "$1/lib/common.sh"
+    source "$1/lib/config.sh"
+    source "$1/lib/routing_fw.sh"
+    source "$1/lib/netns_wg.sh"
+    gcm_init_traps
+    GCM_STATE_DIR="$2"
+    GCM_CONFIG_DIR="$2"
+    trace_f="$3"
+    _recover_restore_ws_inet() { printf "restore_ws\n" >>"${trace_f}"; }
+    fw_cached_api_ips() { printf "198.51.100.1\n"; }
+    fw_apply_ruleset() { printf "nft ruleset boom\n" >&2; return 7; }
+    rules_install() { printf "rules_ok\n" >>"${trace_f}"; }
+    find_peers_json() { printf ""; }
+    dns_apply() { printf "dns_ok\n" >>"${trace_f}"; }
+    fw_flush_api_ips() { return 0; }
+    export WS_CURL_RESOLVE="api.test:443:198.51.100.1"
+    _GCM_RECOVER_CTX[active]=1
+    _GCM_RECOVER_CTX[prev_v4]="10.0.0.2/32"
+    _GCM_RECOVER_CTX[prev_key]="dummykey"
+    _GCM_RECOVER_CTX[set_resolve]=1
+    _recover_cleanup
+    [[ -z "${WS_CURL_RESOLVE:-}" ]] || exit 11
+    [[ "${_GCM_RECOVER_CTX[active]}" == "0" ]] || exit 12
+    [[ -z "${_GCM_RECOVER_CTX[prev_v4]}" ]] || exit 13
+    [[ -z "${_GCM_RECOVER_CTX[prev_key]}" ]] || exit 14
+    [[ "${_GCM_RECOVER_CTX[set_resolve]}" == "0" ]] || exit 15
+    # Second invocation must be a clean no-op.
+    _recover_cleanup
+    [[ "${_GCM_RECOVER_CTX[active]}" == "0" ]] || exit 16
+' _ "${REPO_ROOT}" "${tmp_dir}" "${rec_trace}" 2>"${rec_err}"
+_assert_eq $'restore_ws\nrules_ok\ndns_ok' "$(<"${rec_trace}")" \
+    "_recover_cleanup continues and resets across repeat calls"
+rec_err_txt="$(<"${rec_err}")"
+[[ "${rec_err_txt}" == *"restore firewall ruleset"*"exit 7"* &&
+    "${rec_err_txt}" == *"nft ruleset boom"* ]] ||
+    die "_recover_cleanup missing rollback warning: ${rec_err_txt}"
+
+# _app_up_cleanup removes pending marker and resets _GCM_APP_UP_CTX.
+app_pend="${tmp_dir}/demo.pending"
+printf '{"name":"demo"}\n' >"${app_pend}"
+bash -c '
+    set -euo pipefail
+    export GCM_APPS_RUN_DIR="$2"
+    export GCM_APPS_LOCK="$2/apps.lock"
+    source "$1/lib/common.sh"
+    source "$1/lib/config.sh"
+    source "$1/lib/apps_pf.sh"
+    ip() { return 0; }
+    _GCM_APP_UP_CTX[committed]=0
+    _GCM_APP_UP_CTX[name]="demo"
+    _GCM_APP_UP_CTX[ns]="ns_app_demo"
+    _GCM_APP_UP_CTX[slot]="3"
+    _GCM_APP_UP_CTX[pending]="$3"
+    _app_up_cleanup
+    [[ ! -e "$3" ]] || exit 21
+    [[ -z "${_GCM_APP_UP_CTX[name]}" ]] || exit 22
+    [[ -z "${_GCM_APP_UP_CTX[ns]}" ]] || exit 23
+    [[ -z "${_GCM_APP_UP_CTX[slot]}" ]] || exit 24
+    [[ -z "${_GCM_APP_UP_CTX[pending]}" ]] || exit 25
+    [[ "${_GCM_APP_UP_CTX[committed]}" == "0" ]] || exit 26
+    # Second invocation must be a clean no-op.
+    _app_up_cleanup
+    [[ -z "${_GCM_APP_UP_CTX[name]}" ]] || exit 27
+' _ "${REPO_ROOT}" "${tmp_dir}" "${app_pend}"
+
 printf 'All unit_hashed_cidr.sh tests passed.\n'
