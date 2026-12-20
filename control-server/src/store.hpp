@@ -69,6 +69,7 @@ struct AuthResult {
     bool ok = false;
     std::string device_id;
     std::string token_hash;
+    std::optional<std::int64_t> revision;
 };
 
 struct EndpointAuthResult {
@@ -145,6 +146,7 @@ public:
         EndpointMode endpoint_mode = EndpointMode::kEpf);
 
     AuthResult authenticate_token(std::string_view bearer_token);
+    AuthResult authenticate_token_with_revision(std::string_view bearer_token);
     EndpointAuthResult authenticate_token_for_endpoint(
         std::string_view bearer_token);
 
