@@ -18,6 +18,18 @@ source "${REPO_ROOT}/lib/apps_pf.sh"
 
 gcm_init_traps
 
+missing_tools=()
+for cmd in awk base64 curl flock jq openssl python3; do
+    if ! command -v "${cmd}" >/dev/null 2>&1; then
+        missing_tools+=("${cmd}")
+    fi
+done
+if ((${#missing_tools[@]} > 0)); then
+    printf 'SKIP: unit_hashed_cidr.sh requires: %s\n' \
+        "${missing_tools[*]}" >&2
+    exit 77
+fi
+
 _assert_eq() {
     local expected="$1"
     local actual="$2"
@@ -361,6 +373,24 @@ WS_INET_ENABLED=0
 WS_P2P_ENABLED=1
 EOF
 config_load "${cfg_dir}"
+dry_run_bin="${tmp_dir}/dry_run_bin"
+dry_run_stubbed=0
+for cmd in wg ip nft nsenter sysctl; do
+    if ! command -v "${cmd}" >/dev/null 2>&1; then
+        if ((dry_run_stubbed == 0)); then
+            create_directory "${dry_run_bin}"
+            dry_run_stubbed=1
+        fi
+        cat >"${dry_run_bin}/${cmd}" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+        set_permissions 0755 "${dry_run_bin}/${cmd}"
+    fi
+done
+if ((dry_run_stubbed == 1)); then
+    export PATH="${dry_run_bin}:${PATH}"
+fi
 GCM_CONFIG_DIR="${cfg_dir}" GCM_DRY_RUN=1 \
     "${REPO_ROOT}/bin/gcm" --config-dir "${cfg_dir}" \
     --dry-run reconcile --init >/dev/null

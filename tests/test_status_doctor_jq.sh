@@ -10,10 +10,15 @@ unset _gcm_self
 source "${REPO_ROOT}/lib/common.sh"
 gcm_init_traps
 
+real_jq="$(command -v jq || true)"
+if [[ -z "${real_jq}" ]]; then
+    printf 'SKIP: test_status_doctor_jq.sh requires: jq\n' >&2
+    exit 77
+fi
+
 tmp_dir=""
 gcm_mktemp_dir tmp_dir
 
-real_jq="$(command -v jq)"
 stub_bin="${tmp_dir}/bin"
 jq_log="${tmp_dir}/jq_calls.log"
 create_directory "${stub_bin}"
