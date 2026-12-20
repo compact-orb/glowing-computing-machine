@@ -1,0 +1,379 @@
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=$'\n\t'
+
+_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
+REPO_ROOT="${_gcm_self%/*/*}"
+unset _gcm_self
+
+assert_eq() {
+    local expected="$1" actual="$2" msg="$3"
+    if [[ "${expected}" != "${actual}" ]]; then
+        printf 'FAIL [%s]: expected=%q actual=%q\n' \
+            "${msg}" "${expected}" "${actual}" >&2
+        exit 1
+    fi
+}
+
+# === Test 1: Module isolation (no apps_pf.sh or recovery state leakage) ===
+(
+    # shellcheck source=../lib/common.sh
+    source "${REPO_ROOT}/lib/common.sh"
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/windscribe_api.sh
+    source "${REPO_ROOT}/lib/windscribe_api.sh"
+    # shellcheck source=../lib/wg_link.sh
+    source "${REPO_ROOT}/lib/wg_link.sh"
+
+    assert_eq "" "${_GCM_APPS_PF_LOADED:-}" \
+        "wg_link.sh must not source apps_pf.sh"
+    assert_eq "" "${_GCM_WG_RECOVER_LOADED:-}" \
+        "wg_link.sh must not source wg_recover.sh"
+    assert_eq "" "${_GCM_RECONCILER_LOADED:-}" \
+        "wg_link.sh must not source reconciler.sh"
+    assert_eq "" "${_GCM_RECOVER_ACTIVE:-}" \
+        "wg_link.sh must not define _GCM_RECOVER_ACTIVE"
+
+    # shellcheck source=../lib/ws_provision.sh
+    source "${REPO_ROOT}/lib/ws_provision.sh"
+
+    assert_eq "" "${_GCM_APPS_PF_LOADED:-}" \
+        "ws_provision.sh must not source apps_pf.sh"
+    assert_eq "" "${_GCM_WG_RECOVER_LOADED:-}" \
+        "ws_provision.sh must not source wg_recover.sh"
+    assert_eq "" "${_GCM_RECOVER_ACTIVE:-}" \
+        "ws_provision.sh must not define _GCM_RECOVER_ACTIVE"
+
+    # shellcheck source=../lib/apps_pf.sh
+    source "${REPO_ROOT}/lib/apps_pf.sh"
+
+    assert_eq "1" "${_GCM_APPS_PF_LOADED:-}" "apps_pf.sh loaded"
+    assert_eq "" "${_GCM_WG_RECOVER_LOADED:-}" \
+        "apps_pf.sh must not source wg_recover.sh"
+    assert_eq "" "${_GCM_RECONCILER_LOADED:-}" \
+        "apps_pf.sh must not source reconciler.sh"
+    assert_eq "" "${_GCM_RECOVER_ACTIVE:-}" \
+        "apps_pf.sh must not define _GCM_RECOVER_ACTIVE"
+)
+
+# === Test 2: Shared ws_provision_parse_tunnel for ws-inet, ws-p2p, ws-pf ===
+(
+    # shellcheck source=../lib/common.sh
+    source "${REPO_ROOT}/lib/common.sh"
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/windscribe_api.sh
+    source "${REPO_ROOT}/lib/windscribe_api.sh"
+    # shellcheck source=../lib/ws_provision.sh
+    source "${REPO_ROOT}/lib/ws_provision.sh"
+
+    gcm_init_traps
+    tmp_dir=""
+    gcm_mktemp_dir tmp_dir
+
+    # Mock outer MTU calculation to test deterministic values and AWG S4.
+    _mock_wan_mtu=1500
+    _run_ip() {
+        if [[ "$1" == "route" && "$2" == "get" ]]; then
+            printf '198.51.100.10 dev eth0 mtu %s\n' "${_mock_wan_mtu}"
+            return 0
+        fi
+        return 0
+    }
+
+    pub="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    psk="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+    peer="CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC="
+
+    node_f="${tmp_dir}/node.json"
+    init_f="${tmp_dir}/init.json"
+    awg_f="${tmp_dir}/awg.json"
+    cat >"${node_f}" <<EOF
+{"endpoint_ip":"198.51.100.10","port":443,"wg_pubkey":"${peer}","srv_ipv6":1}
+EOF
+    cat >"${init_f}" <<EOF
+{
+  "data": {
+    "config": {
+      "PresharedKey": "${psk}",
+      "DNS": "10.255.255.2,10.255.255.3",
+      "HashedCIDR": ["100.64.0.0/16"],
+      "HashedCIDRv6": ["fd00:1234::/64"]
+    }
+  }
+}
+EOF
+    printf '{"s4":200}\n' >"${awg_f}"
+
+    # 2a) ws-inet (wireguard): derives IPv4 + IPv6, DNS, MTU=1420.
+    WS_PROTOCOL="wireguard"
+    declare -A prov=()
+    ws_provision_parse_tunnel prov "${node_f}" "${init_f}" "${pub}" \
+        "0x51801" "" 1 "any" "inet"
+    assert_eq "198.51.100.10" "${prov[ep_ip]}" "inet ep_ip"
+    assert_eq "443" "${prov[ep_port]}" "inet ep_port"
+    assert_eq "${peer}" "${prov[peer_key]}" "inet peer_key"
+    assert_eq "${psk}" "${prov[psk]}" "inet psk"
+    assert_eq "10.255.255.2" "${prov[dns]}" "inet first dns"
+    assert_eq "1" "${prov[effective_v6]}" "inet effective_v6"
+    assert_eq "0.0.0.0/0, ::/0" "${prov[allowed_ips]}" "inet allowed_ips"
+    assert_eq "1420" "${prov[outer_mtu]}" "inet outer_mtu"
+    assert_eq "0" "${prov[awg_s4]}" "inet awg_s4"
+    [[ "${prov[ip_v4]}" == 100.64.* ]] || {
+        printf 'FAIL [inet ip_v4]: %s\n' "${prov[ip_v4]}" >&2
+        exit 1
+    }
+    [[ "${prov[ip_v6]}" == fd00:1234:* ]] || {
+        printf 'FAIL [inet ip_v6]: %s\n' "${prov[ip_v6]}" >&2
+        exit 1
+    }
+
+    # 2b) ws-inet (amneziawg with s4=200 -> MTU=1220 < 1280): disables IPv6.
+    WS_PROTOCOL="amneziawg"
+    prov=()
+    ws_provision_parse_tunnel prov "${node_f}" "${init_f}" "${pub}" \
+        "0x51801" "${awg_f}" 1 "any" "inet" 2>/dev/null
+    assert_eq "1220" "${prov[outer_mtu]}" "awg outer_mtu with s4=200"
+    assert_eq "200" "${prov[awg_s4]}" "awg s4=200"
+    assert_eq "0" "${prov[effective_v6]}" "awg disables v6 when mtu < 1280"
+    assert_eq "" "${prov[ip_v6]}" "awg clears ip_v6 when mtu < 1280"
+    assert_eq "0.0.0.0/0" "${prov[allowed_ips]}" "awg allowed_ips v4 only"
+
+    # 2c) ws-p2p: IPv4-only, no DNS validation, uses s4=200.
+    prov=()
+    ws_provision_parse_tunnel prov "${node_f}" "${init_f}" "${pub}" \
+        "0x51802" "${awg_f}" 0 "none" "p2p"
+    assert_eq "1220" "${prov[outer_mtu]}" "ws-p2p outer_mtu"
+    assert_eq "0" "${prov[effective_v6]}" "ws-p2p no v6"
+    assert_eq "" "${prov[dns]}" "ws-p2p dns skipped"
+
+    # 2d) ws-pf (app): IPv4-only DNS validation rejects IPv6 DNS.
+    WS_PROTOCOL="wireguard"
+    prov=()
+    ws_provision_parse_tunnel prov "${node_f}" "${init_f}" "${pub}" \
+        "0x51811" "" 0 "ipv4" "app 'demo'"
+    assert_eq "10.255.255.2" "${prov[dns]}" "ws-pf ipv4 dns"
+    assert_eq "1420" "${prov[outer_mtu]}" "ws-pf outer_mtu"
+
+    init_v6dns="${tmp_dir}/init_v6dns.json"
+    cat >"${init_v6dns}" <<EOF
+{
+  "data": {
+    "config": {
+      "PresharedKey": "${psk}",
+      "DNS": "2606:4700:4700::1111",
+      "HashedCIDR": ["100.64.0.0/16"]
+    }
+  }
+}
+EOF
+    if (
+        ws_provision_parse_tunnel prov "${node_f}" "${init_v6dns}" "${pub}" \
+            "0x51811" "" 0 "ipv4" "app 'demo'"
+    ) >/dev/null 2>&1; then
+        printf 'FAIL [ws-pf rejects ipv6 dns]: expected failure\n' >&2
+        exit 1
+    fi
+)
+
+# === Test 3: Shared ws_provision_fetch_tunnel (fresh + reuse_inv + AWG) ===
+(
+    # shellcheck source=../lib/common.sh
+    source "${REPO_ROOT}/lib/common.sh"
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/windscribe_api.sh
+    source "${REPO_ROOT}/lib/windscribe_api.sh"
+    # shellcheck source=../lib/ws_provision.sh
+    source "${REPO_ROOT}/lib/ws_provision.sh"
+
+    gcm_init_traps
+    tmp_dir=""
+    gcm_mktemp_dir tmp_dir
+    call_log="${tmp_dir}/calls.log"
+
+    _awg_preflight() { printf 'awg_preflight\n' >>"${call_log}"; }
+    ws_prefetch_tunnel_api() {
+        printf 'prefetch|%s|%s|%s\n' "$2" "$5" "${9:-}" >>"${call_log}"
+        create_directory "$2"
+        printf '{"init":1}\n' >"$5"
+        [[ -n "${7:-}" ]] && printf '{"presets":[]}\n' >"$7"
+        [[ -n "${8:-}" ]] && printf 'api\n' >"$8"
+    }
+    ws_wg_init() {
+        printf 'wg_init|%s\n' "$5" >>"${call_log}"
+        printf '{"init":2}\n' >"$5"
+    }
+    ws_select_node() {
+        printf 'select_node|%s|%s|%s\n' "$2" "$3" "$7" >>"${call_log}"
+        printf '{"amneziawg_config_id":"preset-1"}\n' >"$6"
+    }
+    ws_resolve_awg_preset() {
+        printf 'resolve_awg|%s|%s\n' "$4" "$5" >>"${call_log}"
+        printf '{"s4":64}\n' >"$5"
+    }
+
+    # 3a) Fresh fetch with amneziawg + extra_wait_pid.
+    export WS_PROTOCOL="amneziawg"
+    export WS_AWG_PRESET=""
+    awg_out=""
+    : >"${call_log}"
+    ws_provision_fetch_tunnel "sess" "pub" "dev1" "US" 0 "443" \
+        "${tmp_dir}/state" "${tmp_dir}" "${tmp_dir}/node1.json" \
+        "${tmp_dir}/init1.json" awg_out "${tmp_dir}/inv1" 0 "" "99999"
+    assert_eq "${tmp_dir}/next_awg.json" "${awg_out}" "fresh awg_out path"
+    assert_eq "1" "$(grep -c '^awg_preflight$' "${call_log}")" \
+        "fresh calls _awg_preflight"
+    assert_eq "1" \
+        "$(grep -c "^prefetch|${tmp_dir}/inv1|${tmp_dir}/init1.json|99999$" \
+            "${call_log}")" "fresh calls ws_prefetch_tunnel_api with extra pid"
+    assert_eq "1" \
+        "$(grep -c "^select_node|US|0|${tmp_dir}/inv1$" "${call_log}")" \
+        "fresh calls ws_select_node"
+    assert_eq "1" \
+        "$(grep -c "^resolve_awg|preset-1|${tmp_dir}/next_awg.json$" \
+            "${call_log}")" "fresh calls ws_resolve_awg_preset"
+
+    # 3b) Reuse inv_dir + pre_init + already-readable awg_out skips prefetch.
+    : >"${call_log}"
+    printf '{"pre":true}\n' >"${tmp_dir}/pre_init.json"
+    ws_provision_fetch_tunnel "sess" "pub" "dev1" "CA" 1 "443" \
+        "${tmp_dir}/state" "${tmp_dir}" "${tmp_dir}/node2.json" \
+        "${tmp_dir}/init2.json" awg_out "${tmp_dir}/inv1" 1 \
+        "${tmp_dir}/pre_init.json"
+    assert_eq "0" "$(grep -c '^awg_preflight$' "${call_log}")" \
+        "reuse skips _awg_preflight when awg_out readable"
+    assert_eq "0" "$(grep -c '^prefetch|' "${call_log}")" \
+        "reuse skips ws_prefetch_tunnel_api"
+    assert_eq "0" "$(grep -c '^wg_init|' "${call_log}")" \
+        "reuse with pre_init skips ws_wg_init"
+    assert_eq '{"pre":true}' "$(<"${tmp_dir}/init2.json")" \
+        "reuse copies pre_init to init_out"
+    assert_eq "1" \
+        "$(grep -c "^select_node|CA|1|${tmp_dir}/inv1$" "${call_log}")" \
+        "reuse calls ws_select_node with inv_dir"
+)
+
+# === Test 4: Shared P2P collision & delta wg-p2p reconciliation helpers ===
+(
+    # shellcheck source=../lib/common.sh
+    source "${REPO_ROOT}/lib/common.sh"
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/windscribe_api.sh
+    source "${REPO_ROOT}/lib/windscribe_api.sh"
+    # shellcheck source=../lib/reconciler.sh
+    source "${REPO_ROOT}/lib/reconciler.sh"
+
+    gcm_init_traps
+    tmp_dir=""
+    gcm_mktemp_dir tmp_dir
+    cfg_dir="${tmp_dir}/cfg"
+    state_dir="${tmp_dir}/state"
+    create_directory "${cfg_dir}" "${state_dir}"
+    printf 'dummykey\n' >"${cfg_dir}/wg_p2p.key"
+    peers_f="${tmp_dir}/peers.json"
+    printf '{"p2p_port":51888,"peers":[]}\n' >"${peers_f}"
+
+    ops_log="${tmp_dir}/ops.log"
+    _run_ip() {
+        local IFS=' '
+        printf 'ip|%s\n' "$*" >>"${ops_log}"
+        if [[ "$1" == "-4" && "$2" == "route" ]]; then
+            return 0
+        fi
+        return 0
+    }
+
+    # 4a) _reconcile_check_p2p_collision: non-overlapping passes, no link del.
+    : >"${ops_log}"
+    _reconcile_check_p2p_collision "198.19.240.0/24" "100.64.0.0/16"
+    assert_eq "0" "$(grep -c 'ip|link del wg-p2p' "${ops_log}")" \
+        "no collision does not delete wg-p2p"
+
+    # 4b) _reconcile_check_p2p_collision: overlapping deletes wg-p2p.
+    : >"${ops_log}"
+    rc=0
+    _reconcile_check_p2p_collision "198.19.240.0/24" "198.19.0.0/16" \
+        2>/dev/null || rc=$?
+    assert_eq "1" "${rc}" "collision returns 1"
+    assert_eq "1" "$(grep -c '^ip|link del wg-p2p$' "${ops_log}")" \
+        "collision deletes wg-p2p fail-closed"
+
+    # 4c) _reconcile_delta_sync_wg_p2p: missing wg-p2p sets reinit=1.
+    export P2P_ASSIGNED_IP="198.19.240.2"
+    _wg_link_exists() { return 1; }
+    reinit_flag=0
+    declare -a sync_q=()
+    _reconcile_delta_sync_wg_p2p "direct_wan" "${cfg_dir}" "${state_dir}" \
+        "${peers_f}" sync_q 0 reinit_flag
+    assert_eq "1" "${reinit_flag}" "missing wg-p2p sets reinit=1"
+    assert_eq "0" "${#sync_q[@]}" "missing wg-p2p does not queue sync"
+
+    # 4d) _reconcile_delta_sync_wg_p2p across all three modes when link up.
+    _wg_link_exists() { return 0; }
+    p2p_ensure_direct_port() { printf '51999\n'; }
+    wg_compute_direct_wan_mtu() { printf '1380\n'; }
+    wg_compute_inner_mtu() {
+        printf 'inner_mtu|%s|%s\n' "$1" "${2:-}" >>"${ops_log}"
+        if [[ "$1" == "ws-p2p" ]]; then
+            printf '1300\n'
+        else
+            printf '1340\n'
+        fi
+    }
+    _wg_get_iface_mtu() { printf -v "$3" '%s' "1400"; }
+    wg_apply_peers() {
+        printf 'apply_peers|%s|%s\n' "$1" "$3" >>"${ops_log}"
+    }
+    dns_apply() { printf 'dns_apply|%s\n' "$1" >>"${ops_log}"; }
+
+    # direct_wan
+    : >"${ops_log}"
+    sync_q=()
+    _reconcile_delta_sync_wg_p2p "direct_wan" "${cfg_dir}" "${state_dir}" \
+        "${peers_f}" sync_q 1 reinit_flag
+    assert_eq "0" "${reinit_flag}" "direct_wan reinit=0"
+    assert_eq "1" "$(grep -c '^apply_peers|wg-p2p|51999$' "${ops_log}")" \
+        "direct_wan applies peers with direct port"
+    assert_eq "1" "$(grep -c '^ip|link set wg-p2p mtu 1380$' "${ops_log}")" \
+        "direct_wan updates wg-p2p mtu"
+    assert_eq "1" "$(grep -c '^dns_apply|wg-p2p$' "${ops_log}")" \
+        "direct_wan applies split-dns"
+    assert_eq "4" "${#sync_q[@]}" "direct_wan queues deferred p2p sync"
+    assert_eq "1" "${sync_q[3]}" "direct_wan preserves force_ep=1"
+
+    # ws_p2p_only
+    : >"${ops_log}"
+    sync_q=()
+    _reconcile_delta_sync_wg_p2p "ws_p2p_only" "${cfg_dir}" "${state_dir}" \
+        "${peers_f}" sync_q 0 reinit_flag
+    assert_eq "0" "${reinit_flag}" "ws_p2p_only reinit=0"
+    assert_eq "1" "$(grep -c '^apply_peers|wg-p2p|51888$' "${ops_log}")" \
+        "ws_p2p_only applies peers with peer port"
+    assert_eq "1" "$(grep -c '^inner_mtu|ws-p2p|ns_p2p$' "${ops_log}")" \
+        "ws_p2p_only computes inner mtu from ws-p2p"
+    assert_eq "1" "$(grep -c '^ip|link set wg-p2p mtu 1300$' "${ops_log}")" \
+        "ws_p2p_only updates wg-p2p mtu"
+    assert_eq "1" "$(grep -c '^dns_apply|wg-p2p$' "${ops_log}")" \
+        "ws_p2p_only applies split-dns"
+    assert_eq "4" "${#sync_q[@]}" "ws_p2p_only queues deferred p2p sync"
+
+    # full_tunnel (WS_P2P_ENABLED=0 -> inner mtu from ws-inet, no dns_apply)
+    export WS_P2P_ENABLED=0
+    : >"${ops_log}"
+    sync_q=()
+    _reconcile_delta_sync_wg_p2p "full_tunnel" "${cfg_dir}" "${state_dir}" \
+        "${peers_f}" sync_q 0 reinit_flag
+    assert_eq "0" "${reinit_flag}" "full_tunnel reinit=0"
+    assert_eq "1" "$(grep -c '^inner_mtu|ws-inet|$' "${ops_log}")" \
+        "full_tunnel (WS_P2P_ENABLED=0) computes inner mtu from ws-inet"
+    assert_eq "1" "$(grep -c '^ip|link set wg-p2p mtu 1340$' "${ops_log}")" \
+        "full_tunnel updates wg-p2p mtu"
+    assert_eq "0" "$(grep -c '^dns_apply|' "${ops_log}")" \
+        "full_tunnel leaves dns_apply to caller"
+    assert_eq "4" "${#sync_q[@]}" "full_tunnel queues deferred p2p sync"
+)
+
+printf 'PASS: ws_provision and reconciler helper unit tests verified.\n'

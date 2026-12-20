@@ -4,6 +4,16 @@
 [[ -n "${_GCM_APPS_PF_LOADED:-}" ]] && return 0
 readonly _GCM_APPS_PF_LOADED=1
 
+if [[ -z "${GCM_LIB_DIR:-}" ]]; then
+    _gcm_apps_self="$(realpath "${BASH_SOURCE[0]}")"
+    GCM_LIB_DIR="${_gcm_apps_self%/*}"
+    unset _gcm_apps_self
+fi
+# shellcheck source=../lib/wg_link.sh
+source "${GCM_LIB_DIR}/wg_link.sh"
+# shellcheck source=../lib/ws_provision.sh
+source "${GCM_LIB_DIR}/ws_provision.sh"
+
 readonly GCM_APPS_RUN_DIR="${GCM_APPS_RUN_DIR:-/run/gcm/apps}"
 readonly GCM_APPS_NFT_TABLE="inet gcm_apps"
 
@@ -462,52 +472,27 @@ _app_up() {
     local inv_dir="${tmp_dir}/inv"
     local node_f="${tmp_dir}/node.json"
     local init_f="${tmp_dir}/init.json"
-    local awg_json="" awg_s4=0 proto="${WS_PROTOCOL:-wireguard}" cfg_hash
-    local awg_st="" awg_pre_f="" awg_meta_f=""
+    local awg_json="" proto="${WS_PROTOCOL:-wireguard}" cfg_hash
     cfg_hash="$(config_awg_fingerprint)"
-    if [[ "${proto}" == "amneziawg" ]]; then
-        _awg_preflight
-        awg_st="${GCM_STATE_DIR:-/var/lib/gcm}"
-        awg_pre_f="${tmp_dir}/awg_presets.json"
-        awg_meta_f="${tmp_dir}/awg_meta.txt"
-    fi
-    ws_prefetch_tunnel_api "${SESSION_AUTH_HASH}" "${inv_dir}" \
-        "$(<"${app_dir}/wg_inet.pub")" "${DEVICE_ID_INET}" "${init_f}" \
-        "${awg_st}" "${awg_pre_f}" "${awg_meta_f}"
-    ws_select_node "${SESSION_AUTH_HASH}" "${app_loc}" 1 \
-        "${WS_IS_PREMIUM:-0}" "${app_port}" "${node_f}" "${inv_dir}"
-    if [[ "${proto}" == "amneziawg" ]]; then
-        local app_hint
-        app_hint="$(jq -r '.amneziawg_config_id // ""' "${node_f}")"
-        awg_json="${tmp_dir}/next_awg.json"
-        ws_resolve_awg_preset "${SESSION_AUTH_HASH}" \
-            "${GCM_STATE_DIR:-/var/lib/gcm}" "${WS_AWG_PRESET:-}" \
-            "${app_hint}" "${awg_json}" 1 "${awg_pre_f}" "${awg_meta_f}"
-        awg_s4="$(jq -r '.s4 // 0' "${awg_json}")"
-    fi
-
-    local ep_ip ep_port peer_key psk_val ws_dns cidr_v4 ws_v4 outer_mtu
-    ep_ip="$(jq -r '.endpoint_ip // empty' "${node_f}")"
-    ep_port="$(jq -r '.port // empty' "${node_f}")"
-    peer_key="$(jq -r '.wg_pubkey // empty' "${node_f}")"
-    ws_dns="$(jq -r '.data.config.DNS // "10.255.255.1"' "${init_f}")"
-    ws_dns="${ws_dns%%,*}"
-    [[ -n "${ws_dns}" ]] || ws_dns="10.255.255.1"
-    psk_val="$(jq -r '.data.config.PresharedKey // empty' "${init_f}")"
-    cidr_v4="$(jq -r '.data.config.HashedCIDR[0]' "${init_f}")"
-
-    is_valid_ipv4 "${ep_ip}" || die "Invalid endpoint_ip for app '${name}'."
-    is_valid_port "${ep_port}" || die "Invalid port for app '${name}'."
-    is_valid_b64_key "${peer_key}" || die "Invalid peer key for app '${name}'."
-    is_valid_b64_key "${psk_val}" || die "Invalid PSK for app '${name}'."
-    is_valid_ipv4 "${ws_dns}" || die "Invalid DNS for app '${name}'."
-
-    ws_v4="$(derive_hashed_ip "$(<"${app_dir}/wg_inet.pub")" "${cidr_v4}")"
 
     local app_mark host_ip app_ip
     _app_fwmark "${slot}" app_mark
     _app_slot_ips "${slot}" host_ip app_ip
-    outer_mtu="$(wg_compute_outer_mtu "${ep_ip}" "${app_mark}" "${awg_s4}")"
+
+    local app_pub=""
+    app_pub="$(<"${app_dir}/wg_inet.pub")"
+    ws_provision_fetch_tunnel "${SESSION_AUTH_HASH}" "${app_pub}" \
+        "${DEVICE_ID_INET}" "${app_loc}" 1 "${app_port}" \
+        "${GCM_STATE_DIR:-/var/lib/gcm}" "${tmp_dir}" "${node_f}" \
+        "${init_f}" awg_json "${inv_dir}" 0
+
+    local -A prov=()
+    ws_provision_parse_tunnel prov "${node_f}" "${init_f}" "${app_pub}" \
+        "${app_mark}" "${awg_json}" 0 "ipv4" "app '${name}'"
+    local ep_ip="${prov[ep_ip]}" ep_port="${prov[ep_port]}"
+    local peer_key="${prov[peer_key]}" psk_val="${prov[psk]}"
+    local ws_dns="${prov[dns]}" ws_v4="${prov[ip_v4]}"
+    local awg_s4="${prov[awg_s4]}" outer_mtu="${prov[outer_mtu]}"
 
     local vp_if="vp_${slot}"
     local restart_aborted=0
