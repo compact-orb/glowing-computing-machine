@@ -783,10 +783,12 @@ is_valid_cidr() {
 }
 
 find_peers_json() {
-    if [[ -r /run/gcm-sync/peers.json ]]; then
-        printf '/run/gcm-sync/peers.json\n'
-    elif [[ -r /var/lib/gcm-sync/peers.json ]]; then
-        printf '/var/lib/gcm-sync/peers.json\n'
+    local run_dir="${GCM_SYNC_RUN_DIR:-/run/gcm-sync}"
+    local state_dir="${GCM_SYNC_STATE_DIR:-/var/lib/gcm-sync}"
+    if [[ -r "${run_dir}/peers.json" ]]; then
+        printf '%s/peers.json\n' "${run_dir}"
+    elif [[ -r "${state_dir}/peers.json" ]]; then
+        printf '%s/peers.json\n' "${state_dir}"
     fi
 }
 
