@@ -348,6 +348,19 @@ _GCM_APP_UP_NS=""
 _GCM_APP_UP_SLOT=""
 _GCM_APP_UP_PENDING=""
 _GCM_APP_UP_COMMITTED=0
+declare -a _GCM_APP_RESTART_PIDS=()
+
+_app_restart_batch_cleanup() {
+    ((${#_GCM_APP_RESTART_PIDS[@]} > 0)) || return 0
+    local p
+    for p in "${_GCM_APP_RESTART_PIDS[@]}"; do
+        kill -TERM "${p}" 2>/dev/null || true
+    done
+    for p in "${_GCM_APP_RESTART_PIDS[@]}"; do
+        wait "${p}" 2>/dev/null || true
+    done
+    _GCM_APP_RESTART_PIDS=()
+}
 
 _app_up_cleanup() {
     if ((${_GCM_APP_UP_COMMITTED:-0} == 0)); then
@@ -463,7 +476,13 @@ _app_up() {
     outer_mtu="$(wg_compute_outer_mtu "${ep_ip}" "${app_mark}" "${awg_s4}")"
 
     local vp_if="vp_${slot}"
+    local restart_aborted=0
     _app_up_reserve() {
+        if ((${_GCM_APP_RESTART:-0} == 1)) &&
+            [[ ! -r "${GCM_APPS_RUN_DIR}/${name}.json" ]]; then
+            restart_aborted=1
+            return 0
+        fi
         _app_check_unique_slot "${cfg_dir}" "${name}" "${slot}" "${ports_csv}"
         create_directory "${GCM_APPS_RUN_DIR}"
         local pending_json
@@ -481,6 +500,13 @@ _app_up() {
         _GCM_APP_UP_SLOT="${slot}"
     }
     with_flock "${apps_lock}" _app_up_reserve
+    if ((restart_aborted == 1)); then
+        force_remove "${tmp_dir}"
+        gcm_pop_trap
+        gcm_pop_trap
+        log_info "App '${name}' stopped during restart; aborting restart."
+        return 0
+    fi
 
     write_file_atomic "${app_dir}/wg_inet.psk" "0600" "${psk_val}"$'\n'
 
@@ -542,7 +568,7 @@ _app_up() {
         "${app_ip}" "${ports_csv}" "${ws_v4}"
 
     if ! wg_wait_handshake ws-pf "${HANDSHAKE_WAIT_SEC}" "${ns}" \
-        "${peer_key}"; then
+        "${peer_key}" "${proto}"; then
         die "Timed out waiting for ws-pf handshake for app '${name}'."
     fi
 
@@ -569,6 +595,19 @@ _app_up() {
             }'
     )"
     _app_up_commit() {
+        if ((${_GCM_APP_RESTART:-0} == 1)) &&
+            [[ ! -r "${GCM_APPS_RUN_DIR}/${name}.json" ]]; then
+            restart_aborted=1
+            ip link del "app_tmp_${slot}" 2>/dev/null || true
+            ip link del "${vp_if}" 2>/dev/null || true
+            ip netns del "${ns}" 2>/dev/null || true
+            force_remove "${pending_file}" \
+                "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" "/etc/netns/${ns}"
+            _GCM_APP_UP_PENDING=""
+            _app_sync_root_nft "${cfg_dir}"
+            _GCM_APP_UP_COMMITTED=1
+            return 0
+        fi
         write_file_atomic "${GCM_APPS_RUN_DIR}/${name}.json" "0644" \
             "${state_json}"$'\n'
         force_remove "${pending_file}"
@@ -577,6 +616,13 @@ _app_up() {
         _GCM_APP_UP_COMMITTED=1
     }
     with_flock "${apps_lock}" _app_up_commit
+    if ((restart_aborted == 1)); then
+        force_remove "${tmp_dir}"
+        gcm_pop_trap
+        gcm_pop_trap
+        log_info "App '${name}' stopped during restart; cleaned up."
+        return 0
+    fi
 
     force_remove "${tmp_dir}"
     gcm_pop_trap
@@ -610,8 +656,112 @@ _app_down() {
     log_info "Stopped app namespace ns_app_${name}."
 }
 
+_app_restart_one() {
+    local name="$1"
+    local st_file="${GCM_APPS_RUN_DIR}/${name}.json"
+    local pending_file="${GCM_APPS_RUN_DIR}/${name}.pending"
+    local apps_lock="${GCM_APPS_LOCK:-/run/gcm/apps.lock}"
+
+    if ((${GCM_DRY_RUN:-0} == 1)); then
+        [[ -r "${st_file}" ]] || return 0
+        _GCM_APP_RESTART=1 _app_up "${name}"
+        return 0
+    fi
+
+    create_directory "${GCM_APPS_RUN_DIR}"
+    local restart_lock="${GCM_APPS_RUN_DIR}/${name}.restart.lock"
+    local restart_fd
+    exec {restart_fd}>"${restart_lock}"
+    if ! flock --nonblock "${restart_fd}"; then
+        exec {restart_fd}>&-
+        log_info "App '${name}' restart already in progress; skipping."
+        return 0
+    fi
+
+    local should_restart=1
+    _app_restart_check_state() {
+        if [[ ! -r "${st_file}" ]]; then
+            should_restart=0
+            log_info "App '${name}' state removed; skipping restart."
+        elif [[ -e "${pending_file}" ]]; then
+            should_restart=0
+            log_info "App '${name}' start already pending; skipping restart."
+        fi
+    }
+    with_flock "${apps_lock}" _app_restart_check_state
+    if ((should_restart == 0)); then
+        flock -u "${restart_fd}" || true
+        exec {restart_fd}>&-
+        return 0
+    fi
+
+    _GCM_APP_RESTART=1 _app_up "${name}"
+    flock -u "${restart_fd}" || true
+    exec {restart_fd}>&-
+}
+
+_app_restart_batch() {
+    (($# > 0)) || return 0
+    local max_jobs="${GCM_APP_RESTART_CONCURRENCY:-4}"
+    if [[ ! "${max_jobs}" =~ ^[1-9][0-9]*$ ]]; then
+        max_jobs=4
+    fi
+    local -A pid_to_app=()
+    local -A seen_apps=()
+    local -a active_pids=()
+    _GCM_APP_RESTART_PIDS=()
+    gcm_push_trap "_app_restart_batch_cleanup"
+
+    _app_restart_reap_one() {
+        local done_pid="" rc=0
+        wait -n -p done_pid "${active_pids[@]}" || rc=$?
+        if [[ -z "${done_pid}" ]]; then
+            active_pids=()
+            _GCM_APP_RESTART_PIDS=()
+            return 0
+        fi
+        local app_n="${pid_to_app[${done_pid}]:-}"
+        unset "pid_to_app[${done_pid}]"
+        local -a next_pids=()
+        local p
+        for p in "${active_pids[@]}"; do
+            [[ "${p}" == "${done_pid}" ]] || next_pids+=("${p}")
+        done
+        active_pids=("${next_pids[@]}")
+        _GCM_APP_RESTART_PIDS=("${active_pids[@]}")
+        if ((rc != 0)) && [[ -n "${app_n}" ]]; then
+            log_warn "Failed to restart app '${app_n}' (rc=${rc})."
+        fi
+    }
+
+    local name
+    for name in "$@"; do
+        [[ -n "${seen_apps[${name}]:-}" ]] && continue
+        seen_apps["${name}"]=1
+        while ((${#active_pids[@]} >= max_jobs)); do
+            _app_restart_reap_one
+        done
+        (
+            gcm_init_traps
+            _app_restart_one "${name}"
+        ) &
+        local wpid="$!"
+        pid_to_app["${wpid}"]="${name}"
+        active_pids+=("${wpid}")
+        _GCM_APP_RESTART_PIDS=("${active_pids[@]}")
+    done
+
+    while ((${#active_pids[@]} > 0)); do
+        _app_restart_reap_one
+    done
+
+    _GCM_APP_RESTART_PIDS=()
+    gcm_pop_trap
+}
+
 _app_reconcile_active() {
     local cfg_dir="${1:-${GCM_CONFIG_DIR:-/etc/gcm}}"
+    local out_var="${2:-}"
     [[ -d "${GCM_APPS_RUN_DIR}" ]] || return 0
     compgen -G "${GCM_APPS_RUN_DIR}/*.json" >/dev/null || return 0
     local -a app_files=()
@@ -646,6 +796,7 @@ _app_reconcile_active() {
     _wg_host_links_snapshot
     p2p_mtu="${_GCM_HOST_LINK_MTU[${GCM_IF_P2P}]:-}"
     local p2p_fwd_checked=0
+    local -a to_restart=()
     local info
     for info in "${app_records[@]}"; do
         local name ns vp_if allow_p2p ep ep_ip slot app_mark
@@ -673,16 +824,7 @@ _app_reconcile_active() {
                 ws-pf "${ns}" "" "${live_kind}"; then
             log_warn "App '${name}' ws-pf missing, changed, or stale;" \
                 "restarting."
-            local rc=0
-            (
-                gcm_init_traps
-                _wg_host_links_clear
-                with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" \
-                    _app_up "${name}"
-            ) &
-            wait "$!" || rc=$?
-            ((rc == 0)) ||
-                log_warn "Failed to restart app '${name}' (rc=${rc})."
+            to_restart+=("${name}")
             continue
         fi
         ep_ip="${ep%:*}"
@@ -704,6 +846,14 @@ _app_reconcile_active() {
         fi
     done
     _wg_host_links_clear
+    if [[ -n "${out_var}" ]]; then
+        if ((${#to_restart[@]} > 0)); then
+            local -n _ara_out="${out_var}"
+            _ara_out+=("${to_restart[@]}")
+        fi
+    elif ((${#to_restart[@]} > 0)); then
+        _app_restart_batch "${to_restart[@]}"
+    fi
 }
 
 _app_status() {

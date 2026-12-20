@@ -70,9 +70,22 @@ show)
         fi
         ;;
     latest-handshakes)
-        now="$(date +%s)"
-        printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\t%s\n' \
-            "$((now - 5))"
+        if [[ -f "${MOCK_STATE_DIR}/wg_hs_seq" ]]; then
+            idx=0
+            if [[ -f "${MOCK_STATE_DIR}/wg_hs_idx" ]]; then
+                idx="$(<"${MOCK_STATE_DIR}/wg_hs_idx")"
+            fi
+            idx=$((idx + 1))
+            printf '%s\n' "${idx}" >"${MOCK_STATE_DIR}/wg_hs_idx"
+            line="$(sed -n "${idx}p" "${MOCK_STATE_DIR}/wg_hs_seq")"
+            if [[ -n "${line}" ]]; then
+                printf '%b\n' "${line}"
+            fi
+        else
+            now="$(date +%s)"
+            printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\t%s\n' \
+                "$((now - 5))"
+        fi
         ;;
     esac
     ;;
@@ -168,6 +181,13 @@ if [[ "${1:-}" == "-o" && "${2:-}" == "link" && "${3:-}" == "show" ]]; then
 fi
 if [[ "${1:-}" == "-j" && "${2:-}" == "-d" && "${3:-}" == "link" ]]; then
     printf 'ip_link_kind %s\n' "${6:-}" >>"${MOCK_CALL_LOG}"
+    if [[ -f "${MOCK_STATE_DIR}/ip_kind_fail_left" ]]; then
+        rem="$(<"${MOCK_STATE_DIR}/ip_kind_fail_left")"
+        if ((rem > 0)); then
+            printf '%s\n' "$((rem - 1))" >"${MOCK_STATE_DIR}/ip_kind_fail_left"
+            exit 1
+        fi
+    fi
     printf '[{"mtu":1420,"linkinfo":{"info_kind":"wireguard"}}]\n'
     exit 0
 fi
@@ -876,7 +896,111 @@ _refresh_ws_p2p_mtu "${prev_sample}"
 _assert_eq 1 "$(_count_calls '^jq_prev_json$')" \
     "legacy 1-arg _refresh_ws_p2p_mtu parses prev_json in one jq call"
 
-# === Test 12: Batched _app_reconcile_active & outer MTU caching ===
+# === Test 12: _monotonic_sec outvar & wg_wait_handshake link kind hoisting ===
+mono_stdout="$(_monotonic_sec)"
+mono_outvar=""
+_monotonic_sec mono_outvar
+if ! [[ "${mono_stdout}" =~ ^[0-9]+$ && "${mono_outvar}" =~ ^[0-9]+$ ]]; then
+    printf 'FAIL: _monotonic_sec returned non-integer (%s / %s)\n' \
+        "${mono_stdout}" "${mono_outvar}" >&2
+    exit 1
+fi
+if ((mono_outvar < mono_stdout || mono_outvar > mono_stdout + 2)); then
+    printf 'FAIL: _monotonic_sec outvar (%s) diverged from stdout (%s)\n' \
+        "${mono_outvar}" "${mono_stdout}" >&2
+    exit 1
+fi
+
+# 12a: Explicit link_kind -> 0 ip_link_kind probes across 3 ticks + peer filter
+(
+    sleep() { :; }
+    peer_ok="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+    peer_other="CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC="
+    cat >"${state_mock}/wg_hs_seq" <<EOF
+${peer_other}\\t1700000001
+${peer_ok}\\t0
+${peer_ok}\\t1700000005
+EOF
+    rm -f "${state_mock}/wg_hs_idx"
+    _reset_log
+    wg_wait_handshake "ws-inet" 5 "" "${peer_ok}" "wireguard"
+    _assert_eq 0 "$(_count_calls '^ip_link_kind ws-inet$')" \
+        "explicit link_kind skips _wg_link_kind probes"
+    _assert_eq 3 "$(_count_calls '^wg show ws-inet latest-handshakes$')" \
+        "peer filter ignores unrelated peer until expected_peer handshakes"
+)
+
+# 12b: Omitted link_kind -> exactly 1 ip_link_kind probe across 3 ticks
+(
+    sleep() { :; }
+    peer_ok="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+    cat >"${state_mock}/wg_hs_seq" <<EOF
+${peer_ok}\\t0
+${peer_ok}\\t0
+${peer_ok}\\t1700000010
+EOF
+    rm -f "${state_mock}/wg_hs_idx"
+    _reset_log
+    wg_wait_handshake "ws-inet" 5 "" "${peer_ok}"
+    _assert_eq 1 "$(_count_calls '^ip_link_kind ws-inet$')" \
+        "omitted link_kind probes _wg_link_kind once across 3 ticks"
+    _assert_eq 3 "$(_count_calls '^wg show ws-inet latest-handshakes$')" \
+        "omitted link_kind polls wg 3 times until handshake"
+)
+
+# 12c: Transient _wg_link_kind failure on tick 1 -> probes until non-empty
+(
+    sleep() { :; }
+    peer_ok="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+    cat >"${state_mock}/wg_hs_seq" <<EOF
+${peer_ok}\\t0
+${peer_ok}\\t0
+${peer_ok}\\t0
+${peer_ok}\\t1700000020
+EOF
+    rm -f "${state_mock}/wg_hs_idx"
+    printf '1\n' >"${state_mock}/ip_kind_fail_left"
+    _reset_log
+    wg_wait_handshake "ws-inet" 5 "" "${peer_ok}"
+    _assert_eq 2 "$(_count_calls '^ip_link_kind ws-inet$')" \
+        "transient empty link_kind retries once then caches for ticks 3-4"
+    _assert_eq 4 "$(_count_calls '^wg show ws-inet latest-handshakes$')" \
+        "transient empty link_kind polls wg 4 times"
+)
+rm -f "${state_mock}/ip_kind_fail_left"
+
+# 12d: Timeout returns 1 when deadline is reached without handshake
+(
+    sleep() { :; }
+    _mock_now=100
+    _monotonic_sec() {
+        local _m_out="${1:-}"
+        _mock_now=$((_mock_now + 1))
+        if [[ -n "${_m_out}" ]]; then
+            printf -v "${_m_out}" '%s' "${_mock_now}"
+        else
+            printf '%s\n' "${_mock_now}"
+        fi
+    }
+    peer_ok="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+    cat >"${state_mock}/wg_hs_seq" <<EOF
+${peer_ok}\\t0
+${peer_ok}\\t0
+${peer_ok}\\t0
+EOF
+    rm -f "${state_mock}/wg_hs_idx"
+    _reset_log
+    rc=0
+    wg_wait_handshake "ws-inet" 2 "" "${peer_ok}" "wireguard" || rc=$?
+    _assert_eq 1 "${rc}" "wg_wait_handshake returns 1 on timeout"
+    _assert_eq 0 "$(_count_calls '^ip_link_kind ws-inet$')" \
+        "timeout with explicit link_kind makes 0 link kind probes"
+    _assert_eq 2 "$(_count_calls '^wg show ws-inet latest-handshakes$')" \
+        "timeout stops once deadline is reached"
+)
+rm -f "${state_mock}/wg_hs_seq" "${state_mock}/wg_hs_idx"
+
+# === Test 13: Batched _app_reconcile_active & outer MTU caching ===
 for slot in 2 3 4; do
     cat >"${apps_dir}/app${slot}.json" <<EOF
 {
