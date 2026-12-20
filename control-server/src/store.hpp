@@ -12,6 +12,7 @@
 #include <nlohmann/json.hpp>
 
 struct sqlite3;
+struct sqlite3_stmt;
 
 namespace gcm {
 
@@ -185,12 +186,27 @@ public:
 
 private:
     bool exec_sql(const char *sql, std::string *err_msg);
+    bool prepare_statements(std::string *err_msg);
+    void finalize_statements();
+    void close(bool checkpoint_wal);
     std::optional<std::int64_t> read_revision_locked();
     bool bump_revision_locked(std::int64_t *new_rev, std::string *err_msg);
     std::optional<std::vector<PeerRecord>> fetch_active_peers_locked(
         std::unordered_map<std::string, std::string> *token_hashes = nullptr);
 
     sqlite3 *db_ = nullptr;
+    sqlite3_stmt *stmt_read_revision_ = nullptr;
+    sqlite3_stmt *stmt_fetch_active_peers_ = nullptr;
+    sqlite3_stmt *stmt_fetch_active_peers_with_tokens_ = nullptr;
+    sqlite3_stmt *stmt_is_token_active_ = nullptr;
+    sqlite3_stmt *stmt_authenticate_token_ = nullptr;
+    sqlite3_stmt *stmt_authenticate_token_with_revision_ = nullptr;
+    sqlite3_stmt *stmt_authenticate_token_for_endpoint_ = nullptr;
+    sqlite3_stmt *stmt_update_endpoint_precheck_ = nullptr;
+    sqlite3_stmt *stmt_update_endpoint_select_ = nullptr;
+    sqlite3_stmt *stmt_update_endpoint_ = nullptr;
+    sqlite3_stmt *stmt_remove_device_select_ = nullptr;
+    sqlite3_stmt *stmt_remove_device_delete_ = nullptr;
     SubnetRange subnet_{};
     std::uint64_t get_snapshot_calls_ = 0;
     std::uint64_t is_token_active_calls_ = 0;

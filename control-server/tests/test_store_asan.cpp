@@ -743,6 +743,217 @@ void test_endpoint_readonly_fast_path() {
     ::rmdir(tmp_dir.c_str());
 }
 
+void test_prepared_statement_reuse_and_lifecycle() {
+    char dir_tmpl[] = "/tmp/gcm-store-stmt-XXXXXX";
+    char *dir_ptr = ::mkdtemp(dir_tmpl);
+    CHECK(dir_ptr != nullptr);
+    std::string tmp_dir(dir_ptr);
+    std::string db_a = tmp_dir + "/a.db";
+    std::string db_b = tmp_dir + "/b.db";
+    std::string leg_db = tmp_dir + "/legacy_no_mode.db";
+    std::string missing_db = tmp_dir + "/does_not_exist.db";
+    cleanup_db(db_a);
+    cleanup_db(db_b);
+    cleanup_db(leg_db);
+    cleanup_db(missing_db);
+
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.243.0/29", &subnet, &err));
+
+    // 1. Repeated hot-path calls with alternating valid, invalid, and null
+    // inputs to verify no stale bindings leak between calls.
+    {
+        gcm::Store store;
+        CHECK(store.open(db_a, subnet, &err));
+
+        auto r1 = store.register_device("dev-a", make_wg_pubkey(21),
+                                        std::string("203.0.113.10"), 51820,
+                                        gcm::EndpointMode::kDirect);
+        auto r2 = store.register_device("dev-b", make_wg_pubkey(22),
+                                        std::nullopt, std::nullopt,
+                                        gcm::EndpointMode::kEpf);
+        CHECK(r1.ok && r2.ok);
+        const std::string h1 = gcm::sha256_hex(r1.bearer_token);
+        const std::string h2 = gcm::sha256_hex(r2.bearer_token);
+        const std::string bad_h = gcm::sha256_hex("not-a-valid-token");
+
+        for (int i = 0; i < 5; ++i) {
+            // Alternate valid / invalid / empty tokens on authenticate_token
+            // and authenticate_token_with_revision.
+            auto a1 = store.authenticate_token(r1.bearer_token);
+            CHECK(a1.ok && a1.device_id == "dev-a" && a1.token_hash == h1);
+            CHECK(!store.authenticate_token("bogus-token").ok);
+            CHECK(!store.authenticate_token("").ok);
+            auto a2 = store.authenticate_token(r2.bearer_token);
+            CHECK(a2.ok && a2.device_id == "dev-b" && a2.token_hash == h2);
+
+            auto ar1 = store.authenticate_token_with_revision(r1.bearer_token);
+            CHECK(ar1.ok && ar1.device_id == "dev-a" && ar1.token_hash == h1 &&
+                  ar1.revision.has_value());
+            CHECK(!store.authenticate_token_with_revision("bogus-token").ok);
+            CHECK(!store.authenticate_token_with_revision("").ok);
+            auto ar2 = store.authenticate_token_with_revision(r2.bearer_token);
+            CHECK(ar2.ok && ar2.device_id == "dev-b" && ar2.token_hash == h2 &&
+                  ar2.revision == ar1.revision);
+
+            // Alternate non-null endpoint, null endpoint, and invalid tokens on
+            // authenticate_token_for_endpoint.
+            auto e1 = store.authenticate_token_for_endpoint(r1.bearer_token);
+            CHECK(e1.ok && e1.device_id == "dev-a" &&
+                  e1.endpoint_ip ==
+                      std::optional<std::string>("203.0.113.10") &&
+                  e1.endpoint_port == std::optional<int>(51820) &&
+                  e1.endpoint_mode == "direct" && e1.revision.has_value());
+            CHECK(!store.authenticate_token_for_endpoint("bogus-token").ok);
+            auto e2 = store.authenticate_token_for_endpoint(r2.bearer_token);
+            CHECK(e2.ok && e2.device_id == "dev-b" &&
+                  !e2.endpoint_ip.has_value() &&
+                  !e2.endpoint_port.has_value() && e2.endpoint_mode == "epf" &&
+                  e2.revision == e1.revision);
+
+            // Alternate active / wrong hash / missing device on
+            // is_token_active.
+            CHECK(store.is_token_active("dev-a", h1).value_or(false));
+            CHECK(!store.is_token_active("dev-a", bad_h).value_or(true));
+            CHECK(!store.is_token_active("dev-missing", h1).value_or(true));
+            CHECK(store.is_token_active("dev-b", h2).value_or(false));
+
+            // Alternate get_snapshot with and without token_hashes.
+            auto snap_with = store.get_snapshot(true);
+            auto snap_without = store.get_snapshot(false);
+            CHECK(snap_with.has_value() && snap_without.has_value());
+            CHECK(snap_with->peers.size() == 2 &&
+                  snap_without->peers.size() == 2);
+            CHECK(snap_with->active_token_hashes.size() == 2);
+            CHECK(snap_without->active_token_hashes.empty());
+            CHECK(store.current_revision() == snap_with->revision);
+
+            // Alternate valid non-null, null, idempotent, and invalid
+            // update_endpoint calls.
+            auto u_set = store.update_endpoint(
+                "dev-b", h2, std::string("dev-b"), std::string("198.51.100.77"),
+                44321, gcm::EndpointMode::kEpf);
+            CHECK(u_set.ok && u_set.changed &&
+                  u_set.resolved_ip ==
+                      std::optional<std::string>("198.51.100.77") &&
+                  u_set.resolved_port == std::optional<int>(44321));
+            auto u_same = store.update_endpoint(
+                "dev-b", h2, std::nullopt, std::string("198.51.100.77"), 44321,
+                gcm::EndpointMode::kEpf);
+            CHECK(u_same.ok && !u_same.changed &&
+                  u_same.revision == u_set.revision);
+            auto u_bad = store.update_endpoint(
+                "dev-b", bad_h, std::nullopt, std::string("198.51.100.78"),
+                44321, gcm::EndpointMode::kEpf);
+            CHECK(!u_bad.ok && u_bad.http_status == 401);
+            auto u_null = store.update_endpoint(
+                "dev-b", h2, std::nullopt, std::nullopt, std::nullopt,
+                gcm::EndpointMode::kEpf);
+            CHECK(u_null.ok && u_null.changed &&
+                  !u_null.resolved_ip.has_value() &&
+                  !u_null.resolved_port.has_value());
+            auto u_null_same = store.update_endpoint(
+                "dev-b", h2, std::nullopt, std::nullopt, std::nullopt,
+                gcm::EndpointMode::kEpf);
+            CHECK(u_null_same.ok && !u_null_same.changed &&
+                  u_null_same.revision == u_null.revision);
+        }
+
+        // Repeated remove_device with invalid/missing/valid inputs.
+        auto rm_missing = store.remove_device("no-such-dev");
+        CHECK(!rm_missing.ok && !rm_missing.found &&
+              rm_missing.http_status == 404);
+        auto rm_bad = store.remove_device("dev-b", bad_h);
+        CHECK(!rm_bad.ok && !rm_bad.found && rm_bad.http_status == 401);
+        auto rm_ok = store.remove_device("dev-b", h2);
+        CHECK(rm_ok.ok && rm_ok.found);
+        CHECK(!store.is_token_active("dev-b", h2).value_or(true));
+        CHECK(store.is_token_active("dev-a", h1).value_or(false));
+
+        // 2. Re-open the same Store instance on a different DB, after a failed
+        // open, and back to the first DB.
+        CHECK(store.open(db_b, subnet, &err));
+        CHECK(store.current_revision() == 0);
+        CHECK(!store.authenticate_token(r1.bearer_token).ok);
+        auto rb = store.register_device("dev-other", make_wg_pubkey(23),
+                                        std::nullopt, std::nullopt);
+        CHECK(rb.ok);
+        CHECK(store.authenticate_token(rb.bearer_token).ok);
+
+        CHECK(!store.open(missing_db, subnet, &err, 5000, false));
+        // Methods on a closed Store fail cleanly without crashing.
+        CHECK(!store.current_revision().has_value());
+        CHECK(!store.authenticate_token(rb.bearer_token).ok);
+        CHECK(!store.authenticate_token_with_revision(rb.bearer_token).ok);
+        CHECK(!store.authenticate_token_for_endpoint(rb.bearer_token).ok);
+        CHECK(!store.is_token_active("dev-other", rb.token_hash).has_value());
+        CHECK(!store.get_snapshot().has_value());
+
+        CHECK(store.open(db_a, subnet, &err));
+        CHECK(store.authenticate_token(r1.bearer_token).ok);
+        CHECK(!store.authenticate_token(rb.bearer_token).ok);
+    }
+
+    // 3. Legacy DB without endpoint_mode column (and with both active and
+    // revoked rows so migration exercises bump_revision_locked -> lazy
+    // read_revision_locked before prepare_statements).
+    {
+        const std::string active_tok = "legacy-active-token-value";
+        const std::string active_hash = gcm::sha256_hex(active_tok);
+        sqlite3 *raw = nullptr;
+        CHECK(sqlite3_open(leg_db.c_str(), &raw) == SQLITE_OK);
+        std::string sql =
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+            "CREATE TABLE devices ("
+            "  device_id TEXT PRIMARY KEY,"
+            "  wg_p2p_pubkey TEXT NOT NULL UNIQUE,"
+            "  assigned_ip TEXT NOT NULL UNIQUE,"
+            "  endpoint_ip TEXT, endpoint_port INTEGER,"
+            "  token_hash TEXT NOT NULL,"
+            "  revoked INTEGER NOT NULL DEFAULT 0,"
+            "  updated_at INTEGER NOT NULL);"
+            "INSERT INTO meta VALUES ('schema_version', '1');"
+            "INSERT INTO meta VALUES ('revision', '12');"
+            "INSERT INTO devices VALUES ('leg-active', '" +
+            make_wg_pubkey(30) + "', '198.19.243.2', '198.51.100.5', 51820, '" +
+            active_hash + "', 0, 1);"
+            "INSERT INTO devices VALUES ('leg-revoked', '" +
+            make_wg_pubkey(31) +
+            "', '198.19.243.3', NULL, NULL, 'revokedhash', 1, 1);";
+        CHECK(sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, nullptr) ==
+              SQLITE_OK);
+        sqlite3_close(raw);
+
+        gcm::Store mig;
+        CHECK(mig.open(leg_db, subnet, &err));
+        CHECK(mig.current_revision() == 13);
+
+        auto auth = mig.authenticate_token_for_endpoint(active_tok);
+        CHECK(auth.ok && auth.device_id == "leg-active" &&
+              auth.endpoint_ip == std::optional<std::string>("198.51.100.5") &&
+              auth.endpoint_port == std::optional<int>(51820) &&
+              auth.endpoint_mode == "epf" &&
+              auth.revision == std::optional<std::int64_t>(13));
+
+        auto upd = mig.update_endpoint("leg-active", active_hash, std::nullopt,
+                                       std::string("203.0.113.55"), 51821,
+                                       gcm::EndpointMode::kDirect);
+        CHECK(upd.ok && upd.changed && upd.revision == 14);
+
+        auto snap = mig.get_snapshot(true);
+        CHECK(snap.has_value() && snap->revision == 14 &&
+              snap->peers.size() == 1 &&
+              snap->peers[0].device_id == "leg-active");
+    }
+
+    cleanup_db(db_a);
+    cleanup_db(db_b);
+    cleanup_db(leg_db);
+    cleanup_db(missing_db);
+    ::rmdir(tmp_dir.c_str());
+}
+
 void test_authenticate_token_with_revision() {
     char tmpl[] = "/tmp/gcm_store_sse_auth_XXXXXX";
     char *dir = ::mkdtemp(tmpl);
@@ -852,6 +1063,7 @@ int main() {
     test_validators_and_crypto();
     test_store_ipam_and_lifecycle();
     test_endpoint_readonly_fast_path();
+    test_prepared_statement_reuse_and_lifecycle();
     test_authenticate_token_with_revision();
     std::cout << "All test_store_asan checks passed.\n";
     return 0;
