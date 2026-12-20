@@ -1292,7 +1292,8 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
         [self, io_exec, retry_snapshot = std::move(retry_snapshot),
          bearer_token = std::move(bearer_token), last_event_id,
          bad_last_event_id, cached_rev, req_id, keep_alive]() mutable {
-            AuthResult auth = self->store_.authenticate_token(bearer_token);
+            AuthResult auth =
+                self->store_.authenticate_token_with_revision(bearer_token);
             cleanse_string(&bearer_token);
 
             std::optional<HttpError> err;
@@ -1310,43 +1311,23 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
                 err = HttpError{http::status::bad_request, "bad_request",
                                 "Invalid Last-Event-ID header"};
                 err_keep_alive = keep_alive;
+            } else if (!auth.revision.has_value()) {
+                err = HttpError{http::status::internal_server_error, "db_error",
+                                "Failed to read snapshot"};
             } else {
-                auto rev = self->store_.current_revision();
-                if (!rev.has_value()) {
-                    err = HttpError{http::status::internal_server_error,
-                                    "db_error", "Failed to read snapshot"};
-                } else {
-                    initial_revision = *rev;
-                    const bool need_frame =
-                        !last_event_id.has_value() ||
-                        *last_event_id != initial_revision;
-                    const bool cache_hit_expected =
-                        cached_rev.has_value() &&
-                        *cached_rev == initial_revision;
-                    if (need_frame && !cache_hit_expected) {
-                        snap = self->store_.get_snapshot(false);
-                        if (!snap.has_value()) {
-                            err = HttpError{http::status::internal_server_error,
-                                            "db_error",
-                                            "Failed to read snapshot"};
-                        } else {
-                            initial_revision = snap->revision;
-                        }
-                    }
-                    if (!err.has_value()) {
-                        auto active = self->store_.is_token_active(
-                            auth.device_id, auth.token_hash);
-                        if (!active.has_value()) {
-                            err = HttpError{http::status::internal_server_error,
-                                            "db_error",
-                                            "Failed to verify bearer token"};
-                            snap.reset();
-                        } else if (!*active) {
-                            err = HttpError{http::status::unauthorized,
-                                            "invalid_token",
-                                            "Invalid or removed bearer token"};
-                            snap.reset();
-                        }
+                initial_revision = *auth.revision;
+                const bool need_frame =
+                    !last_event_id.has_value() ||
+                    *last_event_id != initial_revision;
+                const bool cache_hit_expected =
+                    cached_rev.has_value() && *cached_rev == initial_revision;
+                if (need_frame && !cache_hit_expected) {
+                    snap = self->store_.get_snapshot(false);
+                    if (!snap.has_value()) {
+                        err = HttpError{http::status::internal_server_error,
+                                        "db_error", "Failed to read snapshot"};
+                    } else {
+                        initial_revision = snap->revision;
                     }
                 }
             }

@@ -701,12 +701,116 @@ void test_endpoint_readonly_fast_path() {
     ::rmdir(tmp_dir.c_str());
 }
 
+void test_authenticate_token_with_revision() {
+    char tmpl[] = "/tmp/gcm_store_sse_auth_XXXXXX";
+    char *dir = ::mkdtemp(tmpl);
+    CHECK(dir != nullptr);
+    const std::string tmp_dir(dir);
+    const std::string db_path = tmp_dir + "/control.db";
+
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
+
+    {
+        gcm::Store store;
+        CHECK(store.open(db_path, subnet, &err, 50));
+
+        auto reg = store.register_device(
+            "dev-sse", make_wg_pubkey(21), std::string("203.0.113.40"), 51820,
+            gcm::EndpointMode::kDirect);
+        CHECK(reg.ok);
+        const std::string tok = reg.bearer_token;
+        const std::string tok_hash = gcm::sha256_hex(tok);
+
+        // Valid token returns device_id, token_hash, and current revision.
+        auto auth = store.authenticate_token_with_revision(tok);
+        CHECK(auth.ok);
+        CHECK(auth.device_id == "dev-sse");
+        CHECK(auth.token_hash == tok_hash);
+        CHECK(auth.revision == std::optional<std::int64_t>(reg.revision));
+
+        // Empty and unknown tokens fail with no revision.
+        auto empty_auth = store.authenticate_token_with_revision("");
+        CHECK(!empty_auth.ok && !empty_auth.revision.has_value());
+        auto bad_auth = store.authenticate_token_with_revision("invalid-token");
+        CHECK(!bad_auth.ok && !bad_auth.revision.has_value());
+
+        // Verify query plan uses idx_devices_token_hash.
+        {
+            sqlite3 *raw = nullptr;
+            CHECK(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+            sqlite3_stmt *st = nullptr;
+            CHECK(sqlite3_prepare_v2(
+                      raw,
+                      "EXPLAIN QUERY PLAN SELECT device_id, token_hash, "
+                      "revoked, (SELECT CAST(value AS INTEGER) FROM meta "
+                      "WHERE key = 'revision') "
+                      "FROM devices WHERE token_hash = ?1;",
+                      -1, &st, nullptr) == SQLITE_OK);
+            std::string plan;
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                const unsigned char *detail = sqlite3_column_text(st, 3);
+                if (detail != nullptr) {
+                    plan.append(reinterpret_cast<const char *>(detail));
+                    plan.push_back('\n');
+                }
+            }
+            sqlite3_finalize(st);
+            sqlite3_close(raw);
+            CHECK(plan.find("SEARCH devices USING INDEX "
+                            "idx_devices_token_hash") != std::string::npos);
+        }
+
+        // Read-only query succeeds while another connection holds write lock.
+        sqlite3 *locker = nullptr;
+        CHECK(sqlite3_open(db_path.c_str(), &locker) == SQLITE_OK);
+        CHECK(sqlite3_exec(locker, "BEGIN IMMEDIATE;", nullptr, nullptr,
+                           nullptr) == SQLITE_OK);
+        auto auth_locked = store.authenticate_token_with_revision(tok);
+        CHECK(auth_locked.ok &&
+              auth_locked.revision ==
+                  std::optional<std::int64_t>(reg.revision));
+        CHECK(sqlite3_exec(locker, "ROLLBACK;", nullptr, nullptr, nullptr) ==
+              SQLITE_OK);
+
+        // Revoked token is rejected.
+        CHECK(sqlite3_exec(locker,
+                           "UPDATE devices SET revoked = 1 "
+                           "WHERE device_id = 'dev-sse';",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        auto rev_auth = store.authenticate_token_with_revision(tok);
+        CHECK(!rev_auth.ok && !rev_auth.revision.has_value());
+        CHECK(sqlite3_exec(locker,
+                           "UPDATE devices SET revoked = 0 "
+                           "WHERE device_id = 'dev-sse';",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+
+        // Missing meta.revision returns ok=true with std::nullopt revision.
+        CHECK(sqlite3_exec(locker, "DELETE FROM meta WHERE key = 'revision';",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        auto no_rev = store.authenticate_token_with_revision(tok);
+        CHECK(no_rev.ok && no_rev.device_id == "dev-sse" &&
+              no_rev.token_hash == tok_hash && !no_rev.revision.has_value());
+        CHECK(sqlite3_exec(locker,
+                           "INSERT INTO meta (key, value) VALUES "
+                           "('revision', '10');",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+
+        sqlite3_close(locker);
+    }
+
+    cleanup_db(db_path);
+    ::rmdir(tmp_dir.c_str());
+}
+
 } // namespace
 
 int main() {
     test_validators_and_crypto();
     test_store_ipam_and_lifecycle();
     test_endpoint_readonly_fast_path();
+    test_authenticate_token_with_revision();
     std::cout << "All test_store_asan checks passed.\n";
     return 0;
 }

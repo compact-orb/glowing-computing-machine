@@ -836,6 +836,44 @@ AuthResult Store::authenticate_token(std::string_view bearer_token) {
     return res;
 }
 
+AuthResult Store::authenticate_token_with_revision(
+    std::string_view bearer_token) {
+    AuthResult res;
+    if (bearer_token.empty()) {
+        return res;
+    }
+    std::string hash = sha256_hex(bearer_token);
+    if (hash.empty()) {
+        return res;
+    }
+    StmtGuard st;
+    if (sqlite3_prepare_v2(
+            db_,
+            "SELECT device_id, token_hash, revoked, "
+            "(SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'revision') "
+            "FROM devices WHERE token_hash = ?1;",
+            -1, &st.stmt, nullptr) != SQLITE_OK) {
+        return res;
+    }
+    sqlite3_bind_text(st.stmt, 1, hash.c_str(), static_cast<int>(hash.size()),
+                      SQLITE_TRANSIENT);
+    if (sqlite3_step(st.stmt) != SQLITE_ROW) {
+        return res;
+    }
+    auto db_hash = col_opt_text(st.stmt, 1).value_or("");
+    int revoked = sqlite3_column_int(st.stmt, 2);
+    if (revoked != 0 || !constant_time_equal(hash, db_hash)) {
+        return res;
+    }
+    res.ok = true;
+    res.device_id = col_opt_text(st.stmt, 0).value_or("");
+    res.token_hash = std::move(hash);
+    if (sqlite3_column_type(st.stmt, 3) != SQLITE_NULL) {
+        res.revision = sqlite3_column_int64(st.stmt, 3);
+    }
+    return res;
+}
+
 EndpointAuthResult Store::authenticate_token_for_endpoint(
     std::string_view bearer_token) {
     EndpointAuthResult res;

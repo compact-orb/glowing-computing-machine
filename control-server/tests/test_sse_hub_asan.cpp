@@ -591,7 +591,7 @@ void test_sse_ping_skips_db_and_hub_evicts_tokens() {
 
     const std::uint64_t active_calls_after_connect =
         store.is_token_active_calls();
-    CHECK(active_calls_after_connect == 3);
+    CHECK(active_calls_after_connect == 0);
 
     // Wait for at least one 1s keepalive ping across all three sessions and
     // verify zero additional Store::is_token_active calls are made.
