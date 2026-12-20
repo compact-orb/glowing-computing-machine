@@ -52,6 +52,7 @@ test:
 	./tests/test_lock_contention.sh
 	./tests/test_rule_del_batch.sh
 	./tests/test_ipv4_host_mask_outvar.sh
+	./tests/test_status_doctor_jq.sh
 	python3 -m unittest tests/test_control_server.py -v
 
 install: control-server
