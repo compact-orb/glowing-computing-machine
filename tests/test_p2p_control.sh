@@ -767,4 +767,157 @@ _p2p_unregister_impl "${cfg_dir}" "${state_dir}" 0 >/dev/null 2>&1
     ! -e "${cfg_dir}/wg_p2p.key" && ! -e "${state_dir}/p2p_port" ]] ||
     die "Remote unregister left local P2P files behind"
 
+# 8) Regression: P2P remote HTTP error handlers sanitize OSC/control bytes.
+(
+    gcm_init_traps
+    san_dir=""
+    gcm_mktemp_dir san_dir
+    err_f="${san_dir}/err.log"
+
+    _assert_p2p_clean() {
+        local f="$1" expect="$2" label="$3" max_bytes="${4:-0}"
+        python3 - "${f}" "${expect}" "${label}" "${max_bytes}" <<'PY'
+import sys
+
+data = open(sys.argv[1], "rb").read()
+expect = sys.argv[2].encode("utf-8")
+label = sys.argv[3]
+max_bytes = int(sys.argv[4])
+assert b"\x1b" not in data, f"{label}: ESC byte leaked: {data!r}"
+assert b"\x07" not in data, f"{label}: BEL byte leaked: {data!r}"
+assert expect in data, f"{label}: missing {expect!r} in {data!r}"
+lines = data.splitlines()
+assert len(lines) == 1, f"{label}: expected 1 line, got {len(lines)}: {data!r}"
+if max_bytes > 0:
+    assert len(data) <= max_bytes, (
+        f"{label}: output length {len(data)} > {max_bytes}"
+    )
+PY
+    }
+
+    # 8a) _p2p_die_http_error with JSON OSC payload.
+    json_f="${san_dir}/err.json"
+    printf '%s%s\n' \
+        '{"error":"err_code","message":' \
+        '"err\u001b]0;INERT_TITLE_MARKER\u0007tail"}' >"${json_f}"
+    if (_p2p_die_http_error "Register" "500" "req-1" "${json_f}") \
+        2>"${err_f}"; then
+        die "Expected _p2p_die_http_error (JSON) to exit non-zero"
+    fi
+    _assert_p2p_clean "${err_f}" \
+        "Register failed (HTTP 500, id=req-1): errtail" \
+        "_p2p_die_http_error JSON OSC"
+
+    # 8b) _p2p_die_http_error with oversized non-JSON HTML + OSC/CSI/newlines.
+    html_f="${san_dir}/err.html"
+    python3 - "${html_f}" <<'PY'
+import sys
+
+body = (
+    "<html>\n\t<body>\x1b]0;INERT_TITLE_MARKER\x07"
+    "\x1b[31m502 Bad Gateway\x1b[0m\n"
+    + ("A" * 1024)
+    + "</body></html>"
+)
+with open(sys.argv[1], "wb") as fh:
+    fh.write(body.encode("utf-8"))
+PY
+    if (_p2p_die_http_error "Register" "502" "req-2" "${html_f}") \
+        2>"${err_f}"; then
+        die "Expected _p2p_die_http_error (HTML) to exit non-zero"
+    fi
+    _assert_p2p_clean "${err_f}" \
+        "Register failed (HTTP 502, id=req-2): <html> <body>502 Bad Gateway" \
+        "_p2p_die_http_error HTML OSC" 380
+
+    # 8c) p2p_publish_endpoint & _p2p_unregister_impl with HTTP 500 OSC JSON.
+    san_port_f="${san_dir}/port"
+    san_pid=""
+    _stop_p2p_san() {
+        if [[ -n "${san_pid}" ]]; then
+            kill "${san_pid}" 2>/dev/null || true
+            wait "${san_pid}" 2>/dev/null || true
+        fi
+    }
+    gcm_push_trap "_stop_p2p_san"
+
+    cat >"${san_dir}/mock_p2p_err.py" <<'PY'
+import json
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+PORT_FILE = sys.argv[1]
+
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        return
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(n)
+        if self.path == "/v1/unregister":
+            obj = {
+                "error": "err_code",
+                "message": "unreg\x1b]0;INERT_TITLE_MARKER\x07tail",
+            }
+        else:
+            obj = {
+                "error": "err\x1b]0;INERT_TITLE_MARKER\x07code",
+                "message": "msg\x1b]0;INERT_TITLE_MARKER\x07tail",
+            }
+        raw = json.dumps(obj).encode("utf-8")
+        self.send_response(500)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("X-Request-Id", "req-san-500")
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+srv = HTTPServer(("127.0.0.1", 0), H)
+with open(PORT_FILE, "w", encoding="utf-8") as fh:
+    fh.write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+
+    python3 "${san_dir}/mock_p2p_err.py" "${san_port_f}" &
+    san_pid="$!"
+    for ((_j = 0; _j < 50; _j++)); do
+        [[ -s "${san_port_f}" ]] && break
+        sleep 0.1
+    done
+    [[ -s "${san_port_f}" ]] || die "P2P sanitization mock failed to start"
+    san_url="http://127.0.0.1:$(<"${san_port_f}")"
+
+    san_cfg="${san_dir}/cfg"
+    san_st="${san_dir}/st"
+    create_directory "${san_cfg}" "${san_st}"
+    cat >"${san_cfg}/p2p.env" <<EOF
+CONTROL_URL=${san_url}
+P2P_DEVICE_ID=san-dev
+P2P_ASSIGNED_IP=198.19.240.9
+EOF
+    printf 'mock-ctrl-secret\n' >"${san_cfg}/control.secret"
+    printf 'mock-bearer-token\n' >"${san_cfg}/p2p.token"
+    set_permissions 0600 "${san_cfg}/control.secret" "${san_cfg}/p2p.token"
+
+    if p2p_publish_endpoint "${san_cfg}" "203.0.113.10" "51820" "epf" \
+        2>"${err_f}"; then
+        die "Expected p2p_publish_endpoint to fail on HTTP 500"
+    fi
+    exp_pub="Endpoint update returned HTTP 500"
+    exp_pub+=" (error=errcode, req=req-san-500, msgtail)."
+    _assert_p2p_clean "${err_f}" "${exp_pub}" "p2p_publish_endpoint OSC"
+
+    if (_p2p_unregister_impl "${san_cfg}" "${san_st}" 0) 2>"${err_f}"; then
+        die "Expected _p2p_unregister_impl to fail on HTTP 500"
+    fi
+    _assert_p2p_clean "${err_f}" \
+        "Unregister rejected (HTTP 500, req=req-san-500): unregtail." \
+        "_p2p_unregister_impl OSC"
+)
+
 printf 'All test_p2p_control.sh tests passed.\n'

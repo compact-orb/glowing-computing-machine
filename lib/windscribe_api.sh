@@ -20,6 +20,14 @@ readonly _WS_JQ_STRIP_CTRL='
         | gsub("[\u0000-\u001f\u007f-\u009f]"; "");
 '
 
+_ws_extract_err_field() {
+    local file="$1"
+    local expr="$2"
+    local fallback="$3"
+    jq -r "${_WS_JQ_STRIP_CTRL} (${expr}) | strip_ctrl" \
+        "${file}" 2>/dev/null || printf '%s' "${fallback}"
+}
+
 _ws_api_base() {
     printf '%s' "${WS_API_BASE:-https://api.windscribe.com}"
 }
@@ -296,8 +304,8 @@ ws_wg_init() {
                 "HTTP ${http_code:-000}); check connectivity."
         fi
         local err_code
-        err_code="$(jq -r '.errorCode // 0' "${out_file}" 2>/dev/null ||
-            printf 'parse_err')"
+        err_code="$(_ws_extract_err_field "${out_file}" \
+            '.errorCode // 0' 'parse_err')"
         if [[ "${err_code}" == "parse_err" ]]; then
             die "WgConfigs/init returned invalid JSON (HTTP ${http_code});" \
                 "check connectivity and retry."
@@ -329,7 +337,8 @@ ws_wg_init() {
                 "run 'gcm login' to re-authenticate."
         fi
         local msg
-        msg="$(jq -r '.errorMessage // "unknown error"' "${out_file}")"
+        msg="$(_ws_extract_err_field "${out_file}" \
+            '.errorMessage // "unknown error"' 'unknown error')"
         die "WgConfigs/init failed (${err_code}): ${msg}"
     done
 }
@@ -1426,8 +1435,7 @@ ws_login_interactive() {
             die "AuthToken/login failed (curl exit ${rc}, HTTP ${hc:-000})."
 
         local ec
-        ec="$(jq -r '.errorCode // 0' "${auth_f}" 2>/dev/null ||
-            printf 'parse_err')"
+        ec="$(_ws_extract_err_field "${auth_f}" '.errorCode // 0' 'parse_err')"
         [[ "${ec}" != "parse_err" ]] ||
             die "AuthToken/login returned non-JSON HTTP ${hc:-000}."
         if [[ "${ec}" == "502" ]]; then
@@ -1436,7 +1444,8 @@ ws_login_interactive() {
             die "Windscribe rate limit reached (707); retry later."
         elif [[ "${ec}" != "0" ]]; then
             local msg
-            msg="$(jq -r '.errorMessage // "unknown error"' "${auth_f}")"
+            msg="$(_ws_extract_err_field "${auth_f}" \
+                '.errorMessage // "unknown error"' 'unknown error')"
             die "AuthToken/login failed (${ec}): ${msg}"
         fi
 
@@ -1478,8 +1487,7 @@ ws_login_interactive() {
             rc=$?
         ((rc == 0)) ||
             die "Session login failed (curl exit ${rc}, HTTP ${hc:-000})."
-        ec="$(jq -r '.errorCode // 0' "${sess_f}" 2>/dev/null ||
-            printf 'parse_err')"
+        ec="$(_ws_extract_err_field "${sess_f}" '.errorCode // 0' 'parse_err')"
         [[ "${ec}" != "parse_err" ]] ||
             die "Session login returned non-JSON HTTP ${hc:-000}."
         if [[ "${ec}" == "0" ]]; then
@@ -1497,7 +1505,8 @@ ws_login_interactive() {
             die "Invalid Windscribe credentials (702); check username/password."
         elif [[ "${ec}" == "703" || "${ec}" == "706" ]]; then
             local msg
-            msg="$(jq -r '.errorMessage // "account disabled"' "${sess_f}")"
+            msg="$(_ws_extract_err_field "${sess_f}" \
+                '.errorMessage // "account disabled"' 'account disabled')"
             die "Windscribe login blocked (${ec}): ${msg}"
         elif [[ "${ec}" == "707" ]]; then
             die "Windscribe rate limit reached (707); retry later."
@@ -1510,7 +1519,8 @@ ws_login_interactive() {
             die "Security token expired (708); re-run 'gcm login'."
         fi
         local msg
-        msg="$(jq -r '.errorMessage // "login failed"' "${sess_f}")"
+        msg="$(_ws_extract_err_field "${sess_f}" \
+            '.errorMessage // "login failed"' 'login failed')"
         die "Session login failed (${ec}): ${msg}"
     done
     unset password
@@ -1573,20 +1583,20 @@ ws_logout_session() {
                     "HTTP ${hc:-000}); clearing local auth anyway."
             elif [[ "${hc:-}" != "200" ]]; then
                 local ec em
-                ec="$(jq -r '.errorCode // "unknown"' "${body}" 2>/dev/null ||
-                    printf 'unknown')"
-                em="$(jq -r '.errorMessage // ""' "${body}" 2>/dev/null ||
-                    printf '')"
+                ec="$(_ws_extract_err_field "${body}" \
+                    '.errorCode // "unknown"' 'unknown')"
+                em="$(_ws_extract_err_field "${body}" \
+                    '.errorMessage // ""' '')"
                 log_warn "DELETE Session returned HTTP ${hc:-000}" \
                     "(errorCode=${ec}${em:+, ${em}}); clearing local auth."
             else
                 local ec
-                ec="$(jq -r '.errorCode // 0' "${body}" 2>/dev/null ||
-                    printf 'parse_err')"
+                ec="$(_ws_extract_err_field "${body}" \
+                    '.errorCode // 0' 'parse_err')"
                 if [[ "${ec}" != "0" ]]; then
                     local em
-                    em="$(jq -r '.errorMessage // ""' "${body}" 2>/dev/null ||
-                        printf '')"
+                    em="$(_ws_extract_err_field "${body}" \
+                        '.errorMessage // ""' '')"
                     log_warn "DELETE Session rejected (errorCode=${ec}" \
                         "${em:+, ${em}}); clearing local auth anyway."
                 fi
