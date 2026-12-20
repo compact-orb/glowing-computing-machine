@@ -39,9 +39,14 @@ ws_http_call() {
     is_valid_ws_token "${auth_token}" || die "Invalid auth token format."
     local ua="Windscribe/${WS_APP_VER} (${WS_PLATFORM})"
 
+    local conn_to="${WS_CURL_CONNECT_TIMEOUT:-10}"
+    local max_to="${WS_CURL_MAX_TIME:-20}"
+    [[ "${conn_to}" =~ ^[1-9][0-9]*$ ]] || conn_to=10
+    [[ "${max_to}" =~ ^[1-9][0-9]*$ ]] || max_to=20
+
     local -a curl_args=(
-        --connect-timeout 10
-        --max-time 20
+        --connect-timeout "${conn_to}"
+        --max-time "${max_to}"
         --output "${out_body}"
         --request "${method}"
         --show-error

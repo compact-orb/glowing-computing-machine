@@ -21,6 +21,7 @@ readonly GCM_IF_INET="ws-inet"
 readonly GCM_IF_WSP2P="ws-p2p"
 readonly GCM_IF_P2P="wg-p2p"
 readonly GCM_RECONCILE_LOCK="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
+readonly GCM_P2P_SYNC_LOCK="${GCM_P2P_SYNC_LOCK:-/run/gcm/p2p_sync.lock}"
 readonly _GCM_WG_OVERHEAD=80
 readonly _GCM_MIN_MTU=1280
 
@@ -822,16 +823,36 @@ _p2p_port_from_peers() {
 
 _p2p_detect_exit_ip() {
     local state_dir="$1"
+    local budget="${GCM_P2P_PROBE_BUDGET_SEC:-20}"
+    local max_attempts="${GCM_P2P_PROBE_MAX_ATTEMPTS:-3}"
+    local per_conn="${GCM_P2P_PROBE_CONNECT_TIMEOUT:-5}"
+    local per_max="${GCM_P2P_PROBE_MAX_TIME:-8}"
+    [[ "${budget}" =~ ^[1-9][0-9]*$ ]] || budget=20
+    [[ "${max_attempts}" =~ ^[1-9][0-9]*$ ]] || max_attempts=3
+    [[ "${per_conn}" =~ ^[1-9][0-9]*$ ]] || per_conn=5
+    [[ "${per_max}" =~ ^[1-9][0-9]*$ ]] || per_max=8
+
+    local deadline=$((SECONDS + budget))
     if ((WS_P2P_ENABLED == 1)); then
         local host port resolved="" ip=""
         IFS='|' read -r host port < <(_api_host_and_port)
         if [[ -z "${WS_CURL_RESOLVE:-}" ]] && ! is_valid_ipv4 "${host}"; then
             resolved="$(fw_resolve_api_ips "${state_dir}")" || resolved=""
+            local attempts=0 rem call_max call_conn
             while IFS= read -r ip; do
                 [[ -n "${ip}" ]] || continue
+                ((attempts < max_attempts)) || break
+                rem=$((deadline - SECONDS))
+                ((rem > 0)) || break
+                call_max=$((per_max < rem ? per_max : rem))
+                call_conn=$((per_conn < call_max ? per_conn : call_max))
+                attempts=$((attempts + 1))
                 if (
                     WS_NETNS="${GCM_P2P_NS}" \
-                        WS_CURL_RESOLVE="${host}:${port}:${ip}" ws_myip
+                        WS_CURL_RESOLVE="${host}:${port}:${ip}" \
+                        WS_CURL_CONNECT_TIMEOUT="${call_conn}" \
+                        WS_CURL_MAX_TIME="${call_max}" \
+                        ws_myip
                 ); then
                     return 0
                 fi
@@ -840,17 +861,41 @@ _p2p_detect_exit_ip() {
                 "in ${GCM_P2P_NS}."
             return 1
         fi
-        if ! (WS_NETNS="${GCM_P2P_NS}" ws_myip); then
+        local single_max=$((per_max < budget ? per_max : budget))
+        local single_conn=$((per_conn < single_max ? per_conn : single_max))
+        if ! (
+            WS_NETNS="${GCM_P2P_NS}" \
+                WS_CURL_CONNECT_TIMEOUT="${single_conn}" \
+                WS_CURL_MAX_TIME="${single_max}" \
+                ws_myip
+        ); then
             log_warn "ws_myip failed in ${GCM_P2P_NS}."
             return 1
         fi
     elif ((WS_INET_ENABLED == 1)); then
-        if ! (ws_myip); then
+        local single_max=$((per_max < budget ? per_max : budget))
+        local single_conn=$((per_conn < single_max ? per_conn : single_max))
+        if ! (
+            WS_CURL_CONNECT_TIMEOUT="${single_conn}" \
+                WS_CURL_MAX_TIME="${single_max}" \
+                ws_myip
+        ); then
             log_warn "ws_myip failed on host tunnel."
             return 1
         fi
     else
         return 1
+    fi
+}
+
+_p2p_mark_refresh_pending() {
+    local state_dir="$1"
+    local refresh_marker="$2"
+    if _wg_link_exists "${GCM_IF_P2P}"; then
+        create_directory "${state_dir}"
+        write_file_atomic "${refresh_marker}" "0600" "1"$'\n'
+    else
+        force_remove "${refresh_marker}"
     fi
 }
 
@@ -868,26 +913,37 @@ _p2p_sync_endpoint() {
     [[ -n "${CONTROL_URL}" && -n "${P2P_DEVICE_ID}" ]] || return 0
 
     local rt_mode ep_cache="${state_dir}/p2p_endpoint"
+    local refresh_marker="${state_dir}/p2p_endpoint.refresh"
+    local effective_force=0
+    if ((force_refresh == 1)) || [[ -e "${refresh_marker}" ]]; then
+        effective_force=1
+    fi
     rt_mode="$(gcm_runtime_mode)"
 
     if [[ "${rt_mode}" == "direct_wan" ]]; then
         local direct_port prev_ep="" resolved_ip=""
         direct_port="$(p2p_ensure_direct_port "${state_dir}")"
-        if ((force_refresh == 1)); then
-            force_remove "${ep_cache}"
-        elif [[ -r "${ep_cache}" ]]; then
+        if [[ -r "${ep_cache}" ]]; then
             IFS= read -r prev_ep <"${ep_cache}" || true
         fi
-        if ((force_refresh == 0)) &&
+        if ((effective_force == 0)) &&
             [[ "${prev_ep}" == *":${direct_port}" ]]; then
             return 0
         fi
         if p2p_publish_endpoint "${cfg_dir}" "" "${direct_port}" "direct" \
             resolved_ip; then
+            if ! _wg_link_exists "${GCM_IF_P2P}"; then
+                force_remove "${refresh_marker}"
+                return 0
+            fi
             create_directory "${state_dir}"
             write_file_atomic "${ep_cache}" "0600" \
                 "${resolved_ip}:${direct_port}"$'\n'
+            force_remove "${refresh_marker}"
             return 0
+        fi
+        if ((effective_force == 1)); then
+            _p2p_mark_refresh_pending "${state_dir}" "${refresh_marker}"
         fi
         return 1
     fi
@@ -896,17 +952,15 @@ _p2p_sync_endpoint() {
     local p2p_port
     p2p_port="$(_p2p_port_from_peers "${peers_f}")"
     if [[ "${p2p_port}" == "0" ]]; then
-        force_remove "${ep_cache}"
+        force_remove "${ep_cache}" "${refresh_marker}"
         return 0
     fi
 
     local prev_ep=""
-    if ((force_refresh == 1)); then
-        force_remove "${ep_cache}"
-    elif [[ -r "${ep_cache}" ]]; then
+    if [[ -r "${ep_cache}" ]]; then
         IFS= read -r prev_ep <"${ep_cache}" || true
     fi
-    if ((force_refresh == 0)) && [[ "${prev_ep}" == *":${p2p_port}" ]]; then
+    if ((effective_force == 0)) && [[ "${prev_ep}" == *":${p2p_port}" ]]; then
         return 0
     fi
 
@@ -915,18 +969,83 @@ _p2p_sync_endpoint() {
     if ! _p2p_is_valid_unicast_ipv4 "${exit_ip}"; then
         log_warn "Unable to detect P2P tunnel exit IP via Windscribe MyIp;" \
             "will retry."
+        if ((effective_force == 1)); then
+            _p2p_mark_refresh_pending "${state_dir}" "${refresh_marker}"
+        fi
         return 1
     fi
 
-    local desired="${exit_ip}:${p2p_port}"
-    [[ "${desired}" != "${prev_ep}" ]] || return 0
-
-    if p2p_publish_endpoint "${cfg_dir}" "${exit_ip}" "${p2p_port}" "epf"; then
-        create_directory "${state_dir}"
-        write_file_atomic "${ep_cache}" "0600" "${desired}"$'\n'
+    if ! _wg_link_exists "${GCM_IF_P2P}"; then
+        force_remove "${refresh_marker}"
         return 0
     fi
+
+    local desired="${exit_ip}:${p2p_port}"
+    if ((effective_force == 0)) && [[ "${desired}" == "${prev_ep}" ]]; then
+        force_remove "${refresh_marker}"
+        return 0
+    fi
+
+    if p2p_publish_endpoint "${cfg_dir}" "${exit_ip}" "${p2p_port}" "epf"; then
+        if ! _wg_link_exists "${GCM_IF_P2P}"; then
+            force_remove "${refresh_marker}"
+            return 0
+        fi
+        create_directory "${state_dir}"
+        write_file_atomic "${ep_cache}" "0600" "${desired}"$'\n'
+        force_remove "${refresh_marker}"
+        return 0
+    fi
+    if ((effective_force == 1)); then
+        _p2p_mark_refresh_pending "${state_dir}" "${refresh_marker}"
+    fi
     return 1
+}
+
+_p2p_sync_endpoint_deferred() {
+    local cfg_dir="$1"
+    local state_dir="$2"
+    local peers_f="${3:-}"
+    local force_refresh="${4:-0}"
+
+    ((GCM_DRY_RUN == 1)) && return 0
+
+    local sync_lock="${GCM_P2P_SYNC_LOCK:-/run/gcm/p2p_sync.lock}"
+    create_directory "${sync_lock%/*}"
+    local sync_fd
+    exec {sync_fd}>"${sync_lock}"
+    if ((force_refresh == 0)); then
+        if ! flock --nonblock "${sync_fd}"; then
+            exec {sync_fd}>&-
+            log_info "P2P endpoint sync already in progress; skipping."
+            return 0
+        fi
+    else
+        flock "${sync_fd}"
+    fi
+
+    local rc=0
+    _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" \
+        "${force_refresh}" || rc=$?
+    flock -u "${sync_fd}" || true
+    exec {sync_fd}>&-
+    return "${rc}"
+}
+
+_reconcile_queue_p2p_sync() {
+    local out_var="$1"
+    local cfg_dir="$2"
+    local state_dir="$3"
+    local peers_f="${4:-}"
+    local force_ep="${5:-0}"
+
+    if [[ -n "${out_var}" ]]; then
+        local -n _rqps_out="${out_var}"
+        _rqps_out=("${cfg_dir}" "${state_dir}" "${peers_f}" "${force_ep}")
+    else
+        _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" \
+            "${force_ep}" || true
+    fi
 }
 
 _setup_wg_p2p_overlay() {
@@ -1813,6 +1932,7 @@ _reconcile_inet_only_impl() {
 
 _reconcile_delta_impl() {
     local restart_list_var="${1:-}"
+    local p2p_sync_var="${2:-}"
     local cfg_dir="${GCM_CONFIG_DIR}"
     local state_dir="${GCM_STATE_DIR}"
 
@@ -1859,8 +1979,8 @@ _reconcile_delta_impl() {
                 _run_ip link set "${GCM_IF_P2P}" mtu "${inner_mtu}"
             fi
             dns_apply "${GCM_IF_P2P}" "10.255.255.1" 0 "${peers_f}"
-            _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" \
-                "${force_ep}" || true
+            _reconcile_queue_p2p_sync "${p2p_sync_var}" "${cfg_dir}" \
+                "${state_dir}" "${peers_f}" "${force_ep}"
         fi
         if declare -F _app_reconcile_active >/dev/null 2>&1; then
             _app_reconcile_active "${cfg_dir}" "${restart_list_var}"
@@ -1917,8 +2037,8 @@ _reconcile_delta_impl() {
                 fi
             fi
             dns_apply "${GCM_IF_P2P}" "10.255.255.1" 0 "${peers_f}"
-            _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" \
-                "${force_ep}" || true
+            _reconcile_queue_p2p_sync "${p2p_sync_var}" "${cfg_dir}" \
+                "${state_dir}" "${peers_f}" "${force_ep}"
         fi
         if declare -F _app_reconcile_active >/dev/null 2>&1; then
             _app_reconcile_active "${cfg_dir}" "${restart_list_var}"
@@ -2043,8 +2163,8 @@ _reconcile_delta_impl() {
         if [[ -n "${cur_p2p_mtu}" && "${cur_p2p_mtu}" != "${inner_mtu}" ]]; then
             _run_ip link set "${GCM_IF_P2P}" mtu "${inner_mtu}"
         fi
-        _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" \
-            "${force_ep}" || true
+        _reconcile_queue_p2p_sync "${p2p_sync_var}" "${cfg_dir}" \
+            "${state_dir}" "${peers_f}" "${force_ep}"
     fi
     fw_sync_dns_guard "${has_v6}"
     dns_apply "${GCM_IF_INET}" "${cur_dns}" "${has_v6}" "${peers_f}"
@@ -2070,7 +2190,8 @@ _teardown_system_impl() {
     if command -v systemctl >/dev/null 2>&1; then
         systemctl stop gcm-unbound.service 2>/dev/null || true
     fi
-    force_remove "${GCM_UNBOUND_CONF}" "${GCM_STATE_DIR}/p2p_endpoint"
+    force_remove "${GCM_UNBOUND_CONF}" "${GCM_STATE_DIR}/p2p_endpoint" \
+        "${GCM_STATE_DIR}/p2p_endpoint.refresh"
     _gcm_fp_clear
     rules_teardown
     fw_teardown
@@ -2115,11 +2236,15 @@ gcm_cmd_reconcile() {
     init) with_flock "${GCM_RECONCILE_LOCK}" _reconcile_init_impl ;;
     delta)
         local -a _gcm_delta_restart_apps=()
+        local -a _gcm_delta_p2p_sync=()
         with_flock "${GCM_RECONCILE_LOCK}" _reconcile_delta_impl \
-            _gcm_delta_restart_apps
+            _gcm_delta_restart_apps _gcm_delta_p2p_sync
         if ((${#_gcm_delta_restart_apps[@]} > 0)) &&
             declare -F _app_restart_batch >/dev/null 2>&1; then
             _app_restart_batch "${_gcm_delta_restart_apps[@]}"
+        fi
+        if ((${#_gcm_delta_p2p_sync[@]} > 0)); then
+            _p2p_sync_endpoint_deferred "${_gcm_delta_p2p_sync[@]}" || true
         fi
         ;;
     inet_only)
