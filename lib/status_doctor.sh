@@ -116,21 +116,31 @@ _collect_status_json() {
     if command -v nft >/dev/null 2>&1 &&
         _run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1; then
         nft_present=1
-        local nft_json
+        local nft_json _api_cnt="" _dns_drops="" _nft_ok=0 _nft_rc=0
         nft_json="$(_run_nft -j list table "${GCM_NFT_TABLE}" 2>/dev/null ||
             printf '{}')"
-        api_count="$(
-            jq '[.nftables[]?.set? | select(.name=="api_ips") |
-                 (.elem // []) | length] | .[0] // 0' <<<"${nft_json}" \
-                2>/dev/null || printf '0'
-        )"
-        dns_drops="$(
-            jq '[.nftables[]?.rule? |
-                 select(.chain=="output" or .chain=="dns_guard") |
-                 select(any(.expr[]?; has("drop"))) |
-                 .expr[]?.counter?.packets // 0] |
-                 add // 0' <<<"${nft_json}" 2>/dev/null || printf '0'
-        )"
+        if {
+            IFS= read -r -d '' _api_cnt &&
+                IFS= read -r -d '' _dns_drops
+        } < <(
+            jq -rj '
+                [
+                    ([.nftables[]?.set? | select(.name=="api_ips") |
+                      (.elem // []) | length] | .[0] // 0),
+                    ([.nftables[]?.rule? |
+                      select(.chain=="output" or .chain=="dns_guard") |
+                      select(any(.expr[]?; has("drop"))) |
+                      .expr[]?.counter?.packets // 0] | add // 0)
+                ] | map(tostring) | join("\u0000") + "\u0000"
+            ' <<<"${nft_json}" 2>/dev/null
+        ); then
+            _nft_ok=1
+        fi
+        wait "$!" || _nft_rc=$?
+        if ((_nft_ok == 1 && _nft_rc == 0)); then
+            api_count="${_api_cnt:-0}"
+            dns_drops="${_dns_drops:-0}"
+        fi
     fi
 
     local rule_count=0 has_pref600=0 _r_line _rule_re
@@ -322,26 +332,65 @@ gcm_cmd_doctor() {
     local payload rc=0
     payload="$(_collect_status_json)"
 
-    local inet_en inet_up wsp2p_up wgp2p_up fw_ok api_cnt rule_cnt p600
-    local stub_ok ws_dns p2p_mode ws_proto inet_kind wsp2p_kind awg_mod
-    local sync_st sync_hc
-    p2p_mode="$(jq -r '.p2p_mode' <<<"${payload}")"
-    ws_proto="$(jq -r '.ws_protocol' <<<"${payload}")"
-    inet_en="$(jq -r '.ws_inet_enabled' <<<"${payload}")"
-    inet_up="$(jq -r '.ws_inet.up' <<<"${payload}")"
-    inet_kind="$(jq -r '.ws_inet.kind // ""' <<<"${payload}")"
-    wsp2p_up="$(jq -r '.ws_p2p.up // false' <<<"${payload}")"
-    wsp2p_kind="$(jq -r '.ws_p2p.kind // ""' <<<"${payload}")"
-    wgp2p_up="$(jq -r '.wg_p2p.up' <<<"${payload}")"
-    awg_mod="$(jq -r '.awg.module_loaded' <<<"${payload}")"
-    fw_ok="$(jq -r '.firewall.table_present' <<<"${payload}")"
-    api_cnt="$(jq -r '.firewall.api_ips_count' <<<"${payload}")"
-    rule_cnt="$(jq -r '.firewall.gcm_rule_count' <<<"${payload}")"
-    p600="$(jq -r '.firewall.has_pref600' <<<"${payload}")"
-    stub_ok="$(jq -r '.dns.resolv_conf_stub_127_0_0_53' <<<"${payload}")"
-    ws_dns="$(jq -r '.dns.ws_inet_dns' <<<"${payload}")"
-    sync_st="$(jq -r '.sync.status // ""' <<<"${payload}")"
-    sync_hc="$(jq -r '.sync.http_code // 0' <<<"${payload}")"
+    local inet_en="" inet_up="" wsp2p_up="" wgp2p_up="" fw_ok="" api_cnt=0
+    local rule_cnt=0 p600="" stub_ok="" ws_dns="" p2p_mode="" ws_proto=""
+    local inet_kind="" wsp2p_kind="" awg_mod="" sync_st="" sync_hc=0
+    local d_port=0 d_ep="" live_port=0
+    local jq_ok=0 jq_rc=0
+    if {
+        IFS= read -r -d '' p2p_mode &&
+            IFS= read -r -d '' ws_proto &&
+            IFS= read -r -d '' inet_en &&
+            IFS= read -r -d '' inet_up &&
+            IFS= read -r -d '' inet_kind &&
+            IFS= read -r -d '' wsp2p_up &&
+            IFS= read -r -d '' wsp2p_kind &&
+            IFS= read -r -d '' wgp2p_up &&
+            IFS= read -r -d '' awg_mod &&
+            IFS= read -r -d '' fw_ok &&
+            IFS= read -r -d '' api_cnt &&
+            IFS= read -r -d '' rule_cnt &&
+            IFS= read -r -d '' p600 &&
+            IFS= read -r -d '' stub_ok &&
+            IFS= read -r -d '' ws_dns &&
+            IFS= read -r -d '' sync_st &&
+            IFS= read -r -d '' sync_hc &&
+            IFS= read -r -d '' d_port &&
+            IFS= read -r -d '' d_ep &&
+            IFS= read -r -d '' live_port
+    } < <(
+        jq -rj '
+            [
+                .p2p_mode,
+                .ws_protocol,
+                .ws_inet_enabled,
+                .ws_inet.up,
+                (.ws_inet.kind // ""),
+                (.ws_p2p.up // false),
+                (.ws_p2p.kind // ""),
+                .wg_p2p.up,
+                .awg.module_loaded,
+                .firewall.table_present,
+                .firewall.api_ips_count,
+                .firewall.gcm_rule_count,
+                .firewall.has_pref600,
+                .dns.resolv_conf_stub_127_0_0_53,
+                .dns.ws_inet_dns,
+                (.sync.status // ""),
+                (.sync.http_code // 0),
+                (.direct_wan.listen_port // 0),
+                (.direct_wan.endpoint // ""),
+                (.wg_p2p.listen_port // 0)
+            ] | map(tostring) | join("\u0000") + "\u0000"
+        ' <<<"${payload}"
+    ); then
+        jq_ok=1
+    fi
+    wait "$!" || jq_rc=$?
+    if ((jq_ok == 0 || jq_rc != 0)); then
+        log_error "Failed to parse status JSON payload."
+        return 1
+    fi
 
     if [[ "${ws_proto}" == "amneziawg" && "${p2p_mode}" != "direct_wan" ]]; then
         [[ "${awg_mod}" == "true" ]] || {
@@ -406,16 +455,11 @@ gcm_cmd_doctor() {
                 log_error "ws-p2p should not exist in direct_wan mode."
                 rc=1
             }
-            local d_port d_ep
-            d_port="$(jq -r '.direct_wan.listen_port // 0' <<<"${payload}")"
-            d_ep="$(jq -r '.direct_wan.endpoint // ""' <<<"${payload}")"
             ((d_port >= 1024 && d_port <= 65535)) || {
                 log_error "Invalid direct-WAN listen port (${d_port})."
                 rc=1
             }
             if [[ "${wgp2p_up}" == "true" ]]; then
-                local live_port
-                live_port="$(jq -r '.wg_p2p.listen_port // 0' <<<"${payload}")"
                 ((live_port == d_port)) || {
                     log_error "wg-p2p listen_port (${live_port}) != p2p_port" \
                         "(${d_port})."
