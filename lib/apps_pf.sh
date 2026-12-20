@@ -614,24 +614,42 @@ _app_reconcile_active() {
     local cfg_dir="${1:-${GCM_CONFIG_DIR:-/etc/gcm}}"
     [[ -d "${GCM_APPS_RUN_DIR}" ]] || return 0
     compgen -G "${GCM_APPS_RUN_DIR}/*.json" >/dev/null || return 0
-    local p2p_mtu="" want_proto="${WS_PROTOCOL:-wireguard}" want_hash=""
-    want_hash="$(config_awg_fingerprint)"
-    if _wg_link_exists "${GCM_IF_P2P}"; then
-        _wg_get_iface_mtu "${GCM_IF_P2P}" "" p2p_mtu
-    fi
-    local p2p_fwd_checked=0
+    local -a app_files=()
     local f
     for f in "${GCM_APPS_RUN_DIR}/"*.json; do
-        [[ -r "${f}" ]] || continue
-        local info name ns vp_if allow_p2p ep ep_ip slot app_mark
-        local awg_s4=0 prev_hash="" live_kind=""
-        info="$(
-            jq -r '[(.name // ""), (.ns // ""), (.vp_if // ""),
-                (.allow_p2p // "0"), (.endpoint // ""),
-                ((.awg_s4 // 0) | tostring), (.config_hash // "")] |
-                join("|")' \
-                "${f}" 2>/dev/null || true
-        )"
+        [[ -r "${f}" ]] && app_files+=("${f}")
+    done
+    ((${#app_files[@]} > 0)) || return 0
+
+    local jq_filter
+    jq_filter='[(.name // ""), (.ns // ""), (.vp_if // ""),'
+    jq_filter+=' (.allow_p2p // "0"), (.endpoint // ""),'
+    jq_filter+=' ((.awg_s4 // 0) | tostring), (.config_hash // "")]'
+    jq_filter+=' | join("|")'
+    local -a app_records=()
+    local batch_out=""
+    if batch_out="$(jq -r "${jq_filter}" "${app_files[@]}" 2>/dev/null)"; then
+        if [[ -n "${batch_out}" ]]; then
+            mapfile -t app_records <<<"${batch_out}"
+        fi
+    else
+        local rec=""
+        for f in "${app_files[@]}"; do
+            rec="$(jq -r "${jq_filter}" "${f}" 2>/dev/null || true)"
+            [[ -n "${rec}" ]] && app_records+=("${rec}")
+        done
+    fi
+    ((${#app_records[@]} > 0)) || return 0
+
+    local p2p_mtu="" want_proto="${WS_PROTOCOL:-wireguard}" want_hash=""
+    want_hash="$(config_awg_fingerprint)"
+    _wg_host_links_snapshot
+    p2p_mtu="${_GCM_HOST_LINK_MTU[${GCM_IF_P2P}]:-}"
+    local p2p_fwd_checked=0
+    local info
+    for info in "${app_records[@]}"; do
+        local name ns vp_if allow_p2p ep ep_ip slot app_mark
+        local awg_s4=0 prev_hash="" live_kind="" cur_mtu=""
         IFS='|' read -r name ns vp_if allow_p2p ep awg_s4 prev_hash \
             <<<"${info}"
         [[ -n "${name}" && -n "${ns}" && -n "${vp_if}" ]] || continue
@@ -648,7 +666,7 @@ _app_reconcile_active() {
                     >/dev/null 2>&1 || true
             fi
         fi
-        live_kind="$(_wg_link_kind ws-pf "${ns}")"
+        _wg_link_kind_mtu ws-pf "${ns}" live_kind cur_mtu
         if [[ -z "${live_kind}" || "${live_kind}" != "${want_proto}" ||
             (-n "${prev_hash}" && "${prev_hash}" != "${want_hash}") ]] ||
             wg_has_stale_handshake "${HANDSHAKE_STALE_SEC:-180}" \
@@ -658,6 +676,7 @@ _app_reconcile_active() {
             local rc=0
             (
                 gcm_init_traps
+                _wg_host_links_clear
                 with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" \
                     _app_up "${name}"
             ) &
@@ -669,17 +688,14 @@ _app_reconcile_active() {
         ep_ip="${ep%:*}"
         if is_valid_ipv4 "${ep_ip}" && [[ "${slot}" =~ ^[0-9]+$ ]]; then
             _app_fwmark "${slot}" app_mark
-            local wan_mtu cur_mtu=""
-            wan_mtu="$(wg_compute_outer_mtu "${ep_ip}" "${app_mark}" \
-                "${awg_s4}")"
-            _wg_get_iface_mtu ws-pf "${ns}" cur_mtu
+            local wan_mtu=""
+            wg_compute_outer_mtu "${ep_ip}" "${app_mark}" "${awg_s4}" wan_mtu
             if [[ -n "${cur_mtu}" && "${cur_mtu}" != "${wan_mtu}" ]]; then
                 _ns_ip "${ns}" link set ws-pf mtu "${wan_mtu}"
             fi
         fi
         if [[ -n "${p2p_mtu}" ]]; then
-            local cur_vp=""
-            _wg_get_iface_mtu "${vp_if}" "" cur_vp
+            local cur_vp="${_GCM_HOST_LINK_MTU[${vp_if}]:-}"
             if [[ -n "${cur_vp}" && "${cur_vp}" != "${p2p_mtu}" ]]; then
                 ip link set "${vp_if}" mtu "${p2p_mtu}" 2>/dev/null || true
                 _ns_ip "${ns}" link set vp-host mtu "${p2p_mtu}" \
@@ -687,6 +703,7 @@ _app_reconcile_active() {
             fi
         fi
     done
+    _wg_host_links_clear
 }
 
 _app_status() {
@@ -701,8 +718,7 @@ _app_status() {
             local ns kind="" mtu="" hs_age="null" hs_ts=""
             ns="$(jq -r '.ns // empty' "${f}")"
             if [[ -n "${ns}" ]]; then
-                kind="$(_wg_link_kind ws-pf "${ns}")"
-                _wg_get_iface_mtu ws-pf "${ns}" mtu
+                _wg_link_kind_mtu ws-pf "${ns}" kind mtu
                 IFS=$'\t' read -r _ hs_ts \
                     < <(_wg_latest_handshakes ws-pf "${ns}" "${kind}") || true
                 if [[ "${hs_ts}" =~ ^[0-9]+$ ]] && ((hs_ts > 0)); then

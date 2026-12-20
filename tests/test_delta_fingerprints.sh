@@ -144,14 +144,23 @@ cat >"${stub_bin}/ip" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "${1:-}" == "-o" && "${2:-}" == "link" && "${3:-}" == "show" ]]; then
-    printf '1: lo: <LOOPBACK,UP>\n'
-    printf '2: ws-inet: <POINTOPOINT,UP>\n'
-    printf '3: wg-p2p: <POINTOPOINT,UP>\n'
+    printf 'ip_o_link_show %s\n' "${4:-all}" >>"${MOCK_CALL_LOG}"
+    printf '1: lo: <LOOPBACK,UP> mtu 65536\n'
+    if [[ -f "${MOCK_STATE_DIR}/link_ws_inet" ]]; then
+        printf '2: ws-inet: <POINTOPOINT,UP> mtu 1420\n'
+    fi
+    if [[ -f "${MOCK_STATE_DIR}/link_wg_p2p" ]]; then
+        printf '3: wg-p2p: <POINTOPOINT,UP> mtu 1340\n'
+    fi
+    printf '4: vp_1@if101: <BROADCAST,UP> mtu 1340\n'
+    printf '5: vp_2@if102: <BROADCAST,UP> mtu 1340\n'
+    printf '6: vp_3@if103: <BROADCAST,UP> mtu 1340\n'
+    printf '7: vp_4@if104: <BROADCAST,UP> mtu 1340\n'
     if [[ -f "${MOCK_STATE_DIR}/uplinks" ]]; then
         idx=10
         while IFS= read -r u; do
             [[ -n "${u}" ]] || continue
-            printf '%d: %s: <BROADCAST,UP>\n' "${idx}" "${u}"
+            printf '%d: %s: <BROADCAST,UP> mtu 1500\n' "${idx}" "${u}"
             idx=$((idx + 1))
         done <"${MOCK_STATE_DIR}/uplinks"
     fi
@@ -159,11 +168,12 @@ if [[ "${1:-}" == "-o" && "${2:-}" == "link" && "${3:-}" == "show" ]]; then
 fi
 if [[ "${1:-}" == "-j" && "${2:-}" == "-d" && "${3:-}" == "link" ]]; then
     printf 'ip_link_kind %s\n' "${6:-}" >>"${MOCK_CALL_LOG}"
-    printf '[{"linkinfo":{"info_kind":"wireguard"}}]\n'
+    printf '[{"mtu":1420,"linkinfo":{"info_kind":"wireguard"}}]\n'
     exit 0
 fi
 if [[ "${1:-}" == "link" && "${2:-}" == "show" && "${3:-}" == "dev" ]]; then
     dev="${4:-}"
+    printf 'ip_link_show_dev %s\n' "${dev}" >>"${MOCK_CALL_LOG}"
     case "${dev}" in
     ws-inet)
         [[ -f "${MOCK_STATE_DIR}/link_ws_inet" ]] || exit 1
@@ -173,8 +183,8 @@ if [[ "${1:-}" == "link" && "${2:-}" == "show" && "${3:-}" == "dev" ]]; then
         [[ -f "${MOCK_STATE_DIR}/link_wg_p2p" ]] || exit 1
         printf '3: wg-p2p: <UP> mtu 1340\n'
         ;;
-    vp_1)
-        printf '4: vp_1: <UP> mtu 1340\n'
+    vp_*)
+        printf '4: %s: <UP> mtu 1340\n' "${dev}"
         ;;
     ws-pf)
         printf '5: ws-pf: <UP> mtu 1420\n'
@@ -183,10 +193,18 @@ if [[ "${1:-}" == "link" && "${2:-}" == "show" && "${3:-}" == "dev" ]]; then
         [[ -f "${MOCK_STATE_DIR}/link_ws_p2p" ]] || exit 1
         printf '6: ws-p2p: <UP> mtu 1420\n'
         ;;
+    eth0)
+        printf '10: eth0: <UP> mtu 1500\n'
+        ;;
     *)
         exit 1
         ;;
     esac
+    exit 0
+fi
+if [[ "${1:-}" == "route" && "${2:-}" == "get" ]]; then
+    printf 'ip_route_get %s %s\n' "${3:-}" "${5:-}" >>"${MOCK_CALL_LOG}"
+    printf '%s dev eth0 src 192.0.2.2 uid 0\n' "${3:-1.2.3.4}"
     exit 0
 fi
 if [[ "${1:-}" == "-4" && "${2:-}" == "route" && "${3:-}" == "get" ]]; then
@@ -273,7 +291,9 @@ for arg in "$@"; do
         printf 'jq_peers\n' >>"${MOCK_CALL_LOG}"
     fi
 done
-if ((is_app_call == 0)); then
+if ((is_app_call == 1)); then
+    printf 'jq_app_exec\n' >>"${MOCK_CALL_LOG}"
+else
     for arg in "$@"; do
         if [[ "${arg}" == *".config_hash"* || "${arg}" == *".ws_inet."* ||
             "${arg}" == *".ws_p2p."* ]]; then
@@ -855,5 +875,63 @@ prev_sample="$(<"${state_dir}/tunnels.json")"
 _refresh_ws_p2p_mtu "${prev_sample}"
 _assert_eq 1 "$(_count_calls '^jq_prev_json$')" \
     "legacy 1-arg _refresh_ws_p2p_mtu parses prev_json in one jq call"
+
+# === Test 12: Batched _app_reconcile_active & outer MTU caching ===
+for slot in 2 3 4; do
+    cat >"${apps_dir}/app${slot}.json" <<EOF
+{
+    "name": "app${slot}",
+    "ns": "ns_app_app${slot}",
+    "vp_if": "vp_${slot}",
+    "host_ip": "169.254.240.$((slot * 4 + 1))",
+    "app_ip": "169.254.240.$((slot * 4 + 2))",
+    "allow_p2p": 1,
+    "ports": "$((8000 + slot))",
+    "endpoint": "198.51.100.$((20 + slot)):443",
+    "awg_s4": 0,
+    "config_hash": "${cfg_hash}"
+}
+EOF
+done
+
+_reset_log
+_app_reconcile_active "${cfg_dir}"
+_assert_eq 1 "$(_count_calls '^jq_app_exec$')" \
+    "multi-app reconcile parses all *.json in one jq invocation"
+_assert_eq 1 "$(_count_calls '^ip_o_link_show all$')" \
+    "multi-app reconcile snapshots host links once"
+_assert_eq 4 "$(_count_calls '^ip_link_kind ws-pf$')" \
+    "multi-app reconcile probes ws-pf kind+mtu once per app"
+_assert_eq 0 "$(_count_calls '^ip_link_show_dev ')" \
+    "multi-app reconcile avoids per-app link show dev queries"
+
+# Malformed JSON falls back to per-file jq without aborting valid apps
+printf '{malformed json\n' >"${apps_dir}/zz_broken.json"
+_reset_log
+_app_reconcile_active "${cfg_dir}"
+_assert_eq 4 "$(_count_calls '^ip_link_kind ws-pf$')" \
+    "malformed app json does not abort valid app reconciliation"
+rm -f "${apps_dir}/zz_broken.json" "${apps_dir}/app2.json" \
+    "${apps_dir}/app3.json" "${apps_dir}/app4.json"
+
+# wg_compute_outer_mtu reuses host MTU map and memoizes (endpoint, mark)
+_reset_log
+_wg_host_links_snapshot
+m1="" m2=""
+wg_compute_outer_mtu "198.51.100.20" "0x51811" 0 m1
+wg_compute_outer_mtu "198.51.100.20" "0x51811" 15 m2
+_wg_host_links_clear
+_assert_eq "1420" "${m1}" "cached outer MTU with extra_overhead=0"
+_assert_eq "1405" "${m2}" "cached outer MTU applies extra_overhead=15"
+_assert_eq 1 "$(_count_calls '^ip_route_get 198\.51\.100\.20 0x51811$')" \
+    "repeated (endpoint, mark) route lookup memoized within tick"
+_assert_eq 0 "$(_count_calls '^ip_link_show_dev eth0$')" \
+    "wg_compute_outer_mtu skips _wg_get_iface_mtu when WAN in host map"
+
+_reset_log
+m3="$(wg_compute_outer_mtu "198.51.100.20" "0x51811" 0)"
+_assert_eq "1420" "${m3}" "legacy 3-arg stdout wg_compute_outer_mtu"
+_assert_eq 1 "$(_count_calls '^ip_link_show_dev eth0$')" \
+    "uncached wg_compute_outer_mtu queries WAN device live"
 
 printf 'PASS: delta reconcile fingerprint gating and benchmark verified.\n'
