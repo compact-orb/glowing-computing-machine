@@ -502,9 +502,14 @@ _wg_latest_handshakes() {
 }
 
 _monotonic_sec() {
-    local up _rest
-    IFS='.' read -r up _rest </proc/uptime
-    printf '%s\n' "${up}"
+    local _ms_out="${1:-}"
+    local _ms_up _ms_rest
+    IFS='.' read -r _ms_up _ms_rest </proc/uptime
+    if [[ -n "${_ms_out}" ]]; then
+        printf -v "${_ms_out}" '%s' "${_ms_up}"
+    else
+        printf '%s\n' "${_ms_up}"
+    fi
 }
 
 wg_has_stale_handshake() {
@@ -533,10 +538,14 @@ wg_wait_handshake() {
     local wait_sec="${2:-15}"
     local netns_name="${3:-}"
     local expected_peer="${4:-}"
+    local link_kind="${5:-}"
     local now_sec
-    now_sec="$(_monotonic_sec)"
+    _monotonic_sec now_sec
     local deadline=$((now_sec + wait_sec))
     while true; do
+        if [[ -z "${link_kind}" ]]; then
+            link_kind="$(_wg_link_kind "${iface}" "${netns_name}")"
+        fi
         local pub ts
         while IFS=$'\t' read -r pub ts; do
             [[ -n "${pub}" && "${ts}" =~ ^[0-9]+$ ]] || continue
@@ -545,8 +554,9 @@ wg_wait_handshake() {
             if ((ts > 0)); then
                 return 0
             fi
-        done < <(_wg_latest_handshakes "${iface}" "${netns_name}")
-        now_sec="$(_monotonic_sec)"
+        done < <(_wg_latest_handshakes "${iface}" "${netns_name}" \
+            "${link_kind:-wireguard}")
+        _monotonic_sec now_sec
         if ((now_sec >= deadline)); then
             return 1
         fi
@@ -1347,7 +1357,7 @@ _reconcile_init_p2p_only() {
     fw_teardown
     rules_install_p2p_only "${has_ws_p2p}" "${has_wg_p2p}"
     if ! wg_wait_handshake "${GCM_IF_WSP2P}" "${HANDSHAKE_WAIT_SEC}" \
-        "${GCM_P2P_NS}" "${p_key}"; then
+        "${GCM_P2P_NS}" "${p_key}" "${WS_PROTOCOL:-wireguard}"; then
         die "Timed out waiting for ws-p2p handshake."
     fi
     if [[ -n "${awg_json}" && -r "${awg_json}" ]]; then
@@ -1506,13 +1516,13 @@ _reconcile_init_impl() {
     dns_apply "${GCM_IF_INET}" "${i_dns}" "${has_v6}" "${peers_f}"
 
     if ! wg_wait_handshake "${GCM_IF_INET}" "${HANDSHAKE_WAIT_SEC}" "" \
-        "${i_key}"; then
+        "${i_key}" "${WS_PROTOCOL:-wireguard}"; then
         die "Timed out after ${HANDSHAKE_WAIT_SEC}s waiting for ws-inet" \
             "handshake; check connectivity or HANDSHAKE_WAIT_SEC."
     fi
     if ((has_ws_p2p == 1)); then
         if ! wg_wait_handshake "${GCM_IF_WSP2P}" "${HANDSHAKE_WAIT_SEC}" \
-            "${GCM_P2P_NS}" "${p_key}"; then
+            "${GCM_P2P_NS}" "${p_key}" "${WS_PROTOCOL:-wireguard}"; then
             die "Timed out after ${HANDSHAKE_WAIT_SEC}s waiting for ws-p2p" \
                 "handshake; check connectivity or HANDSHAKE_WAIT_SEC."
         fi
@@ -1689,7 +1699,7 @@ _reconcile_inet_only_impl() {
     dns_apply "${GCM_IF_INET}" "${i_dns}" "${has_v6}" "${peers_f}"
 
     if ! wg_wait_handshake "${GCM_IF_INET}" "${HANDSHAKE_WAIT_SEC}" "" \
-        "${i_key}"; then
+        "${i_key}" "${WS_PROTOCOL:-wireguard}"; then
         die "Timed out after ${HANDSHAKE_WAIT_SEC}s waiting for ws-inet" \
             "handshake during --inet-only; check connectivity or" \
             "HANDSHAKE_WAIT_SEC."
