@@ -620,7 +620,8 @@ bool Store::prepare_statements(std::string *err_msg) {
            prepare_one(
                &stmt_authenticate_token_with_revision_,
                "SELECT device_id, token_hash, revoked, "
-               "(SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'revision') "
+               "(SELECT CAST(value AS INTEGER) FROM meta "
+               "WHERE key = 'revision') "
                "FROM devices WHERE token_hash = ?1;") &&
            prepare_one(
                &stmt_authenticate_token_for_endpoint_,
