@@ -542,7 +542,7 @@ _app_up() {
         "${app_ip}" "${ports_csv}" "${ws_v4}"
 
     if ! wg_wait_handshake ws-pf "${HANDSHAKE_WAIT_SEC}" "${ns}" \
-        "${peer_key}"; then
+        "${peer_key}" "${proto}"; then
         die "Timed out waiting for ws-pf handshake for app '${name}'."
     fi
 
