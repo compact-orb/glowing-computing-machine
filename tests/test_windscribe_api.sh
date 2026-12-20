@@ -1396,4 +1396,151 @@ fi
 [[ "$(<"${reg_err}")" == *"Invalid wg_pubkey from API."* ]] ||
     die "Unexpected invalid wg_pubkey error: $(<"${reg_err}")"
 
+# Regression: remote API error output must strip OSC/control sequences.
+(
+    gcm_init_traps
+    san_dir=""
+    gcm_mktemp_dir san_dir
+    san_port_f="${san_dir}/port"
+    san_pid=""
+    _stop_san_mock() {
+        if [[ -n "${san_pid}" ]]; then
+            kill "${san_pid}" 2>/dev/null || true
+            wait "${san_pid}" 2>/dev/null || true
+        fi
+    }
+    gcm_push_trap "_stop_san_mock"
+
+    cat >"${san_dir}/mock_err.py" <<'PY'
+import json
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, urlparse
+
+PORT_FILE = sys.argv[1]
+OSC_MSG = "err\x1b]0;INERT_TITLE_MARKER\x07tail"
+OSC_CODE = "999\x1b]0;INERT_TITLE_MARKER\x07"
+
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        return
+
+    def _send(self, code, obj):
+        raw = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(n).decode("utf-8")
+        params = {k: v[0] for k, v in parse_qs(body).items()}
+        path = urlparse(self.path).path
+        user = params.get("username", "")
+        if path == "/WgConfigs/init":
+            return self._send(200, {"errorCode": 999, "errorMessage": OSC_MSG})
+        if path == "/AuthToken/login":
+            if user == "u_auth_err":
+                return self._send(
+                    200, {"errorCode": 999, "errorMessage": OSC_MSG}
+                )
+            return self._send(200, {"data": {"token": "tok_san"}})
+        if path == "/Session":
+            code = 706 if user == "u_sess_706" else 999
+            return self._send(200, {"errorCode": code, "errorMessage": OSC_MSG})
+        return self._send(404, {"errorCode": 404, "errorMessage": OSC_MSG})
+
+    def do_DELETE(self):
+        auth = self.headers.get("Authorization", "")
+        if "logout-http500" in auth:
+            return self._send(
+                500, {"errorCode": OSC_CODE, "errorMessage": OSC_MSG}
+            )
+        return self._send(200, {"errorCode": 999, "errorMessage": OSC_MSG})
+
+
+srv = HTTPServer(("127.0.0.1", 0), H)
+with open(PORT_FILE, "w", encoding="utf-8") as fh:
+    fh.write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+
+    python3 "${san_dir}/mock_err.py" "${san_port_f}" &
+    san_pid="$!"
+    for ((_j = 0; _j < 50; _j++)); do
+        [[ -s "${san_port_f}" ]] && break
+        sleep 0.1
+    done
+    [[ -s "${san_port_f}" ]] || die "Sanitization mock failed to start"
+    export WS_API_BASE="http://127.0.0.1:$(<"${san_port_f}")"
+
+    _assert_no_ctrl() {
+        local f="$1" expect="$2" label="$3"
+        python3 - "${f}" "${expect}" "${label}" <<'PY'
+import sys
+
+data = open(sys.argv[1], "rb").read()
+expect = sys.argv[2].encode("utf-8")
+label = sys.argv[3]
+assert b"\x1b" not in data, f"{label}: ESC byte leaked: {data!r}"
+assert b"\x07" not in data, f"{label}: BEL byte leaked: {data!r}"
+assert expect in data, f"{label}: missing {expect!r} in {data!r}"
+PY
+    }
+
+    err_f="${san_dir}/err.log"
+    if (ws_wg_init "1001:3:1700000000:abcdef0123456789" \
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" \
+        "00000000-0000-4000-8000-000000000001" 0 \
+        "${san_dir}/wg_init.json") 2>"${err_f}"; then
+        die "Expected ws_wg_init to fail on errorCode 999"
+    fi
+    _assert_no_ctrl "${err_f}" "WgConfigs/init failed (999): errtail" \
+        "ws_wg_init OSC sanitize"
+
+    san_cfg="${san_dir}/cfg"
+    san_st="${san_dir}/st"
+    create_directory "${san_cfg}" "${san_st}"
+
+    if (ws_login_interactive "${san_cfg}" "${san_st}" "u_auth_err" 0 \
+        <<<'pass123') 2>"${err_f}"; then
+        die "Expected ws_login_interactive AuthToken/login to fail"
+    fi
+    _assert_no_ctrl "${err_f}" "AuthToken/login failed (999): errtail" \
+        "ws_login_interactive AuthToken OSC sanitize"
+
+    if (ws_login_interactive "${san_cfg}" "${san_st}" "u_sess_706" 0 \
+        <<<'pass123') 2>"${err_f}"; then
+        die "Expected ws_login_interactive Session 706 to fail"
+    fi
+    _assert_no_ctrl "${err_f}" "Windscribe login blocked (706): errtail" \
+        "ws_login_interactive Session 706 OSC sanitize"
+
+    if (ws_login_interactive "${san_cfg}" "${san_st}" "u_sess_999" 0 \
+        <<<'pass123') 2>"${err_f}"; then
+        die "Expected ws_login_interactive Session 999 to fail"
+    fi
+    _assert_no_ctrl "${err_f}" "Session login failed (999): errtail" \
+        "ws_login_interactive Session 999 OSC sanitize"
+
+    printf 'SESSION_AUTH_HASH=1001:3:1700000000:logout-http500\n' \
+        >"${san_cfg}/auth.env"
+    ws_logout_session "${san_cfg}" 0 >/dev/null 2>"${err_f}"
+    _assert_no_ctrl "${err_f}" \
+        "DELETE Session returned HTTP 500 (errorCode=999, errtail)" \
+        "ws_logout_session HTTP 500 OSC sanitize"
+
+    printf 'SESSION_AUTH_HASH=1001:3:1700000000:logout-http200\n' \
+        >"${san_cfg}/auth.env"
+    ws_logout_session "${san_cfg}" 0 >/dev/null 2>"${err_f}"
+    _assert_no_ctrl "${err_f}" \
+        "DELETE Session rejected (errorCode=999 , errtail)" \
+        "ws_logout_session HTTP 200 OSC sanitize"
+)
+
 printf 'All test_windscribe_api.sh tests passed.\n'

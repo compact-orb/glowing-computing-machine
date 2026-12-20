@@ -259,14 +259,44 @@ _p2p_curl_common_args() {
     fi
 }
 
+_p2p_sanitize_err_stream() {
+    local max_len="${1:-256}"
+    local cleaned
+    cleaned="$(strip_ansi | tr '\n\t' '  ' | tr -s ' ')"
+    cleaned="${cleaned# }"
+    cleaned="${cleaned% }"
+    if ((${#cleaned} > max_len)); then
+        cleaned="${cleaned:0:max_len}..."
+    fi
+    printf '%s' "${cleaned}"
+}
+
+_p2p_extract_http_error() {
+    local resp_file="$1"
+    local expr="$2"
+    local fallback="${3:-}"
+    local raw_fallback="${4:-0}"
+    local out=""
+    if out="$(jq -r "${expr}" "${resp_file}" 2>/dev/null)"; then
+        out="$(printf '%s' "${out:0:2048}" | _p2p_sanitize_err_stream 256)"
+    elif [[ "${raw_fallback}" == "1" && -r "${resp_file}" ]]; then
+        out="$(head -c 512 "${resp_file}" | _p2p_sanitize_err_stream 256)"
+    fi
+    if [[ -z "${out}" ]]; then
+        printf '%s' "${fallback}"
+    else
+        printf '%s' "${out}"
+    fi
+}
+
 _p2p_die_http_error() {
     local action="$1"
     local http_code="$2"
     local srv_req_id="$3"
     local resp_file="$4"
     local err_msg
-    err_msg="$(jq -r '.message // .error // "unknown error"' \
-        "${resp_file}" 2>/dev/null || printf '%s' "$(<"${resp_file}")")"
+    err_msg="$(_p2p_extract_http_error "${resp_file}" \
+        '.message // .error // empty' 'unknown error' 1)"
     die "${action} failed (HTTP ${http_code}, id=${srv_req_id}): ${err_msg}"
 }
 
@@ -729,10 +759,10 @@ p2p_publish_endpoint() {
     _p2p_parse_req_id "${_pe_hdr}" "${_pe_req_id}" _pe_srid
     if [[ "${_pe_hc}" != "200" ]]; then
         local _pe_ecode _pe_emsg
-        _pe_ecode="$(jq -r '.error // "unknown"' "${_pe_resp}" 2>/dev/null ||
-            printf 'unknown')"
-        _pe_emsg="$(jq -r '.message // ""' "${_pe_resp}" 2>/dev/null ||
-            printf '')"
+        _pe_ecode="$(_p2p_extract_http_error "${_pe_resp}" \
+            '.error // empty' 'unknown')"
+        _pe_emsg="$(_p2p_extract_http_error "${_pe_resp}" \
+            '.message // empty' '')"
         log_warn "Endpoint update returned HTTP ${_pe_hc}" \
             "(error=${_pe_ecode}, req=${_pe_srid}${_pe_emsg:+, ${_pe_emsg}})."
         force_remove "${_pe_tmp}"
@@ -1150,8 +1180,8 @@ _p2p_unregister_impl() {
                 "(HTTP 401, req=${srid}); cleaning local state."
         else
             local em
-            em="$(jq -r '.message // .error // "error"' "${resp_f}" \
-                2>/dev/null || printf 'error')"
+            em="$(_p2p_extract_http_error "${resp_f}" \
+                '.message // .error // empty' 'error')"
             force_remove "${tmp_dir}"
             gcm_pop_trap
             die "Unregister rejected (HTTP ${hc}, req=${srid}): ${em}." \
