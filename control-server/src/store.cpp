@@ -70,6 +70,22 @@ struct StmtGuard {
     }
 };
 
+struct StmtResetGuard {
+    sqlite3_stmt *stmt = nullptr;
+    explicit StmtResetGuard(sqlite3_stmt *s) : stmt(s) {}
+    ~StmtResetGuard() {
+        if (stmt != nullptr) {
+            sqlite3_reset(stmt);
+            sqlite3_clear_bindings(stmt);
+        }
+    }
+    StmtResetGuard(const StmtResetGuard &) = delete;
+    StmtResetGuard &operator=(const StmtResetGuard &) = delete;
+};
+
+constexpr const char *kSqlReadRevision =
+    "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'revision';";
+
 std::string to_hex(const unsigned char *buf, std::size_t len) {
     static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
@@ -504,12 +520,105 @@ nlohmann::json snapshot_to_json(const Snapshot &s, const DnsPolicy *dns,
 }
 
 Store::~Store() {
+    close(true);
+}
+
+void Store::finalize_statements() {
+    sqlite3_stmt **stmts[] = {
+        &stmt_read_revision_,
+        &stmt_fetch_active_peers_,
+        &stmt_fetch_active_peers_with_tokens_,
+        &stmt_is_token_active_,
+        &stmt_authenticate_token_,
+        &stmt_authenticate_token_for_endpoint_,
+        &stmt_update_endpoint_precheck_,
+        &stmt_update_endpoint_select_,
+        &stmt_update_endpoint_,
+        &stmt_remove_device_select_,
+        &stmt_remove_device_delete_,
+    };
+    for (sqlite3_stmt **slot : stmts) {
+        if (*slot != nullptr) {
+            sqlite3_finalize(*slot);
+            *slot = nullptr;
+        }
+    }
+}
+
+void Store::close(bool checkpoint_wal) {
+    finalize_statements();
     if (db_ != nullptr) {
-        sqlite3_wal_checkpoint_v2(db_, nullptr, SQLITE_CHECKPOINT_TRUNCATE,
-                                  nullptr, nullptr);
+        if (checkpoint_wal) {
+            sqlite3_wal_checkpoint_v2(db_, nullptr, SQLITE_CHECKPOINT_TRUNCATE,
+                                      nullptr, nullptr);
+        }
         sqlite3_close(db_);
         db_ = nullptr;
     }
+}
+
+bool Store::prepare_statements(std::string *err_msg) {
+    auto prepare_one = [&](sqlite3_stmt **slot, const char *sql) -> bool {
+        if (*slot != nullptr) {
+            return true;
+        }
+        if (sqlite3_prepare_v3(db_, sql, -1, SQLITE_PREPARE_PERSISTENT, slot,
+                               nullptr) != SQLITE_OK) {
+            if (err_msg != nullptr) {
+                *err_msg = sqlite3_errmsg(db_);
+            }
+            return false;
+        }
+        return true;
+    };
+    return prepare_one(&stmt_read_revision_, kSqlReadRevision) &&
+           prepare_one(
+               &stmt_fetch_active_peers_,
+               "SELECT device_id, wg_p2p_pubkey, assigned_ip, endpoint_ip, "
+               "endpoint_port FROM devices WHERE revoked = 0 "
+               "ORDER BY assigned_ip ASC;") &&
+           prepare_one(
+               &stmt_fetch_active_peers_with_tokens_,
+               "SELECT device_id, wg_p2p_pubkey, assigned_ip, endpoint_ip, "
+               "endpoint_port, token_hash FROM devices WHERE revoked = 0 "
+               "ORDER BY assigned_ip ASC;") &&
+           prepare_one(
+               &stmt_is_token_active_,
+               "SELECT token_hash, revoked FROM devices "
+               "WHERE device_id = ?1;") &&
+           prepare_one(
+               &stmt_authenticate_token_,
+               "SELECT device_id, token_hash, revoked FROM devices "
+               "WHERE token_hash = ?1;") &&
+           prepare_one(
+               &stmt_authenticate_token_for_endpoint_,
+               "SELECT device_id, token_hash, endpoint_ip, endpoint_port, "
+               "endpoint_mode, revoked, "
+               "(SELECT CAST(value AS INTEGER) FROM meta "
+               "WHERE key = 'revision') "
+               "FROM devices WHERE token_hash = ?1;") &&
+           prepare_one(
+               &stmt_update_endpoint_precheck_,
+               "SELECT token_hash, endpoint_ip, endpoint_port, "
+               "endpoint_mode, revoked, "
+               "(SELECT CAST(value AS INTEGER) FROM meta "
+               "WHERE key = 'revision') "
+               "FROM devices WHERE device_id = ?1;") &&
+           prepare_one(
+               &stmt_update_endpoint_select_,
+               "SELECT token_hash, endpoint_ip, endpoint_port, "
+               "endpoint_mode, revoked FROM devices WHERE device_id = ?1;") &&
+           prepare_one(
+               &stmt_update_endpoint_,
+               "UPDATE devices SET endpoint_ip = ?1, endpoint_port = ?2, "
+               "endpoint_mode = ?3, updated_at = ?4 WHERE device_id = ?5;") &&
+           prepare_one(
+               &stmt_remove_device_select_,
+               "SELECT assigned_ip, wg_p2p_pubkey, token_hash, revoked "
+               "FROM devices WHERE device_id = ?1;") &&
+           prepare_one(
+               &stmt_remove_device_delete_,
+               "DELETE FROM devices WHERE device_id = ?1;");
 }
 
 bool Store::exec_sql(const char *sql, std::string *err_msg) {
@@ -528,10 +637,7 @@ bool Store::exec_sql(const char *sql, std::string *err_msg) {
 bool Store::open(const std::string &db_path, const SubnetRange &subnet,
                  std::string *err_msg, int busy_timeout_ms,
                  bool create_if_missing) {
-    if (db_ != nullptr) {
-        sqlite3_close(db_);
-        db_ = nullptr;
-    }
+    close(false);
     subnet_ = subnet;
     int flags = SQLITE_OPEN_READWRITE;
     if (create_if_missing) {
@@ -542,10 +648,7 @@ bool Store::open(const std::string &db_path, const SubnetRange &subnet,
         if (err_msg) {
             *err_msg = db_ ? sqlite3_errmsg(db_) : "sqlite3_open_v2 failed";
         }
-        if (db_) {
-            sqlite3_close(db_);
-            db_ = nullptr;
-        }
+        close(false);
         return false;
     }
     sqlite3_busy_timeout(db_, busy_timeout_ms);
@@ -554,8 +657,7 @@ bool Store::open(const std::string &db_path, const SubnetRange &subnet,
         if (err_msg) {
             *err_msg = std::move(msg);
         }
-        sqlite3_close(db_);
-        db_ = nullptr;
+        close(false);
         return false;
     };
 
@@ -677,6 +779,10 @@ INSERT OR IGNORE INTO meta (key, value) VALUES ('revision', '0');
     if (!mig_ok) {
         return fail_open(std::move(mig_err));
     }
+    std::string prep_err;
+    if (!prepare_statements(&prep_err)) {
+        return fail_open(std::move(prep_err));
+    }
     if (purged > 0) {
         std::cerr << "Migrated " << purged
                   << " legacy revoked device row(s) (revision=" << new_rev
@@ -686,15 +792,19 @@ INSERT OR IGNORE INTO meta (key, value) VALUES ('revision', '0');
 }
 
 std::optional<std::int64_t> Store::read_revision_locked() {
-    StmtGuard st;
-    if (sqlite3_prepare_v2(
-            db_,
-            "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'revision';",
-            -1, &st.stmt, nullptr) != SQLITE_OK) {
+    if (db_ == nullptr) {
         return std::nullopt;
     }
-    if (sqlite3_step(st.stmt) == SQLITE_ROW) {
-        return sqlite3_column_int64(st.stmt, 0);
+    if (stmt_read_revision_ == nullptr) {
+        if (sqlite3_prepare_v3(db_, kSqlReadRevision, -1,
+                               SQLITE_PREPARE_PERSISTENT, &stmt_read_revision_,
+                               nullptr) != SQLITE_OK) {
+            return std::nullopt;
+        }
+    }
+    StmtResetGuard guard(stmt_read_revision_);
+    if (sqlite3_step(stmt_read_revision_) == SQLITE_ROW) {
+        return sqlite3_column_int64(stmt_read_revision_, 0);
     }
     return std::nullopt;
 }
@@ -723,31 +833,26 @@ std::optional<std::vector<PeerRecord>> Store::fetch_active_peers_locked(
     if (token_hashes != nullptr) {
         token_hashes->clear();
     }
-    StmtGuard st;
-    const char *sql =
-        token_hashes != nullptr
-            ? "SELECT device_id, wg_p2p_pubkey, assigned_ip, endpoint_ip, "
-              "endpoint_port, token_hash FROM devices WHERE revoked = 0 "
-              "ORDER BY assigned_ip ASC;"
-            : "SELECT device_id, wg_p2p_pubkey, assigned_ip, endpoint_ip, "
-              "endpoint_port FROM devices WHERE revoked = 0 "
-              "ORDER BY assigned_ip ASC;";
-    if (sqlite3_prepare_v2(db_, sql, -1, &st.stmt, nullptr) != SQLITE_OK) {
+    sqlite3_stmt *stmt = token_hashes != nullptr
+                             ? stmt_fetch_active_peers_with_tokens_
+                             : stmt_fetch_active_peers_;
+    if (stmt == nullptr) {
         return std::nullopt;
     }
+    StmtResetGuard guard(stmt);
     int rc = SQLITE_OK;
-    while ((rc = sqlite3_step(st.stmt)) == SQLITE_ROW) {
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         PeerRecord p;
-        p.device_id = col_opt_text(st.stmt, 0).value_or("");
-        p.wg_p2p_pubkey = col_opt_text(st.stmt, 1).value_or("");
-        p.assigned_ip = col_opt_text(st.stmt, 2).value_or("");
-        p.endpoint_ip = col_opt_text(st.stmt, 3);
-        if (sqlite3_column_type(st.stmt, 4) != SQLITE_NULL) {
-            p.endpoint_port = sqlite3_column_int(st.stmt, 4);
+        p.device_id = col_opt_text(stmt, 0).value_or("");
+        p.wg_p2p_pubkey = col_opt_text(stmt, 1).value_or("");
+        p.assigned_ip = col_opt_text(stmt, 2).value_or("");
+        p.endpoint_ip = col_opt_text(stmt, 3);
+        if (sqlite3_column_type(stmt, 4) != SQLITE_NULL) {
+            p.endpoint_port = sqlite3_column_int(stmt, 4);
         }
         if (token_hashes != nullptr) {
             token_hashes->emplace(p.device_id,
-                                  col_opt_text(st.stmt, 5).value_or(""));
+                                  col_opt_text(stmt, 5).value_or(""));
         }
         peers.push_back(std::move(p));
     }
@@ -782,19 +887,16 @@ std::optional<Snapshot> Store::get_snapshot(bool include_token_hashes) {
 std::optional<bool> Store::is_token_active(const std::string &device_id,
                                            const std::string &token_hash) {
     ++is_token_active_calls_;
-    StmtGuard st;
-    if (sqlite3_prepare_v2(
-            db_,
-            "SELECT token_hash, revoked FROM devices WHERE device_id = ?1;",
-            -1, &st.stmt, nullptr) != SQLITE_OK) {
+    if (stmt_is_token_active_ == nullptr) {
         return std::nullopt;
     }
-    sqlite3_bind_text(st.stmt, 1, device_id.c_str(),
+    StmtResetGuard guard(stmt_is_token_active_);
+    sqlite3_bind_text(stmt_is_token_active_, 1, device_id.c_str(),
                       static_cast<int>(device_id.size()), SQLITE_TRANSIENT);
-    int rc = sqlite3_step(st.stmt);
+    int rc = sqlite3_step(stmt_is_token_active_);
     if (rc == SQLITE_ROW) {
-        auto db_hash = col_opt_text(st.stmt, 0).value_or("");
-        int revoked = sqlite3_column_int(st.stmt, 1);
+        auto db_hash = col_opt_text(stmt_is_token_active_, 0).value_or("");
+        int revoked = sqlite3_column_int(stmt_is_token_active_, 1);
         return revoked == 0 && constant_time_equal(token_hash, db_hash);
     }
     if (rc == SQLITE_DONE) {
@@ -805,33 +907,26 @@ std::optional<bool> Store::is_token_active(const std::string &device_id,
 
 AuthResult Store::authenticate_token(std::string_view bearer_token) {
     AuthResult res;
-    if (bearer_token.empty()) {
+    if (bearer_token.empty() || stmt_authenticate_token_ == nullptr) {
         return res;
     }
     std::string hash = sha256_hex(bearer_token);
     if (hash.empty()) {
         return res;
     }
-    StmtGuard st;
-    if (sqlite3_prepare_v2(
-            db_,
-            "SELECT device_id, token_hash, revoked FROM devices "
-            "WHERE token_hash = ?1;",
-            -1, &st.stmt, nullptr) != SQLITE_OK) {
+    StmtResetGuard guard(stmt_authenticate_token_);
+    sqlite3_bind_text(stmt_authenticate_token_, 1, hash.c_str(),
+                      static_cast<int>(hash.size()), SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt_authenticate_token_) != SQLITE_ROW) {
         return res;
     }
-    sqlite3_bind_text(st.stmt, 1, hash.c_str(), static_cast<int>(hash.size()),
-                      SQLITE_TRANSIENT);
-    if (sqlite3_step(st.stmt) != SQLITE_ROW) {
-        return res;
-    }
-    auto db_hash = col_opt_text(st.stmt, 1).value_or("");
-    int revoked = sqlite3_column_int(st.stmt, 2);
+    auto db_hash = col_opt_text(stmt_authenticate_token_, 1).value_or("");
+    int revoked = sqlite3_column_int(stmt_authenticate_token_, 2);
     if (revoked != 0 || !constant_time_equal(hash, db_hash)) {
         return res;
     }
     res.ok = true;
-    res.device_id = col_opt_text(st.stmt, 0).value_or("");
+    res.device_id = col_opt_text(stmt_authenticate_token_, 0).value_or("");
     res.token_hash = std::move(hash);
     return res;
 }
@@ -839,43 +934,42 @@ AuthResult Store::authenticate_token(std::string_view bearer_token) {
 EndpointAuthResult Store::authenticate_token_for_endpoint(
     std::string_view bearer_token) {
     EndpointAuthResult res;
-    if (bearer_token.empty()) {
+    if (bearer_token.empty() ||
+        stmt_authenticate_token_for_endpoint_ == nullptr) {
         return res;
     }
     std::string hash = sha256_hex(bearer_token);
     if (hash.empty()) {
         return res;
     }
-    StmtGuard st;
-    if (sqlite3_prepare_v2(
-            db_,
-            "SELECT device_id, token_hash, endpoint_ip, endpoint_port, "
-            "endpoint_mode, revoked, "
-            "(SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'revision') "
-            "FROM devices WHERE token_hash = ?1;",
-            -1, &st.stmt, nullptr) != SQLITE_OK) {
+    StmtResetGuard guard(stmt_authenticate_token_for_endpoint_);
+    sqlite3_bind_text(stmt_authenticate_token_for_endpoint_, 1, hash.c_str(),
+                      static_cast<int>(hash.size()), SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt_authenticate_token_for_endpoint_) != SQLITE_ROW) {
         return res;
     }
-    sqlite3_bind_text(st.stmt, 1, hash.c_str(), static_cast<int>(hash.size()),
-                      SQLITE_TRANSIENT);
-    if (sqlite3_step(st.stmt) != SQLITE_ROW) {
-        return res;
-    }
-    auto db_hash = col_opt_text(st.stmt, 1).value_or("");
-    int revoked = sqlite3_column_int(st.stmt, 5);
+    auto db_hash =
+        col_opt_text(stmt_authenticate_token_for_endpoint_, 1).value_or("");
+    int revoked = sqlite3_column_int(stmt_authenticate_token_for_endpoint_, 5);
     if (revoked != 0 || !constant_time_equal(hash, db_hash)) {
         return res;
     }
     res.ok = true;
-    res.device_id = col_opt_text(st.stmt, 0).value_or("");
+    res.device_id =
+        col_opt_text(stmt_authenticate_token_for_endpoint_, 0).value_or("");
     res.token_hash = std::move(hash);
-    res.endpoint_ip = col_opt_text(st.stmt, 2);
-    if (sqlite3_column_type(st.stmt, 3) != SQLITE_NULL) {
-        res.endpoint_port = sqlite3_column_int(st.stmt, 3);
+    res.endpoint_ip = col_opt_text(stmt_authenticate_token_for_endpoint_, 2);
+    if (sqlite3_column_type(stmt_authenticate_token_for_endpoint_, 3) !=
+        SQLITE_NULL) {
+        res.endpoint_port =
+            sqlite3_column_int(stmt_authenticate_token_for_endpoint_, 3);
     }
-    res.endpoint_mode = col_opt_text(st.stmt, 4).value_or("epf");
-    if (sqlite3_column_type(st.stmt, 6) != SQLITE_NULL) {
-        res.revision = sqlite3_column_int64(st.stmt, 6);
+    res.endpoint_mode =
+        col_opt_text(stmt_authenticate_token_for_endpoint_, 4).value_or("epf");
+    if (sqlite3_column_type(stmt_authenticate_token_for_endpoint_, 6) !=
+        SQLITE_NULL) {
+        res.revision =
+            sqlite3_column_int64(stmt_authenticate_token_for_endpoint_, 6);
     }
     return res;
 }
@@ -1169,23 +1263,17 @@ EndpointResult Store::update_endpoint(
     // Read-only autocommit pre-check: short-circuit unchanged refreshes and
     // invalid/revoked tokens without acquiring the SQLite write lock.
     {
-        StmtGuard st;
-        if (sqlite3_prepare_v2(
-                db_,
-                "SELECT token_hash, endpoint_ip, endpoint_port, "
-                "endpoint_mode, revoked, "
-                "(SELECT CAST(value AS INTEGER) FROM meta "
-                "WHERE key = 'revision') "
-                "FROM devices WHERE device_id = ?1;",
-                -1, &st.stmt, nullptr) != SQLITE_OK) {
+        if (stmt_update_endpoint_precheck_ == nullptr) {
             out.error_code = "db_error";
-            out.error_message = sqlite3_errmsg(db_);
+            out.error_message = db_ ? sqlite3_errmsg(db_) : "Store not open";
             return out;
         }
-        sqlite3_bind_text(st.stmt, 1, auth_device_id.c_str(),
+        StmtResetGuard guard(stmt_update_endpoint_precheck_);
+        sqlite3_bind_text(stmt_update_endpoint_precheck_, 1,
+                          auth_device_id.c_str(),
                           static_cast<int>(auth_device_id.size()),
                           SQLITE_TRANSIENT);
-        int step = sqlite3_step(st.stmt);
+        int step = sqlite3_step(stmt_update_endpoint_precheck_);
         if (step != SQLITE_ROW && step != SQLITE_DONE) {
             out.error_code = "db_error";
             out.error_message = sqlite3_errmsg(db_);
@@ -1197,14 +1285,17 @@ EndpointResult Store::update_endpoint(
             out.error_message = "Invalid or removed bearer token";
             return out;
         }
-        auto db_tok_hash = col_opt_text(st.stmt, 0).value_or("");
-        auto db_ip = col_opt_text(st.stmt, 1);
+        auto db_tok_hash =
+            col_opt_text(stmt_update_endpoint_precheck_, 0).value_or("");
+        auto db_ip = col_opt_text(stmt_update_endpoint_precheck_, 1);
         std::optional<int> db_port;
-        if (sqlite3_column_type(st.stmt, 2) != SQLITE_NULL) {
-            db_port = sqlite3_column_int(st.stmt, 2);
+        if (sqlite3_column_type(stmt_update_endpoint_precheck_, 2) !=
+            SQLITE_NULL) {
+            db_port = sqlite3_column_int(stmt_update_endpoint_precheck_, 2);
         }
-        std::string db_mode = col_opt_text(st.stmt, 3).value_or("epf");
-        int revoked = sqlite3_column_int(st.stmt, 4);
+        std::string db_mode =
+            col_opt_text(stmt_update_endpoint_precheck_, 3).value_or("epf");
+        int revoked = sqlite3_column_int(stmt_update_endpoint_precheck_, 4);
         if (revoked != 0 ||
             !constant_time_equal(auth_token_hash, db_tok_hash)) {
             out.http_status = 401;
@@ -1214,7 +1305,8 @@ EndpointResult Store::update_endpoint(
         }
         if (db_ip == endpoint_ip && db_port == endpoint_port &&
             db_mode == mode_sv) {
-            if (sqlite3_column_type(st.stmt, 5) == SQLITE_NULL) {
+            if (sqlite3_column_type(stmt_update_endpoint_precheck_, 5) ==
+                SQLITE_NULL) {
                 out.error_code = "db_error";
                 out.error_message = "Failed to read meta.revision";
                 return out;
@@ -1222,7 +1314,8 @@ EndpointResult Store::update_endpoint(
             out.ok = true;
             out.changed = false;
             out.http_status = 200;
-            out.revision = sqlite3_column_int64(st.stmt, 5);
+            out.revision =
+                sqlite3_column_int64(stmt_update_endpoint_precheck_, 5);
             out.resolved_ip = endpoint_ip;
             out.resolved_port = endpoint_port;
             return out;
@@ -1241,20 +1334,17 @@ EndpointResult Store::update_endpoint(
     std::optional<int> db_port;
     std::string db_mode;
     {
-        StmtGuard st;
-        if (sqlite3_prepare_v2(
-                db_,
-                "SELECT token_hash, endpoint_ip, endpoint_port, "
-                "endpoint_mode, revoked FROM devices WHERE device_id = ?1;",
-                -1, &st.stmt, nullptr) != SQLITE_OK) {
+        if (stmt_update_endpoint_select_ == nullptr) {
             out.error_code = "db_error";
-            out.error_message = sqlite3_errmsg(db_);
+            out.error_message = db_ ? sqlite3_errmsg(db_) : "Store not open";
             return out;
         }
-        sqlite3_bind_text(st.stmt, 1, auth_device_id.c_str(),
+        StmtResetGuard guard(stmt_update_endpoint_select_);
+        sqlite3_bind_text(stmt_update_endpoint_select_, 1,
+                          auth_device_id.c_str(),
                           static_cast<int>(auth_device_id.size()),
                           SQLITE_TRANSIENT);
-        int step = sqlite3_step(st.stmt);
+        int step = sqlite3_step(stmt_update_endpoint_select_);
         if (step != SQLITE_ROW && step != SQLITE_DONE) {
             out.error_code = "db_error";
             out.error_message = sqlite3_errmsg(db_);
@@ -1266,13 +1356,16 @@ EndpointResult Store::update_endpoint(
             out.error_message = "Invalid or removed bearer token";
             return out;
         }
-        auto db_tok_hash = col_opt_text(st.stmt, 0).value_or("");
-        db_ip = col_opt_text(st.stmt, 1);
-        if (sqlite3_column_type(st.stmt, 2) != SQLITE_NULL) {
-            db_port = sqlite3_column_int(st.stmt, 2);
+        auto db_tok_hash =
+            col_opt_text(stmt_update_endpoint_select_, 0).value_or("");
+        db_ip = col_opt_text(stmt_update_endpoint_select_, 1);
+        if (sqlite3_column_type(stmt_update_endpoint_select_, 2) !=
+            SQLITE_NULL) {
+            db_port = sqlite3_column_int(stmt_update_endpoint_select_, 2);
         }
-        db_mode = col_opt_text(st.stmt, 3).value_or("epf");
-        int revoked = sqlite3_column_int(st.stmt, 4);
+        db_mode =
+            col_opt_text(stmt_update_endpoint_select_, 3).value_or("epf");
+        int revoked = sqlite3_column_int(stmt_update_endpoint_select_, 4);
         if (revoked != 0 ||
             !constant_time_equal(auth_token_hash, db_tok_hash)) {
             out.http_status = 401;
@@ -1303,24 +1396,21 @@ EndpointResult Store::update_endpoint(
 
     std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
     {
-        StmtGuard upd;
-        if (sqlite3_prepare_v2(
-                db_,
-                "UPDATE devices SET endpoint_ip = ?1, endpoint_port = ?2, "
-                "endpoint_mode = ?3, updated_at = ?4 WHERE device_id = ?5;",
-                -1, &upd.stmt, nullptr) != SQLITE_OK) {
+        if (stmt_update_endpoint_ == nullptr) {
             out.error_code = "db_error";
-            out.error_message = sqlite3_errmsg(db_);
+            out.error_message = db_ ? sqlite3_errmsg(db_) : "Store not open";
             return out;
         }
-        bind_optional_endpoint(upd.stmt, 1, 2, endpoint_ip, endpoint_port);
-        sqlite3_bind_text(upd.stmt, 3, mode_sv.data(),
+        StmtResetGuard guard(stmt_update_endpoint_);
+        bind_optional_endpoint(stmt_update_endpoint_, 1, 2, endpoint_ip,
+                               endpoint_port);
+        sqlite3_bind_text(stmt_update_endpoint_, 3, mode_sv.data(),
                           static_cast<int>(mode_sv.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_int64(upd.stmt, 4, now);
-        sqlite3_bind_text(upd.stmt, 5, auth_device_id.c_str(),
+        sqlite3_bind_int64(stmt_update_endpoint_, 4, now);
+        sqlite3_bind_text(stmt_update_endpoint_, 5, auth_device_id.c_str(),
                           static_cast<int>(auth_device_id.size()),
                           SQLITE_TRANSIENT);
-        if (sqlite3_step(upd.stmt) != SQLITE_DONE) {
+        if (sqlite3_step(stmt_update_endpoint_) != SQLITE_DONE) {
             out.error_code = "db_error";
             out.error_message = sqlite3_errmsg(db_);
             return out;
@@ -1361,20 +1451,16 @@ RemoveResult Store::remove_device(
     std::string db_tok_hash;
     int revoked = 0;
     {
-        StmtGuard st;
-        if (sqlite3_prepare_v2(
-                db_,
-                "SELECT assigned_ip, wg_p2p_pubkey, token_hash, revoked "
-                "FROM devices WHERE device_id = ?1;",
-                -1, &st.stmt, nullptr) != SQLITE_OK) {
+        if (stmt_remove_device_select_ == nullptr) {
             out.http_status = 500;
             out.error_code = "db_error";
-            out.error_message = sqlite3_errmsg(db_);
+            out.error_message = db_ ? sqlite3_errmsg(db_) : "Store not open";
             return out;
         }
-        sqlite3_bind_text(st.stmt, 1, device_id.c_str(),
+        StmtResetGuard guard(stmt_remove_device_select_);
+        sqlite3_bind_text(stmt_remove_device_select_, 1, device_id.c_str(),
                           static_cast<int>(device_id.size()), SQLITE_TRANSIENT);
-        int step = sqlite3_step(st.stmt);
+        int step = sqlite3_step(stmt_remove_device_select_);
         if (step != SQLITE_ROW && step != SQLITE_DONE) {
             out.http_status = 500;
             out.error_code = "db_error";
@@ -1394,10 +1480,10 @@ RemoveResult Store::remove_device(
             }
             return out;
         }
-        assigned_ip = col_opt_text(st.stmt, 0).value_or("");
-        pubkey = col_opt_text(st.stmt, 1).value_or("");
-        db_tok_hash = col_opt_text(st.stmt, 2).value_or("");
-        revoked = sqlite3_column_int(st.stmt, 3);
+        assigned_ip = col_opt_text(stmt_remove_device_select_, 0).value_or("");
+        pubkey = col_opt_text(stmt_remove_device_select_, 1).value_or("");
+        db_tok_hash = col_opt_text(stmt_remove_device_select_, 2).value_or("");
+        revoked = sqlite3_column_int(stmt_remove_device_select_, 3);
     }
     if (required_token_hash.has_value() &&
         (revoked != 0 ||
@@ -1410,18 +1496,16 @@ RemoveResult Store::remove_device(
     }
 
     {
-        StmtGuard del;
-        if (sqlite3_prepare_v2(
-                db_, "DELETE FROM devices WHERE device_id = ?1;",
-                -1, &del.stmt, nullptr) != SQLITE_OK) {
+        if (stmt_remove_device_delete_ == nullptr) {
             out.http_status = 500;
             out.error_code = "db_error";
-            out.error_message = sqlite3_errmsg(db_);
+            out.error_message = db_ ? sqlite3_errmsg(db_) : "Store not open";
             return out;
         }
-        sqlite3_bind_text(del.stmt, 1, device_id.c_str(),
+        StmtResetGuard guard(stmt_remove_device_delete_);
+        sqlite3_bind_text(stmt_remove_device_delete_, 1, device_id.c_str(),
                           static_cast<int>(device_id.size()), SQLITE_TRANSIENT);
-        if (sqlite3_step(del.stmt) != SQLITE_DONE) {
+        if (sqlite3_step(stmt_remove_device_delete_) != SQLITE_DONE) {
             out.http_status = 500;
             out.error_code = "db_error";
             out.error_message = sqlite3_errmsg(db_);
