@@ -97,6 +97,48 @@ void test_validators_and_crypto() {
     CHECK(!gcm::constant_time_equal(std::string_view("a\0b", 3),
                                     std::string_view("a\0c", 3)));
 
+    const std::string h64 = gcm::sha256_hex("token-fixed-test");
+    CHECK(h64.size() == 64);
+    CHECK(gcm::constant_time_equal_fixed(h64, h64));
+    std::string h64_first = h64;
+    h64_first[0] = (h64_first[0] == 'a') ? 'b' : 'a';
+    CHECK(!gcm::constant_time_equal_fixed(h64, h64_first));
+    std::string h64_last = h64;
+    h64_last[63] = (h64_last[63] == 'a') ? 'b' : 'a';
+    CHECK(!gcm::constant_time_equal_fixed(h64, h64_last));
+    CHECK(!gcm::constant_time_equal_fixed(h64.substr(0, 63),
+                                          h64.substr(0, 63)));
+    CHECK(!gcm::constant_time_equal_fixed(h64 + "0", h64 + "0"));
+    CHECK(!gcm::constant_time_equal_fixed(h64, h64.substr(0, 63)));
+    CHECK(!gcm::constant_time_equal_fixed("", ""));
+    CHECK(!gcm::constant_time_equal_fixed("", "", 0));
+    CHECK(!gcm::constant_time_equal_fixed("", h64));
+    std::string nul_a(64, 'x');
+    nul_a[10] = '\0';
+    nul_a[50] = 'a';
+    std::string nul_b = nul_a;
+    std::string nul_c = nul_a;
+    nul_c[50] = 'b';
+    CHECK(gcm::constant_time_equal_fixed(nul_a, nul_b));
+    CHECK(!gcm::constant_time_equal_fixed(nul_a, nul_c));
+
+    gcm::Sha256Digest d_secret{};
+    CHECK(gcm::sha256_raw("secret123", &d_secret));
+    CHECK(gcm::constant_time_equal_prehashed("secret123", d_secret));
+    CHECK(!gcm::constant_time_equal_prehashed("secret124", d_secret));
+    CHECK(!gcm::constant_time_equal_prehashed("secret", d_secret));
+    CHECK(!gcm::constant_time_equal_prehashed("secret1234", d_secret));
+    CHECK(!gcm::constant_time_equal_prehashed("", d_secret));
+    gcm::Sha256Digest d_empty{};
+    CHECK(gcm::sha256_raw("", &d_empty));
+    CHECK(!gcm::constant_time_equal_prehashed("", d_empty));
+    gcm::Sha256Digest d_nul{};
+    CHECK(gcm::sha256_raw(std::string_view("a\0b", 3), &d_nul));
+    CHECK(gcm::constant_time_equal_prehashed(std::string_view("a\0b", 3),
+                                             d_nul));
+    CHECK(!gcm::constant_time_equal_prehashed(std::string_view("a\0c", 3),
+                                              d_nul));
+
     CHECK(gcm::sanitize_request_id("abc-123_XYZ.9") == "abc-123_XYZ.9");
     CHECK(gcm::sanitize_request_id("id\r\nX-Injected: bad") ==
           "idX-Injectedbad");
