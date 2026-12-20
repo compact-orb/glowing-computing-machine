@@ -210,18 +210,18 @@ ws_provision_parse_tunnel() {
     fi
 
     _wsp_out=(
-        [ep_ip]="${_wsp_ep}"
-        [ep_port]="${_wsp_port}"
-        [peer_key]="${_wsp_key}"
-        [psk]="${_wsp_psk}"
-        [dns]="${_wsp_dns}"
-        [cidr_v4]="${_wsp_cidr_v4}"
-        [ip_v4]="${_wsp_ip_v4}"
-        [ip_v6]="${_wsp_ip_v6}"
-        [effective_v6]="${_wsp_eff_v6}"
-        [awg_s4]="${_wsp_s4}"
-        [outer_mtu]="${_wsp_mtu}"
-        [allowed_ips]="${_wsp_allowed}"
+        ["ep_ip"]="${_wsp_ep}"
+        ["ep_port"]="${_wsp_port}"
+        ["peer_key"]="${_wsp_key}"
+        ["psk"]="${_wsp_psk}"
+        ["dns"]="${_wsp_dns}"
+        ["cidr_v4"]="${_wsp_cidr_v4}"
+        ["ip_v4"]="${_wsp_ip_v4}"
+        ["ip_v6"]="${_wsp_ip_v6}"
+        ["effective_v6"]="${_wsp_eff_v6}"
+        ["awg_s4"]="${_wsp_s4}"
+        ["outer_mtu"]="${_wsp_mtu}"
+        ["allowed_ips"]="${_wsp_allowed}"
     )
 }
 
