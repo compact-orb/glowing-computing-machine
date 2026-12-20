@@ -956,7 +956,8 @@ _assert_inv_fault() {
     local f_pf="${tmp_dir}/fault_${label}.port"
     local f_pid=""
     _start_extra_mock "${f_pf}" f_pid --fail-endpoint "${spec}"
-    local f_base="http://127.0.0.1:$(<"${f_pf}")"
+    local f_base=""
+    f_base="http://127.0.0.1:$(<"${f_pf}")"
     local err_out="" rc=0
     err_out="$(
         WS_API_BASE="${f_base}" _ws_fetch_inventory "valid-sess-hash" \
@@ -1484,7 +1485,8 @@ PY
         sleep 0.1
     done
     [[ -s "${san_port_f}" ]] || die "Sanitization mock failed to start"
-    export WS_API_BASE="http://127.0.0.1:$(<"${san_port_f}")"
+    WS_API_BASE="http://127.0.0.1:$(<"${san_port_f}")"
+    export WS_API_BASE
 
     _assert_no_ctrl() {
         local f="$1" expect="$2" label="$3"

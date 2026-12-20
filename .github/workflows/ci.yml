@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    name: CI
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Build and Validation Tools
+        run: |
+          apt_opts=(
+            --option=Acquire::Retries=5
+            --option=Acquire::http::Timeout=30
+            --option=Acquire::https::Timeout=30
+            --option=DPkg::Lock::Timeout=60
+          )
+          sudo apt-get "${apt_opts[@]}" update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install \
+            --no-install-recommends \
+            "${apt_opts[@]}" \
+            --yes \
+            g++ \
+            jq \
+            libboost-dev \
+            libsqlite3-dev \
+            libssl-dev \
+            make \
+            nlohmann-json3-dev \
+            shellcheck \
+            shfmt \
+            wireguard-tools
+
+      - name: Run Lint
+        run: make lint
+
+      - name: Build Control Server
+        run: make -C control-server all WERROR=1
+
+      - name: Run Tests
+        run: make test
