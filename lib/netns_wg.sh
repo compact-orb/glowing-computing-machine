@@ -38,7 +38,7 @@ _ipv4_cidrs_overlap() {
         return 0
     fi
     local host_mask
-    host_mask="$(ipv4_host_mask "${min_p}")"
+    ipv4_host_mask "${min_p}" host_mask
     local mask=$(((~host_mask) & 0xFFFFFFFF))
     (((i1 & mask) == (i2 & mask)))
 }

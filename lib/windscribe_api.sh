@@ -130,7 +130,7 @@ _derive_ipv4_from_hex() {
         die "Invalid IPv4 HashedCIDR: ${cidr}"
     local hash_u32=$((16#${digest_hex:0:8}))
     local host_mask
-    host_mask="$(ipv4_host_mask "${prefix}")"
+    ipv4_host_mask "${prefix}" host_mask
     local net_mask=$(((~host_mask) & 0xFFFFFFFF))
     local ip_int=$(((net_int & net_mask) | (hash_u32 & host_mask)))
     local ip_str
