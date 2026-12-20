@@ -19,7 +19,12 @@ SSE_TEST_BIN := test_sse_hub_asan
 SSE_UNIT_BIN := test_sse_hub
 RL_TEST_BIN := test_rate_limiter_asan
 RL_UNIT_BIN := test_rate_limiter
-SRCS := src/main.cpp src/store.cpp src/http_session.cpp
+CORE_SRCS := src/crypto.cpp src/validators.cpp src/json_codec.cpp src/store.cpp
+CORE_OBJS := $(CORE_SRCS:.cpp=.o)
+CORE_SAN_OBJS := $(CORE_SRCS:.cpp=.asan.o)
+HDRS := src/crypto.hpp src/validators.hpp src/json_codec.hpp src/store.hpp \
+	src/http_session.hpp src/rate_limiter.hpp
+SRCS := src/main.cpp $(CORE_SRCS) src/http_session.cpp
 OBJS := $(SRCS:.cpp=.o)
 SAN_OBJS := $(SRCS:.cpp=.asan.o)
 
@@ -30,10 +35,10 @@ all: $(BIN)
 $(BIN): $(OBJS)
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-src/%.o: src/%.cpp src/store.hpp src/http_session.hpp src/rate_limiter.hpp
+src/%.o: src/%.cpp $(HDRS)
 	$(CXX) $(CPPFLAGS) $(BASE_CXXFLAGS) $(CXXFLAGS) -c -o $@ $<
 
-src/%.asan.o: src/%.cpp src/store.hpp src/http_session.hpp src/rate_limiter.hpp
+src/%.asan.o: src/%.cpp $(HDRS)
 	$(CXX) $(CPPFLAGS) $(SAN_FLAGS) -c -o $@ $<
 
 asan-bin: $(BIN)-asan
@@ -41,17 +46,17 @@ asan-bin: $(BIN)-asan
 $(BIN)-asan: $(SAN_OBJS)
 	$(CXX) $(SAN_FLAGS) -o $@ $^ $(LDLIBS)
 
-$(TEST_BIN): tests/test_store_asan.cpp src/store.asan.o
+$(TEST_BIN): tests/test_store_asan.cpp $(CORE_SAN_OBJS)
 	$(CXX) $(CPPFLAGS) $(SAN_FLAGS) -Isrc -o $@ $^ $(LDLIBS)
 
-$(UNIT_BIN): tests/test_store_asan.cpp src/store.o
+$(UNIT_BIN): tests/test_store_asan.cpp $(CORE_OBJS)
 	$(CXX) $(CPPFLAGS) $(BASE_CXXFLAGS) $(CXXFLAGS) $(LDFLAGS) -Isrc \
 		-o $@ $^ $(LDLIBS)
 
-$(SSE_TEST_BIN): tests/test_sse_hub_asan.cpp src/store.asan.o src/http_session.asan.o
+$(SSE_TEST_BIN): tests/test_sse_hub_asan.cpp $(CORE_SAN_OBJS) src/http_session.asan.o
 	$(CXX) $(CPPFLAGS) $(SAN_FLAGS) -Isrc -o $@ $^ $(LDLIBS)
 
-$(SSE_UNIT_BIN): tests/test_sse_hub_asan.cpp src/store.o src/http_session.o
+$(SSE_UNIT_BIN): tests/test_sse_hub_asan.cpp $(CORE_OBJS) src/http_session.o
 	$(CXX) $(CPPFLAGS) $(BASE_CXXFLAGS) $(CXXFLAGS) $(LDFLAGS) -Isrc \
 		-o $@ $^ $(LDLIBS)
 
