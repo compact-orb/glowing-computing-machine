@@ -890,37 +890,113 @@ _app_reconcile_active() {
     fi
 }
 
+_app_json_escape() {
+    local s="$1" out_var="$2"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\b'/\\b}"
+    s="${s//$'\f'/\\f}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\t'/\\t}"
+    if [[ "${s}" == *[[:cntrl:]]* ]]; then
+        local out="" ch="" hex=""
+        local -i i len="${#s}"
+        for ((i = 0; i < len; i++)); do
+            ch="${s:i:1}"
+            if [[ "${ch}" == [[:cntrl:]] ]]; then
+                LC_ALL=C printf -v hex '\\u%04x' "'${ch}"
+                out+="${hex}"
+            else
+                out+="${ch}"
+            fi
+        done
+        s="${out}"
+    fi
+    printf -v "${out_var}" '%s' "${s}"
+}
+
 _app_status() {
+    local -a state_files=()
     local f
-    local found=0
-    local now_s
-    printf -v now_s '%(%s)T' -1
     if [[ -d "${GCM_APPS_RUN_DIR}" ]]; then
         for f in "${GCM_APPS_RUN_DIR}/"*.json; do
-            [[ -r "${f}" ]] || continue
-            found=1
-            local ns kind="" mtu="" hs_age="null" hs_ts=""
-            ns="$(jq -r '.ns // empty' "${f}")"
-            if [[ -n "${ns}" ]]; then
-                _wg_link_kind_mtu ws-pf "${ns}" kind mtu
-                IFS=$'\t' read -r _ hs_ts \
-                    < <(_wg_latest_handshakes ws-pf "${ns}" "${kind}") || true
-                if [[ "${hs_ts}" =~ ^[0-9]+$ ]] && ((hs_ts > 0)); then
-                    hs_age="$((now_s - hs_ts))"
-                fi
-            fi
-            jq -c \
-                --arg kind "${kind}" \
-                --argjson mtu "${mtu:-0}" \
-                --argjson hs_age "${hs_age}" \
-                '. + {
-                    kind: $kind,
-                    mtu: (if $mtu > 0 then $mtu else null end),
-                    latest_handshake_age_sec: $hs_age
-                }' "${f}"
+            [[ -r "${f}" ]] && state_files+=("${f}")
         done
     fi
-    ((found == 1)) || printf 'No active app namespaces.\n'
+    if ((${#state_files[@]} == 0)); then
+        printf 'No active app namespaces.\n'
+        return 0
+    fi
+    if ((${#state_files[@]} > 1)); then
+        mapfile -t state_files < <(
+            printf '%s\n' "${state_files[@]}" | LC_ALL=C sort
+        )
+    fi
+
+    local jq_ns_filter
+    jq_ns_filter='[input_filename, ((.ns // "") | tostring)] |'
+    jq_ns_filter+=' if any(.[]; test("[|\\r\\n]")) then'
+    jq_ns_filter+=' error("delimiter") else join("|") end'
+
+    local -a ns_records=()
+    local batch_out=""
+    if batch_out="$(
+        jq -r "${jq_ns_filter}" "${state_files[@]}" 2>/dev/null
+    )"; then
+        if [[ -n "${batch_out}" ]]; then
+            mapfile -t ns_records <<<"${batch_out}"
+        fi
+    else
+        local rec=""
+        for f in "${state_files[@]}"; do
+            if rec="$(jq -r "${jq_ns_filter}" "${f}" 2>/dev/null)" &&
+                [[ -n "${rec}" ]]; then
+                mapfile -t -O "${#ns_records[@]}" ns_records <<<"${rec}"
+            fi
+        done
+    fi
+    if ((${#ns_records[@]} == 0)); then
+        printf 'No active app namespaces.\n'
+        return 0
+    fi
+
+    local now_s
+    printf -v now_s '%(%s)T' -1
+
+    local -a valid_files=()
+    local prev_src="" meta_json="[" sep="" rec
+    for rec in "${ns_records[@]}"; do
+        local src="" ns="" kind="" mtu="" hs_age="null" hs_ts=""
+        local kind_esc="" mtu_json="null"
+        IFS='|' read -r src ns <<<"${rec}"
+        if [[ "${src}" != "${prev_src}" ]]; then
+            valid_files+=("${src}")
+            prev_src="${src}"
+        fi
+        if [[ -n "${ns}" ]]; then
+            _wg_link_kind_mtu ws-pf "${ns}" kind mtu
+            IFS=$'\t' read -r _ hs_ts \
+                < <(_wg_latest_handshakes ws-pf "${ns}" "${kind}") || true
+            if [[ "${hs_ts}" =~ ^[0-9]+$ ]] && ((10#${hs_ts} > 0)); then
+                hs_age="$((now_s - 10#${hs_ts}))"
+            fi
+        fi
+        if [[ "${mtu}" =~ ^[0-9]+$ ]] && ((10#${mtu} > 0)); then
+            mtu_json="$((10#${mtu}))"
+        fi
+        _app_json_escape "${kind}" kind_esc
+        meta_json+="${sep}{\"kind\":\"${kind_esc}\""
+        meta_json+=",\"mtu\":${mtu_json}"
+        meta_json+=",\"latest_handshake_age_sec\":${hs_age}}"
+        sep=","
+    done
+    meta_json+="]"
+
+    jq -c -n \
+        --argjson meta "${meta_json}" \
+        'foreach inputs as $doc (-1; . + 1; $doc + $meta[.])' \
+        "${valid_files[@]}"
 }
 
 _app_usage() {

@@ -1146,4 +1146,119 @@ _assert_eq "1420" "${m3}" "legacy 3-arg stdout wg_compute_outer_mtu"
 _assert_eq 1 "$(_count_calls '^ip_link_show_dev eth0$')" \
     "uncached wg_compute_outer_mtu queries WAN device live"
 
+# === Test 15: Batched _app_status ===
+(
+    saved_app1="${tmp_dir}/saved_app1.json"
+    mv "${apps_dir}/app1.json" "${saved_app1}"
+
+    # Empty directory emits message without invoking jq
+    _reset_log
+    empty_out="$(_app_status)"
+    _assert_eq "No active app namespaces." "${empty_out}" \
+        "empty _app_status reports no active app namespaces"
+    _assert_eq 0 "$(_count_calls '^jq_app_exec$')" \
+        "empty _app_status invokes zero jq processes"
+
+    # Populate 4 state files to verify LC_ALL=C order, empty .ns, null fields,
+    # and JSON escaping of special characters in kind.
+    cat >"${apps_dir}/app_b.json" <<'EOF'
+{"name":"app_b","ns":"ns_app_b","vp_if":"vp_4","ports":"8004"}
+EOF
+    cat >"${apps_dir}/app_2.json" <<'EOF'
+{"name":"app_2","ns":"ns_app_2","vp_if":"vp_2","ports":"8002"}
+EOF
+    cat >"${apps_dir}/app_a.json" <<'EOF'
+{"name":"app_a","vp_if":"vp_3","ports":"8003"}
+EOF
+    cat >"${apps_dir}/app_10.json" <<'EOF'
+{"name":"app_10","ns":"ns_app_10","vp_if":"vp_1","ports":"8001"}
+EOF
+
+    probe_count_file="${tmp_dir}/status_probe_count"
+    _wg_link_kind_mtu() {
+        local _dev="$1" ns="$2" _kvar="$3" _mvar="$4"
+        printf '1\n' >>"${probe_count_file}"
+        case "${ns}" in
+        ns_app_10)
+            printf -v "${_kvar}" '%s' "amneziawg"
+            printf -v "${_mvar}" '%s' "1380"
+            ;;
+        ns_app_2)
+            printf -v "${_kvar}" '%s' "wireguard"
+            printf -v "${_mvar}" '%s' "1420"
+            ;;
+        ns_app_b)
+            printf -v "${_kvar}" '%s' 'wg"test\x'
+            printf -v "${_mvar}" '%s' ""
+            ;;
+        esac
+    }
+    _wg_latest_handshakes() {
+        local _dev="$1" ns="$2"
+        case "${ns}" in
+        ns_app_10) printf 'peer10\t%s\n' "$((base_now - 42))" ;;
+        ns_app_2) printf 'peer2\t0\n' ;;
+        ns_app_b) printf 'peerb\t%s\n' "$((base_now - 7))" ;;
+        esac
+    }
+
+    status_out="${tmp_dir}/status_actual.jsonl"
+    status_exp="${tmp_dir}/status_expected.jsonl"
+    for _ in 1 2 3; do
+        : >"${probe_count_file}"
+        _reset_log
+        printf -v base_now '%(%s)T' -1
+        _app_status >"${status_out}"
+        printf -v after_now '%(%s)T' -1
+        [[ "${base_now}" == "${after_now}" ]] && break
+    done
+
+    _assert_eq 2 "$(_count_calls '^jq_app_exec$')" \
+        "multi-app _app_status runs exactly 2 jq processes"
+    probe_cnt="$(wc -l <"${probe_count_file}")"
+    _assert_eq 3 "${probe_cnt}" \
+        "_app_status skips live probes when .ns is missing"
+
+    {
+        printf '%s%s\n' \
+            '{"name":"app_10","ns":"ns_app_10","vp_if":"vp_1","ports":"8001",' \
+            '"kind":"amneziawg","mtu":1380,"latest_handshake_age_sec":42}'
+        printf '%s%s\n' \
+            '{"name":"app_2","ns":"ns_app_2","vp_if":"vp_2","ports":"8002",' \
+            '"kind":"wireguard","mtu":1420,"latest_handshake_age_sec":null}'
+        printf '%s%s\n' \
+            '{"name":"app_a","vp_if":"vp_3","ports":"8003",' \
+            '"kind":"","mtu":null,"latest_handshake_age_sec":null}'
+        printf '%s%s\n' \
+            '{"name":"app_b","ns":"ns_app_b","vp_if":"vp_4","ports":"8004",' \
+            '"kind":"wg\"test\\x","mtu":null,"latest_handshake_age_sec":7}'
+    } >"${status_exp}"
+    "${REAL_CMP}" -s "${status_exp}" "${status_out}" || {
+        printf 'FAIL [_app_status JSONL parity]: output differed\n' >&2
+        diff -u "${status_exp}" "${status_out}" >&2 || true
+        exit 1
+    }
+
+    # Malformed JSON falls back to per-file jq without breaking alignment
+    printf '{malformed json\n' >"${apps_dir}/app_5_broken.json"
+    for _ in 1 2 3; do
+        _reset_log
+        printf -v base_now '%(%s)T' -1
+        _app_status >"${status_out}"
+        printf -v after_now '%(%s)T' -1
+        [[ "${base_now}" == "${after_now}" ]] && break
+    done
+    "${REAL_CMP}" -s "${status_exp}" "${status_out}" || {
+        printf 'FAIL [_app_status malformed fallback]: output differed\n' >&2
+        diff -u "${status_exp}" "${status_out}" >&2 || true
+        exit 1
+    }
+
+    rm -f "${apps_dir}/app_10.json" "${apps_dir}/app_2.json" \
+        "${apps_dir}/app_5_broken.json" "${apps_dir}/app_a.json" \
+        "${apps_dir}/app_b.json" "${probe_count_file}" "${status_out}" \
+        "${status_exp}"
+    mv "${saved_app1}" "${apps_dir}/app1.json"
+)
+
 printf 'PASS: delta reconcile fingerprint gating and benchmark verified.\n'
