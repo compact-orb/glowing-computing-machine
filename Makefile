@@ -156,7 +156,9 @@ install-reload:
 	@if command -v sysctl >/dev/null 2>&1; then \
 		sysctl --load "$(SYSCTL_CONFDIR)/90-gcm.conf"; \
 	fi
-	@if command -v nmcli >/dev/null 2>&1; then \
+	@if command -v nmcli >/dev/null 2>&1 && \
+		nm_running="$$(nmcli -t -f RUNNING general 2>/dev/null)" && \
+		[ "$$nm_running" = "running" ]; then \
 		nmcli general reload; \
 	fi
 	@if [ -d "$(SYSTEMD_RUNTIME_DIR)" ] && \

@@ -295,9 +295,32 @@ EOF
     chmod 0755 "${mock_bin}/${name}"
 }
 
+_write_mock_nmcli() {
+    local running_state="$1" reload_rc="$2" reload_err="$3"
+    local probe_rc="${4:-0}" probe_err="${5:-}"
+    cat >"${mock_bin}/nmcli" <<EOF
+#!/bin/sh
+printf 'nmcli %s\n' "\$*" >>'${mock_log}'
+if [ "\$*" = "-t -f RUNNING general" ]; then
+    if [ -n '${running_state}' ]; then
+        printf '%s\n' '${running_state}'
+    fi
+    if [ -n '${probe_err}' ]; then
+        printf '%s\n' '${probe_err}' >&2
+    fi
+    exit ${probe_rc}
+fi
+if [ -n '${reload_err}' ]; then
+    printf '%s\n' '${reload_err}' >&2
+fi
+exit ${reload_rc}
+EOF
+    chmod 0755 "${mock_bin}/nmcli"
+}
+
 _write_mock_tool systemd-sysusers 0 ""
 _write_mock_tool sysctl 0 ""
-_write_mock_tool nmcli 0 ""
+_write_mock_nmcli running 0 ""
 _write_mock_tool systemctl 1 "systemctl should not run without systemd"
 
 reload_sysctl_dir="${tmp_dir}/sysctl dir with spaces"
@@ -312,6 +335,7 @@ _assert_contains "${calls}" "systemd-sysusers " "sysusers invoked"
 _assert_contains "${calls}" \
     "sysctl --load ${reload_sysctl_dir}/90-gcm.conf" \
     "sysctl invoked with quoted path"
+_assert_contains "${calls}" "nmcli -t -f RUNNING general" "nmcli probed"
 _assert_contains "${calls}" "nmcli general reload" "nmcli invoked"
 _assert_not_contains "${calls}" "systemctl" \
     "systemctl skipped when SYSTEMD_RUNTIME_DIR absent"
@@ -332,9 +356,13 @@ _assert_contains "$(<"${mock_log}")" "systemctl daemon-reload" \
 for failing_tool in systemd-sysusers sysctl nmcli systemctl; do
     _write_mock_tool systemd-sysusers 0 ""
     _write_mock_tool sysctl 0 ""
-    _write_mock_tool nmcli 0 ""
+    _write_mock_nmcli running 0 ""
     _write_mock_tool systemctl 0 ""
-    _write_mock_tool "${failing_tool}" 1 "boom from ${failing_tool}"
+    if [[ "${failing_tool}" == "nmcli" ]]; then
+        _write_mock_nmcli running 1 "boom from nmcli"
+    else
+        _write_mock_tool "${failing_tool}" 1 "boom from ${failing_tool}"
+    fi
 
     err_file="${tmp_dir}/reload_${failing_tool}.err"
     rc=0
@@ -351,7 +379,44 @@ for failing_tool in systemd-sysusers sysctl nmcli systemctl; do
         "reload ${failing_tool} stderr surfaced"
 done
 
-# === Test 9: make test handles exit 77 according to REQUIRE_ALL_TESTS ===
+# === Test 9: install-reload skips nmcli reload when NetworkManager inactive ===
+_write_mock_tool systemd-sysusers 0 ""
+_write_mock_tool sysctl 0 ""
+_write_mock_nmcli "not running" 8 "Error: NetworkManager is not running."
+_write_mock_tool systemctl 0 ""
+: >"${mock_log}"
+env "PATH=${mock_bin}" "${MAKE_BIN}" -C "${stage_repo}" \
+    "SYSCTL_CONFDIR=${reload_sysctl_dir}" \
+    "SYSTEMD_RUNTIME_DIR=${active_systemd}" \
+    install-reload >/dev/null
+calls="$(<"${mock_log}")"
+_assert_contains "${calls}" "nmcli -t -f RUNNING general" \
+    "nmcli probed when NetworkManager inactive"
+_assert_not_contains "${calls}" "nmcli general reload" \
+    "nmcli reload skipped when NetworkManager inactive"
+_assert_contains "${calls}" "systemctl daemon-reload" \
+    "systemctl daemon-reload runs when NetworkManager inactive"
+
+# Also skip nmcli reload cleanly when the probe itself fails (e.g. no D-Bus).
+_write_mock_nmcli "" 8 "Error: NetworkManager is not running." \
+    8 "Error: Could not create NMClient object"
+: >"${mock_log}"
+probe_err_file="${tmp_dir}/reload_nmcli_probe.err"
+env "PATH=${mock_bin}" "${MAKE_BIN}" -C "${stage_repo}" \
+    "SYSCTL_CONFDIR=${reload_sysctl_dir}" \
+    "SYSTEMD_RUNTIME_DIR=${active_systemd}" \
+    install-reload >/dev/null 2>"${probe_err_file}"
+calls="$(<"${mock_log}")"
+_assert_eq "" "$(<"${probe_err_file}")" \
+    "nmcli probe stderr suppressed when D-Bus unavailable"
+_assert_contains "${calls}" "nmcli -t -f RUNNING general" \
+    "nmcli probed when D-Bus unavailable"
+_assert_not_contains "${calls}" "nmcli general reload" \
+    "nmcli reload skipped when probe fails"
+_assert_contains "${calls}" "systemctl daemon-reload" \
+    "systemctl daemon-reload runs when probe fails"
+
+# === Test 10: make test handles exit 77 according to REQUIRE_ALL_TESTS ===
 test_bin="${tmp_dir}/test_bin"
 create_directory "${test_bin}"
 cat >"${test_bin}/python3" <<'EOF'
