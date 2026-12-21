@@ -161,77 +161,89 @@ _recover_cleanup() {
 }
 
 _recover_begin() {
-    local -n out_api_ips="$1"
-    local state_dir="$2"
-    local ws_inet_v4="${3:-}" ws_inet_v6="${4:-}" wg_p2p_v4="${5:-}"
-    local prev_dns="${6:-10.255.255.1}"
-    local has_wgp2p="${7:-0}"
-    local prev_awg_dir="${8:-}"
-    local prev_ep="${9:-}" prev_port="${10:-}" prev_key="${11:-}"
-    local prev_mtu="${12:-}" prev_psk="${13:-}"
-    local host api_port
-    IFS='|' read -r host api_port < <(_api_host_and_port)
+    local -n _rb_api_ips="${1:?missing api_ips outvar}"
+    local _rb_state_dir="${2:?missing state dir}"
+    local _rb_req_name="${3:-}"
+    local _rb_v4="" _rb_v6="" _rb_wgp2p="" _rb_dns="10.255.255.1"
+    local _rb_has_wgp2p=0 _rb_awg_dir="" _rb_ep="" _rb_port=""
+    local _rb_key="" _rb_mtu="" _rb_psk=""
+    if [[ -n "${_rb_req_name}" ]]; then
+        local -n _rb_req="${_rb_req_name}"
+        _rb_v4="${_rb_req[prev_v4]:-}"
+        _rb_v6="${_rb_req[prev_v6]:-}"
+        _rb_wgp2p="${_rb_req[prev_wgp2p]:-}"
+        _rb_dns="${_rb_req[prev_dns]:-10.255.255.1}"
+        _rb_has_wgp2p="${_rb_req[has_wgp2p]:-0}"
+        _rb_awg_dir="${_rb_req[prev_awg_dir]:-}"
+        _rb_ep="${_rb_req[prev_ep]:-}"
+        _rb_port="${_rb_req[prev_port]:-}"
+        _rb_key="${_rb_req[prev_key]:-}"
+        _rb_mtu="${_rb_req[prev_mtu]:-}"
+        _rb_psk="${_rb_req[prev_psk]:-}"
+    fi
+    local _rb_host _rb_api_port
+    IFS='|' read -r _rb_host _rb_api_port < <(_api_host_and_port)
 
     _recover_reset_ctx
-    _GCM_RECOVER_CTX[prev_v4]="${ws_inet_v4}"
-    _GCM_RECOVER_CTX[prev_v6]="${ws_inet_v6}"
-    _GCM_RECOVER_CTX[prev_wgp2p]="${wg_p2p_v4}"
-    _GCM_RECOVER_CTX[api_port]="${api_port}"
-    _GCM_RECOVER_CTX[has_wgp2p]="${has_wgp2p}"
+    _GCM_RECOVER_CTX[prev_v4]="${_rb_v4}"
+    _GCM_RECOVER_CTX[prev_v6]="${_rb_v6}"
+    _GCM_RECOVER_CTX[prev_wgp2p]="${_rb_wgp2p}"
+    _GCM_RECOVER_CTX[api_port]="${_rb_api_port}"
+    _GCM_RECOVER_CTX[has_wgp2p]="${_rb_has_wgp2p}"
     _GCM_RECOVER_CTX[has_v6]=0
-    [[ -n "${ws_inet_v6}" ]] && _GCM_RECOVER_CTX[has_v6]=1
-    _GCM_RECOVER_CTX[prev_dns]="${prev_dns}"
-    _GCM_RECOVER_CTX[prev_ep]="${prev_ep}"
-    _GCM_RECOVER_CTX[prev_port]="${prev_port}"
-    _GCM_RECOVER_CTX[prev_key]="${prev_key}"
-    _GCM_RECOVER_CTX[prev_mtu]="${prev_mtu}"
-    _GCM_RECOVER_CTX[prev_psk]="${prev_psk}"
+    [[ -n "${_rb_v6}" ]] && _GCM_RECOVER_CTX[has_v6]=1
+    _GCM_RECOVER_CTX[prev_dns]="${_rb_dns}"
+    _GCM_RECOVER_CTX[prev_ep]="${_rb_ep}"
+    _GCM_RECOVER_CTX[prev_port]="${_rb_port}"
+    _GCM_RECOVER_CTX[prev_key]="${_rb_key}"
+    _GCM_RECOVER_CTX[prev_mtu]="${_rb_mtu}"
+    _GCM_RECOVER_CTX[prev_psk]="${_rb_psk}"
     _GCM_RECOVER_CTX[prev_kind]="$(_wg_link_kind "${GCM_IF_INET}")"
     if [[ "${_GCM_RECOVER_CTX[prev_kind]}" == "amneziawg" &&
-        -n "${prev_awg_dir}" ]]; then
-        if [[ -r "${state_dir}/awg_active.json" ]]; then
-            copy_file "${state_dir}/awg_active.json" \
-                "${prev_awg_dir}/prev_awg.json"
-            set_permissions 0600 "${prev_awg_dir}/prev_awg.json"
-            _GCM_RECOVER_CTX[prev_awg_json]="${prev_awg_dir}/prev_awg.json"
+        -n "${_rb_awg_dir}" ]]; then
+        if [[ -r "${_rb_state_dir}/awg_active.json" ]]; then
+            copy_file "${_rb_state_dir}/awg_active.json" \
+                "${_rb_awg_dir}/prev_awg.json"
+            set_permissions 0600 "${_rb_awg_dir}/prev_awg.json"
+            _GCM_RECOVER_CTX[prev_awg_json]="${_rb_awg_dir}/prev_awg.json"
         elif command -v awg >/dev/null 2>&1; then
-            local awg_conf="${prev_awg_dir}/prev_awg.conf"
+            local _rb_awg_conf="${_rb_awg_dir}/prev_awg.conf"
             if (
                 umask 077
-                awg showconf "${GCM_IF_INET}" >"${awg_conf}" 2>/dev/null
+                awg showconf "${GCM_IF_INET}" >"${_rb_awg_conf}" 2>/dev/null
             ); then
-                _GCM_RECOVER_CTX[prev_awg_conf]="${awg_conf}"
+                _GCM_RECOVER_CTX[prev_awg_conf]="${_rb_awg_conf}"
             fi
         fi
     fi
     _GCM_RECOVER_CTX[active]=1
-    local rec_trap=""
-    gcm_push_trap "_recover_cleanup" rec_trap
-    _GCM_RECOVER_CTX[trap_handle]="${rec_trap}"
+    local _rb_trap=""
+    gcm_push_trap "_recover_cleanup" _rb_trap
+    _GCM_RECOVER_CTX[trap_handle]="${_rb_trap}"
 
-    out_api_ips=()
-    mapfile -t out_api_ips < <(fw_cached_api_ips "${state_dir}")
-    if ((${#out_api_ips[@]} == 0)); then
-        if ! is_valid_ipv4 "${host}" && _run_nft list chain \
+    _rb_api_ips=()
+    mapfile -t _rb_api_ips < <(fw_cached_api_ips "${_rb_state_dir}")
+    if ((${#_rb_api_ips[@]} == 0)); then
+        if ! is_valid_ipv4 "${_rb_host}" && _run_nft list chain \
             "${GCM_NFT_TABLE}" dns_guard >/dev/null 2>&1; then
             fw_temp_allow_boot_dns
         fi
-        mapfile -t out_api_ips < <(fw_resolve_api_ips "${state_dir}")
+        mapfile -t _rb_api_ips < <(fw_resolve_api_ips "${_rb_state_dir}")
     fi
-    ((${#out_api_ips[@]} > 0)) ||
-        die "Unable to resolve Windscribe API endpoint (${host});" \
+    ((${#_rb_api_ips[@]} > 0)) ||
+        die "Unable to resolve Windscribe API endpoint (${_rb_host});" \
             "check DNS or cached tunnels.json."
 
     rules_suspend_catchall
     dns_revert "${GCM_IF_INET}"
-    if [[ -z "${WS_CURL_RESOLVE:-}" ]] && ! is_valid_ipv4 "${host}"; then
-        local ips_csv=""
-        printf -v ips_csv '%s,' "${out_api_ips[@]}"
-        export WS_CURL_RESOLVE="${host}:${api_port}:${ips_csv%,}"
+    if [[ -z "${WS_CURL_RESOLVE:-}" ]] && ! is_valid_ipv4 "${_rb_host}"; then
+        local _rb_ips_csv=""
+        printf -v _rb_ips_csv '%s,' "${_rb_api_ips[@]}"
+        export WS_CURL_RESOLVE="${_rb_host}:${_rb_api_port}:${_rb_ips_csv%,}"
         _GCM_RECOVER_CTX[set_resolve]=1
     fi
-    fw_apply_ruleset "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}" \
-        "${api_port}" "${out_api_ips[@]}"
+    fw_apply_ruleset "${_rb_v4}" "${_rb_v6}" "${_rb_wgp2p}" \
+        "${_rb_api_port}" "${_rb_api_ips[@]}"
 }
 
 _recover_end() {

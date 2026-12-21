@@ -576,20 +576,21 @@ ws_list_awg_presets() {
         return 0
     fi
 
+    local -A auth=()
     if [[ -r "${cfg_dir}/auth.env" ]]; then
-        config_load_auth "${cfg_dir}"
+        config_load_auth "${cfg_dir}" auth
     elif [[ -r "${cfg_dir}/p2p/auth.env" ]]; then
-        config_load_auth "${cfg_dir}/p2p"
+        config_load_auth "${cfg_dir}/p2p" auth
     else
         die "Not logged in; run 'gcm login' or 'gcm p2p login'."
     fi
-    [[ -n "${SESSION_AUTH_HASH}" ]] ||
+    [[ -n "${auth[SESSION_AUTH_HASH]}" ]] ||
         die "Not logged in; run 'gcm login' or 'gcm p2p login'."
 
     local tmp_dir tmp_trap="" presets_f fetch_err=""
     gcm_mktemp_dir tmp_dir tmp_trap
     presets_f="${tmp_dir}/presets.json"
-    if ! ws_fetch_awg_params "${SESSION_AUTH_HASH}" "${presets_f}" \
+    if ! ws_fetch_awg_params "${auth[SESSION_AUTH_HASH]}" "${presets_f}" \
         fetch_err; then
         force_remove "${tmp_dir}"
         gcm_disarm_trap "${tmp_trap}"
@@ -625,7 +626,7 @@ ws_list_awg_presets() {
 
     if [[ "${WS_PROTOCOL:-wireguard}" == "amneziawg" ]]; then
         local eff_f="${tmp_dir}/effective.json"
-        ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${state_dir}" \
+        ws_resolve_awg_preset "${auth[SESSION_AUTH_HASH]}" "${state_dir}" \
             "${WS_AWG_PRESET:-}" "" "${eff_f}" 1
         jq -r "${_WS_JQ_STRIP_CTRL}"'
             "Effective: title=\(.title // "" | strip_ctrl)" +

@@ -268,16 +268,17 @@ ws_list_locations() {
     local loc_filter="${3:-}"
 
     local login_cmd=""
+    local -A auth=()
     if [[ -r "${cfg_dir}/auth.env" ]]; then
-        config_load_auth "${cfg_dir}"
+        config_load_auth "${cfg_dir}" auth
         login_cmd="$(_ws_login_cmd_for_dir "${cfg_dir}")"
     elif [[ -r "${cfg_dir}/p2p/auth.env" ]]; then
-        config_load_auth "${cfg_dir}/p2p"
+        config_load_auth "${cfg_dir}/p2p" auth
         login_cmd="gcm p2p login"
     else
         die "Not logged in; run 'gcm login' or 'gcm p2p login'."
     fi
-    [[ -n "${SESSION_AUTH_HASH}" ]] ||
+    [[ -n "${auth[SESSION_AUTH_HASH]}" ]] ||
         die "Not logged in; run 'gcm login' or 'gcm p2p login'."
 
     if ((${GCM_DRY_RUN:-0} == 1)); then
@@ -290,7 +291,7 @@ ws_list_locations() {
     pmap_f="${tmp_dir}/portmap.json"
     locs_f="${tmp_dir}/locations.json"
     srvs_f="${tmp_dir}/servers.json"
-    _ws_fetch_inventory "${SESSION_AUTH_HASH}" "${pmap_f}" "${locs_f}" \
+    _ws_fetch_inventory "${auth[SESSION_AUTH_HASH]}" "${pmap_f}" "${locs_f}" \
         "${srvs_f}" "${login_cmd}"
 
     local list_tail='
@@ -316,7 +317,8 @@ ws_list_locations() {
         | @tsv
     '
     _ws_query_inventory "-r" "${pmap_f}" "${locs_f}" "${srvs_f}" \
-        "${loc_filter}" "${req_p2p}" "${WS_IS_PREMIUM:-0}" "${list_tail}" |
+        "${loc_filter}" "${req_p2p}" "${auth[WS_IS_PREMIUM]:-0}" \
+        "${list_tail}" |
         awk -F '\t' '
             BEGIN {
                 fmt = "%-4s %-16s %-16s %-28s %-16s %-16s %-5s %s\n"
