@@ -15,10 +15,6 @@
 namespace gcm {
 namespace {
 
-const char *lookup_env(const EnvLookup &env_lookup, const char *name) {
-    return env_lookup ? env_lookup(name) : std::getenv(name);
-}
-
 template <typename Fn>
 bool parse_number(const std::string &s, Fn conv) {
     if (s.empty() || std::isspace(static_cast<unsigned char>(s[0]))) {
@@ -36,6 +32,10 @@ bool parse_number(const std::string &s, Fn conv) {
 } // namespace
 
 const char *default_env_lookup(const char *name) { return std::getenv(name); }
+
+const char *lookup_env(const EnvLookup &env_lookup, const char *name) {
+    return env_lookup ? env_lookup(name) : std::getenv(name);
+}
 
 void print_usage(std::ostream &os, const char *prog) {
     os << "Usage: " << prog << " [OPTIONS]\n"

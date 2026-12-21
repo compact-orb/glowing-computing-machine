@@ -54,7 +54,8 @@ bool reload_secrets_from_disk(
     const CliOptions &opts, ServerConfig *cfg, std::ostream &log_os,
     const EnvLookup &env_lookup = default_env_lookup);
 
-void sd_notify_state(const char *state);
+void sd_notify_state(const char *state,
+                     const EnvLookup &env_lookup = default_env_lookup);
 
 int run_daemon(const CliOptions &opts, Store &store, ServerConfig &cfg);
 

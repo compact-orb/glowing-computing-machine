@@ -16,6 +16,7 @@ constexpr std::size_t kMaxSecretFileBytes = 4096;
 using EnvLookup = std::function<const char *(const char *)>;
 
 const char *default_env_lookup(const char *name);
+const char *lookup_env(const EnvLookup &env_lookup, const char *name);
 
 struct CliOptions {
     std::string bootstrap_secret_file;
