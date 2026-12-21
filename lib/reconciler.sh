@@ -460,7 +460,9 @@ _reconcile_delta_full_tunnel() {
         if [[ -n "${INVOCATION_ID:-}" ]] &&
             command -v systemctl >/dev/null 2>&1 &&
             systemctl is-failed --quiet gcm-tunnel.service 2>/dev/null; then
-            systemctl start --no-block gcm-tunnel.service 2>/dev/null || true
+            systemctl start --no-block gcm-tunnel.service ||
+                log_warn "Failed to queue gcm-tunnel.service recovery;" \
+                    "check 'systemctl status gcm-tunnel.service'."
             return 0
         fi
         _reconcile_init_impl
@@ -695,8 +697,11 @@ gcm_cmd_connect() {
         }
         log_info "Starting gcm-tunnel.service (may take up to 240s)..."
         systemctl enable --now gcm-tunnel.service
-        systemctl start gcm-reconcile.path gcm-reconcile-watchdog.timer \
-            2>/dev/null || true
+        systemctl start gcm-reconcile.path gcm-reconcile-watchdog.timer ||
+            log_warn "Failed to start gcm-reconcile.path or" \
+                "gcm-reconcile-watchdog.timer; check" \
+                "'systemctl status gcm-reconcile.path" \
+                "gcm-reconcile-watchdog.timer'."
         if [[ -f "${GCM_CONFIG_DIR}/p2p.token" ]]; then
             systemctl start gcm-sync.service
         fi

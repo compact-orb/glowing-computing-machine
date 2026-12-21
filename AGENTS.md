@@ -69,6 +69,7 @@ Sibling checkouts may exist alongside this repo at `../<repo>`:
   ./tests/test_makefile_install.sh
   ./tests/test_ws_provision_and_reconcile.sh
   ./tests/test_interruptible_sleep.sh
+  ./tests/test_module_loading.sh
   ```
 - Full Linux test suite (requires `shellcheck`, `shfmt`, `g++`/`clang++`, `nlohmann-json`, SQLite, OpenSSL, and Boost):
   ```bash
