@@ -115,6 +115,9 @@ _assert_mode "${destdir}${localstatedir}/lib/gcm" "700" "localstatedir"
 _assert_mode "${destdir}${bindir}/gcm" "755" "gcm binary"
 _assert_mode "${destdir}${bindir}/gcm-control" "755" "gcm-control binary"
 _assert_mode "${destdir}${libdir}/common.sh" "644" "lib/common.sh"
+_assert_mode "${destdir}${libdir}/p2p_sync.sh" "644" "lib/p2p_sync.sh"
+_assert_mode "${destdir}${libdir}/p2p_lifecycle.sh" "644" \
+    "lib/p2p_lifecycle.sh"
 _assert_mode "${destdir}${sysctl_confdir}/90-gcm.conf" "644" "sysctl conf"
 _assert_mode \
     "${destdir}${nm_confdir}/90-glowing-computing-machine.conf" \
