@@ -11,7 +11,6 @@ namespace {
 
 constexpr std::size_t kMaxRequestBodyBytes = 64 * 1024;
 constexpr int kHttpReadTimeoutSec = 15;
-constexpr const char *kInternalDbErrorMessage = "Internal database error";
 // Allow one active SSE stream plus one overlapping reconnect per device.
 constexpr std::size_t kMaxSseStreamsPerDevice = 2;
 
@@ -39,13 +38,31 @@ std::optional<HttpError> check_pre_device_or_mismatch(
     return std::nullopt;
 }
 
-template <typename StoreResultT>
-HttpError store_result_to_http_error(const StoreResultT &res) {
-    return HttpError{static_cast<http::status>(res.http_status),
-                     res.error_code, res.error_message};
+http::status store_error_kind_to_http_status(StoreErrorKind kind) {
+    switch (kind) {
+    case StoreErrorKind::kInvalidInput:
+        return http::status::unprocessable_entity;
+    case StoreErrorKind::kUnauthorized:
+        return http::status::unauthorized;
+    case StoreErrorKind::kForbidden:
+        return http::status::forbidden;
+    case StoreErrorKind::kNotFound:
+        return http::status::not_found;
+    case StoreErrorKind::kConflict:
+        return http::status::conflict;
+    case StoreErrorKind::kInternal:
+    case StoreErrorKind::kNone:
+        return http::status::internal_server_error;
+    }
+    return http::status::internal_server_error;
 }
 
 } // namespace
+
+HttpError store_error_to_http_error(const StoreError &err) {
+    return HttpError{store_error_kind_to_http_status(err.kind), err.code,
+                     err.message};
+}
 
 HttpSession::HttpSession(stream_protocol::socket socket,
                          asio::any_io_executor db_exec, Store &store,
@@ -299,7 +316,7 @@ void HttpSession::handle_register(const http::request<http::string_body> &req,
                         return;
                     }
                     if (!res.ok) {
-                        self->send_error(store_result_to_http_error(res),
+                        self->send_error(store_error_to_http_error(res.error),
                                          req_id, keep_alive);
                         return;
                     }
@@ -454,14 +471,14 @@ void HttpSession::handle_endpoint(const http::request<http::string_body> &req,
                                auth.endpoint_mode, auth.revision, ep.ip,
                                ep.port, ep.mode, &out.res)) {
                     if (!out.res.ok) {
-                        err = store_result_to_http_error(out.res);
+                        err = store_error_to_http_error(out.res.error);
                     }
                 } else {
                     out.res = self->store_.update_endpoint(
                         auth.device_id, auth.token_hash, req_device_id, ep.ip,
                         ep.port, ep.mode);
                     if (!out.res.ok) {
-                        err = store_result_to_http_error(out.res);
+                        err = store_error_to_http_error(out.res.error);
                     } else if (out.res.changed && had_clients) {
                         out.snap = self->store_.get_snapshot(false);
                     }
@@ -686,7 +703,7 @@ void HttpSession::handle_unregister(
                 out.res =
                     self->store_.remove_device(auth.device_id, auth.token_hash);
                 if (!out.res.ok) {
-                    err = store_result_to_http_error(out.res);
+                    err = store_error_to_http_error(out.res.error);
                 } else if (had_clients) {
                     out.snap = self->store_.get_snapshot(false);
                 }

@@ -59,7 +59,7 @@ int main(int argc, char **argv) {
     if (opts.remove_device_id.has_value()) {
         gcm::RemoveResult res = store.remove_device(*opts.remove_device_id);
         if (!res.ok) {
-            std::cerr << "Remove failed: " << res.error_message << "\n";
+            std::cerr << "Remove failed: " << res.error.message << "\n";
             return 1;
         }
         std::cerr << "remove source=cli device=" << *opts.remove_device_id

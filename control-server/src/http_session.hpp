@@ -20,6 +20,8 @@
 
 namespace gcm {
 
+HttpError store_error_to_http_error(const StoreError &err);
+
 class HttpSession : public std::enable_shared_from_this<HttpSession> {
 public:
     HttpSession(stream_protocol::socket socket, asio::any_io_executor db_exec,

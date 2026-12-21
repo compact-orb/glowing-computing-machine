@@ -20,13 +20,14 @@ bool evaluate_unchanged_endpoint(
         return false;
     }
     if (!current_revision.has_value()) {
-        *out = build_db_error<EndpointResult>("update_endpoint",
-                                              "Failed to read meta.revision");
+        out->ok = false;
+        out->error = make_db_store_error("update_endpoint",
+                                         "Failed to read meta.revision");
         return true;
     }
     out->ok = true;
     out->changed = false;
-    out->http_status = 200;
+    out->error = {};
     out->revision = *current_revision;
     out->resolved_ip = requested_ip;
     out->resolved_port = requested_port;
@@ -41,23 +42,20 @@ bool Store::validate_register_inputs(
     EndpointMode endpoint_mode,
     RegisterResult *err_out) {
     if (!is_valid_device_id(device_id)) {
-        err_out->http_status = 422;
-        err_out->error_code = "invalid_device_id";
-        err_out->error_message = "Invalid device_id";
+        err_out->error = {StoreErrorKind::kInvalidInput, "invalid_device_id",
+                          "Invalid device_id"};
         return false;
     }
     if (!is_valid_wg_pubkey(wg_pubkey)) {
-        err_out->http_status = 422;
-        err_out->error_code = "invalid_pubkey";
-        err_out->error_message = "Invalid wg_p2p_pubkey";
+        err_out->error = {StoreErrorKind::kInvalidInput, "invalid_pubkey",
+                          "Invalid wg_p2p_pubkey"};
         return false;
     }
     std::string ep_code, ep_msg;
     if (!validate_endpoint(endpoint_ip, endpoint_port, endpoint_mode, &ep_code,
                            &ep_msg)) {
-        err_out->http_status = 422;
-        err_out->error_code = std::move(ep_code);
-        err_out->error_message = std::move(ep_msg);
+        err_out->error = {StoreErrorKind::kInvalidInput, std::move(ep_code),
+                          std::move(ep_msg)};
         return false;
     }
     return true;
@@ -76,9 +74,10 @@ Store::ExistingDeviceStatus Store::rotate_existing_device_locked(
     std::string cur_pub;
     std::string cur_ip;
     {
-        auto st = stmts_->use(PreparedStmtTable::Id::kRegisterSelectDevice);
-        if (!st || !st.bind_text(1, device_id)) {
-            *err_out = make_db_error<RegisterResult>("register_device");
+        using Sel = PreparedStmtTable::RegisterSelectDevice;
+        auto st = stmts_->register_select_device.use();
+        if (!st || !st.bind_text(Sel::Param::kDeviceId, device_id)) {
+            err_out->error = make_db_error("register_device");
             return ExistingDeviceStatus::kError;
         }
         int step = st.step();
@@ -86,24 +85,28 @@ Store::ExistingDeviceStatus Store::rotate_existing_device_locked(
             return ExistingDeviceStatus::kNotFound;
         }
         if (step != SQLITE_ROW) {
-            *err_out = make_db_error<RegisterResult>("register_device");
+            err_out->error = make_db_error("register_device");
             return ExistingDeviceStatus::kError;
         }
-        cur_pub = st.col_text(0);
-        cur_ip = st.col_text(1);
+        cur_pub = st.col_text(Sel::Col::kWgP2pPubkey);
+        cur_ip = st.col_text(Sel::Col::kAssignedIp);
     }
     if (cur_pub != wg_pubkey) {
-        err_out->http_status = 409;
-        err_out->error_code = "pubkey_mismatch";
-        err_out->error_message = "device_id bound to a different pubkey";
+        err_out->error = {StoreErrorKind::kConflict, "pubkey_mismatch",
+                          "device_id bound to a different pubkey"};
         return ExistingDeviceStatus::kError;
     }
-    auto upd = stmts_->use(PreparedStmtTable::Id::kRegisterUpdateDevice);
-    if (!upd || !upd.bind_text(1, tok_hash) ||
-        !upd.bind_optional_endpoint(2, 3, endpoint_ip, endpoint_port) ||
-        !upd.bind_text(4, mode_sv) || !upd.bind_int64(5, now) ||
-        !upd.bind_text(6, device_id) || upd.step() != SQLITE_DONE) {
-        *err_out = make_db_error<RegisterResult>("register_device");
+    using Upd = PreparedStmtTable::RegisterUpdateDevice;
+    auto upd = stmts_->register_update_device.use();
+    if (!upd || !upd.bind_text(Upd::Param::kTokenHash, tok_hash) ||
+        !upd.bind_optional_endpoint(Upd::Param::kEndpointIp,
+                                    Upd::Param::kEndpointPort, endpoint_ip,
+                                    endpoint_port) ||
+        !upd.bind_text(Upd::Param::kEndpointMode, mode_sv) ||
+        !upd.bind_int64(Upd::Param::kUpdatedAt, now) ||
+        !upd.bind_text(Upd::Param::kDeviceId, device_id) ||
+        upd.step() != SQLITE_DONE) {
+        err_out->error = make_db_error("register_device");
         return ExistingDeviceStatus::kError;
     }
     *assigned_ip_out = std::move(cur_ip);
@@ -112,20 +115,20 @@ Store::ExistingDeviceStatus Store::rotate_existing_device_locked(
 
 bool Store::check_pubkey_available_locked(const std::string &wg_pubkey,
                                           RegisterResult *err_out) {
-    auto st = stmts_->use(PreparedStmtTable::Id::kRegisterSelectPubkey);
-    if (!st || !st.bind_text(1, wg_pubkey)) {
-        *err_out = make_db_error<RegisterResult>("register_device");
+    using Stmt = PreparedStmtTable::RegisterSelectPubkey;
+    auto st = stmts_->register_select_pubkey.use();
+    if (!st || !st.bind_text(Stmt::Param::kWgP2pPubkey, wg_pubkey)) {
+        err_out->error = make_db_error("register_device");
         return false;
     }
     int step = st.step();
     if (step == SQLITE_ROW) {
-        err_out->http_status = 409;
-        err_out->error_code = "pubkey_conflict";
-        err_out->error_message = "wg_p2p_pubkey belongs to another device";
+        err_out->error = {StoreErrorKind::kConflict, "pubkey_conflict",
+                          "wg_p2p_pubkey belongs to another device"};
         return false;
     }
     if (step != SQLITE_DONE) {
-        *err_out = make_db_error<RegisterResult>("register_device");
+        err_out->error = make_db_error("register_device");
         return false;
     }
     return true;
@@ -135,20 +138,21 @@ bool Store::allocate_ip_locked(std::string *chosen_ip_out,
                                RegisterResult *err_out) {
     std::unordered_set<std::uint32_t> used_ips;
     {
-        auto st = stmts_->use(PreparedStmtTable::Id::kRegisterSelectActiveIps);
+        using Stmt = PreparedStmtTable::RegisterSelectActiveIps;
+        auto st = stmts_->register_select_active_ips.use();
         if (!st) {
-            *err_out = make_db_error<RegisterResult>("register_device");
+            err_out->error = make_db_error("register_device");
             return false;
         }
         int step = SQLITE_OK;
         while ((step = st.step()) == SQLITE_ROW) {
             std::uint32_t val = 0;
-            if (parse_ipv4(st.col_text(0), &val)) {
+            if (parse_ipv4(st.col_text(Stmt::Col::kAssignedIp), &val)) {
                 used_ips.insert(val);
             }
         }
         if (step != SQLITE_DONE) {
-            *err_out = make_db_error<RegisterResult>("register_device");
+            err_out->error = make_db_error("register_device");
             return false;
         }
     }
@@ -158,9 +162,8 @@ bool Store::allocate_ip_locked(std::string *chosen_ip_out,
             return true;
         }
     }
-    err_out->http_status = 409;
-    err_out->error_code = "ip_pool_exhausted";
-    err_out->error_message = "No free IPv4 addresses remain in subnet";
+    err_out->error = {StoreErrorKind::kConflict, "ip_pool_exhausted",
+                      "No free IPv4 addresses remain in subnet"};
     return false;
 }
 
@@ -178,39 +181,38 @@ RegisterResult Store::register_device(
 
     SecretString raw_tok(random_hex_token(32));
     if (raw_tok.empty()) {
-        out.error_code = "crypto_error";
-        out.error_message = "Failed to generate token";
+        out.error = {StoreErrorKind::kInternal, "crypto_error",
+                     "Failed to generate token"};
         return out;
     }
     std::string tok_hash = sha256_hex(raw_tok.view());
     if (tok_hash.empty()) {
-        out.http_status = 500;
-        out.error_code = "crypto_error";
-        out.error_message = "Failed to hash token";
+        out.error = {StoreErrorKind::kInternal, "crypto_error",
+                     "Failed to hash token"};
         return out;
     }
     std::string_view mode_sv = endpoint_mode_to_string(endpoint_mode);
     std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
 
     TxGuard tx(db_);
-    if (!begin_write_tx(&tx, "register_device", &out)) {
+    if (!begin_write_tx(&tx, "register_device", &out.error)) {
         return out;
     }
 
     auto commit_register = [&](bool is_new,
                                std::string assigned_ip) -> RegisterResult {
+        RegisterResult res;
         auto peers = fetch_active_peers_locked();
         if (!peers.has_value()) {
-            return make_db_error<RegisterResult>("register_device");
+            res.error = make_db_error("register_device");
+            return res;
         }
         std::int64_t rev = 0;
-        RegisterResult res;
-        if (!commit_revision_bump(&tx, "register_device", &rev, &res)) {
+        if (!commit_revision_bump(&tx, "register_device", &rev, &res.error)) {
             return res;
         }
         res.ok = true;
         res.is_new = is_new;
-        res.http_status = 200;
         res.device_id = device_id;
         res.assigned_ip = std::move(assigned_ip);
         res.token_hash = std::move(tok_hash);
@@ -241,13 +243,20 @@ RegisterResult Store::register_device(
     }
 
     {
-        auto ins = stmts_->use(PreparedStmtTable::Id::kRegisterInsertDevice);
-        if (!ins || !ins.bind_text(1, device_id) ||
-            !ins.bind_text(2, wg_pubkey) || !ins.bind_text(3, chosen_ip) ||
-            !ins.bind_optional_endpoint(4, 5, endpoint_ip, endpoint_port) ||
-            !ins.bind_text(6, mode_sv) || !ins.bind_text(7, tok_hash) ||
-            !ins.bind_int64(8, now) || ins.step() != SQLITE_DONE) {
-            return make_db_error<RegisterResult>("register_device");
+        using Ins = PreparedStmtTable::RegisterInsertDevice;
+        auto ins = stmts_->register_insert_device.use();
+        if (!ins || !ins.bind_text(Ins::Param::kDeviceId, device_id) ||
+            !ins.bind_text(Ins::Param::kWgP2pPubkey, wg_pubkey) ||
+            !ins.bind_text(Ins::Param::kAssignedIp, chosen_ip) ||
+            !ins.bind_optional_endpoint(Ins::Param::kEndpointIp,
+                                        Ins::Param::kEndpointPort, endpoint_ip,
+                                        endpoint_port) ||
+            !ins.bind_text(Ins::Param::kEndpointMode, mode_sv) ||
+            !ins.bind_text(Ins::Param::kTokenHash, tok_hash) ||
+            !ins.bind_int64(Ins::Param::kUpdatedAt, now) ||
+            ins.step() != SQLITE_DONE) {
+            out.error = make_db_error("register_device");
+            return out;
         }
     }
 
@@ -259,32 +268,33 @@ bool Store::load_verified_endpoint_state(const std::string &device_id,
                                          DeviceEndpointState *state,
                                          EndpointResult *err_out) {
     if (!stmts_) {
-        *err_out = make_db_error<EndpointResult>("update_endpoint");
+        err_out->error = make_db_error("update_endpoint");
         return false;
     }
-    auto st = stmts_->use(PreparedStmtTable::Id::kSelectDeviceEndpointState);
-    if (!st || !st.bind_text(1, device_id)) {
-        *err_out = make_db_error<EndpointResult>("update_endpoint");
+    using Stmt = PreparedStmtTable::SelectDeviceEndpointState;
+    auto st = stmts_->select_device_endpoint_state.use();
+    if (!st || !st.bind_text(Stmt::Param::kDeviceId, device_id)) {
+        err_out->error = make_db_error("update_endpoint");
         return false;
     }
     int step = st.step();
     if (step != SQLITE_ROW && step != SQLITE_DONE) {
-        *err_out = make_db_error<EndpointResult>("update_endpoint");
+        err_out->error = make_db_error("update_endpoint");
         return false;
     }
     if (step != SQLITE_ROW) {
-        set_invalid_token_error(err_out);
+        err_out->error = make_invalid_token_store_error();
         return false;
     }
-    state->token_hash = st.col_text(0);
-    state->endpoint_ip = st.col_opt_text(1);
-    state->endpoint_port = st.col_opt_int(2);
-    state->endpoint_mode = st.col_text(3, "epf");
-    state->revoked = st.col_int(4);
-    state->revision = st.col_opt_int64(5);
+    state->token_hash = st.col_text(Stmt::Col::kTokenHash);
+    state->endpoint_ip = st.col_opt_text(Stmt::Col::kEndpointIp);
+    state->endpoint_port = st.col_opt_int(Stmt::Col::kEndpointPort);
+    state->endpoint_mode = st.col_text(Stmt::Col::kEndpointMode, "epf");
+    state->revoked = st.col_int(Stmt::Col::kRevoked);
+    state->revision = st.col_opt_int64(Stmt::Col::kRevision);
     if (state->revoked != 0 ||
         !constant_time_equal_fixed(auth_token_hash, state->token_hash)) {
-        set_invalid_token_error(err_out);
+        err_out->error = make_invalid_token_store_error();
         return false;
     }
     return true;
@@ -299,17 +309,15 @@ EndpointResult Store::update_endpoint(
     EndpointMode endpoint_mode) {
     EndpointResult out;
     if (has_device_id_mismatch(req_device_id, auth_device_id)) {
-        out.http_status = 403;
-        out.error_code = kDeviceMismatchCode;
-        out.error_message = kDeviceMismatchMessage;
+        out.error = {StoreErrorKind::kForbidden, kDeviceMismatchCode,
+                     kDeviceMismatchMessage};
         return out;
     }
     std::string ep_code, ep_msg;
     if (!validate_endpoint(endpoint_ip, endpoint_port, endpoint_mode, &ep_code,
                            &ep_msg)) {
-        out.http_status = 422;
-        out.error_code = std::move(ep_code);
-        out.error_message = std::move(ep_msg);
+        out.error = {StoreErrorKind::kInvalidInput, std::move(ep_code),
+                     std::move(ep_msg)};
         return out;
     }
 
@@ -330,7 +338,7 @@ EndpointResult Store::update_endpoint(
     }
 
     TxGuard tx(db_);
-    if (!begin_write_tx(&tx, "update_endpoint", &out)) {
+    if (!begin_write_tx(&tx, "update_endpoint", &out.error)) {
         return out;
     }
 
@@ -346,8 +354,9 @@ EndpointResult Store::update_endpoint(
                 endpoint_port, endpoint_mode, &out)) {
             std::string err_msg;
             if (out.ok && !tx.commit(&err_msg)) {
-                return make_db_error<EndpointResult>("update_endpoint",
-                                                     err_msg);
+                EndpointResult err_res;
+                err_res.error = make_db_error("update_endpoint", err_msg);
+                return err_res;
             }
             return out;
         }
@@ -356,23 +365,28 @@ EndpointResult Store::update_endpoint(
     std::string_view mode_sv = endpoint_mode_to_string(endpoint_mode);
     std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
     {
-        auto upd = stmts_->use(PreparedStmtTable::Id::kUpdateEndpoint);
+        using Upd = PreparedStmtTable::UpdateEndpoint;
+        auto upd = stmts_->update_endpoint.use();
         if (!upd ||
-            !upd.bind_optional_endpoint(1, 2, endpoint_ip, endpoint_port) ||
-            !upd.bind_text(3, mode_sv) || !upd.bind_int64(4, now) ||
-            !upd.bind_text(5, auth_device_id) || upd.step() != SQLITE_DONE) {
-            return make_db_error<EndpointResult>("update_endpoint");
+            !upd.bind_optional_endpoint(Upd::Param::kEndpointIp,
+                                        Upd::Param::kEndpointPort, endpoint_ip,
+                                        endpoint_port) ||
+            !upd.bind_text(Upd::Param::kEndpointMode, mode_sv) ||
+            !upd.bind_int64(Upd::Param::kUpdatedAt, now) ||
+            !upd.bind_text(Upd::Param::kDeviceId, auth_device_id) ||
+            upd.step() != SQLITE_DONE) {
+            out.error = make_db_error("update_endpoint");
+            return out;
         }
     }
 
     std::int64_t rev = 0;
-    if (!commit_revision_bump(&tx, "update_endpoint", &rev, &out)) {
+    if (!commit_revision_bump(&tx, "update_endpoint", &rev, &out.error)) {
         return out;
     }
 
     out.ok = true;
     out.changed = true;
-    out.http_status = 200;
     out.revision = rev;
     out.resolved_ip = endpoint_ip;
     out.resolved_port = endpoint_port;
@@ -384,7 +398,7 @@ RemoveResult Store::remove_device(
     std::optional<std::string_view> required_token_hash) {
     RemoveResult out;
     TxGuard tx(db_);
-    if (!begin_write_tx(&tx, "remove_device", &out)) {
+    if (!begin_write_tx(&tx, "remove_device", &out.error)) {
         return out;
     }
 
@@ -393,53 +407,57 @@ RemoveResult Store::remove_device(
     std::string db_tok_hash;
     int revoked = 0;
     {
-        auto st = stmts_->use(PreparedStmtTable::Id::kRemoveDeviceSelect);
-        if (!st || !st.bind_text(1, device_id)) {
-            return make_db_error<RemoveResult>("remove_device");
+        using Sel = PreparedStmtTable::RemoveDeviceSelect;
+        auto st = stmts_->remove_device_select.use();
+        if (!st || !st.bind_text(Sel::Param::kDeviceId, device_id)) {
+            out.error = make_db_error("remove_device");
+            return out;
         }
         int step = st.step();
         if (step != SQLITE_ROW && step != SQLITE_DONE) {
-            return make_db_error<RemoveResult>("remove_device");
+            out.error = make_db_error("remove_device");
+            return out;
         }
         if (step != SQLITE_ROW) {
             out.found = false;
             if (required_token_hash.has_value()) {
-                set_invalid_token_error(&out);
+                out.error = make_invalid_token_store_error();
             } else {
-                out.http_status = 404;
-                out.error_code = "not_found";
-                out.error_message = "Device not found: " + device_id;
+                out.error = {StoreErrorKind::kNotFound, "not_found",
+                             "Device not found: " + device_id};
             }
             return out;
         }
-        assigned_ip = st.col_text(0);
-        pubkey = st.col_text(1);
-        db_tok_hash = st.col_text(2);
-        revoked = st.col_int(3);
+        assigned_ip = st.col_text(Sel::Col::kAssignedIp);
+        pubkey = st.col_text(Sel::Col::kWgP2pPubkey);
+        db_tok_hash = st.col_text(Sel::Col::kTokenHash);
+        revoked = st.col_int(Sel::Col::kRevoked);
     }
     if (required_token_hash.has_value() &&
         (revoked != 0 ||
          !constant_time_equal_fixed(*required_token_hash, db_tok_hash))) {
         out.found = false;
-        set_invalid_token_error(&out);
+        out.error = make_invalid_token_store_error();
         return out;
     }
 
     {
-        auto del = stmts_->use(PreparedStmtTable::Id::kRemoveDeviceDelete);
-        if (!del || !del.bind_text(1, device_id) || del.step() != SQLITE_DONE) {
-            return make_db_error<RemoveResult>("remove_device");
+        using Del = PreparedStmtTable::RemoveDeviceDelete;
+        auto del = stmts_->remove_device_delete.use();
+        if (!del || !del.bind_text(Del::Param::kDeviceId, device_id) ||
+            del.step() != SQLITE_DONE) {
+            out.error = make_db_error("remove_device");
+            return out;
         }
     }
 
     std::int64_t rev = 0;
-    if (!commit_revision_bump(&tx, "remove_device", &rev, &out)) {
+    if (!commit_revision_bump(&tx, "remove_device", &rev, &out.error)) {
         return out;
     }
 
     out.ok = true;
     out.found = true;
-    out.http_status = 200;
     out.assigned_ip = std::move(assigned_ip);
     out.pubkey_prefix = pubkey.substr(0, 8);
     out.revision = rev;
