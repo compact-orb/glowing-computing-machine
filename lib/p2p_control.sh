@@ -187,6 +187,9 @@ p2p_pick_random_port() {
     local IFS=' '
     read -r _pk_lo _pk_hi < <(_p2p_ephemeral_range)
 
+    # Avoid colliding with kernel ephemeral ports (ip_local_port_range) and
+    # privileged ports (<1024): sample [10000, lo-1] and [hi+1, 65535],
+    # falling back to [1024, lo-1] if fewer than 1000 ports remain.
     local _pk_len_low=$((_pk_lo - 10000))
     local _pk_len_high=$((65535 - _pk_hi))
     ((_pk_len_low < 0)) && _pk_len_low=0
@@ -1057,7 +1060,8 @@ p2p_sync_loop() {
         if [[ "${exit_code}" == "401" ]] ||
             [[ "${exit_code}" == "403" &&
                 "${err_body}" == *'"device_revoked"'* ]]; then
-            log_error "SSE auth rejected (HTTP ${exit_code}, id=${srv_rid})"
+            log_error "SSE auth rejected (HTTP ${exit_code}, id=${srv_rid});" \
+                "re-register via 'gcm p2p register'."
             _p2p_write_sync_state "${run_dir}" "${last_rev}" "auth_error" \
                 "${exit_code}" "${srv_rid}"
             force_remove "${tmp_dir}"
@@ -1207,7 +1211,8 @@ _p2p_unregister_impl() {
         gcm_disarm_trap "${tmp_trap}"
     else
         log_warn "Local-only unregister: remove '${dev_label}' on the" \
-            "control server via 'gcm-control --remove ${dev_label}'."
+            "control server via 'sudo -u gcm-control gcm-control --db" \
+            "/var/lib/gcm-control/control.db --remove ${dev_label}'."
     fi
 
     if command -v systemctl >/dev/null 2>&1; then
@@ -1278,6 +1283,7 @@ _p2p_unregister_impl() {
         declare -F _app_sync_root_nft >/dev/null 2>&1; then
         _app_sync_root_nft "${cfg_dir}"
     fi
+    local IFS=' '
     log_info "Cleaned local P2P state: ${cleaned[*]}"
 }
 

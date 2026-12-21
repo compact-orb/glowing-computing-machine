@@ -478,4 +478,18 @@ if [[ -e "${apps_dir}/torrent.pending" ||
     exit 1
 fi
 
+# === Test 8: gcm app up/down help flags ===
+for help_flag in --help -h help; do
+    up_help="$(
+        "${REPO_ROOT}/bin/gcm" app up "${help_flag}"
+    )"
+    _assert_eq "Usage: gcm app up <name>" "${up_help}" \
+        "gcm app up ${help_flag} prints usage"
+    down_help="$(
+        "${REPO_ROOT}/bin/gcm" app down "${help_flag}"
+    )"
+    _assert_eq "Usage: gcm app down <name>" "${down_help}" \
+        "gcm app down ${help_flag} prints usage"
+done
+
 printf 'PASS: apps_pf.sh unit tests verified.\n'

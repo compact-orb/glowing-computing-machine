@@ -7,6 +7,7 @@ readonly _GCM_WS_API_LOADED=1
 readonly WS_APP_VER="2.26.4"
 readonly WS_AWG_VER="2.0.0"
 readonly WS_PLATFORM="linux_deb_x64_cli"
+# Upstream Windscribe public API signing salt for secure_token_sig.
 readonly WS_SIG_TOKEN="if_you_copy_this_you_might_die_a_painful_death"
 readonly _WS_JQ_STRIP_CTRL='
     def strip_ctrl:

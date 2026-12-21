@@ -294,6 +294,8 @@ _app_apply_ns_nft() {
     batch+=" { type filter hook forward priority -10; policy drop; }"$'\n'
     batch+="flush chain inet gcm_app forward"$'\n'
 
+    # Mitigate CVE-2019-14899 spoofing: drop non-local packets targeting ws_v4
+    # that arrive on any interface other than ws-pf.
     batch+="add rule inet gcm_app wg_raw_pre iifname != \"ws-pf\""
     batch+=" ip daddr ${ws_v4} fib saddr type != local counter drop"$'\n'
 
@@ -572,6 +574,7 @@ _app_up() {
     _ns_ip "${ns}" addr add "${ws_v4}" dev ws-pf
     _ns_ip "${ns}" link set ws-pf mtu "${outer_mtu}" up
     _ns_ip "${ns}" route replace default dev ws-pf
+    # Fail-closed fallback: drop traffic if ws-pf goes down or loses its route.
     _ns_ip "${ns}" route replace blackhole default metric 10000
 
     local vp_mtu=""
@@ -587,6 +590,7 @@ _app_up() {
         _run_ip link set "${vp_if}" up
     fi
     _run_sysctl -w "net.ipv4.conf.${vp_if}.forwarding=1" >/dev/null
+    # Allow host loopback (127.0.0.1) DNAT traffic to traverse vp_<slot>.
     _run_sysctl -w "net.ipv4.conf.${vp_if}.route_localnet=1" >/dev/null
     if ((allow_p2p == 1)) &&
         _run_ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
@@ -1032,6 +1036,11 @@ gcm_cmd_app() {
     shift
     case "${action}" in
     down)
+        if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ||
+            "${1:-}" == "help" ]]; then
+            printf 'Usage: gcm app down <name>\n'
+            return 0
+        fi
         (($# == 1)) || die "Usage: gcm app down <name>"
         with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" _app_down "$1"
         ;;
@@ -1047,6 +1056,11 @@ gcm_cmd_app() {
         _app_status
         ;;
     up)
+        if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ||
+            "${1:-}" == "help" ]]; then
+            printf 'Usage: gcm app up <name>\n'
+            return 0
+        fi
         (($# == 1)) || die "Usage: gcm app up <name>"
         _app_up "$1"
         ;;

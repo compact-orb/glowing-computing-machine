@@ -420,6 +420,10 @@ sync_rc=0
 wait "${sync_pid}" || sync_rc=$?
 _assert_eq "78" "${sync_rc}" "sync exits 78 on HTTP 401"
 sync_pid=""
+grep -Fq "SSE auth rejected (HTTP 401, id=" "${tmp_dir}/sync.log" ||
+    die "Missing HTTP 401 SSE auth rejected prefix in sync.log"
+grep -Fq "gcm p2p register" "${tmp_dir}/sync.log" ||
+    die "Missing 'gcm p2p register' hint on HTTP 401 SSE auth error"
 
 # Legacy 403 device_revoked without trailing newline still exits 78.
 legacy_rc=0
@@ -428,6 +432,10 @@ CREDENTIALS_DIRECTORY="${cred_dir}" p2p_sync_loop "${cfg_dir}" \
 _assert_eq "78" "${legacy_rc}" "sync exits 78 on legacy 403 device_revoked"
 _assert_eq "403" "$(jq -r '.http_code' "${sync_run}/state.json")" \
     "legacy 403 http_code recorded"
+grep -Fq "SSE auth rejected (HTTP 403, id=" "${tmp_dir}/sync_legacy.log" ||
+    die "Missing HTTP 403 SSE auth rejected prefix in sync_legacy.log"
+grep -Fq "gcm p2p register" "${tmp_dir}/sync_legacy.log" ||
+    die "Missing 'gcm p2p register' hint on legacy 403 SSE auth error"
 
 # 5) Security & validation negative checks.
 bad_delim_snap="$(
@@ -768,6 +776,25 @@ _p2p_unregister_impl "${cfg_dir}" "${state_dir}" 0 >/dev/null 2>&1
 [[ ! -e "${cfg_dir}/p2p.env" && ! -e "${cfg_dir}/p2p.token" &&
     ! -e "${cfg_dir}/wg_p2p.key" && ! -e "${state_dir}/p2p_port" ]] ||
     die "Remote unregister left local P2P files behind"
+
+# Local-only unregister logs full gcm-control --remove hint and single-line
+# cleaned paths even under IFS=$'\n\t', without mutating caller IFS.
+printf 'P2P_DEVICE_ID=host-local\n' >"${cfg_dir}/p2p.env"
+unreg_local_log="${tmp_dir}/unreg_local.log"
+IFS=$'\n\t'
+_p2p_unregister_impl "${cfg_dir}" "${state_dir}" 1 >"${unreg_local_log}" 2>&1
+_assert_eq $'\n\t' "${IFS}" "unregister preserves caller IFS"
+expected_rm_cmd="sudo -u gcm-control gcm-control --db"
+expected_rm_cmd+=" /var/lib/gcm-control/control.db --remove host-local"
+grep -Fq "${expected_rm_cmd}" "${unreg_local_log}" ||
+    die "Missing sudo/db gcm-control --remove hint: $(<"${unreg_local_log}")"
+cleaned_line="$(grep -F "Cleaned local P2P state:" "${unreg_local_log}")"
+[[ "${cleaned_line}" == *"${cfg_dir}/p2p.env ${cfg_dir}/p2p.token"* ]] ||
+    die "Cleaned local P2P state not space-joined: ${cleaned_line}"
+if grep -Evq '^\[' "${unreg_local_log}"; then
+    die "Unprefixed continuation line in unregister log:" \
+        "$(<"${unreg_local_log}")"
+fi
 
 # 8) Regression: P2P remote HTTP error handlers sanitize OSC/control bytes.
 (
