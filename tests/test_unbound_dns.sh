@@ -461,4 +461,47 @@ if [[ -e "${fp_file}" ]]; then
     exit 1
 fi
 
+# === Test 11: Stage helpers (_unbound_compute_input_fp/sync/resolvectl) ===
+rm -f "${GCM_UNBOUND_CONF}"
+fp_a="$(_unbound_compute_input_fp "ws-inet" "10.255.255.1" 0 \
+    "${GCM_CONFIG_DIR}" "${peers_dot}" "eth0" "inv-1")"
+fp_b="$(_unbound_compute_input_fp "ws-inet" "10.255.255.1" 0 \
+    "${GCM_CONFIG_DIR}" "${peers_dot}" "eth0" "inv-1")"
+_assert_eq "${fp_a}" "${fp_b}" "input fingerprint is deterministic"
+
+fp_c="$(_unbound_compute_input_fp "ws-inet" "10.255.255.1" 0 \
+    "${GCM_CONFIG_DIR}" "${peers_dot}" "eth0" "inv-2")"
+if [[ "${fp_a}" == "${fp_c}" ]]; then
+    printf 'FAIL: input fingerprint did not change on resolved_id change\n' >&2
+    exit 1
+fi
+
+fp_ovr="$(_unbound_compute_input_fp "ws-inet" "10.255.255.1" 0 \
+    "${GCM_CONFIG_DIR}" "${peers_dot}" "eth0" "inv-1" "server:\n")"
+if [[ "${fp_a}" == "${fp_ovr}" ]]; then
+    printf 'FAIL: input fingerprint ignored explicit conf_body override\n' >&2
+    exit 1
+fi
+
+_reset_log
+sync_changed=0
+_unbound_sync_conf_file "server:" sync_changed
+_assert_eq "1" "${sync_changed}" "sync_conf_file marks new file changed"
+_assert_contains "$(<"${call_log}")" "unbound-checkconf" \
+    "sync_conf_file validates via unbound-checkconf"
+
+_reset_log
+_unbound_sync_conf_file "server:" sync_changed
+_assert_eq "0" "${sync_changed}" "sync_conf_file marks identical file unchanged"
+_assert_not_contains "$(<"${call_log}")" "unbound-checkconf" \
+    "sync_conf_file skips unbound-checkconf when unchanged"
+
+_reset_log
+_unbound_apply_resolvectl "wg-p2p" "mesh.example"
+log_body="$(<"${call_log}")"
+_assert_contains "${log_body}" "resolvectl domain wg-p2p ~mesh.example" \
+    "apply_resolvectl configures split-DNS on wg-p2p"
+_assert_contains "${log_body}" "resolvectl default-route wg-p2p no" \
+    "apply_resolvectl disables default-route on wg-p2p"
+
 printf 'PASS: unbound_dns.sh and find_peers_json unit tests verified.\n'

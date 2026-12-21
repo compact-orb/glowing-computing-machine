@@ -378,4 +378,79 @@ _assert_eq "203.0.113.5:51900" \
     "$("${real_jq}" -r '.direct_wan.endpoint' <<<"${status_fb}")" \
     "direct_wan reads p2p_endpoint fixture"
 
+# === Test 8: Direct stage helper unit tests (zero jq spawns) ===
+_reset_jq_count
+# shellcheck disable=SC2034
+declare -A st_ok=(
+    [p2p_mode]="full_tunnel"
+    [ws_protocol]="amneziawg"
+    [ws_inet_enabled]="true"
+    [ws_inet_up]="true"
+    [ws_inet_kind]="amneziawg"
+    [ws_p2p_up]="true"
+    [ws_p2p_kind]="amneziawg"
+    [wg_p2p_up]="true"
+    [awg_module_loaded]="true"
+    [fw_table_present]="true"
+    [fw_api_ips_count]="0"
+    [fw_rule_count]="9"
+    [fw_has_pref600]="true"
+    [dns_stub_ok]="true"
+    [dns_ws_inet]="DNS Servers: 127.0.0.53"
+    [sync_status]="ok"
+    [sync_http_code]="200"
+    [direct_port]="0"
+    [direct_endpoint]=""
+    [wg_p2p_port]="51822"
+)
+_doctor_check_awg_runtime st_ok
+_doctor_check_full_tunnel st_ok
+_doctor_check_sync_and_dns st_ok
+_assert_eq 0 "$(_jq_count)" "direct doctor helpers spawn zero jq"
+
+st_bad_awg_rc=0
+st_ok[awg_module_loaded]="false"
+st_bad_awg_err="$(_doctor_check_awg_runtime st_ok 2>&1)" || st_bad_awg_rc=$?
+_assert_eq 1 "${st_bad_awg_rc}" "awg runtime fails when module unloaded"
+_assert_contains "${st_bad_awg_err}" "amneziawg kernel module is not loaded." \
+    "awg runtime logs unloaded module"
+st_ok[awg_module_loaded]="true"
+
+st_bad_ft_rc=0
+st_ok[fw_has_pref600]="false"
+st_bad_ft_err="$(_doctor_check_full_tunnel st_ok 2>&1)" || st_bad_ft_rc=$?
+_assert_eq 1 "${st_bad_ft_rc}" "full tunnel fails without pref 600"
+_assert_contains "${st_bad_ft_err}" \
+    "Catch-all policy rule pref 600 is absent;" \
+    "full tunnel logs missing pref 600"
+
+# shellcheck disable=SC2034
+declare -A st_p2p=(
+    [p2p_mode]="ws_p2p_only"
+    [ws_protocol]="amneziawg"
+    [ws_inet_up]="false"
+    [ws_p2p_up]="true"
+    [ws_p2p_kind]="wireguard"
+    [wg_p2p_up]="true"
+    [fw_rule_count]="2"
+    [direct_port]="0"
+    [direct_endpoint]=""
+    [wg_p2p_port]="0"
+)
+st_bad_p2p_rc=0
+st_bad_p2p_err="$(_doctor_check_p2p_only st_p2p 2>&1)" || st_bad_p2p_rc=$?
+_assert_eq 1 "${st_bad_p2p_rc}" "ws_p2p_only fails on wrong ws-p2p awg kind"
+_assert_contains "${st_bad_p2p_err}" \
+    "ws-p2p link kind is 'wireguard', expected amneziawg." \
+    "ws_p2p_only reports wrong kind"
+
+st_sync_rc=0
+st_ok[sync_status]="backoff"
+# shellcheck disable=SC2034
+st_ok[sync_http_code]="503"
+st_sync_err="$(_doctor_check_sync_and_dns st_ok 2>&1)" || st_sync_rc=$?
+_assert_eq 0 "${st_sync_rc}" "backoff status warns without failing"
+_assert_contains "${st_sync_err}" "gcm-sync is in backoff (HTTP 503)." \
+    "sync helper logs backoff warning"
+
 printf 'PASS: status_doctor.sh jq consolidation tests verified.\n'
