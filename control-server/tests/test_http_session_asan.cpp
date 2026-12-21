@@ -355,9 +355,10 @@ void test_keep_alive_and_eof_close() {
     gcm::stream_protocol::socket client_sock(ioc);
     gcm::asio::local::connect_pair(server_sock, client_sock);
 
+    auto router = gcm::HttpRouter::create(ioc.get_executor(), fx.store, hub,
+                                          cfg, limiter);
     auto sess = std::make_shared<gcm::HttpSession>(
-        std::move(server_sock), ioc.get_executor(), fx.store, hub, cfg,
-        limiter, active);
+        std::move(server_sock), hub, cfg, std::move(router), active);
     CHECK(*active == 1);
     CHECK(!sess->is_closed());
     sess->start();
@@ -426,14 +427,16 @@ void test_sse_cache_miss_retry_paths() {
         auto &hub = *hub_ptr;
         gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
 
+        auto router = gcm::HttpRouter::create(db_ioc.get_executor(), fx.store,
+                                              hub, cfg, limiter);
+
         auto send_events_req = [&](const std::string &token,
                                    const char *req_id) {
             gcm::stream_protocol::socket server_sock(io_ioc);
             gcm::stream_protocol::socket client_sock(io_ioc);
             gcm::asio::local::connect_pair(server_sock, client_sock);
             auto sess = std::make_shared<gcm::HttpSession>(
-                std::move(server_sock), db_ioc.get_executor(), fx.store, hub,
-                cfg, limiter);
+                std::move(server_sock), hub, cfg, router);
             sess->start();
             std::string req =
                 "GET /v1/events HTTP/1.1\r\n"
@@ -533,9 +536,10 @@ void test_sse_cache_miss_retry_paths() {
         gcm::stream_protocol::socket server_sock(io_ioc);
         gcm::stream_protocol::socket client_sock(io_ioc);
         gcm::asio::local::connect_pair(server_sock, client_sock);
+        auto router = gcm::HttpRouter::create(db_ioc.get_executor(), fx.store,
+                                              hub, cfg, limiter);
         auto sess = std::make_shared<gcm::HttpSession>(
-            std::move(server_sock), db_ioc.get_executor(), fx.store, hub, cfg,
-            limiter);
+            std::move(server_sock), hub, cfg, std::move(router));
         sess->start();
 
         std::string req =
@@ -808,6 +812,8 @@ void test_http_session_closed_state() {
     gcm::KeyedRateLimiter limiter(0.0, 100.0);
     auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), fx.store, cfg);
     auto &hub = *hub_ptr;
+    auto router = gcm::HttpRouter::create(ioc.get_executor(), fx.store, hub,
+                                          cfg, limiter);
 
     // 1. Non-keep-alive response sets HttpSession::is_closed().
     {
@@ -815,8 +821,7 @@ void test_http_session_closed_state() {
         gcm::stream_protocol::socket client_sock(ioc);
         gcm::asio::local::connect_pair(server_sock, client_sock);
         auto sess = std::make_shared<gcm::HttpSession>(
-            std::move(server_sock), ioc.get_executor(), fx.store, hub, cfg,
-            limiter);
+            std::move(server_sock), hub, cfg, router);
         CHECK(!sess->is_closed());
         sess->start();
 
@@ -847,8 +852,7 @@ void test_http_session_closed_state() {
         gcm::stream_protocol::socket client_sock(ioc);
         gcm::asio::local::connect_pair(server_sock, client_sock);
         auto sess = std::make_shared<gcm::HttpSession>(
-            std::move(server_sock), ioc.get_executor(), fx.store, hub, cfg,
-            limiter);
+            std::move(server_sock), hub, cfg, router);
         sess->start();
         client_sock.close();
         ioc.restart();
@@ -862,8 +866,7 @@ void test_http_session_closed_state() {
         gcm::stream_protocol::socket client_sock(ioc);
         gcm::asio::local::connect_pair(server_sock, client_sock);
         auto sess = std::make_shared<gcm::HttpSession>(
-            std::move(server_sock), ioc.get_executor(), fx.store, hub, cfg,
-            limiter);
+            std::move(server_sock), hub, cfg, router);
         sess->start();
 
         std::string req =
@@ -942,9 +945,10 @@ void test_http_session_write_timeout() {
         }
         server_sock.non_blocking(false);
 
+        auto router = gcm::HttpRouter::create(ioc.get_executor(), fx.store, hub,
+                                              cfg, limiter);
         auto sess = std::make_shared<gcm::HttpSession>(
-            std::move(server_sock), ioc.get_executor(), fx.store, hub, cfg,
-            limiter, active);
+            std::move(server_sock), hub, cfg, std::move(router), active);
         std::weak_ptr<gcm::HttpSession> weak_sess = sess;
         CHECK(*active == 1);
         sess->start();
@@ -997,9 +1001,10 @@ void test_http_session_write_timeout() {
         gcm::stream_protocol::socket client_sock(ioc);
         gcm::asio::local::connect_pair(server_sock, client_sock);
 
+        auto router = gcm::HttpRouter::create(ioc.get_executor(), fx.store, hub,
+                                              cfg, limiter);
         auto sess = std::make_shared<gcm::HttpSession>(
-            std::move(server_sock), ioc.get_executor(), fx.store, hub, cfg,
-            limiter, active);
+            std::move(server_sock), hub, cfg, std::move(router), active);
         std::weak_ptr<gcm::HttpSession> weak_sess = sess;
         CHECK(*active == 1);
         sess->start();

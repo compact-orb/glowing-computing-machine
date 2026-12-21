@@ -25,9 +25,9 @@ if [[ -z "${_GCM_CONFIG_LOADED:-}" ]]; then
     # shellcheck source=../lib/config.sh
     source "${GCM_LIB_DIR}/config.sh"
 fi
-if [[ -z "${_GCM_ROUTING_FW_LOADED:-}" ]]; then
-    # shellcheck source=../lib/routing_fw.sh
-    source "${GCM_LIB_DIR}/routing_fw.sh"
+if [[ -z "${_GCM_NET_EXEC_LOADED:-}" ]]; then
+    # shellcheck source=../lib/net_exec.sh
+    source "${GCM_LIB_DIR}/net_exec.sh"
 fi
 
 readonly GCM_APPS_RUN_DIR="${GCM_APPS_RUN_DIR:-/run/gcm/apps}"

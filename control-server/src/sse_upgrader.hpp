@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -28,10 +29,26 @@ struct SseUpgradeHandoff {
 
 using SseHandoffCallback = std::function<void(SseUpgradeHandoff)>;
 
-class SseUpgrader {
+class SseUpgrader : public std::enable_shared_from_this<SseUpgrader> {
+private:
+    struct PassKey {
+        explicit PassKey() = default;
+    };
+
 public:
-    SseUpgrader(asio::any_io_executor db_exec, Store &store, SseHub &hub,
-                const ServerConfig &cfg, KeyedRateLimiter &limiter);
+    static std::shared_ptr<SseUpgrader> create(asio::any_io_executor db_exec,
+                                               Store &store, SseHub &hub,
+                                               const ServerConfig &cfg,
+                                               KeyedRateLimiter &limiter);
+
+    SseUpgrader(PassKey, asio::any_io_executor db_exec, Store &store,
+                SseHub &hub, const ServerConfig &cfg,
+                KeyedRateLimiter &limiter);
+
+    SseUpgrader(const SseUpgrader &) = delete;
+    SseUpgrader &operator=(const SseUpgrader &) = delete;
+    SseUpgrader(SseUpgrader &&) = delete;
+    SseUpgrader &operator=(SseUpgrader &&) = delete;
 
     std::optional<std::string_view> check_sse_capacity(
         const std::string &device_id) const;

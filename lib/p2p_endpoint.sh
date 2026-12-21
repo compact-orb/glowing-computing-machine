@@ -25,9 +25,13 @@ if [[ -z "${_GCM_CONFIG_LOADED:-}" ]]; then
     # shellcheck source=../lib/config.sh
     source "${GCM_LIB_DIR}/config.sh"
 fi
-if [[ -z "${_GCM_WS_API_LOADED:-}" ]]; then
-    # shellcheck source=../lib/windscribe_api.sh
-    source "${GCM_LIB_DIR}/windscribe_api.sh"
+if [[ -z "${_GCM_WS_HTTP_LOADED:-}" ]]; then
+    # shellcheck source=../lib/ws_http.sh
+    source "${GCM_LIB_DIR}/ws_http.sh"
+fi
+if [[ -z "${_GCM_ROUTING_FW_LOADED:-}" ]]; then
+    # shellcheck source=../lib/routing_fw.sh
+    source "${GCM_LIB_DIR}/routing_fw.sh"
 fi
 if [[ -z "${_GCM_WG_LINK_LOADED:-}" ]]; then
     # shellcheck source=../lib/wg_link.sh

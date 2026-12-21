@@ -7,8 +7,6 @@ source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 
 test_require_tools jq
 
-test_init_sandbox
-
 assert_unset() {
     local var="$1" msg="$2"
     if declare -p "${var}" >/dev/null 2>&1; then
@@ -585,6 +583,104 @@ EOF
     _assert_eq "0" "$(grep -c '^dns_apply|' "${ops_log}")" \
         "full_tunnel leaves dns_apply to caller"
     _assert_eq "4" "${#sync_q[@]}" "full_tunnel queues deferred p2p sync"
+)
+
+# === Test 8: Non-fatal warnings on failed systemctl starts ===
+(
+    # shellcheck source=../lib/common.sh
+    source "${REPO_ROOT}/lib/common.sh"
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/windscribe_api.sh
+    source "${REPO_ROOT}/lib/windscribe_api.sh"
+    # shellcheck source=../lib/reconciler.sh
+    source "${REPO_ROOT}/lib/reconciler.sh"
+
+    gcm_init_traps
+    tmp_dir=""
+    gcm_mktemp_dir tmp_dir
+    cfg_dir="${tmp_dir}/cfg"
+    state_dir="${tmp_dir}/state"
+    create_directory "${cfg_dir}" "${state_dir}"
+    printf 'tok\n' >"${cfg_dir}/p2p.token"
+
+    sc_log="${tmp_dir}/systemctl.log"
+    err_f="${tmp_dir}/err.log"
+
+    # 8a) gcm_cmd_connect warns when reconcile units fail to start, preserves
+    # systemctl stderr, returns 0, and still starts gcm-sync.service.
+    export GCM_CONFIG_DIR="${cfg_dir}"
+    export GCM_DRY_RUN=0
+    require_root() { return 0; }
+    systemctl() {
+        local IFS=' '
+        printf '%s\n' "$*" >>"${sc_log}"
+        local want="start gcm-reconcile.path gcm-reconcile-watchdog.timer"
+        if [[ "$*" == "${want}" ]]; then
+            printf 'mock-reconcile-start-error\n' >&2
+            return 1
+        fi
+        return 0
+    }
+
+    : >"${sc_log}"
+    rc=0
+    gcm_cmd_connect >/dev/null 2>"${err_f}" || rc=$?
+    _assert_eq "0" "${rc}" "gcm_cmd_connect returns 0 on reconcile start error"
+    err_txt="$(<"${err_f}")"
+    [[ "${err_txt}" == *"WARNING:"* &&
+        "${err_txt}" == *"gcm-reconcile.path"* &&
+        "${err_txt}" == *"gcm-reconcile-watchdog.timer"* &&
+        "${err_txt}" == *"systemctl status"* ]] || {
+        printf 'FAIL [gcm_cmd_connect warning]: %s\n' "${err_txt}" >&2
+        exit 1
+    }
+    [[ "${err_txt}" == *"mock-reconcile-start-error"* ]] || {
+        printf 'FAIL [gcm_cmd_connect stderr]: %s\n' "${err_txt}" >&2
+        exit 1
+    }
+    _assert_eq "1" "$(grep -cFx "start gcm-sync.service" "${sc_log}")" \
+        "gcm_cmd_connect still starts gcm-sync.service after warning"
+
+    # 8b) _reconcile_delta_full_tunnel warns when gcm-tunnel.service fails to
+    # queue, preserves systemctl stderr, returns 0, and skips _reconcile_init.
+    _wg_link_exists() { return 1; }
+    _reconcile_init_impl() {
+        printf 'init_called\n' >>"${sc_log}"
+    }
+    systemctl() {
+        local IFS=' '
+        printf '%s\n' "$*" >>"${sc_log}"
+        if [[ "$1" == "is-failed" ]]; then
+            return 0
+        fi
+        if [[ "$*" == "start --no-block gcm-tunnel.service" ]]; then
+            printf 'mock-tunnel-start-error\n' >&2
+            return 1
+        fi
+        return 0
+    }
+
+    : >"${sc_log}"
+    rc=0
+    INVOCATION_ID="test-inv" _reconcile_delta_full_tunnel "${cfg_dir}" \
+        "${state_dir}" "wireguard" "hash1" "reinit" "sync" 0 \
+        >/dev/null 2>"${err_f}" || rc=$?
+    _assert_eq "0" "${rc}" \
+        "_reconcile_delta_full_tunnel returns 0 on start error"
+    err_txt="$(<"${err_f}")"
+    [[ "${err_txt}" == *"WARNING:"* &&
+        "${err_txt}" == *"gcm-tunnel.service"* &&
+        "${err_txt}" == *"systemctl status gcm-tunnel.service"* ]] || {
+        printf 'FAIL [delta full_tunnel warning]: %s\n' "${err_txt}" >&2
+        exit 1
+    }
+    [[ "${err_txt}" == *"mock-tunnel-start-error"* ]] || {
+        printf 'FAIL [delta full_tunnel stderr]: %s\n' "${err_txt}" >&2
+        exit 1
+    }
+    _assert_eq "0" "$(grep -cFx "init_called" "${sc_log}")" \
+        "_reconcile_delta_full_tunnel does not fall through to init"
 )
 
 printf 'PASS: ws_provision and reconciler helper unit tests verified.\n'

@@ -505,6 +505,42 @@ bench_max_ms="${GCM_BENCH_MAX_MS:-2000}"
         "_p2p_register_commit seeds last_event_id"
     _assert_eq "${cm_snap}" "$(<"${cm_sync_run}/peers.json")" \
         "_p2p_register_commit seeds run peers.json"
+
+    # 11d) _p2p_register_post_sync warns on failed gcm-reconcile.service start,
+    # preserves systemctl stderr, returns 0, and still syncs apps root nft.
+    (
+        ps_err="${unit_dir}/post_sync.err"
+        ps_log="${unit_dir}/post_sync.log"
+        systemctl() {
+            local IFS=' '
+            if [[ "$1" == "is-active" ]]; then
+                return 0
+            fi
+            if [[ "$*" == "start --no-block gcm-reconcile.service" ]]; then
+                printf 'mock-p2p-reconcile-error\n' >&2
+                return 1
+            fi
+            return 0
+        }
+        _p2p_sync_apps_root_nft() {
+            printf 'sync_nft|%s|%s\n' "$1" "$2" >>"${ps_log}"
+        }
+
+        : >"${ps_log}"
+        ps_rc=0
+        _p2p_register_post_sync "${cm_cfg}" 2>"${ps_err}" || ps_rc=$?
+        _assert_eq "0" "${ps_rc}" \
+            "_p2p_register_post_sync returns 0 on reconcile start error"
+        ps_txt="$(<"${ps_err}")"
+        [[ "${ps_txt}" == *"WARNING:"* &&
+            "${ps_txt}" == *"gcm-reconcile.service"* &&
+            "${ps_txt}" == *"systemctl status gcm-reconcile.service"* ]] ||
+            die "Missing post_sync warning: ${ps_txt}"
+        [[ "${ps_txt}" == *"mock-p2p-reconcile-error"* ]] ||
+            die "Missing post_sync systemctl stderr: ${ps_txt}"
+        _assert_eq "sync_nft|${cm_cfg}|1" "$(<"${ps_log}")" \
+            "_p2p_register_post_sync still calls _p2p_sync_apps_root_nft"
+    )
 )
 
 printf 'All test_p2p_control.sh tests passed.\n'
