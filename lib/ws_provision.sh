@@ -160,9 +160,18 @@ ws_provision_parse_tunnel() {
     local _wsp_cidr_v4 _wsp_cidr_v6="" _wsp_ip_v4 _wsp_ip_v6="" _wsp_s4=0
     local _wsp_mtu _wsp_allowed="0.0.0.0/0" _wsp_eff_v6=0
 
-    _wsp_ep="$(jq -r '.endpoint_ip // empty' "${_wsp_node}")"
-    _wsp_port="$(jq -r '.port // empty' "${_wsp_node}")"
-    _wsp_key="$(jq -r '.wg_pubkey // empty' "${_wsp_node}")"
+    local -A _wsp_node_kv=()
+    jq_read_kv_map _wsp_node_kv '{
+        ep: (.endpoint_ip // ""),
+        port: (.port // ""),
+        key: (.wg_pubkey // ""),
+        srv_v6: (.srv_ipv6 // 0)
+    }' "${_wsp_node}" ||
+        _ws_provision_die_field "${_wsp_ctx}" "node JSON" "" 0
+
+    _wsp_ep="${_wsp_node_kv[ep]:-}"
+    _wsp_port="${_wsp_node_kv[port]:-}"
+    _wsp_key="${_wsp_node_kv[key]:-}"
     if [[ "${_wsp_proto}" == "amneziawg" && -n "${_wsp_awg}" &&
         -r "${_wsp_awg}" ]]; then
         _wsp_s4="$(jq -r '.s4 // 0' "${_wsp_awg}")"
@@ -176,15 +185,24 @@ ws_provision_parse_tunnel() {
         _ws_provision_die_field "${_wsp_ctx}" "wg_pubkey" "" 0
 
     if ((_wsp_allow_v6 == 1)); then
-        _wsp_srv_v6="$(jq -r '.srv_ipv6 // 0' "${_wsp_node}")"
+        _wsp_srv_v6="${_wsp_node_kv[srv_v6]:-0}"
         [[ "${_wsp_srv_v6}" =~ ^[01]$ ]] ||
             _ws_provision_die_field "${_wsp_ctx}" "srv_ipv6" "${_wsp_srv_v6}" 1
     else
         _wsp_srv_v6=0
     fi
 
+    local -A _wsp_init_kv=()
+    jq_read_kv_map _wsp_init_kv '{
+        dns: (.data.config.DNS // "10.255.255.1"),
+        psk: (.data.config.PresharedKey // ""),
+        cidr_v4: (.data.config.HashedCIDR[0] // ""),
+        cidr_v6: (.data.config.HashedCIDRv6[0] // "")
+    }' "${_wsp_init}" ||
+        _ws_provision_die_field "${_wsp_ctx}" "WgConfigs/init JSON" "" 0
+
     if [[ "${_wsp_dns_mode}" != "none" ]]; then
-        _wsp_dns="$(jq -r '.data.config.DNS // "10.255.255.1"' "${_wsp_init}")"
+        _wsp_dns="${_wsp_init_kv[dns]:-10.255.255.1}"
         _wsp_dns="${_wsp_dns%%,*}"
         [[ -n "${_wsp_dns}" ]] || _wsp_dns="10.255.255.1"
         if [[ "${_wsp_dns_mode}" == "any" && "${_wsp_dns}" == *:* ]]; then
@@ -200,12 +218,12 @@ ws_provision_parse_tunnel() {
         fi
     fi
 
-    _wsp_psk="$(jq -r '.data.config.PresharedKey // empty' "${_wsp_init}")"
+    _wsp_psk="${_wsp_init_kv[psk]:-}"
     is_valid_b64_key "${_wsp_psk}" ||
         _ws_provision_die_field "${_wsp_ctx}" "PresharedKey" "" 0
 
     [[ -n "${_wsp_pub}" ]] || die "Missing WireGuard public key."
-    _wsp_cidr_v4="$(jq -r '.data.config.HashedCIDR[0]' "${_wsp_init}")"
+    _wsp_cidr_v4="${_wsp_init_kv[cidr_v4]:-}"
     _wsp_ip_v4="$(derive_hashed_ip "${_wsp_pub}" "${_wsp_cidr_v4}")"
     _wsp_mtu="$(wg_compute_outer_mtu "${_wsp_ep}" "${_wsp_mark}" "${_wsp_s4}")"
 
@@ -214,8 +232,7 @@ ws_provision_parse_tunnel() {
             log_warn "ws-inet outer MTU ${_wsp_mtu} < ${_GCM_MIN_MTU}" \
                 "(AWG S4=${_wsp_s4}); disabling IPv6 on ws-inet (RFC 8200)."
         else
-            _wsp_cidr_v6="$(jq -r '.data.config.HashedCIDRv6[0] // empty' \
-                "${_wsp_init}")"
+            _wsp_cidr_v6="${_wsp_init_kv[cidr_v6]:-}"
             if [[ -n "${_wsp_cidr_v6}" ]]; then
                 _wsp_ip_v6="$(derive_hashed_ip "${_wsp_pub}" "${_wsp_cidr_v6}")"
                 _wsp_allowed="0.0.0.0/0, ::/0"
