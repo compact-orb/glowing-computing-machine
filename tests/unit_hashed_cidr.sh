@@ -142,15 +142,75 @@ ansi_ctrl="$(printf 'A\000\001\010\177\200\205\377\tB\n  !~#' | strip_ansi)"
 _assert_eq $'A\tB\n  !~#' "${ansi_ctrl}" "strip_ansi NUL/BS/DEL/C1/tabs/ASCII"
 
 _assert_eq '<empty>' "$(sanitize_log_value '')" "sanitize_log_value empty"
+_assert_eq '0' "$(sanitize_log_value '0')" "sanitize_log_value single ascii"
+_assert_eq 'hello world 123' \
+    "$(sanitize_log_value 'hello world 123')" \
+    "sanitize_log_value multi-word ascii"
+_assert_eq '<redacted>' \
+    "$(sanitize_log_value '   ')" \
+    "sanitize_log_value spaces-only"
+_assert_eq '<redacted>' \
+    "$(sanitize_log_value $'\t\n ')" \
+    "sanitize_log_value whitespace-only"
+_assert_eq 'a b c' \
+    "$(sanitize_log_value '  a   b  c  ')" \
+    "sanitize_log_value trim and collapse spaces"
+_assert_eq 'a b c' \
+    "$(sanitize_log_value $'a\tb\nc')" \
+    "sanitize_log_value tabs and newlines"
 _assert_eq '<redacted>' \
     "$(sanitize_log_value $'\x1b]0;gcm-test-title\x07')" \
     "sanitize_log_value OSC-only"
 _assert_eq 'bad 1' \
     "$(sanitize_log_value $'bad\n\t\x1b[31m1\x1b[0m')" \
     "sanitize_log_value CSI and whitespace"
+_assert_eq 'RED' \
+    "$(sanitize_log_value $'\x9b31mRED\x9b0m')" \
+    "sanitize_log_value 8-bit C1 CSI"
+_assert_eq 'Mnchen' \
+    "$(sanitize_log_value $'M\xc3\xbcnchen')" \
+    "sanitize_log_value non-ASCII UTF-8 stripped"
+_assert_eq '<redacted>' \
+    "$(sanitize_log_value $'\xc3\xbc\xc3\xb6')" \
+    "sanitize_log_value non-ASCII only"
+_assert_eq 'abcde' \
+    "$(sanitize_log_value 'abcde' 5)" \
+    "sanitize_log_value exact max length"
 _assert_eq 'abcde...' \
     "$(sanitize_log_value 'abcdefghij' 5)" \
     "sanitize_log_value truncate"
+slv_long="$(printf '%2100s' '' | tr ' ' 'a')"
+slv_long_out="$(sanitize_log_value "${slv_long}" 3000)"
+_assert_eq "2048" "${#slv_long_out}" "sanitize_log_value >2048 byte input cap"
+_assert_eq "aaaaa..." \
+    "$(sanitize_log_value "${slv_long}" 5)" \
+    "sanitize_log_value >2048 byte truncate"
+slv_fast_zero="$(
+    strip_ansi() {
+        return 99
+    }
+    PATH="/nonexistent:/nonexistent"
+    sanitize_log_value '0'
+)"
+_assert_eq '0' "${slv_fast_zero}" "sanitize_log_value fast path zero execve"
+slv_fast_host="$(
+    strip_ansi() {
+        return 99
+    }
+    PATH="/nonexistent:/nonexistent"
+    sanitize_log_value 'us-east.windscribe.com'
+)"
+_assert_eq 'us-east.windscribe.com' "${slv_fast_host}" \
+    "sanitize_log_value fast path hostname zero execve"
+slv_fast_trunc="$(
+    strip_ansi() {
+        return 99
+    }
+    PATH="/nonexistent:/nonexistent"
+    sanitize_log_value 'abcdefghij' 5
+)"
+_assert_eq 'abcde...' "${slv_fast_trunc}" \
+    "sanitize_log_value fast path truncate zero execve"
 
 # Test LIFO trap stack cleanup and atomic secret file permissions.
 tmp_dir=""

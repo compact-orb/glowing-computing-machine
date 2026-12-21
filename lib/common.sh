@@ -577,6 +577,16 @@ sanitize_log_value() {
         printf '%s' '<empty>'
         return 0
     fi
+    local LC_ALL=C
+    local _slv_re='^[!-~]+( [!-~]+)*$'
+    if ((${#_slv_val} <= 2048)) && [[ "${_slv_val}" =~ ${_slv_re} ]]; then
+        if ((${#_slv_val} > _slv_max)); then
+            printf '%s...' "${_slv_val:0:_slv_max}"
+        else
+            printf '%s' "${_slv_val}"
+        fi
+        return 0
+    fi
     local _slv_clean
     _slv_clean="$(
         printf '%s' "${_slv_val:0:2048}" |
