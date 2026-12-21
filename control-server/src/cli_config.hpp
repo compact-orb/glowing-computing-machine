@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "config_defaults.hpp"
 #include "server_config.hpp"
 
 namespace gcm {
@@ -21,20 +22,20 @@ const char *lookup_env(const EnvLookup &env_lookup, const char *name);
 struct CliOptions {
     std::string bootstrap_secret_file;
     std::string control_secret_file;
-    std::string db_path = "/var/lib/gcm-control/control.db";
-    std::string dns_domain = "gcm.internal";
+    std::string db_path{kDefaultDbPath};
+    std::string dns_domain{kDefaultDnsDomain};
     std::vector<std::string> dns_upstreams;
-    std::size_t max_sse_clients = 128;
-    std::size_t max_sse_queue_bytes = 256 * 1024;
-    int p2p_port = 0;
-    int ping_interval_sec = 20;
-    double rate_limit_burst = 30.0;
-    double rate_limit_rps = 10.0;
+    std::size_t max_sse_clients = kDefaultMaxSseClients;
+    std::size_t max_sse_queue_bytes = kDefaultMaxSseQueueBytes;
+    int p2p_port = kDefaultP2pPort;
+    int ping_interval_sec = kDefaultPingIntervalSec;
+    double rate_limit_burst = kDefaultRateLimitBurst;
+    double rate_limit_rps = kDefaultRateLimitRps;
     std::optional<std::string> remove_device_id;
     bool show_help = false;
-    std::string socket_path = "/run/gcm-control/control.sock";
-    int sse_max_age_sec = 0;
-    std::string subnet_cidr = "198.19.240.0/24";
+    std::string socket_path{kDefaultSocketPath};
+    int sse_max_age_sec = kDefaultSseMaxAgeSec;
+    std::string subnet_cidr{kDefaultSubnetCidr};
 };
 
 void print_usage(std::ostream &os, const char *prog);

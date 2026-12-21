@@ -321,6 +321,8 @@ _apply_outer_wg_link() {
     local tmp_dir tmp_trap="" conf_f rc=0
     gcm_mktemp_dir tmp_dir tmp_trap
     conf_f="${tmp_dir}/${iface}.awg.conf"
+    # Isolate umask 077 for secret files in a subshell; use `&` and
+    # `wait "$!" || rc=$?` so Bash preserves set -e (errexit) inside it.
     (
         gcm_init_traps
         umask 077

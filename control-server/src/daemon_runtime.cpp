@@ -158,6 +158,10 @@ bool bind_unix_socket(asio::io_context &ioc, const std::string &socket_path,
         *err = "Socket open error: " + bec.message();
         return false;
     }
+    // Widen startup umask (0077 in main.cpp) to 0027 across bind() so the
+    // socket is created group-readable without a TOCTOU window before
+    // chmod(0660), then restore the caller's prior umask on all paths to
+    // protect SQLite WAL files.
     {
         UmaskGuard umask_guard(0027);
         acceptor.bind(ep, bec);
@@ -230,6 +234,9 @@ void sd_notify_state(const char *state, const EnvLookup &env_lookup) {
     }
     std::memcpy(addr.sun_path, notify_socket, path_len);
     socklen_t addr_len = 0;
+    // Linux abstract socket names are length-delimited and include any
+    // trailing NUL byte, which would miss systemd's Type=notify socket;
+    // filesystem paths still need the trailing NUL terminator.
     if (prefix == '@') {
         addr.sun_path[0] = '\0';
         addr_len = static_cast<socklen_t>(
