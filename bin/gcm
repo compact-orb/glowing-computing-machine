@@ -148,7 +148,7 @@ main() {
         rotate-port | refresh-endpoint)
             _load_module "windscribe_api"
             _load_module "p2p_lifecycle"
-            _load_module "reconciler"
+            _load_module "p2p_endpoint"
             gcm_cmd_p2p "$@"
             ;;
         register | unregister)

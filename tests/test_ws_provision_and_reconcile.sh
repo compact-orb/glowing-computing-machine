@@ -65,6 +65,42 @@ assert_unset() {
         "apps_pf.sh must not define _GCM_RECOVER_CTX"
 )
 
+# === Test 1b: Module isolation for p2p_lifecycle.sh and reconcile_state.sh ===
+(
+    # shellcheck source=../lib/p2p_lifecycle.sh
+    source "${REPO_ROOT}/lib/p2p_lifecycle.sh"
+
+    assert_eq "1" "${_GCM_P2P_LIFECYCLE_LOADED:-}" "p2p_lifecycle.sh loaded"
+    assert_eq "1" "${_GCM_P2P_ENDPOINT_LOADED:-}" \
+        "p2p_lifecycle.sh sources p2p_endpoint.sh"
+    assert_eq "" "${_GCM_RECONCILER_LOADED:-}" \
+        "p2p_lifecycle.sh must not source reconciler.sh"
+    assert_eq "" "${_GCM_RECONCILE_STATE_LOADED:-}" \
+        "p2p_lifecycle.sh must not source reconcile_state.sh"
+    if ! declare -F _p2p_sync_endpoint >/dev/null 2>&1; then
+        printf 'FAIL: p2p_lifecycle.sh must define _p2p_sync_endpoint\n' >&2
+        exit 1
+    fi
+    if declare -F _p2p_ensure_reconciler >/dev/null 2>&1; then
+        printf 'FAIL: _p2p_ensure_reconciler must be removed\n' >&2
+        exit 1
+    fi
+)
+(
+    # shellcheck source=../lib/reconcile_state.sh
+    source "${REPO_ROOT}/lib/reconcile_state.sh"
+
+    assert_eq "1" "${_GCM_RECONCILE_STATE_LOADED:-}" \
+        "reconcile_state.sh loaded"
+    assert_eq "" "${_GCM_RECONCILER_LOADED:-}" \
+        "reconcile_state.sh must not source reconciler.sh"
+    if ! declare -F _reconcile_state_load >/dev/null 2>&1; then
+        printf 'FAIL: reconcile_state.sh must define _reconcile_state_load\n' \
+            >&2
+        exit 1
+    fi
+)
+
 # === Test 2: Shared ws_provision_parse_tunnel for ws-inet, ws-p2p, ws-pf ===
 (
     # shellcheck source=../lib/common.sh
@@ -879,6 +915,58 @@ SH
     assert_eq "0" \
         "$([[ -e "${state_dir}/p2p_endpoint" ]] && echo 1 || echo 0)" \
         "epf port=0 clears ep_cache"
+
+    # 7e) _reconcile_state_load & _reconcile_state_parse_json (NUL-delimited)
+    declare -A st_map=()
+    st_json='{"schema_version":1,"p2p_mode":"full_tunnel",'
+    st_json+='"config_hash":"h|1","awg":{"s4":16},'
+    st_json+='"ws_inet":{"ipv4":"100.64.0.2/32","ipv6":"","dns":"",'
+    st_json+='"endpoint_ip":"198.51.100.1","port":443,"wg_pubkey":"pk|1",'
+    st_json+='"mtu":1404},"ws_p2p":{"endpoint_ip":"198.51.100.2",'
+    st_json+='"hashed_v4":"100.65.0.0/16"}}'
+    tunnels_state_write "${state_dir}" "${st_json}"
+    _reconcile_state_load st_map "${state_dir}"
+    assert_eq "full_tunnel" "${st_map[p2p_mode]}" "state_load p2p_mode"
+    assert_eq "h|1" "${st_map[config_hash]}" "state_load preserves pipe char"
+    assert_eq "pk|1" "${st_map[ws_inet_wg_pubkey]}" \
+        "state_load pubkey preserves pipe char"
+    assert_eq "10.255.255.1" "${st_map[ws_inet_dns]}" \
+        "state_load defaults empty dns"
+    assert_eq "16" "${st_map[awg_s4]}" "state_load awg_s4"
+    assert_eq "16" "${st_map[ws_p2p_awg_s4]}" \
+        "state_load ws_p2p_awg_s4 falls back to awg.s4"
+    assert_eq "198.51.100.2" "${st_map[ws_p2p_endpoint_ip]}" \
+        "state_load ws_p2p_endpoint_ip"
+    if _reconcile_state_parse_json st_map ""; then
+        printf 'FAIL: empty json must fail _reconcile_state_parse_json\n' >&2
+        exit 1
+    fi
+
+    # 7f) Shared _reconcile_protocol_drifted predicate
+    if _reconcile_protocol_drifted "wireguard" "wireguard" "abc" "abc"; then
+        printf 'FAIL: matching wireguard/hash must not drift\n' >&2
+        exit 1
+    fi
+    if ! _reconcile_protocol_drifted "" "wireguard" "abc" "abc"; then
+        printf 'FAIL: empty kind must drift\n' >&2
+        exit 1
+    fi
+    if ! _reconcile_protocol_drifted "wireguard" "amneziawg" "abc" "abc"; then
+        printf 'FAIL: protocol mismatch must drift\n' >&2
+        exit 1
+    fi
+    if ! _reconcile_protocol_drifted "amneziawg" "amneziawg" "abc" "def"; then
+        printf 'FAIL: hash mismatch must drift\n' >&2
+        exit 1
+    fi
+    if ! _reconcile_protocol_drifted "amneziawg" "amneziawg" "" "def"; then
+        printf 'FAIL: empty prev_hash with amneziawg must drift\n' >&2
+        exit 1
+    fi
+    if _reconcile_protocol_drifted "wireguard" "wireguard" "" "def"; then
+        printf 'FAIL: empty prev_hash with wireguard must not drift\n' >&2
+        exit 1
+    fi
 )
 
 printf 'PASS: ws_provision and reconciler helper unit tests verified.\n'
