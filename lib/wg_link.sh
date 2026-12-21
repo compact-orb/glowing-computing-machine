@@ -5,12 +5,22 @@
 readonly _GCM_WG_LINK_LOADED=1
 
 if [[ -z "${GCM_LIB_DIR:-}" ]]; then
-    _gcm_wgl_self="$(realpath "${BASH_SOURCE[0]}")"
-    GCM_LIB_DIR="${_gcm_wgl_self%/*}"
-    unset _gcm_wgl_self
+    _gcm_self="${BASH_SOURCE[0]}"
+    if [[ "${_gcm_self}" == /*/* && ! -L "${_gcm_self}" &&
+        "${_gcm_self}" != */../* && "${_gcm_self}" != */.. &&
+        "${_gcm_self}" != */./* && "${_gcm_self}" != */. &&
+        ! -L "${_gcm_self%/*}" ]]; then
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    else
+        _gcm_self="$(realpath "${_gcm_self}")"
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    fi
+    unset _gcm_self
 fi
-# shellcheck source=../lib/routing_fw.sh
-source "${GCM_LIB_DIR}/routing_fw.sh"
+if [[ -z "${_GCM_ROUTING_FW_LOADED:-}" ]]; then
+    # shellcheck source=../lib/routing_fw.sh
+    source "${GCM_LIB_DIR}/routing_fw.sh"
+fi
 
 # shellcheck disable=SC2034
 readonly GCM_P2P_NS="ns_p2p"
