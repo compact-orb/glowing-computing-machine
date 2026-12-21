@@ -47,4 +47,4 @@ Implements `gcm-control`, a single-threaded C++17 Boost.Asio `AF_UNIX` HTTP/1.1 
 
 ## Verification
 - Run: `make -C control-server test`
-- Integration suite: `python3 -m unittest tests/test_control_server.py -v`
+- Integration suite: `python3 -m unittest discover -s tests -p "test_*.py" -v` (`tests/test_control_server_{http,ipam,sse,lifecycle}.py` using `tests/control_server_test_helpers.py`)

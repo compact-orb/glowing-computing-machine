@@ -81,7 +81,7 @@ Sibling checkouts may exist alongside this repo at `../<repo>`:
 ## Release Checklist
 
 1. Sync affected `EGM.md` files and [README.md](./README.md).
-2. Pass `make check` (including ASan/UBSan + `test_control_server.py`) and root netns/systemd verification.
+2. Pass `make check` (including ASan/UBSan + `tests/test_control_server_*.py`) and root netns/systemd verification.
 3. Commit with Conventional Commits, create annotated tag `vX.Y.Z`, and push commit + tag.
 4. Update `automatic-journey/net-vpn/glowing-computing-machine/` (`v${PV}.tar.gz`, keeping duplicate `/usr/lib/sysusers.d/gcm-control.conf` removal in `src_install()`, and regenerate `Manifest` `BLAKE2B`/`SHA512`).
 5. Check `solid-octo-couscous` parity for any `gcm-control` CLI/config/socket/NGINX changes.
