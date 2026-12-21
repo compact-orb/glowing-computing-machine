@@ -45,8 +45,8 @@ _app_slot_ips() {
     local out_host="${2:?missing out_host}"
     local out_app="${3:?missing out_app}"
     local oct4=$((10#${slot} * 4))
-    printf -v "${out_host}" '169.254.240.%d' $((oct4 + 1))
-    printf -v "${out_app}" '169.254.240.%d' $((oct4 + 2))
+    printf -v "${out_host}" "${GCM_APP_SUBNET_PREFIX}.%d" $((oct4 + 1))
+    printf -v "${out_app}" "${GCM_APP_SUBNET_PREFIX}.%d" $((oct4 + 2))
 }
 
 _app_fwmark() {
@@ -115,28 +115,18 @@ _app_check_unique_slot() {
         done
     fi
 
-    local saved_allow_p2p="${APP_ALLOW_P2P:-}"
-    local saved_local_ports="${APP_LOCAL_PORTS:-}"
-    local saved_slot="${APP_SLOT:-}"
-    local saved_ws_location="${WS_LOCATION:-}"
-    local saved_ws_port="${WS_PORT:-}"
-
     local f app_n prev_info prev_slot prev_ports
+    local -A prev_app=()
     for f in "${cfg_dir}/apps.d/"*.conf; do
         [[ -e "${f}" ]] || continue
         app_n="${f##*/}"
         app_n="${app_n%.conf}"
-        config_load_app "${f}" >/dev/null
-        prev_slot="${APP_SLOT:-}"
-        prev_ports="${APP_LOCAL_PORTS:-}"
+        config_load_app "${f}" prev_app >/dev/null
+        prev_slot="${prev_app[APP_SLOT]:-}"
+        prev_ports="${prev_app[APP_LOCAL_PORTS]:-}"
         _app_check_collision_entry "${f}" "${app_n}" "${target_name}" \
             "${target_slot}" "${prev_slot}" "${prev_ports}" used_ports
     done
-    APP_ALLOW_P2P="${saved_allow_p2p}"
-    APP_LOCAL_PORTS="${saved_local_ports}"
-    APP_SLOT="${saved_slot}"
-    WS_LOCATION="${saved_ws_location}"
-    WS_PORT="${saved_ws_port}"
 
     if [[ -d "${GCM_APPS_RUN_DIR}" ]]; then
         local -a run_files=()
@@ -153,7 +143,7 @@ _app_check_unique_slot() {
             local src vp_if
             for prev_info in "${run_records[@]}"; do
                 IFS='|' read -r src app_n vp_if prev_ports <<<"${prev_info}"
-                prev_slot="${vp_if#vp_}"
+                prev_slot="${vp_if#"${GCM_APP_IF_PREFIX}"}"
                 _app_check_collision_entry "${src}" "${app_n}" \
                     "${target_name}" "${target_slot}" "${prev_slot}" \
                     "${prev_ports}" used_ports
@@ -517,7 +507,7 @@ _app_up_cleanup() {
         local apps_lock="${GCM_APPS_LOCK:-/run/gcm/apps.lock}"
         local vp_if="" tmp_if=""
         if [[ -n "${slot}" ]]; then
-            vp_if="vp_${slot}"
+            vp_if="${GCM_APP_IF_PREFIX}${slot}"
             tmp_if="app_tmp_${slot}"
             _run_ip link del "${tmp_if}" 2>/dev/null || true
         fi
@@ -682,21 +672,24 @@ _app_up() {
     local app_dir="${cfg_dir}/apps.d/${name}"
 
     config_load "${cfg_dir}"
-    config_load_app "${app_conf}"
-    _app_check_unique_slot "${cfg_dir}" "${name}" "${APP_SLOT}" \
-        "${APP_LOCAL_PORTS}"
+    local -A app_cfg=()
+    config_load_app "${app_conf}" app_cfg
+    _app_check_unique_slot "${cfg_dir}" "${name}" "${app_cfg[APP_SLOT]}" \
+        "${app_cfg[APP_LOCAL_PORTS]}"
 
-    local app_loc="${WS_LOCATION}" app_port="${WS_PORT}"
-    local allow_p2p="${APP_ALLOW_P2P}" slot="${APP_SLOT}"
-    local ports_csv="${APP_LOCAL_PORTS}"
+    local app_loc="${app_cfg[WS_LOCATION]}" app_port="${app_cfg[WS_PORT]}"
+    local allow_p2p="${app_cfg[APP_ALLOW_P2P]}" slot="${app_cfg[APP_SLOT]}"
+    local ports_csv="${app_cfg[APP_LOCAL_PORTS]}"
 
     if ((${GCM_DRY_RUN:-0} == 1)); then
         log_info "Dry-run: would start ns_app_${name} (slot=${slot})"
         return 0
     fi
 
-    config_load_auth "${app_dir}"
-    [[ -n "${SESSION_AUTH_HASH}" && -r "${app_dir}/wg_inet.key" ]] ||
+    local -A app_auth=()
+    config_load_auth "${app_dir}" app_auth
+    [[ -n "${app_auth[SESSION_AUTH_HASH]}" &&
+        -r "${app_dir}/wg_inet.key" ]] ||
         die "App '${name}' not logged in; run 'gcm app login ${name}'."
 
     local ns="ns_app_${name}"
@@ -719,11 +712,25 @@ _app_up() {
 
     local app_pub=""
     app_pub="$(<"${app_dir}/wg_inet.pub")"
-    ws_provision_fetch_tunnel "${SESSION_AUTH_HASH}" "${app_pub}" \
-        "${DEVICE_ID_INET}" "${app_loc}" 1 "${app_port}" \
-        "${GCM_STATE_DIR:-/var/lib/gcm}" "${tmp_dir}" "${node_f}" \
-        "${init_f}" awg_json "${inv_dir}" 0 "" "" \
-        "gcm app login ${name}"
+    local -A fetch_req=(
+        [awg_json]=""
+        [device_id]="${app_auth[DEVICE_ID_INET]}"
+        [init_out]="${init_f}"
+        [inv_dir]="${inv_dir}"
+        [is_premium]="${app_auth[WS_IS_PREMIUM]}"
+        [location]="${app_loc}"
+        [login_cmd]="gcm app login ${name}"
+        [node_out]="${node_f}"
+        [pub_key]="${app_pub}"
+        [require_p2p]=1
+        [reuse_inv]=0
+        [session_hash]="${app_auth[SESSION_AUTH_HASH]}"
+        [state_dir]="${GCM_STATE_DIR:-/var/lib/gcm}"
+        [tmp_dir]="${tmp_dir}"
+        [ws_port]="${app_port}"
+    )
+    ws_provision_fetch_tunnel fetch_req
+    awg_json="${fetch_req[awg_json]}"
 
     local -A prov=()
     ws_provision_parse_tunnel prov "${node_f}" "${init_f}" "${app_pub}" \
@@ -731,7 +738,7 @@ _app_up() {
     local ep_ip="${prov[ep_ip]}" ep_port="${prov[ep_port]}"
     local ws_v4="${prov[ip_v4]}" awg_s4="${prov[awg_s4]}"
 
-    local vp_if="vp_${slot}"
+    local vp_if="${GCM_APP_IF_PREFIX}${slot}"
     local restart_aborted=0
     with_flock "${apps_lock}" _app_up_reserve "${cfg_dir}" "${name}" \
         "${ns}" "${slot}" "${vp_if}" "${ports_csv}" "${pending_file}" \
@@ -945,7 +952,7 @@ _app_reconcile_active() {
         IFS='|' read -r name ns vp_if allow_p2p ep awg_s4 prev_hash \
             <<<"${info}"
         [[ -n "${name}" && -n "${ns}" && -n "${vp_if}" ]] || continue
-        slot="${vp_if#vp_}"
+        slot="${vp_if#"${GCM_APP_IF_PREFIX}"}"
         if ((p2p_fwd_checked == 0)) && [[ "${allow_p2p}" == "1" ]] &&
             [[ -n "${p2p_mtu}" ]]; then
             p2p_fwd_checked=1

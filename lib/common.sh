@@ -937,6 +937,38 @@ find_peers_json() {
     fi
 }
 
+jq_read_kv_map() {
+    local -n _jqkv_out="${1:?missing out map}"
+    local _jqkv_filter="${2:?missing jq filter}"
+    shift 2
+    _jqkv_out=()
+
+    local _jqkv_prog
+    _jqkv_prog="(${_jqkv_filter}) | "
+    _jqkv_prog+='if type != "object" then error("expected object")'
+    _jqkv_prog+=' else . end | to_entries[] | '
+    _jqkv_prog+='(.key | tostring), (.value | tostring) | '
+    _jqkv_prog+='if contains("\u0000") then error("NUL byte in field")'
+    _jqkv_prog+=' else . end | . + "\u0000"'
+
+    local _jqkv_fd="" _jqkv_pid="" _jqkv_rc=0 _jqkv_count=0
+    local _jqkv_k="" _jqkv_v=""
+    exec {_jqkv_fd}< <(jq -j "${_jqkv_prog}" "$@")
+    _jqkv_pid=$!
+    while IFS= read -r -d '' _jqkv_k; do
+        if ! IFS= read -r -d '' _jqkv_v; then
+            _jqkv_rc=1
+            break
+        fi
+        _jqkv_out["${_jqkv_k}"]="${_jqkv_v}"
+        _jqkv_count=$((_jqkv_count + 1))
+    done <&"${_jqkv_fd}"
+    exec {_jqkv_fd}<&-
+    local _jqkv_wait_rc=0
+    wait "${_jqkv_pid}" || _jqkv_wait_rc=$?
+    ((_jqkv_rc == 0 && _jqkv_wait_rc == 0 && _jqkv_count > 0))
+}
+
 with_flock() {
     local lock_file="${1:?missing lock path}"
     shift

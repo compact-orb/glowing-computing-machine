@@ -87,32 +87,21 @@ _wg_iface_json() {
         }'
 }
 
-_collect_status_json() {
-    local cfg_dir="${GCM_CONFIG_DIR}"
-    local state_dir="${GCM_STATE_DIR}"
-    config_load "${cfg_dir}"
-
-    local inet_j p2p_tr_j wg_p2p_j sync_j fw_j dns_j
-    inet_j="$(_wg_iface_json "${GCM_IF_INET}")"
-    if ((WS_P2P_ENABLED == 1)) ||
-        _wg_link_exists "${GCM_IF_WSP2P}" "${GCM_P2P_NS}"; then
-        p2p_tr_j="$(_wg_iface_json "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
-    else
-        p2p_tr_j="null"
-    fi
-    wg_p2p_j="$(_wg_iface_json "${GCM_IF_P2P}")"
-
+_status_collect_sync_json() {
     local sync_def='{"schema_version":1,"status":"inactive","revision":0}'
-    sync_j="${sync_def}"
     local sync_state_f="${GCM_SYNC_RUN_DIR:-/run/gcm-sync}/state.json"
     if [[ -r "${sync_state_f}" ]]; then
         local raw_sync
         raw_sync="$(<"${sync_state_f}")"
         if printf '%s' "${raw_sync}" | jq --exit-status . >/dev/null 2>&1; then
-            sync_j="${raw_sync}"
+            printf '%s\n' "${raw_sync}"
+            return 0
         fi
     fi
+    printf '%s\n' "${sync_def}"
+}
 
+_status_collect_fw_json() {
     local nft_present=0 api_count=0 dns_drops=0
     if command -v nft >/dev/null 2>&1 &&
         _run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1; then
@@ -153,22 +142,22 @@ _collect_status_json() {
         [[ "${_r_line}" == 600:* ]] && has_pref600=1
     done < <(_run_ip rule list 2>/dev/null || true)
 
-    fw_j="$(
-        jq --null-input \
-            --argjson active "${nft_present}" \
-            --argjson api_cnt "${api_count}" \
-            --argjson drops "${dns_drops}" \
-            --argjson rules "${rule_count}" \
-            --argjson p600 "${has_pref600}" \
-            '{
-              table_present: ($active == 1),
-              api_ips_count: $api_cnt,
-              output_drop_packets: $drops,
-              gcm_rule_count: $rules,
-              has_pref600: ($p600 == 1)
-            }'
-    )"
+    jq --null-input \
+        --argjson active "${nft_present}" \
+        --argjson api_cnt "${api_count}" \
+        --argjson drops "${dns_drops}" \
+        --argjson rules "${rule_count}" \
+        --argjson p600 "${has_pref600}" \
+        '{
+          table_present: ($active == 1),
+          api_ips_count: $api_cnt,
+          output_drop_packets: $drops,
+          gcm_rule_count: $rules,
+          has_pref600: ($p600 == 1)
+        }'
+}
 
+_status_collect_dns_json() {
     local stub_ok=0 res_status=""
     local rc_path="${GCM_RESOLV_CONF:-/etc/resolv.conf}"
     local stub_re='^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.53\b'
@@ -188,58 +177,94 @@ _collect_status_json() {
     local peers_f="" dns_mode="" _dns_dom="" _dns_ups=""
     peers_f="$(find_peers_json || true)"
     _dns_effective_policy "${peers_f}" dns_mode _dns_dom _dns_ups
-    dns_j="$(
-        jq --null-input \
-            --argjson stub "${stub_ok}" \
-            --arg res "${res_status}" \
-            --arg mode "${dns_mode}" \
-            '{
-              mode: $mode,
-              resolv_conf_stub_127_0_0_53: ($stub == 1),
-              ws_inet_dns: $res
-            }'
-    )"
+    jq --null-input \
+        --argjson stub "${stub_ok}" \
+        --arg res "${res_status}" \
+        --arg mode "${dns_mode}" \
+        '{
+          mode: $mode,
+          resolv_conf_stub_127_0_0_53: ($stub == 1),
+          ws_inet_dns: $res
+        }'
+}
 
-    local meta_j="null"
+_status_collect_meta_json() {
+    local state_dir="$1"
     if [[ -r "${state_dir}/tunnels.json" ]]; then
         local raw_meta
         raw_meta="$(<"${state_dir}/tunnels.json")"
         if printf '%s' "${raw_meta}" | jq --exit-status . >/dev/null 2>&1; then
-            meta_j="${raw_meta}"
+            printf '%s\n' "${raw_meta}"
+            return 0
         fi
     fi
+    printf 'null\n'
+}
 
-    local rt_mode mod_loaded=0 mod_ver="" direct_j="null"
-    rt_mode="$(gcm_runtime_mode)"
-    local mod_dir="${GCM_SYS_MODULE_DIR:-/sys/module}/amneziawg"
-    [[ -d "${mod_dir}" ]] && mod_loaded=1
+_status_collect_direct_wan_json() {
+    local state_dir="$1" rt_mode="$2"
+    if [[ "${rt_mode}" != "direct_wan" ]]; then
+        printf 'null\n'
+        return 0
+    fi
+    local d_port=0 d_ep=""
+    if [[ -r "${state_dir}/p2p_port" ]]; then
+        IFS= read -r d_port <"${state_dir}/p2p_port" || true
+        d_port="${d_port//[$'\r\n\t ']/}"
+        if [[ "${d_port}" =~ ^[0-9]+$ ]]; then
+            d_port="$((10#${d_port}))"
+        else
+            d_port=0
+        fi
+    fi
+    if [[ -r "${state_dir}/p2p_endpoint" ]]; then
+        IFS= read -r d_ep <"${state_dir}/p2p_endpoint" || true
+    fi
+    jq --null-input \
+        --arg ep "${d_ep}" \
+        --argjson port "${d_port:-0}" \
+        '{
+            listen_port: $port,
+            endpoint: (if $ep == "" then null else $ep end)
+        }'
+}
+
+_status_collect_awg_mod_info() {
+    local _sam_loaded_out="$1" _sam_ver_out="$2"
+    local _sam_loaded=0 _sam_ver=""
+    local _sam_dir="${GCM_SYS_MODULE_DIR:-/sys/module}/amneziawg"
+    [[ -d "${_sam_dir}" ]] && _sam_loaded=1
     if command -v modinfo >/dev/null 2>&1; then
-        mod_ver="$(modinfo -F version amneziawg 2>/dev/null || true)"
+        _sam_ver="$(modinfo -F version amneziawg 2>/dev/null || true)"
     fi
-    if [[ "${rt_mode}" == "direct_wan" ]]; then
-        local d_port=0 d_ep=""
-        if [[ -r "${state_dir}/p2p_port" ]]; then
-            IFS= read -r d_port <"${state_dir}/p2p_port" || true
-            d_port="${d_port//[$'\r\n\t ']/}"
-            if [[ "${d_port}" =~ ^[0-9]+$ ]]; then
-                d_port="$((10#${d_port}))"
-            else
-                d_port=0
-            fi
-        fi
-        if [[ -r "${state_dir}/p2p_endpoint" ]]; then
-            IFS= read -r d_ep <"${state_dir}/p2p_endpoint" || true
-        fi
-        direct_j="$(
-            jq --null-input \
-                --arg ep "${d_ep}" \
-                --argjson port "${d_port:-0}" \
-                '{
-                    listen_port: $port,
-                    endpoint: (if $ep == "" then null else $ep end)
-                }'
-        )"
+    printf -v "${_sam_loaded_out}" '%d' "${_sam_loaded}"
+    printf -v "${_sam_ver_out}" '%s' "${_sam_ver}"
+}
+
+_collect_status_json() {
+    local cfg_dir="${GCM_CONFIG_DIR}"
+    local state_dir="${GCM_STATE_DIR}"
+    config_load "${cfg_dir}"
+
+    local inet_j p2p_tr_j wg_p2p_j sync_j fw_j dns_j meta_j direct_j
+    inet_j="$(_wg_iface_json "${GCM_IF_INET}")"
+    if ((WS_P2P_ENABLED == 1)) ||
+        _wg_link_exists "${GCM_IF_WSP2P}" "${GCM_P2P_NS}"; then
+        p2p_tr_j="$(_wg_iface_json "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
+    else
+        p2p_tr_j="null"
     fi
+    wg_p2p_j="$(_wg_iface_json "${GCM_IF_P2P}")"
+
+    sync_j="$(_status_collect_sync_json)"
+    fw_j="$(_status_collect_fw_json)"
+    dns_j="$(_status_collect_dns_json)"
+    meta_j="$(_status_collect_meta_json "${state_dir}")"
+
+    local rt_mode mod_loaded=0 mod_ver=""
+    rt_mode="$(gcm_runtime_mode)"
+    _status_collect_awg_mod_info mod_loaded mod_ver
+    direct_j="$(_status_collect_direct_wan_json "${state_dir}" "${rt_mode}")"
 
     jq --null-input \
         --arg p2p_mode "${rt_mode}" \
@@ -326,6 +351,16 @@ gcm_cmd_status() {
     _print_status_human "${payload}"
 }
 
+_doctor_check_awg_kind() {
+    local iface="$1" proto="$2" is_up="$3" kind="$4"
+    if [[ "${proto}" == "amneziawg" && "${is_up}" == "true" &&
+        "${kind}" != "amneziawg" ]]; then
+        log_error "${iface} link kind is '${kind}', expected amneziawg."
+        return 1
+    fi
+    return 0
+}
+
 gcm_cmd_doctor() {
     cli_reset
     cli_set_help "Usage: gcm doctor [options]"
@@ -335,68 +370,38 @@ gcm_cmd_doctor() {
     local payload rc=0
     payload="$(_collect_status_json)"
 
-    local inet_en="" inet_up="" wsp2p_up="" wgp2p_up="" fw_ok="" api_cnt=0
-    local rule_cnt=0 p600="" stub_ok="" ws_dns="" p2p_mode="" ws_proto=""
-    local inet_kind="" wsp2p_kind="" awg_mod="" sync_st="" sync_hc=0
-    local d_port=0 d_ep="" live_port=0
-    local jq_ok=0 jq_rc=0
-    if {
-        IFS= read -r -d '' p2p_mode &&
-            IFS= read -r -d '' ws_proto &&
-            IFS= read -r -d '' inet_en &&
-            IFS= read -r -d '' inet_up &&
-            IFS= read -r -d '' inet_kind &&
-            IFS= read -r -d '' wsp2p_up &&
-            IFS= read -r -d '' wsp2p_kind &&
-            IFS= read -r -d '' wgp2p_up &&
-            IFS= read -r -d '' awg_mod &&
-            IFS= read -r -d '' fw_ok &&
-            IFS= read -r -d '' api_cnt &&
-            IFS= read -r -d '' rule_cnt &&
-            IFS= read -r -d '' p600 &&
-            IFS= read -r -d '' stub_ok &&
-            IFS= read -r -d '' ws_dns &&
-            IFS= read -r -d '' sync_st &&
-            IFS= read -r -d '' sync_hc &&
-            IFS= read -r -d '' d_port &&
-            IFS= read -r -d '' d_ep &&
-            IFS= read -r -d '' live_port
-    } < <(
-        jq -rj '
-            [
-                .p2p_mode,
-                .ws_protocol,
-                .ws_inet_enabled,
-                .ws_inet.up,
-                (.ws_inet.kind // ""),
-                (.ws_p2p.up // false),
-                (.ws_p2p.kind // ""),
-                .wg_p2p.up,
-                .awg.module_loaded,
-                .firewall.table_present,
-                .firewall.api_ips_count,
-                .firewall.gcm_rule_count,
-                .firewall.has_pref600,
-                .dns.resolv_conf_stub_127_0_0_53,
-                .dns.ws_inet_dns,
-                (.sync.status // ""),
-                (.sync.http_code // 0),
-                (.direct_wan.listen_port // 0),
-                (.direct_wan.endpoint // ""),
-                (.wg_p2p.listen_port // 0)
-            ] | map(tostring) | join("\u0000") + "\u0000"
-        ' <<<"${payload}"
-    ); then
-        jq_ok=1
-    fi
-    wait "$!" || jq_rc=$?
-    if ((jq_ok == 0 || jq_rc != 0)); then
+    local -A st=()
+    local doc_filter
+    doc_filter='{
+        p2p_mode: .p2p_mode,
+        ws_protocol: .ws_protocol,
+        ws_inet_enabled: .ws_inet_enabled,
+        ws_inet_up: .ws_inet.up,
+        ws_inet_kind: (.ws_inet.kind // ""),
+        ws_p2p_up: (.ws_p2p.up // false),
+        ws_p2p_kind: (.ws_p2p.kind // ""),
+        wg_p2p_up: .wg_p2p.up,
+        awg_module_loaded: .awg.module_loaded,
+        fw_table_present: .firewall.table_present,
+        fw_api_ips_count: .firewall.api_ips_count,
+        fw_rule_count: .firewall.gcm_rule_count,
+        fw_has_pref600: .firewall.has_pref600,
+        dns_stub_ok: .dns.resolv_conf_stub_127_0_0_53,
+        dns_ws_inet: .dns.ws_inet_dns,
+        sync_status: (.sync.status // ""),
+        sync_http_code: (.sync.http_code // 0),
+        direct_port: (.direct_wan.listen_port // 0),
+        direct_endpoint: (.direct_wan.endpoint // ""),
+        wg_p2p_port: (.wg_p2p.listen_port // 0)
+    }'
+    if ! jq_read_kv_map st "${doc_filter}" <<<"${payload}"; then
         log_error "Failed to parse status JSON payload."
         return 1
     fi
 
-    if [[ "${ws_proto}" == "amneziawg" && "${p2p_mode}" != "direct_wan" ]]; then
-        [[ "${awg_mod}" == "true" ]] || {
+    if [[ "${st[ws_protocol]}" == "amneziawg" &&
+        "${st[p2p_mode]}" != "direct_wan" ]]; then
+        [[ "${st[awg_module_loaded]}" == "true" ]] || {
             log_error "WS_PROTOCOL=amneziawg but amneziawg kernel module" \
                 "is not loaded."
             rc=1
@@ -407,106 +412,99 @@ gcm_cmd_doctor() {
         }
     fi
 
-    if [[ "${inet_en}" == "true" ]]; then
-        [[ "${inet_up}" == "true" ]] || {
+    if [[ "${st[ws_inet_enabled]}" == "true" ]]; then
+        [[ "${st[ws_inet_up]}" == "true" ]] || {
             log_error "ws-inet is down; run 'gcm connect' or" \
                 "'gcm reconcile --init'."
             rc=1
         }
-        if [[ "${ws_proto}" == "amneziawg" && "${inet_up}" == "true" &&
-            "${inet_kind}" != "amneziawg" ]]; then
-            log_error "ws-inet link kind is '${inet_kind}', expected amneziawg."
-            rc=1
-        fi
-        if [[ "${ws_proto}" == "amneziawg" && "${wsp2p_up}" == "true" &&
-            "${wsp2p_kind}" != "amneziawg" ]]; then
-            log_error "ws-p2p link kind is '${wsp2p_kind}', expected amneziawg."
-            rc=1
-        fi
-        [[ "${fw_ok}" == "true" ]] || {
+        _doctor_check_awg_kind "ws-inet" "${st[ws_protocol]}" \
+            "${st[ws_inet_up]}" "${st[ws_inet_kind]}" || rc=1
+        _doctor_check_awg_kind "ws-p2p" "${st[ws_protocol]}" \
+            "${st[ws_p2p_up]}" "${st[ws_p2p_kind]}" || rc=1
+        [[ "${st[fw_table_present]}" == "true" ]] || {
             log_error "nftables table 'inet gcm' is absent;" \
                 "run 'gcm reconcile --init'."
             rc=1
         }
-        ((api_cnt == 0)) || {
+        ((${st[fw_api_ips_count]:-0} == 0)) || {
             log_error "nftables api_ips bootstrap set is non-empty" \
-                "(${api_cnt}); run 'gcm reconcile --init' to flush."
+                "(${st[fw_api_ips_count]}); run 'gcm reconcile --init'" \
+                "to flush."
             rc=1
         }
-        ((rule_cnt >= 4)) || {
-            log_error "Missing gcm policy routing rules (${rule_cnt});" \
-                "run 'gcm reconcile --init'."
+        ((${st[fw_rule_count]:-0} >= 4)) || {
+            log_error "Missing gcm policy routing rules" \
+                "(${st[fw_rule_count]}); run 'gcm reconcile --init'."
             rc=1
         }
-        [[ "${p600}" == "true" ]] || {
+        [[ "${st[fw_has_pref600]}" == "true" ]] || {
             log_error "Catch-all policy rule pref 600 is absent;" \
                 "run 'gcm reconcile --init'."
             rc=1
         }
     else
-        [[ "${wgp2p_up}" == "true" ]] || {
-            log_error "wg-p2p is down in ${p2p_mode} mode; run" \
+        [[ "${st[wg_p2p_up]}" == "true" ]] || {
+            log_error "wg-p2p is down in ${st[p2p_mode]} mode; run" \
                 "'gcm reconcile --init'."
             rc=1
         }
-        if [[ "${p2p_mode}" == "direct_wan" ]]; then
-            [[ "${inet_up}" == "false" ]] || {
+        if [[ "${st[p2p_mode]}" == "direct_wan" ]]; then
+            [[ "${st[ws_inet_up]}" == "false" ]] || {
                 log_error "ws-inet should not exist in direct_wan mode."
                 rc=1
             }
-            [[ "${wsp2p_up}" == "false" ]] || {
+            [[ "${st[ws_p2p_up]}" == "false" ]] || {
                 log_error "ws-p2p should not exist in direct_wan mode."
                 rc=1
             }
+            local d_port="${st[direct_port]:-0}"
             ((d_port >= 1024 && d_port <= 65535)) || {
                 log_error "Invalid direct-WAN listen port (${d_port})."
                 rc=1
             }
-            if [[ "${wgp2p_up}" == "true" ]]; then
+            if [[ "${st[wg_p2p_up]}" == "true" ]]; then
+                local live_port="${st[wg_p2p_port]:-0}"
                 ((live_port == d_port)) || {
                     log_error "wg-p2p listen_port (${live_port}) != p2p_port" \
                         "(${d_port})."
                     rc=1
                 }
             fi
-            [[ -n "${d_ep}" ]] ||
+            [[ -n "${st[direct_endpoint]}" ]] ||
                 log_warn "Direct-WAN endpoint cache is empty; run" \
                     "'gcm p2p refresh-endpoint'."
-        elif [[ "${p2p_mode}" == "ws_p2p_only" ]]; then
-            [[ "${wsp2p_up}" == "true" ]] || {
+        elif [[ "${st[p2p_mode]}" == "ws_p2p_only" ]]; then
+            [[ "${st[ws_p2p_up]}" == "true" ]] || {
                 log_error "ws-p2p is down while WS_P2P_ENABLED=1; run" \
                     "'gcm reconcile --init'."
                 rc=1
             }
-            if [[ "${ws_proto}" == "amneziawg" && "${wsp2p_up}" == "true" &&
-                "${wsp2p_kind}" != "amneziawg" ]]; then
-                log_error "ws-p2p link kind is '${wsp2p_kind}'," \
-                    "expected amneziawg."
-                rc=1
-            fi
+            _doctor_check_awg_kind "ws-p2p" "${st[ws_protocol]}" \
+                "${st[ws_p2p_up]}" "${st[ws_p2p_kind]}" || rc=1
         fi
-        ((rule_cnt >= 2)) || {
-            log_error "Missing P2P policy routing rules (${rule_cnt});" \
-                "run 'gcm reconcile --init'."
+        ((${st[fw_rule_count]:-0} >= 2)) || {
+            log_error "Missing P2P policy routing rules" \
+                "(${st[fw_rule_count]}); run 'gcm reconcile --init'."
             rc=1
         }
     fi
-    if [[ "${sync_st}" == "auth_error" ]]; then
-        log_error "gcm-sync reports auth_error (HTTP ${sync_hc});" \
+    if [[ "${st[sync_status]}" == "auth_error" ]]; then
+        log_error "gcm-sync reports auth_error (HTTP ${st[sync_http_code]});" \
             "device token rejected or removed."
         rc=1
-    elif [[ "${sync_st}" == "backoff" ]]; then
-        log_warn "gcm-sync is in backoff (HTTP ${sync_hc})."
+    elif [[ "${st[sync_status]}" == "backoff" ]]; then
+        log_warn "gcm-sync is in backoff (HTTP ${st[sync_http_code]})."
     fi
     if ((${GCM_SKIP_RESOLVECTL:-0} == 0)) &&
         command -v resolvectl >/dev/null 2>&1; then
-        [[ -n "${ws_dns}" ]] || {
+        [[ -n "${st[dns_ws_inet]}" ]] || {
             log_error "Active gcm interface has no DNS server configured in" \
                 "systemd-resolved; run 'gcm reconcile --init'."
             rc=1
         }
     fi
-    if [[ "${stub_ok}" != "true" ]]; then
+    if [[ "${st[dns_stub_ok]}" != "true" ]]; then
         if ((${GCM_SKIP_RESOLVECTL:-0} == 0)) &&
             command -v systemctl >/dev/null 2>&1 &&
             systemctl is-active --quiet systemd-resolved 2>/dev/null; then

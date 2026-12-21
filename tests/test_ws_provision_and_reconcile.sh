@@ -225,12 +225,25 @@ EOF
     # 3a) Fresh fetch with amneziawg + extra_wait_pid.
     export WS_PROTOCOL="amneziawg"
     export WS_AWG_PRESET=""
-    awg_out=""
+    declare -A req1=(
+        [session_hash]="sess"
+        [pub_key]="pub"
+        [device_id]="dev1"
+        [location]="US"
+        [require_p2p]="0"
+        [ws_port]="443"
+        [state_dir]="${tmp_dir}/state"
+        [tmp_dir]="${tmp_dir}"
+        [node_out]="${tmp_dir}/node1.json"
+        [init_out]="${tmp_dir}/init1.json"
+        [inv_dir]="${tmp_dir}/inv1"
+        [reuse_inv]="0"
+        [extra_wait_pid]="99999"
+    )
     : >"${call_log}"
-    ws_provision_fetch_tunnel "sess" "pub" "dev1" "US" 0 "443" \
-        "${tmp_dir}/state" "${tmp_dir}" "${tmp_dir}/node1.json" \
-        "${tmp_dir}/init1.json" awg_out "${tmp_dir}/inv1" 0 "" "99999"
-    assert_eq "${tmp_dir}/next_awg.json" "${awg_out}" "fresh awg_out path"
+    ws_provision_fetch_tunnel req1
+    assert_eq "${tmp_dir}/next_awg.json" "${req1[awg_json]}" \
+        "fresh awg_json path"
     assert_eq "1" "$(grep -c '^awg_preflight$' "${call_log}")" \
         "fresh calls _awg_preflight"
     assert_eq "1" \
@@ -243,15 +256,29 @@ EOF
         "$(grep -c "^resolve_awg|preset-1|${tmp_dir}/next_awg.json$" \
             "${call_log}")" "fresh calls ws_resolve_awg_preset"
 
-    # 3b) Reuse inv_dir + pre_init + already-readable awg_out skips prefetch.
+    # 3b) Reuse inv_dir + pre_init + already-readable awg_json skips prefetch.
     : >"${call_log}"
     printf '{"pre":true}\n' >"${tmp_dir}/pre_init.json"
-    ws_provision_fetch_tunnel "sess" "pub" "dev1" "CA" 1 "443" \
-        "${tmp_dir}/state" "${tmp_dir}" "${tmp_dir}/node2.json" \
-        "${tmp_dir}/init2.json" awg_out "${tmp_dir}/inv1" 1 \
-        "${tmp_dir}/pre_init.json"
+    # shellcheck disable=SC2034
+    declare -A req2=(
+        [session_hash]="sess"
+        [pub_key]="pub"
+        [device_id]="dev1"
+        [location]="CA"
+        [require_p2p]="1"
+        [ws_port]="443"
+        [state_dir]="${tmp_dir}/state"
+        [tmp_dir]="${tmp_dir}"
+        [node_out]="${tmp_dir}/node2.json"
+        [init_out]="${tmp_dir}/init2.json"
+        [awg_json]="${req1[awg_json]}"
+        [inv_dir]="${tmp_dir}/inv1"
+        [reuse_inv]="1"
+        [pre_init]="${tmp_dir}/pre_init.json"
+    )
+    ws_provision_fetch_tunnel req2
     assert_eq "0" "$(grep -c '^awg_preflight$' "${call_log}")" \
-        "reuse skips _awg_preflight when awg_out readable"
+        "reuse skips _awg_preflight when awg_json readable"
     assert_eq "0" "$(grep -c '^prefetch|' "${call_log}")" \
         "reuse skips ws_prefetch_tunnel_api"
     assert_eq "0" "$(grep -c '^wg_init|' "${call_log}")" \
@@ -400,7 +427,7 @@ EOF
     gcm_mktemp_dir tmp_dir
     err_f="${tmp_dir}/err.txt"
 
-    # 5a) ws_provision_fetch_tunnel forwards optional login_cmd (arg 16).
+    # 5a) ws_provision_fetch_tunnel forwards optional login_cmd key.
     fwd_log="${tmp_dir}/fwd.log"
     ws_prefetch_tunnel_api() {
         printf 'prefetch|%s\n' "${10:-}" >>"${fwd_log}"
@@ -412,9 +439,23 @@ EOF
         printf '{}\n' >"$6"
     }
     export WS_PROTOCOL="wireguard"
-    ws_provision_fetch_tunnel "sess" "pub" "dev1" "US" 1 "443" \
-        "${tmp_dir}/st" "${tmp_dir}" "${tmp_dir}/n.json" \
-        "${tmp_dir}/i.json" "" "${tmp_dir}/inv" 0 "" "" "gcm app login demo"
+    # shellcheck disable=SC2034
+    declare -A fwd_req=(
+        [session_hash]="sess"
+        [pub_key]="pub"
+        [device_id]="dev1"
+        [location]="US"
+        [require_p2p]="1"
+        [ws_port]="443"
+        [state_dir]="${tmp_dir}/st"
+        [tmp_dir]="${tmp_dir}"
+        [node_out]="${tmp_dir}/n.json"
+        [init_out]="${tmp_dir}/i.json"
+        [inv_dir]="${tmp_dir}/inv"
+        [reuse_inv]="0"
+        [login_cmd]="gcm app login demo"
+    )
+    ws_provision_fetch_tunnel fwd_req
     assert_eq "1" "$(grep -c '^prefetch|gcm app login demo$' "${fwd_log}")" \
         "ws_provision_fetch_tunnel forwards login_cmd to prefetch"
     assert_eq "1" "$(grep -c '^select|gcm app login demo$' "${fwd_log}")" \
@@ -509,7 +550,174 @@ SH
     fi
 )
 
-# === Test 6: _reconcile_delta_p2p_and_apps, _reconcile_persist_state, ===
+# === Test 6: Nameref maps, jq_read_kv_map, and non-clobbering config loads ===
+(
+    # shellcheck source=../lib/common.sh
+    source "${REPO_ROOT}/lib/common.sh"
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/windscribe_api.sh
+    source "${REPO_ROOT}/lib/windscribe_api.sh"
+    # shellcheck source=../lib/ws_provision.sh
+    source "${REPO_ROOT}/lib/ws_provision.sh"
+    # shellcheck source=../lib/wg_recover.sh
+    source "${REPO_ROOT}/lib/wg_recover.sh"
+
+    gcm_init_traps
+    tmp_dir=""
+    gcm_mktemp_dir tmp_dir
+
+    # 6a) jq_read_kv_map decodes multiline values and rejects malformed/NUL.
+    declare -A kv_ok=()
+    jq_read_kv_map kv_ok '.' \
+        <<<$'{"a":"line1\\nline2","b":42,"c":false,"d":""}'
+    assert_eq $'line1\nline2' "${kv_ok[a]}" "jq_read_kv_map multiline value"
+    assert_eq "42" "${kv_ok[b]}" "jq_read_kv_map numeric value"
+    assert_eq "false" "${kv_ok[c]}" "jq_read_kv_map boolean value"
+    assert_eq "" "${kv_ok[d]}" "jq_read_kv_map empty string value"
+
+    # shellcheck disable=SC2034
+    declare -A kv_bad=()
+    if jq_read_kv_map kv_bad '.' <<<'not-json' 2>/dev/null; then
+        printf 'FAIL: jq_read_kv_map should reject malformed JSON\n' >&2
+        exit 1
+    fi
+    if jq_read_kv_map kv_bad '.' <<<'[]' 2>/dev/null; then
+        printf 'FAIL: jq_read_kv_map should reject non-object JSON\n' >&2
+        exit 1
+    fi
+    if jq_read_kv_map kv_bad '.' <<<'{"x":"a\u0000b"}' 2>/dev/null; then
+        printf 'FAIL: jq_read_kv_map should reject NUL in value\n' >&2
+        exit 1
+    fi
+
+    # 6b) config_load_app & config_load_auth into maps do not clobber globals.
+    app_dir="${tmp_dir}/cfg/apps/demo"
+    create_directory "${app_dir}"
+    printf 'APP_SLOT=9\nWS_LOCATION=DE\nWS_PORT=1194\nAPP_ALLOW_P2P=1\n' \
+        >"${app_dir}/config.env"
+    printf 'SESSION_AUTH_HASH=12345678:1:abcdef0123456789\n' \
+        >"${app_dir}/auth.env"
+    printf 'DEVICE_ID_INET=dev-app\nWS_IS_PREMIUM=1\n' >>"${app_dir}/auth.env"
+
+    SESSION_AUTH_HASH="orig-sess"
+    DEVICE_ID_INET="orig-dev"
+    WS_IS_PREMIUM="0"
+    APP_SLOT="1"
+    WS_LOCATION="US"
+    WS_PORT="443"
+    APP_ALLOW_P2P="0"
+
+    declare -A auth_m=()
+    config_load_auth "${app_dir}" auth_m
+    assert_eq "12345678:1:abcdef0123456789" "${auth_m[SESSION_AUTH_HASH]}" \
+        "config_load_auth map session"
+    assert_eq "dev-app" "${auth_m[DEVICE_ID_INET]}" \
+        "config_load_auth map device_id"
+    assert_eq "1" "${auth_m[WS_IS_PREMIUM]}" \
+        "config_load_auth map is_premium"
+    assert_eq "orig-sess" "${SESSION_AUTH_HASH}" \
+        "config_load_auth map preserves global session"
+    assert_eq "orig-dev" "${DEVICE_ID_INET}" \
+        "config_load_auth map preserves global device_id"
+    assert_eq "0" "${WS_IS_PREMIUM}" \
+        "config_load_auth map preserves global is_premium"
+
+    declare -A app_m=()
+    config_load_app "${app_dir}/config.env" app_m
+    assert_eq "9" "${app_m[APP_SLOT]}" "config_load_app map slot"
+    assert_eq "DE" "${app_m[WS_LOCATION]}" "config_load_app map location"
+    assert_eq "1194" "${app_m[WS_PORT]}" "config_load_app map port"
+    assert_eq "1" "${app_m[APP_ALLOW_P2P]}" "config_load_app map allow_p2p"
+    assert_eq "1" "${APP_SLOT}" "config_load_app map preserves global slot"
+    assert_eq "US" "${WS_LOCATION}" \
+        "config_load_app map preserves global location"
+    assert_eq "443" "${WS_PORT}" "config_load_app map preserves global port"
+    assert_eq "0" "${APP_ALLOW_P2P}" \
+        "config_load_app map preserves global allow_p2p"
+
+    # 6c) _configure_ws_inet_dev and _configure_ws_p2p_dev emit zero stdout.
+    config_set_defaults
+    _apply_outer_wg_link() { return 0; }
+    _wg_link_exists() { return 1; }
+    _run_ip() { return 0; }
+    _run_wg() { return 0; }
+    _ns_ip() { return 0; }
+    nsenter() { return 0; }
+    wg_compute_outer_mtu() { printf '1420\n'; }
+    cfg_t="${tmp_dir}/t_cfg"
+    create_directory "${cfg_t}"
+    create_directory() {
+        [[ "${1:-}" == "/run/netns" ]] && return 0
+        mkdir -p -- "$@"
+    }
+    node_f="${tmp_dir}/node.json"
+    init_f="${tmp_dir}/init.json"
+    pub="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    printf '%s\n' "${pub}" >"${cfg_t}/wg_inet.pub"
+    printf '{"endpoint_ip":"198.51.100.10","port":443,"wg_pubkey":"%s",' \
+        "${pub}" >"${node_f}"
+    printf '"srv_ipv6":0,"hostname":"us1.example","location":"US",' \
+        >>"${node_f}"
+    printf '"city":"NY"}\n' >>"${node_f}"
+    printf '{"data":{"config":{"HashedCIDR":["100.64.0.0/10"],' >"${init_f}"
+    printf '"DNS":"10.255.255.1","PresharedKey":"%s"}}}\n' \
+        "${pub}" >>"${init_f}"
+
+    declare -A inet_res=()
+    out_file="${tmp_dir}/inet.stdout"
+    _configure_ws_inet_dev inet_res "${cfg_t}" "${node_f}" "${init_f}" \
+        >"${out_file}"
+    assert_eq "" "$(<"${out_file}")" "_configure_ws_inet_dev emits zero stdout"
+    assert_eq "198.51.100.10" "${inet_res[ep_ip]}" "inet_res ep_ip"
+    assert_eq "443" "${inet_res[ep_port]}" "inet_res ep_port"
+    assert_eq "10.255.255.1" "${inet_res[dns]}" "inet_res dns"
+    assert_eq "1420" "${inet_res[outer_mtu]}" "inet_res outer_mtu"
+
+    declare -A p2p_res=()
+    out_file="${tmp_dir}/p2p.stdout"
+    _configure_ws_p2p_dev p2p_res "${cfg_t}" "${node_f}" "${init_f}" \
+        >"${out_file}"
+    assert_eq "" "$(<"${out_file}")" "_configure_ws_p2p_dev emits zero stdout"
+    assert_eq "198.51.100.10" "${p2p_res[ep_ip]}" "p2p_res ep_ip"
+    assert_eq "443" "${p2p_res[ep_port]}" "p2p_res ep_port"
+    if [[ "${p2p_res[ip_v4]}" != 100.*/32 ]]; then
+        printf 'FAIL [p2p_res ip_v4]: %s\n' "${p2p_res[ip_v4]}" >&2
+        exit 1
+    fi
+
+    # 6d) _recover_begin uses nameref request map and outputs api_ips via ref.
+    _wg_link_kind() { printf 'wireguard\n'; }
+    fw_cached_api_ips() { printf '198.51.100.1\n198.51.100.2\n'; }
+    rules_suspend_catchall() { return 0; }
+    dns_revert() { return 0; }
+    fw_apply_ruleset() { return 0; }
+    fw_flush_api_ips() { return 0; }
+    # shellcheck disable=SC2034
+    declare -A rec_req=(
+        [has_wgp2p]="1"
+        [prev_dns]="10.255.255.1"
+        [prev_ep]="198.51.100.9"
+        [prev_key]="test-key"
+        [prev_mtu]="1420"
+        [prev_port]="443"
+        [prev_v4]="100.64.1.2/32"
+        [prev_wgp2p]="198.19.240.1/24"
+    )
+    declare -a api_ips_out=()
+    _recover_begin api_ips_out "${tmp_dir}/st" rec_req
+    assert_eq "2" "${#api_ips_out[@]}" \
+        "_recover_begin populates api_ips_out array"
+    assert_eq "198.51.100.1" "${api_ips_out[0]}" \
+        "_recover_begin first api_ip"
+    assert_eq "198.51.100.9" "${_GCM_RECOVER_CTX[prev_ep]}" \
+        "_recover_begin stores prev_ep in context"
+    assert_eq "1" "${_GCM_RECOVER_CTX[has_wgp2p]}" \
+        "_recover_begin stores has_wgp2p in context"
+    _recover_end
+)
+
+# === Test 7: _reconcile_delta_p2p_and_apps, _reconcile_persist_state, ===
 # ===         and unified _p2p_sync_endpoint ===
 (
     # shellcheck source=../lib/common.sh
@@ -554,7 +762,7 @@ SH
     }
     _app_sync_root_nft() { printf 'app_nft|%s\n' "$1" >>"${trace_log}"; }
 
-    # 6a) direct_wan normal + reinit
+    # 7a) direct_wan normal + reinit
     : >"${trace_log}"
     _mock_reinit=0
     _reconcile_delta_p2p_and_apps "direct_wan" "${cfg_dir}" "${state_dir}" \
@@ -575,7 +783,7 @@ SH
     assert_eq "0" "$(grep -c '^app_reconcile|' "${trace_log}")" \
         "delta tail stops on reinit"
 
-    # 6b) full_tunnel normal + reinit
+    # 7b) full_tunnel normal + reinit
     : >"${trace_log}"
     _mock_reinit=0
     _reconcile_delta_p2p_and_apps "full_tunnel" "${cfg_dir}" "${state_dir}" \
@@ -594,14 +802,25 @@ SH
     assert_eq "1" "$(grep -c '^init_impl$' "${trace_log}")" \
         "delta tail full_tunnel reinit calls _reconcile_init_impl"
 
-    # 6c) _reconcile_persist_state writes/removes awg_active.json & tunnels.json
+    # 7c) _reconcile_persist_state writes/removes awg_active.json & tunnels.json
     export WS_PROTOCOL="amneziawg"
     awg_src="${tmp_dir}/awg.json"
     printf '{"preset":"P1","jc":3,"jmin":40,"jmax":70,"s4":32}\n' >"${awg_src}"
     node_f="${tmp_dir}/node.json"
     printf '{"host":"us-nyc-1.windscribe.com"}\n' >"${node_f}"
-    inet_json="$(_build_ws_inet_json "${node_f}" "198.51.100.1" 443 "k1" \
-        "100.64.0.2/32" "" "100.64.0.0/16" "10.255.255.1" 0 1388)"
+    # shellcheck disable=SC2034
+    declare -A inet_dev_t=(
+        [cidr_v4]="100.64.0.0/16"
+        [dns]="10.255.255.1"
+        [effective_v6]="0"
+        [ep_ip]="198.51.100.1"
+        [ep_port]="443"
+        [ip_v4]="100.64.0.2/32"
+        [ip_v6]=""
+        [outer_mtu]="1388"
+        [peer_key]="k1"
+    )
+    inet_json="$(_build_ws_inet_json "${node_f}" inet_dev_t)"
     _reconcile_persist_state "${state_dir}" "full_tunnel" "hash123" \
         "${awg_src}" "${inet_json}" "null" "198.51.100.5" "198.51.100.6"
     assert_eq "1" \
@@ -625,7 +844,7 @@ SH
             (.ws_p2p | tostring)] | join("|")' <<<"${t_json}")" \
         "persist_state writes direct_wan tunnels.json schema"
 
-    # 6d) Unified _p2p_sync_endpoint across direct_wan and epf
+    # 7d) Unified _p2p_sync_endpoint across direct_wan and epf
     export GCM_DRY_RUN=0
     printf 'secret\n' >"${cfg_dir}/control.secret"
     printf 'token\n' >"${cfg_dir}/p2p.token"

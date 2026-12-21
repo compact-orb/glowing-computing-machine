@@ -233,15 +233,16 @@ ws_logout_session() {
     local config_dir="${1:?missing config dir}"
     local purge_keys="${2:-0}"
 
-    config_load_auth "${config_dir}"
-    if [[ -n "${SESSION_AUTH_HASH}" ]]; then
+    local -A auth=()
+    config_load_auth "${config_dir}" auth
+    if [[ -n "${auth[SESSION_AUTH_HASH]}" ]]; then
         if ((GCM_DRY_RUN == 1)); then
             log_info "Dry-run: would call DELETE Session"
         else
             local tmp_dir tmp_trap="" body rc=0 hc=""
             gcm_mktemp_dir tmp_dir tmp_trap
             body="${tmp_dir}/logout.json"
-            hc="$(ws_http_call DELETE "Session" "${SESSION_AUTH_HASH}" \
+            hc="$(ws_http_call DELETE "Session" "${auth[SESSION_AUTH_HASH]}" \
                 "${body}")" || rc=$?
             if ((rc != 0)); then
                 log_warn "DELETE Session failed (curl exit ${rc}," \

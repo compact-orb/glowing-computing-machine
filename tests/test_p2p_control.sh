@@ -1131,6 +1131,8 @@ EOF
         "p2p_register_device OSC assigned_ip"
 
     # 9f) _configure_ws_inet_dev & _configure_ws_p2p_dev sanitize die fields.
+    # shellcheck disable=SC2034
+    declare -A rf_res=()
     rf_pub="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
     rf_init="${rf_dir}/init.json"
     rf_node="${rf_dir}/node.json"
@@ -1139,14 +1141,14 @@ EOF
     printf '{"endpoint_ip":"\\u001b]0;gcm-test-title\\u0007",' >"${rf_node}"
     printf '"port":443,"wg_pubkey":"%s","srv_ipv6":0}\n' \
         "${rf_pub}" >>"${rf_node}"
-    if (_configure_ws_inet_dev "${rf_cfg}" "${rf_node}" "${rf_init}") \
+    if (_configure_ws_inet_dev rf_res "${rf_cfg}" "${rf_node}" "${rf_init}") \
         >"${rf_out}" 2>&1; then
         die "Expected _configure_ws_inet_dev to reject OSC endpoint_ip"
     fi
     _assert_no_esc "${rf_out}" "Invalid endpoint_ip from API: <redacted>" \
         "_configure_ws_inet_dev OSC endpoint_ip"
 
-    if (_configure_ws_p2p_dev "${rf_cfg}" "${rf_node}" "${rf_init}") \
+    if (_configure_ws_p2p_dev rf_res "${rf_cfg}" "${rf_node}" "${rf_init}") \
         >"${rf_out}" 2>&1; then
         die "Expected _configure_ws_p2p_dev to reject OSC endpoint_ip"
     fi
@@ -1156,14 +1158,14 @@ EOF
     printf '{"endpoint_ip":"198.51.100.22",' >"${rf_node}"
     printf '"port":"\\u001b[31m99999\\u001b[0m",' >>"${rf_node}"
     printf '"wg_pubkey":"%s","srv_ipv6":0}\n' "${rf_pub}" >>"${rf_node}"
-    if (_configure_ws_inet_dev "${rf_cfg}" "${rf_node}" "${rf_init}") \
+    if (_configure_ws_inet_dev rf_res "${rf_cfg}" "${rf_node}" "${rf_init}") \
         >"${rf_out}" 2>&1; then
         die "Expected _configure_ws_inet_dev to reject CSI port"
     fi
     _assert_no_esc "${rf_out}" "Invalid port from API: 99999" \
         "_configure_ws_inet_dev CSI port"
 
-    if (_configure_ws_p2p_dev "${rf_cfg}" "${rf_node}" "${rf_init}") \
+    if (_configure_ws_p2p_dev rf_res "${rf_cfg}" "${rf_node}" "${rf_init}") \
         >"${rf_out}" 2>&1; then
         die "Expected _configure_ws_p2p_dev to reject CSI port"
     fi
@@ -1173,7 +1175,7 @@ EOF
     printf '{"endpoint_ip":"198.51.100.22","port":443,' >"${rf_node}"
     printf '"wg_pubkey":"%s","srv_ipv6":"\\u001b[31m2\\u001b[0m"}\n' \
         "${rf_pub}" >>"${rf_node}"
-    if (_configure_ws_inet_dev "${rf_cfg}" "${rf_node}" "${rf_init}") \
+    if (_configure_ws_inet_dev rf_res "${rf_cfg}" "${rf_node}" "${rf_init}") \
         >"${rf_out}" 2>&1; then
         die "Expected _configure_ws_inet_dev to reject CSI srv_ipv6"
     fi
@@ -1184,7 +1186,7 @@ EOF
     printf '"wg_pubkey":"%s","srv_ipv6":0}\n' "${rf_pub}" >>"${rf_node}"
     printf '{"data":{"config":{"DNS":"\\u001b]0;gcm-test-title\\u0007"}}}\n' \
         >"${rf_init}"
-    if (_configure_ws_inet_dev "${rf_cfg}" "${rf_node}" "${rf_init}") \
+    if (_configure_ws_inet_dev rf_res "${rf_cfg}" "${rf_node}" "${rf_init}") \
         >"${rf_out}" 2>&1; then
         die "Expected _configure_ws_inet_dev to reject OSC DNS IPv4"
     fi
@@ -1194,7 +1196,7 @@ EOF
     printf '%s%s\n' \
         '{"data":{"config":{"DNS":"::\u001b]0;gcm-test-title\u0007z"}}}' \
         '' >"${rf_init}"
-    if (_configure_ws_inet_dev "${rf_cfg}" "${rf_node}" "${rf_init}") \
+    if (_configure_ws_inet_dev rf_res "${rf_cfg}" "${rf_node}" "${rf_init}") \
         >"${rf_out}" 2>&1; then
         die "Expected _configure_ws_inet_dev to reject OSC DNS IPv6"
     fi

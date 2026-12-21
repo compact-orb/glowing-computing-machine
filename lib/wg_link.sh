@@ -291,63 +291,27 @@ _apply_outer_wg_link() {
     is_valid_b64_key "${priv_key}" || die "Invalid private key for ${iface}."
     is_valid_b64_key "${psk_val}" || die "Invalid preshared key for ${iface}."
 
-    local jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5
-    local jq_fd="" jq_pid="" jq_rc=0 read_rc=0
-    exec {jq_fd}< <(
-        jq -j '
-            [
-                (.jc // 0),
-                (.jmin // 0),
-                (.jmax // 0),
-                (.s1 // 0),
-                (.s2 // 0),
-                (.s3 // 0),
-                (.s4 // 0),
-                (.h1 // ""),
-                (.h2 // ""),
-                (.h3 // ""),
-                (.h4 // ""),
-                (.i1 // ""),
-                (.i2 // ""),
-                (.i3 // ""),
-                (.i4 // ""),
-                (.i5 // "")
-            ] | map(
-                tostring |
-                if contains("\u0000") then
-                    error("NUL byte in AWG field")
-                else . end
-            ) | .[] | . + "\u0000"
-        ' "${awg_json}"
-    )
-    jq_pid=$!
-    {
-        IFS= read -r -d '' jc &&
-            IFS= read -r -d '' jmin &&
-            IFS= read -r -d '' jmax &&
-            IFS= read -r -d '' s1 &&
-            IFS= read -r -d '' s2 &&
-            IFS= read -r -d '' s3 &&
-            IFS= read -r -d '' s4 &&
-            IFS= read -r -d '' h1 &&
-            IFS= read -r -d '' h2 &&
-            IFS= read -r -d '' h3 &&
-            IFS= read -r -d '' h4 &&
-            IFS= read -r -d '' i1 &&
-            IFS= read -r -d '' i2 &&
-            IFS= read -r -d '' i3 &&
-            IFS= read -r -d '' i4 &&
-            IFS= read -r -d '' i5
-    } <&"${jq_fd}" || read_rc=$?
-    exec {jq_fd}<&-
-    wait "${jq_pid}" || jq_rc=$?
-    if ((jq_rc != 0 || read_rc != 0)); then
+    local -A awg=()
+    local awg_filter
+    awg_filter='{
+        jc: (.jc // 0), jmin: (.jmin // 0), jmax: (.jmax // 0),
+        s1: (.s1 // 0), s2: (.s2 // 0), s3: (.s3 // 0), s4: (.s4 // 0),
+        h1: (.h1 // ""), h2: (.h2 // ""), h3: (.h3 // ""), h4: (.h4 // ""),
+        i1: (.i1 // ""), i2: (.i2 // ""), i3: (.i3 // ""), i4: (.i4 // ""),
+        i5: (.i5 // "")
+    } | map_values(
+        tostring |
+        if contains("\u0000") then
+            error("NUL byte in AWG field")
+        else . end
+    )'
+    if ! jq_read_kv_map awg "${awg_filter}" "${awg_json}"; then
         die "Failed to parse AmneziaWG preset JSON for ${iface}."
     fi
 
     local fk fv
     for fk in h1 h2 h3 h4 i1 i2 i3 i4 i5; do
-        fv="${!fk}"
+        fv="${awg[${fk}]:-}"
         if [[ -n "${fv}" ]] &&
             ! is_printable_single_line_ascii "${fv}" 4096; then
             die "Non-printable AmneziaWG field ${fk^^} for ${iface}."
@@ -364,22 +328,22 @@ _apply_outer_wg_link() {
             printf '[Interface]\n'
             printf 'PrivateKey = %s\n' "${priv_key}"
             printf 'FwMark = %s\n' "${fwmark}"
-            _awg_emit_kv_if_set "Jc" "${jc}"
-            _awg_emit_kv_if_set "Jmin" "${jmin}"
-            _awg_emit_kv_if_set "Jmax" "${jmax}"
-            _awg_emit_kv_if_set "S1" "${s1}"
-            _awg_emit_kv_if_set "S2" "${s2}"
-            _awg_emit_kv_if_set "S3" "${s3}"
-            _awg_emit_kv_if_set "S4" "${s4}"
-            _awg_emit_kv_if_set "H1" "${h1}"
-            _awg_emit_kv_if_set "H2" "${h2}"
-            _awg_emit_kv_if_set "H3" "${h3}"
-            _awg_emit_kv_if_set "H4" "${h4}"
-            _awg_emit_kv_if_set "I1" "${i1}"
-            _awg_emit_kv_if_set "I2" "${i2}"
-            _awg_emit_kv_if_set "I3" "${i3}"
-            _awg_emit_kv_if_set "I4" "${i4}"
-            _awg_emit_kv_if_set "I5" "${i5}"
+            _awg_emit_kv_if_set "Jc" "${awg[jc]:-}"
+            _awg_emit_kv_if_set "Jmin" "${awg[jmin]:-}"
+            _awg_emit_kv_if_set "Jmax" "${awg[jmax]:-}"
+            _awg_emit_kv_if_set "S1" "${awg[s1]:-}"
+            _awg_emit_kv_if_set "S2" "${awg[s2]:-}"
+            _awg_emit_kv_if_set "S3" "${awg[s3]:-}"
+            _awg_emit_kv_if_set "S4" "${awg[s4]:-}"
+            _awg_emit_kv_if_set "H1" "${awg[h1]:-}"
+            _awg_emit_kv_if_set "H2" "${awg[h2]:-}"
+            _awg_emit_kv_if_set "H3" "${awg[h3]:-}"
+            _awg_emit_kv_if_set "H4" "${awg[h4]:-}"
+            _awg_emit_kv_if_set "I1" "${awg[i1]:-}"
+            _awg_emit_kv_if_set "I2" "${awg[i2]:-}"
+            _awg_emit_kv_if_set "I3" "${awg[i3]:-}"
+            _awg_emit_kv_if_set "I4" "${awg[i4]:-}"
+            _awg_emit_kv_if_set "I5" "${awg[i5]:-}"
             printf '\n[Peer]\n'
             printf 'PublicKey = %s\n' "${peer_key}"
             printf 'PresharedKey = %s\n' "${psk_val}"

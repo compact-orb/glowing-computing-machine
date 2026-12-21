@@ -4,13 +4,42 @@
 [[ -n "${_GCM_CONFIG_LOADED:-}" ]] && return 0
 readonly _GCM_CONFIG_LOADED=1
 
-_GCM_CONFIG_KEYS_RE='^(ALLOW_LAN_BYPASS|HANDSHAKE_STALE_SEC|'
-_GCM_CONFIG_KEYS_RE+='HANDSHAKE_WAIT_SEC|MARK_INET|MARK_P2P|'
-_GCM_CONFIG_KEYS_RE+='P2P_DIRECT_WAN|P2P_SUBNET|TABLE_INET|TABLE_P2P|'
-_GCM_CONFIG_KEYS_RE+='WS_AWG_I1|WS_AWG_I2|WS_AWG_I3|WS_AWG_I4|WS_AWG_I5|'
-_GCM_CONFIG_KEYS_RE+='WS_AWG_JC|WS_AWG_JMAX|WS_AWG_JMIN|WS_AWG_PRESET|'
-_GCM_CONFIG_KEYS_RE+='WS_INET_ENABLED|WS_LOCATION|WS_P2P_ENABLED|'
-_GCM_CONFIG_KEYS_RE+='WS_P2P_LOCATION|WS_PORT|WS_PROTOCOL)$'
+readonly -A _GCM_CONFIG_DEFAULTS=(
+    [ALLOW_LAN_BYPASS]="1"
+    [HANDSHAKE_STALE_SEC]="180"
+    [HANDSHAKE_WAIT_SEC]="15"
+    [MARK_INET]="0x51801"
+    [MARK_P2P]="0x51802"
+    [P2P_DIRECT_WAN]="0"
+    [P2P_SUBNET]="198.19.240.0/24"
+    [TABLE_INET]="51801"
+    [TABLE_P2P]="51802"
+    [WS_AWG_I1]=""
+    [WS_AWG_I2]=""
+    [WS_AWG_I3]=""
+    [WS_AWG_I4]=""
+    [WS_AWG_I5]=""
+    [WS_AWG_JC]=""
+    [WS_AWG_JMAX]=""
+    [WS_AWG_JMIN]=""
+    [WS_AWG_PRESET]=""
+    [WS_INET_ENABLED]="1"
+    [WS_LOCATION]=""
+    [WS_P2P_ENABLED]="0"
+    [WS_P2P_LOCATION]=""
+    [WS_PORT]=""
+    [WS_PROTOCOL]="wireguard"
+)
+
+_gcm_build_keys_re() {
+    local -n _bkr_map="$1"
+    local _bkr_out="$2"
+    local IFS='|'
+    printf -v "${_bkr_out}" '^(%s)$' "${!_bkr_map[*]}"
+}
+
+_GCM_CONFIG_KEYS_RE=""
+_gcm_build_keys_re _GCM_CONFIG_DEFAULTS _GCM_CONFIG_KEYS_RE
 readonly _GCM_CONFIG_KEYS_RE
 
 _GCM_APP_KEYS_RE='^(APP_ALLOW_P2P|APP_LOCAL_PORTS|APP_SLOT|'
@@ -27,30 +56,12 @@ declare -a GCM_EXCLUDES_V4=()
 declare -a GCM_EXCLUDES_V6=()
 
 config_set_defaults() {
-    ALLOW_LAN_BYPASS="${ALLOW_LAN_BYPASS:-1}"
-    HANDSHAKE_STALE_SEC="${HANDSHAKE_STALE_SEC:-180}"
-    HANDSHAKE_WAIT_SEC="${HANDSHAKE_WAIT_SEC:-15}"
-    MARK_INET="${MARK_INET:-0x51801}"
-    MARK_P2P="${MARK_P2P:-0x51802}"
-    P2P_DIRECT_WAN="${P2P_DIRECT_WAN:-0}"
-    P2P_SUBNET="${P2P_SUBNET:-198.19.240.0/24}"
-    TABLE_INET="${TABLE_INET:-51801}"
-    TABLE_P2P="${TABLE_P2P:-51802}"
-    WS_AWG_I1="${WS_AWG_I1:-}"
-    WS_AWG_I2="${WS_AWG_I2:-}"
-    WS_AWG_I3="${WS_AWG_I3:-}"
-    WS_AWG_I4="${WS_AWG_I4:-}"
-    WS_AWG_I5="${WS_AWG_I5:-}"
-    WS_AWG_JC="${WS_AWG_JC:-}"
-    WS_AWG_JMAX="${WS_AWG_JMAX:-}"
-    WS_AWG_JMIN="${WS_AWG_JMIN:-}"
-    WS_AWG_PRESET="${WS_AWG_PRESET:-}"
-    WS_INET_ENABLED="${WS_INET_ENABLED:-1}"
-    WS_LOCATION="${WS_LOCATION:-}"
-    WS_P2P_ENABLED="${WS_P2P_ENABLED:-0}"
-    WS_P2P_LOCATION="${WS_P2P_LOCATION:-}"
-    WS_PORT="${WS_PORT:-}"
-    WS_PROTOCOL="${WS_PROTOCOL:-wireguard}"
+    local _csd_k
+    for _csd_k in "${!_GCM_CONFIG_DEFAULTS[@]}"; do
+        if [[ -z "${!_csd_k:-}" ]]; then
+            printf -v "${_csd_k}" '%s' "${_GCM_CONFIG_DEFAULTS[${_csd_k}]}"
+        fi
+    done
 }
 
 _trim_ws() {
@@ -78,45 +89,54 @@ _strip_matching_quotes() {
 }
 
 parse_env_allowlist() {
-    local file_path="${1:?missing env file path}"
-    local allowed_re="${2:?missing allowed keys regex}"
-    local lineno=0
-    local line=""
+    local _pea_file="${1:?missing env file path}"
+    local _pea_re="${2:?missing allowed keys regex}"
+    local _pea_map_name="${3:-}"
+    if [[ -n "${_pea_map_name}" ]]; then
+        local -n _pea_map="${_pea_map_name}"
+    fi
+    local _pea_lineno=0
+    local _pea_line=""
 
-    [[ -f "${file_path}" ]] || return 0
-    [[ -r "${file_path}" ]] || die "Cannot read env file: ${file_path}"
+    [[ -f "${_pea_file}" ]] || return 0
+    [[ -r "${_pea_file}" ]] || die "Cannot read env file: ${_pea_file}"
 
-    while IFS= read -r line || [[ -n "${line}" ]]; do
-        lineno=$((lineno + 1))
-        line="${line%$'\r'}"
-        local trimmed
-        _trim_ws "${line}" trimmed
-        if [[ -z "${trimmed}" || "${trimmed}" == \#* ]]; then
+    while IFS= read -r _pea_line || [[ -n "${_pea_line}" ]]; do
+        _pea_lineno=$((_pea_lineno + 1))
+        _pea_line="${_pea_line%$'\r'}"
+        local _pea_trimmed
+        _trim_ws "${_pea_line}" _pea_trimmed
+        if [[ -z "${_pea_trimmed}" || "${_pea_trimmed}" == \#* ]]; then
             continue
         fi
-        if [[ "${trimmed}" != *=* ]]; then
-            die "${file_path}:${lineno}: expected KEY=VALUE"
+        if [[ "${_pea_trimmed}" != *=* ]]; then
+            die "${_pea_file}:${_pea_lineno}: expected KEY=VALUE"
         fi
-        local key="${trimmed%%=*}"
-        local raw_val="${trimmed#*=}"
-        _trim_ws "${key}" key
-        if [[ "${key}" == "MARK_API" ]]; then
-            log_warn "${file_path}:${lineno}: deprecated key '${key}' ignored"
+        local _pea_key="${_pea_trimmed%%=*}"
+        local _pea_raw="${_pea_trimmed#*=}"
+        _trim_ws "${_pea_key}" _pea_key
+        if [[ "${_pea_key}" == "MARK_API" ]]; then
+            log_warn "${_pea_file}:${_pea_lineno}: deprecated key" \
+                "'${_pea_key}' ignored"
             continue
         fi
-        if [[ "${allowed_re}" == "${_GCM_APP_KEYS_RE}" &&
-            "${key}" =~ ^(WS_PROTOCOL|WS_AWG_.+)$ ]]; then
-            die "${file_path}:${lineno}: '${key}' is global-only;" \
+        if [[ "${_pea_re}" == "${_GCM_APP_KEYS_RE}" &&
+            "${_pea_key}" =~ ^(WS_PROTOCOL|WS_AWG_.+)$ ]]; then
+            die "${_pea_file}:${_pea_lineno}: '${_pea_key}' is global-only;" \
                 "configure it in config.env instead."
         fi
-        if [[ ! "${key}" =~ ${allowed_re} ]]; then
-            die "${file_path}:${lineno}: disallowed key '${key}'"
+        if [[ ! "${_pea_key}" =~ ${_pea_re} ]]; then
+            die "${_pea_file}:${_pea_lineno}: disallowed key '${_pea_key}'"
         fi
-        _trim_ws "${raw_val}" raw_val
-        local val
-        _strip_matching_quotes "${raw_val}" val
-        printf -v "${key}" '%s' "${val}"
-    done <"${file_path}"
+        _trim_ws "${_pea_raw}" _pea_raw
+        local _pea_val
+        _strip_matching_quotes "${_pea_raw}" _pea_val
+        if [[ -n "${_pea_map_name}" ]]; then
+            _pea_map["${_pea_key}"]="${_pea_val}"
+        else
+            printf -v "${_pea_key}" '%s' "${_pea_val}"
+        fi
+    done <"${_pea_file}"
 }
 
 _parse_mark_u32() {
@@ -385,30 +405,10 @@ config_awg_fingerprint() {
 
 config_load() {
     local config_dir="${1:?missing config dir}"
-    ALLOW_LAN_BYPASS=""
-    HANDSHAKE_STALE_SEC=""
-    HANDSHAKE_WAIT_SEC=""
-    MARK_INET=""
-    MARK_P2P=""
-    P2P_DIRECT_WAN=""
-    P2P_SUBNET=""
-    TABLE_INET=""
-    TABLE_P2P=""
-    WS_AWG_I1=""
-    WS_AWG_I2=""
-    WS_AWG_I3=""
-    WS_AWG_I4=""
-    WS_AWG_I5=""
-    WS_AWG_JC=""
-    WS_AWG_JMAX=""
-    WS_AWG_JMIN=""
-    WS_AWG_PRESET=""
-    WS_INET_ENABLED=""
-    WS_LOCATION=""
-    WS_P2P_ENABLED=""
-    WS_P2P_LOCATION=""
-    WS_PORT=""
-    WS_PROTOCOL=""
+    local _cl_k
+    for _cl_k in "${!_GCM_CONFIG_DEFAULTS[@]}"; do
+        printf -v "${_cl_k}" '%s' ""
+    done
 
     config_set_defaults
     parse_env_allowlist "${config_dir}/config.env" "${_GCM_CONFIG_KEYS_RE}"
@@ -417,57 +417,98 @@ config_load() {
 }
 
 config_load_app() {
-    local app_conf="${1:?missing app config path}"
-    [[ -r "${app_conf}" ]] || die "Missing app config '${app_conf}'."
-    APP_ALLOW_P2P="1"
-    APP_LOCAL_PORTS=""
-    APP_SLOT=""
-    WS_LOCATION=""
-    WS_PORT=""
+    local _cla_conf="${1:?missing app config path}"
+    local _cla_out_name="${2:-}"
+    [[ -r "${_cla_conf}" ]] || die "Missing app config '${_cla_conf}'."
 
-    parse_env_allowlist "${app_conf}" "${_GCM_APP_KEYS_RE}"
-    [[ "${APP_ALLOW_P2P}" =~ ^[01]$ ]] ||
-        die "${app_conf}: invalid APP_ALLOW_P2P '${APP_ALLOW_P2P}'."
-    [[ "${APP_SLOT}" =~ ^[0-9]+$ ]] &&
-        ((10#${APP_SLOT} >= 1 && 10#${APP_SLOT} <= 63)) ||
-        die "${app_conf}: APP_SLOT must be an integer in 1..63."
-    if [[ -n "${WS_PORT}" ]] && ! is_valid_port "${WS_PORT}"; then
-        die "${app_conf}: invalid WS_PORT '${WS_PORT}'."
+    local -A _cla_data=(
+        [APP_ALLOW_P2P]="1"
+        [APP_LOCAL_PORTS]=""
+        [APP_SLOT]=""
+        [WS_LOCATION]=""
+        [WS_PORT]=""
+    )
+    parse_env_allowlist "${_cla_conf}" "${_GCM_APP_KEYS_RE}" _cla_data
+
+    local _cla_allow="${_cla_data[APP_ALLOW_P2P]}"
+    local _cla_slot="${_cla_data[APP_SLOT]}"
+    local _cla_port="${_cla_data[WS_PORT]}"
+    local _cla_ports="${_cla_data[APP_LOCAL_PORTS]}"
+
+    [[ "${_cla_allow}" =~ ^[01]$ ]] ||
+        die "${_cla_conf}: invalid APP_ALLOW_P2P '${_cla_allow}'."
+    [[ "${_cla_slot}" =~ ^[0-9]+$ ]] &&
+        ((10#${_cla_slot} >= 1 && 10#${_cla_slot} <= 63)) ||
+        die "${_cla_conf}: APP_SLOT must be an integer in 1..63."
+    if [[ -n "${_cla_port}" ]] && ! is_valid_port "${_cla_port}"; then
+        die "${_cla_conf}: invalid WS_PORT '${_cla_port}'."
     fi
-    if [[ -n "${APP_LOCAL_PORTS}" ]]; then
-        local -a ports=() norm_ports=()
-        local -A seen_ports=()
-        IFS=',' read -r -a ports <<<"${APP_LOCAL_PORTS}"
-        local p
-        for p in "${ports[@]}"; do
-            _trim_ws "${p}" p
-            is_valid_port "${p}" ||
-                die "${app_conf}: invalid APP_LOCAL_PORTS entry '${p}'."
-            if [[ -z "${seen_ports[${p}]:-}" ]]; then
-                seen_ports["${p}"]=1
-                norm_ports+=("${p}")
+    if [[ -n "${_cla_ports}" ]]; then
+        local -a _cla_plist=() _cla_norm=()
+        local -A _cla_seen=()
+        IFS=',' read -r -a _cla_plist <<<"${_cla_ports}"
+        local _cla_p
+        for _cla_p in "${_cla_plist[@]}"; do
+            _trim_ws "${_cla_p}" _cla_p
+            is_valid_port "${_cla_p}" ||
+                die "${_cla_conf}: invalid APP_LOCAL_PORTS entry '${_cla_p}'."
+            if [[ -z "${_cla_seen[${_cla_p}]:-}" ]]; then
+                _cla_seen["${_cla_p}"]=1
+                _cla_norm+=("${_cla_p}")
             fi
         done
-        ((${#norm_ports[@]} > 0)) ||
-            die "${app_conf}: APP_LOCAL_PORTS cannot be empty."
-        local joined=""
-        printf -v joined '%s,' "${norm_ports[@]}"
-        APP_LOCAL_PORTS="${joined%,}"
+        ((${#_cla_norm[@]} > 0)) ||
+            die "${_cla_conf}: APP_LOCAL_PORTS cannot be empty."
+        local _cla_joined=""
+        printf -v _cla_joined '%s,' "${_cla_norm[@]}"
+        _cla_data[APP_LOCAL_PORTS]="${_cla_joined%,}"
+    fi
+
+    if [[ -n "${_cla_out_name}" ]]; then
+        local -n _cla_out="${_cla_out_name}"
+        _cla_out=()
+        local _cla_k
+        for _cla_k in "${!_cla_data[@]}"; do
+            _cla_out["${_cla_k}"]="${_cla_data[${_cla_k}]}"
+        done
+    else
+        APP_ALLOW_P2P="${_cla_data[APP_ALLOW_P2P]}"
+        APP_LOCAL_PORTS="${_cla_data[APP_LOCAL_PORTS]}"
+        APP_SLOT="${_cla_data[APP_SLOT]}"
+        WS_LOCATION="${_cla_data[WS_LOCATION]}"
+        WS_PORT="${_cla_data[WS_PORT]}"
     fi
 }
 
 config_load_auth() {
-    local config_dir="${1:?missing config dir}"
-    SESSION_AUTH_HASH=""
-    DEVICE_ID_INET=""
-    WS_IS_PREMIUM="0"
-    parse_env_allowlist "${config_dir}/auth.env" "${_GCM_AUTH_KEYS_RE}"
-    if [[ -n "${SESSION_AUTH_HASH}" ]] &&
-        ! is_valid_ws_token "${SESSION_AUTH_HASH}"; then
-        die "Invalid SESSION_AUTH_HASH in ${config_dir}/auth.env"
+    local _cau_dir="${1:?missing config dir}"
+    local _cau_out_name="${2:-}"
+    local -A _cau_data=(
+        [DEVICE_ID_INET]=""
+        [SESSION_AUTH_HASH]=""
+        [WS_IS_PREMIUM]="0"
+    )
+    parse_env_allowlist "${_cau_dir}/auth.env" "${_GCM_AUTH_KEYS_RE}" _cau_data
+    local _cau_hash="${_cau_data[SESSION_AUTH_HASH]}"
+    local _cau_prem="${_cau_data[WS_IS_PREMIUM]:-0}"
+    if [[ -n "${_cau_hash}" ]] && ! is_valid_ws_token "${_cau_hash}"; then
+        die "Invalid SESSION_AUTH_HASH in ${_cau_dir}/auth.env"
     fi
-    [[ "${WS_IS_PREMIUM:-0}" =~ ^[01]$ ]] ||
-        die "Invalid WS_IS_PREMIUM in ${config_dir}/auth.env"
+    [[ "${_cau_prem}" =~ ^[01]$ ]] ||
+        die "Invalid WS_IS_PREMIUM in ${_cau_dir}/auth.env"
+
+    if [[ -n "${_cau_out_name}" ]]; then
+        local -n _cau_out="${_cau_out_name}"
+        _cau_out=()
+        local _cau_k
+        for _cau_k in "${!_cau_data[@]}"; do
+            _cau_out["${_cau_k}"]="${_cau_data[${_cau_k}]}"
+        done
+    else
+        SESSION_AUTH_HASH="${_cau_data[SESSION_AUTH_HASH]}"
+        DEVICE_ID_INET="${_cau_data[DEVICE_ID_INET]}"
+        WS_IS_PREMIUM="${_cau_data[WS_IS_PREMIUM]}"
+    fi
 }
 
 config_load_p2p() {

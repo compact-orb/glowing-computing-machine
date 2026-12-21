@@ -4,14 +4,14 @@
 Houses the C++17 P2P mesh control-plane server (`gcm-control`) and its hardened build and sanitizer test matrix (`control-server/Makefile`). Operators run `gcm-control` behind TLS-terminating NGINX over an `AF_UNIX` socket (`/run/gcm-control/control.sock`) to authenticate nodes, allocate RFC 2544 mesh IPs, push DNS/EPF port policy, and stream live peer snapshots via Server-Sent Events (SSE).
 
 ## Subdirectories & Boundaries
-- [src](./src/EGM.md) - Core C++17 single-threaded HTTP/1.1 + SSE server (`main.cpp`, `server_config.{hpp,cpp}`, `http_parsing.{hpp,cpp}`, `sse_hub.{hpp,cpp}`, `http_session.{hpp,cpp}`, `rate_limiter.hpp`), shared crypto/validation/JSON helpers (`crypto.{hpp,cpp}`, `validators.{hpp,cpp}`, `json_codec.{hpp,cpp}`), and SQLite WAL IPAM store (`sqlite_wrappers.hpp`, `store.{hpp,cpp}`).
+- [src](./src/EGM.md) - Core C++17 single-threaded HTTP/1.1 + SSE server (`main.cpp`, `cli_config.{hpp,cpp}`, `daemon_runtime.{hpp,cpp}`, `server_config.{hpp,cpp}`, `http_parsing.{hpp,cpp}`, `sse_hub.{hpp,cpp}`, `http_session.{hpp,cpp}`, `rate_limiter.hpp`), shared crypto/validation/JSON helpers (`crypto.{hpp,cpp}`, `validators.{hpp,cpp}`, `json_codec.{hpp,cpp}`), and SQLite WAL IPAM store (`sqlite_wrappers.hpp`, `store.{hpp,cpp}`).
 
 ## Local Interface & Build Boundary
 - `control-server/Makefile` respects overridable `CXX` (`?= g++`), `CXXFLAGS`, and `LDFLAGS` and exposes:
   - `all`: compiles hardened `gcm-control` (`-std=c++17 -O2 -Wall -Wextra -fstack-protector-strong -fPIE -pthread`, optional `WERROR=1`, `-pie -Wl,-z,relro,-z,now`, linking `-lsqlite3 -lcrypto -lpthread`).
   - `asan-bin`: compiles `gcm-control-asan` with `-std=c++17 -O1 -g -Wall -Wextra -Werror -pthread -fno-omit-frame-pointer` plus `-fsanitize=address,undefined -fno-sanitize-recover=all`.
-  - `test`: builds `test_store_asan`, `test_sse_hub_asan`, `test_rate_limiter_asan`, `test_http_parsing_asan`, and `gcm-control-asan`, then runs all four test binaries under ASan/UBSan.
-  - `test-unit`: builds non-sanitized `test_store`, `test_sse_hub`, `test_rate_limiter`, and `test_http_parsing` and runs all four without sanitizer runtime instrumentation (used by Gentoo ebuild `src_test` where Portage sandboxes/LDFLAGS disallow ASan).
+  - `test`: builds `test_store_asan`, `test_sse_hub_asan`, `test_rate_limiter_asan`, `test_http_parsing_asan`, `test_cli_config_asan`, `test_daemon_runtime_asan`, and `gcm-control-asan`, then runs all six test binaries under ASan/UBSan.
+  - `test-unit`: builds non-sanitized `test_store`, `test_sse_hub`, `test_rate_limiter`, `test_http_parsing`, `test_cli_config`, and `test_daemon_runtime` and runs all six without sanitizer runtime instrumentation (used by Gentoo ebuild `src_test` where Portage sandboxes/LDFLAGS disallow ASan).
   - `clean`: removes `.o`, `.asan.o`, `.d`, daemon, and test binaries.
 
 ## Invariants
