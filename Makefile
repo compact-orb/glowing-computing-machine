@@ -92,7 +92,7 @@ test:
 			exit "$$rc"; \
 		fi; \
 	done
-	python3 -m unittest tests/test_control_server.py -v
+	python3 -m unittest discover -s tests -p "test_*.py" -v
 
 install: control-server
 	install -d -m 0755 "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" \
