@@ -1,11 +1,37 @@
 #pragma once
 
+#include "store.hpp"
 #include "test_common.hpp"
 
 #include <sqlite3.h>
 #include <string>
 
 namespace gcm::test {
+
+struct StoreFixture {
+    TempDb tmp;
+    gcm::SubnetRange subnet{};
+    gcm::Store store;
+
+    explicit StoreFixture(const char *prefix = "gcm-test",
+                          const char *cidr = "198.19.240.0/24",
+                          int busy_timeout_ms = 5000,
+                          bool create_if_missing = true)
+        : tmp(prefix) {
+        std::string err;
+        CHECK(gcm::parse_rfc2544_subnet(cidr, &subnet, &err));
+        CHECK(store.open(tmp.db_path, subnet, &err, busy_timeout_ms,
+                         create_if_missing));
+    }
+
+    StoreFixture(const StoreFixture &) = delete;
+    StoreFixture &operator=(const StoreFixture &) = delete;
+    StoreFixture(StoreFixture &&) = delete;
+    StoreFixture &operator=(StoreFixture &&) = delete;
+
+    const std::string &dir() const { return tmp.dir; }
+    const std::string &db_path() const { return tmp.db_path; }
+};
 
 inline std::string explain_query_plan(const std::string &db_path,
                                       const char *sql) {
