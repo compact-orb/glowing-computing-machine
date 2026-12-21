@@ -4,6 +4,7 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 
+#include <utility>
 #include <vector>
 
 namespace gcm {
@@ -21,9 +22,120 @@ std::string to_hex(const unsigned char *buf, std::size_t len) {
     return out;
 }
 
+void cleanse_moved_from(std::string *moved_from, const char *old_data,
+                        std::size_t old_size, const char *new_data) noexcept {
+    if (old_size > 0 && new_data != old_data) {
+        // Short-string optimization (SSO) move copied inline bytes; resize back
+        // within existing SSO capacity so OPENSSL_cleanse wipes the inline buf.
+        moved_from->resize(old_size);
+        OPENSSL_cleanse(moved_from->data(), moved_from->size());
+    }
+    moved_from->clear();
+}
+
 } // namespace
 
-bool sha256_raw(std::string_view input, Sha256Digest *out) {
+void cleanse_string(std::string *s) noexcept {
+    if (s != nullptr && !s->empty()) {
+        OPENSSL_cleanse(s->data(), s->size());
+        s->clear();
+    }
+}
+
+SecretDigest::~SecretDigest() noexcept {
+    clear();
+}
+
+SecretDigest::SecretDigest(const SecretDigest &other) noexcept
+    : bytes_(other.bytes_) {}
+
+SecretDigest &SecretDigest::operator=(const SecretDigest &other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    clear();
+    bytes_ = other.bytes_;
+    return *this;
+}
+
+SecretDigest::SecretDigest(SecretDigest &&other) noexcept
+    : bytes_(other.bytes_) {
+    other.clear();
+}
+
+SecretDigest &SecretDigest::operator=(SecretDigest &&other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    clear();
+    bytes_ = other.bytes_;
+    other.clear();
+    return *this;
+}
+
+void SecretDigest::clear() noexcept {
+    OPENSSL_cleanse(bytes_.data(), bytes_.size());
+}
+
+SecretString::SecretString(const char *s)
+    : value_(s != nullptr ? s : "") {}
+
+SecretString::SecretString(std::string_view sv) : value_(sv) {}
+
+SecretString::SecretString(std::string &&s) noexcept {
+    const char *old_data = s.data();
+    const std::size_t old_size = s.size();
+    value_ = std::move(s);
+    cleanse_moved_from(&s, old_data, old_size, value_.data());
+}
+
+SecretString::~SecretString() noexcept {
+    clear();
+}
+
+SecretString::SecretString(const SecretString &other) : value_(other.value_) {}
+
+SecretString &SecretString::operator=(const SecretString &other) {
+    if (this == &other) {
+        return *this;
+    }
+    clear();
+    value_ = other.value_;
+    return *this;
+}
+
+SecretString::SecretString(SecretString &&other) noexcept {
+    const char *old_data = other.value_.data();
+    const std::size_t old_size = other.value_.size();
+    value_ = std::move(other.value_);
+    cleanse_moved_from(&other.value_, old_data, old_size, value_.data());
+}
+
+SecretString &SecretString::operator=(SecretString &&other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    clear();
+    const char *old_data = other.value_.data();
+    const std::size_t old_size = other.value_.size();
+    value_ = std::move(other.value_);
+    cleanse_moved_from(&other.value_, old_data, old_size, value_.data());
+    return *this;
+}
+
+void SecretString::assign(std::string_view sv) {
+    std::string next(sv);
+    *this = SecretString(std::move(next));
+}
+
+void SecretString::clear() noexcept {
+    cleanse_string(&value_);
+}
+
+bool sha256_raw(std::string_view input, SecretDigest *out) {
+    if (out == nullptr) {
+        return false;
+    }
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
     if (!ctx) {
         return false;
@@ -31,14 +143,17 @@ bool sha256_raw(std::string_view input, Sha256Digest *out) {
     unsigned int out_len = 0;
     bool ok = EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1 &&
               EVP_DigestUpdate(ctx, input.data(), input.size()) == 1 &&
-              EVP_DigestFinal_ex(ctx, out->data(), &out_len) == 1 &&
-              out_len == 32;
+              EVP_DigestFinal_ex(ctx, out->mutable_data(), &out_len) == 1 &&
+              out_len == SecretDigest::kSize;
     EVP_MD_CTX_free(ctx);
+    if (!ok) {
+        out->clear();
+    }
     return ok;
 }
 
 std::string sha256_hex(std::string_view input) {
-    Sha256Digest digest{};
+    SecretDigest digest;
     if (!sha256_raw(input, &digest)) {
         return {};
     }
@@ -56,12 +171,13 @@ std::string random_hex_token(std::size_t num_bytes) {
 }
 
 bool constant_time_equal(std::string_view a, std::string_view b) {
-    Sha256Digest da{};
-    Sha256Digest db{};
+    SecretDigest da;
+    SecretDigest db;
     if (!sha256_raw(a, &da) || !sha256_raw(b, &db)) {
         return false;
     }
-    return CRYPTO_memcmp(da.data(), db.data(), 32) == 0 && !a.empty();
+    return CRYPTO_memcmp(da.data(), db.data(), SecretDigest::kSize) == 0 &&
+           !a.empty();
 }
 
 bool constant_time_equal_fixed(std::string_view a, std::string_view b,
@@ -74,27 +190,19 @@ bool constant_time_equal_fixed(std::string_view a, std::string_view b,
 }
 
 bool constant_time_equal_prehashed(std::string_view candidate,
-                                   const Sha256Digest &expected_digest) {
+                                   const SecretDigest &expected_digest) {
     if (candidate.empty()) {
         return false;
     }
-    Sha256Digest digest{};
+    SecretDigest digest;
     unsigned int out_len = 0;
-    if (EVP_Digest(candidate.data(), candidate.size(), digest.data(), &out_len,
-                   EVP_sha256(), nullptr) != 1 ||
+    if (EVP_Digest(candidate.data(), candidate.size(), digest.mutable_data(),
+                   &out_len, EVP_sha256(), nullptr) != 1 ||
         out_len != digest.size()) {
         return false;
     }
-    bool match = CRYPTO_memcmp(digest.data(), expected_digest.data(),
-                               digest.size()) == 0;
-    OPENSSL_cleanse(digest.data(), digest.size());
-    return match;
-}
-
-void secure_cleanse(std::string *s) {
-    if (s != nullptr && !s->empty()) {
-        OPENSSL_cleanse(s->data(), s->size());
-    }
+    return CRYPTO_memcmp(digest.data(), expected_digest.data(),
+                         digest.size()) == 0;
 }
 
 } // namespace gcm

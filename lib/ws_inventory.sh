@@ -1,0 +1,339 @@
+# shellcheck shell=bash
+# Windscribe server inventory fetching, filtering, and node selection.
+
+[[ -n "${_GCM_WS_INVENTORY_LOADED:-}" ]] && return 0
+readonly _GCM_WS_INVENTORY_LOADED=1
+
+if [[ -z "${GCM_LIB_DIR:-}" ]]; then
+    _gcm_wsi_self="$(realpath "${BASH_SOURCE[0]}")"
+    GCM_LIB_DIR="${_gcm_wsi_self%/*}"
+    unset _gcm_wsi_self
+fi
+# shellcheck source=../lib/config.sh
+source "${GCM_LIB_DIR}/config.sh"
+# shellcheck source=../lib/ws_http.sh
+source "${GCM_LIB_DIR}/ws_http.sh"
+
+readonly _WS_JQ_INVENTORY_HELPERS='
+    def _ws_eq_ci($lf; $lflen):
+        (. // "") | length == $lflen and ascii_downcase == $lf;
+    def _ws_eligible_servers($use):
+        ($loc_f | ascii_downcase) as $lf |
+        ($lf | length) as $lflen |
+        (reduce (
+          $locs_a[0].data.locations[] as $l |
+          ($lf == "" or
+            ($l.country_code | _ws_eq_ci($lf; $lflen)) or
+            ($l.short_name | _ws_eq_ci($lf; $lflen)) or
+            ($l.name | _ws_eq_ci($lf; $lflen))
+          ) as $loc_match |
+          $l.datacenters[] |
+          select(
+            .id != null and
+            (.status == 1) and
+            ($req_p2p == 0 or (.p2p // 0) != 0) and
+            ($is_prem == 1 or (.premium // 0) == 0) and
+            ((.wg_pubkey // "") != "")
+          ) |
+          {
+            id: .id,
+            country_code: $l.country_code,
+            city: .city,
+            nick: .nick,
+            p2p: (.p2p // 0),
+            wg_pubkey: .wg_pubkey,
+            dc_match: ($loc_match or
+              (.nick | _ws_eq_ci($lf; $lflen)) or
+              (.city | _ws_eq_ci($lf; $lflen)) or
+              (.iata | _ws_eq_ci($lf; $lflen)))
+          }
+        ) as $d ({}; .[($d.id | tostring)] = $d)) as $dc_by_id |
+        $srvs_a[0].data.servers[] |
+        select(
+          .dc_id != null and
+          ((.fd // 0) == 0) and
+          ((.[$use] // "") != "")
+        ) |
+        ($dc_by_id[(.dc_id | tostring)] // null) as $d |
+        select(
+          $d != null and
+          .dc_id == $d.id and
+          ($d.dc_match or
+            (.host | _ws_eq_ci($lf; $lflen)) or
+            (.ip | _ws_eq_ci($lf; $lflen)) or
+            (.[$use] | _ws_eq_ci($lf; $lflen)))
+        ) |
+        {s: ., d: $d};
+'
+
+_ws_fetch_inventory() {
+    local session_hash="$1"
+    local pmap_f="$2"
+    local locs_f="$3"
+    local srvs_f="$4"
+    local login_cmd="${5:-gcm login}"
+
+    local pmap_hc_f="${pmap_f}.hc"
+    local locs_hc_f="${locs_f}.hc"
+    local srvs_hc_f="${srvs_f}.hc"
+    local pmap_pid="" locs_pid="" srvs_pid=""
+    local pmap_rc=0 locs_rc=0 srvs_rc=0
+    local pmap_hc="" locs_hc="" srvs_hc=""
+
+    ws_http_call GET "PortMap" "${session_hash}" "${pmap_f}" \
+        --data-urlencode "version=6" >"${pmap_hc_f}" &
+    pmap_pid=$!
+    ws_http_call GET "Inventory/locations" "${session_hash}" \
+        "${locs_f}" >"${locs_hc_f}" &
+    locs_pid=$!
+    ws_http_call GET "Inventory/servers" "${session_hash}" \
+        "${srvs_f}" >"${srvs_hc_f}" &
+    srvs_pid=$!
+
+    wait "${pmap_pid}" || pmap_rc=$?
+    wait "${locs_pid}" || locs_rc=$?
+    wait "${srvs_pid}" || srvs_rc=$?
+
+    if [[ -r "${pmap_hc_f}" ]]; then
+        pmap_hc="$(<"${pmap_hc_f}")"
+    fi
+    if [[ -r "${locs_hc_f}" ]]; then
+        locs_hc="$(<"${locs_hc_f}")"
+    fi
+    if [[ -r "${srvs_hc_f}" ]]; then
+        srvs_hc="$(<"${srvs_hc_f}")"
+    fi
+    force_remove "${pmap_hc_f}" "${locs_hc_f}" "${srvs_hc_f}"
+
+    ((pmap_rc == 0)) ||
+        die "PortMap request failed" \
+            "(curl exit ${pmap_rc}, HTTP ${pmap_hc:-000})."
+    ((locs_rc == 0)) ||
+        die "Inventory/locations failed" \
+            "(curl exit ${locs_rc}, HTTP ${locs_hc:-000})."
+    ((srvs_rc == 0)) ||
+        die "Inventory/servers failed" \
+            "(curl exit ${srvs_rc}, HTTP ${srvs_hc:-000})."
+
+    _ws_check_api_json "${pmap_f}" "PortMap" "${login_cmd}"
+    _ws_check_api_json "${locs_f}" "Inventory/locations" "${login_cmd}"
+    _ws_check_api_json "${srvs_f}" "Inventory/servers" "${login_cmd}"
+}
+
+ws_fetch_inventory_dir() {
+    local session_hash="${1:?missing session hash}"
+    local inv_dir="${2:?missing inventory dir}"
+    local login_cmd="${3:-gcm login}"
+    create_directory "${inv_dir}"
+    _ws_fetch_inventory "${session_hash}" \
+        "${inv_dir}/portmap.json" \
+        "${inv_dir}/locs.json" \
+        "${inv_dir}/srvs.json" \
+        "${login_cmd}"
+}
+
+_ws_query_inventory() {
+    local jq_flags="$1"
+    local pmap_f="$2"
+    local locs_f="$3"
+    local srvs_f="$4"
+    local loc_filter="$5"
+    local require_p2p="$6"
+    local is_prem="$7"
+    local jq_tail="$8"
+    shift 8
+    jq "${jq_flags}" \
+        --arg loc_f "${loc_filter}" \
+        --argjson is_prem "${is_prem}" \
+        --argjson req_p2p "${require_p2p}" \
+        --null-input \
+        --slurpfile locs_a "${locs_f}" \
+        --slurpfile pmap_a "${pmap_f}" \
+        --slurpfile srvs_a "${srvs_f}" \
+        "$@" \
+        "${_WS_JQ_INVENTORY_HELPERS}
+        (\$pmap_a[0].data.portmap[] |
+          select(.heading == \"WireGuard\")) as \$wg |
+        (\$wg.use // \"\") as \$use |
+        ${jq_tail}"
+}
+
+ws_select_node() {
+    local session_hash="${1:?missing session hash}"
+    local location_filter="${2:-}"
+    local require_p2p="${3:-0}"
+    local is_prem="${4:-0}"
+    local port_override="${5:-}"
+    local out_file="${6:?missing out file}"
+    local inv_dir="${7:-}"
+    local login_cmd="${8:-gcm login}"
+
+    local tmp_dir="" tmp_trap="" pmap_f="" locs_f="" srvs_f=""
+    if [[ -n "${inv_dir}" ]]; then
+        pmap_f="${inv_dir}/portmap.json"
+        locs_f="${inv_dir}/locs.json"
+        srvs_f="${inv_dir}/srvs.json"
+        [[ -r "${pmap_f}" && -r "${locs_f}" && -r "${srvs_f}" ]] ||
+            die "Pre-fetched inventory directory missing required JSON files."
+    else
+        gcm_mktemp_dir tmp_dir tmp_trap
+        pmap_f="${tmp_dir}/portmap.json"
+        locs_f="${tmp_dir}/locs.json"
+        srvs_f="${tmp_dir}/srvs.json"
+        _ws_fetch_inventory "${session_hash}" "${pmap_f}" "${locs_f}" \
+            "${srvs_f}" "${login_cmd}"
+    fi
+
+    local sel_tail='
+        (if $port_ovr != "" then ($port_ovr | tonumber? // $port_ovr)
+         else ($wg.ports[0] | tonumber? // .) end) as $port |
+        (reduce (
+          _ws_eligible_servers($use) |
+          {
+            k: [(.s.net_load // 100), -(.s.weight // 0), .s.host],
+            s: .s,
+            d: .d
+          }
+        ) as $c (null;
+          if . == null or $c.k < .k then $c else . end
+        )) as $best |
+        if $best == null then empty
+        else
+          {
+            host: $best.s.host,
+            endpoint_ip: $best.s[$use],
+            port: $port,
+            wg_pubkey: $best.d.wg_pubkey,
+            srv_ipv6: (if ($best.s.ipv6 // 0) == 1 then 1 else 0 end),
+            amneziawg_config_id: (
+              $srvs_a[0].data.amneziawg_config_id // ""
+            ),
+            country_code: $best.d.country_code,
+            city: $best.d.city
+          } |
+          (.host // "" | tostring) + "\u0000" +
+          (.endpoint_ip // "" | tostring) + "\u0000" +
+          (.port // "" | tostring) + "\u0000" +
+          (.wg_pubkey // "" | tostring) + "\u0000" +
+          (.srv_ipv6 // 0 | tostring) + "\u0000" +
+          tojson + "\u0000"
+        end
+    '
+
+    local sel_ip="" sel_port="" sel_pub="" sel_host="" sel_sv6="" node_json=""
+    local jq_ok=0 sel_rc=0
+    : >"${out_file}"
+    if {
+        IFS= read -r -d '' sel_host &&
+            IFS= read -r -d '' sel_ip &&
+            IFS= read -r -d '' sel_port &&
+            IFS= read -r -d '' sel_pub &&
+            IFS= read -r -d '' sel_sv6 &&
+            IFS= read -r -d '' node_json
+    } < <(
+        _ws_query_inventory "-rj" "${pmap_f}" "${locs_f}" "${srvs_f}" \
+            "${location_filter}" "${require_p2p}" "${is_prem}" "${sel_tail}" \
+            --arg port_ovr "${port_override}"
+    ); then
+        jq_ok=1
+    fi
+    wait "$!" || sel_rc=$?
+    ((sel_rc == 0)) || return "${sel_rc}"
+
+    if ((jq_ok == 0)) || [[ -z "${node_json}" ]]; then
+        die "No eligible Windscribe WireGuard server matched filter;" \
+            "check WS_LOCATION or WS_P2P_LOCATION."
+    fi
+    printf '%s\n' "${node_json}" >"${out_file}"
+    [[ "${sel_host}" =~ ^[A-Za-z0-9._-]+$ ]] ||
+        die "Invalid server host from API:" \
+            "$(sanitize_log_value "${sel_host}")"
+    is_valid_ipv4 "${sel_ip}" ||
+        die "Invalid endpoint_ip from API:" \
+            "$(sanitize_log_value "${sel_ip}")"
+    is_valid_port "${sel_port}" ||
+        die "Invalid port from API: $(sanitize_log_value "${sel_port}")"
+    is_valid_b64_key "${sel_pub}" || die "Invalid wg_pubkey from API."
+    [[ "${sel_sv6}" =~ ^[01]$ ]] ||
+        die "Invalid srv_ipv6 from API: $(sanitize_log_value "${sel_sv6}")"
+    if [[ -n "${tmp_dir}" ]]; then
+        force_remove "${tmp_dir}"
+        gcm_disarm_trap "${tmp_trap}"
+    fi
+}
+
+ws_list_locations() {
+    local cfg_dir="${1:?missing config dir}"
+    local req_p2p="${2:-0}"
+    local loc_filter="${3:-}"
+
+    local login_cmd=""
+    if [[ -r "${cfg_dir}/auth.env" ]]; then
+        config_load_auth "${cfg_dir}"
+        login_cmd="$(_ws_login_cmd_for_dir "${cfg_dir}")"
+    elif [[ -r "${cfg_dir}/p2p/auth.env" ]]; then
+        config_load_auth "${cfg_dir}/p2p"
+        login_cmd="gcm p2p login"
+    else
+        die "Not logged in; run 'gcm login' or 'gcm p2p login'."
+    fi
+    [[ -n "${SESSION_AUTH_HASH}" ]] ||
+        die "Not logged in; run 'gcm login' or 'gcm p2p login'."
+
+    if ((${GCM_DRY_RUN:-0} == 1)); then
+        log_info "Dry-run: would query Windscribe Inventory/locations"
+        return 0
+    fi
+
+    local tmp_dir tmp_trap="" pmap_f locs_f srvs_f
+    gcm_mktemp_dir tmp_dir tmp_trap
+    pmap_f="${tmp_dir}/portmap.json"
+    locs_f="${tmp_dir}/locations.json"
+    srvs_f="${tmp_dir}/servers.json"
+    _ws_fetch_inventory "${SESSION_AUTH_HASH}" "${pmap_f}" "${locs_f}" \
+        "${srvs_f}" "${login_cmd}"
+
+    local list_tail='
+        def clean_field:
+            if . == null then "-"
+            else (tostring | if . == "" then "-" else . end) end;
+        [
+          _ws_eligible_servers($use) |
+          {
+            cc: (.d.country_code | clean_field),
+            city: (.d.city | clean_field),
+            nick: (.d.nick | clean_field),
+            host: (.s.host | clean_field),
+            ping_ip: (.s.ip | clean_field),
+            wg_ip: (.s[$use] | clean_field),
+            load: (((.s.net_load // 100) | tonumber?) // 100),
+            p2p: (if .d.p2p != 0 then "yes" else "no" end)
+          }
+        ]
+        | sort_by(.cc, .city, .nick, .load, .host)
+        | .[]
+        | [.cc, .city, .nick, .host, .ping_ip, .wg_ip, .load, .p2p]
+        | @tsv
+    '
+    _ws_query_inventory "-r" "${pmap_f}" "${locs_f}" "${srvs_f}" \
+        "${loc_filter}" "${req_p2p}" "${WS_IS_PREMIUM:-0}" "${list_tail}" |
+        strip_ansi --utf8 |
+        awk -F '\t' '
+            BEGIN {
+                fmt = "%-4s %-16s %-16s %-28s %-16s %-16s %-5s %s\n"
+                printf fmt, "CC", "CITY", "NICK", "HOST", "PING_IP",
+                    "WG_IP", "LOAD", "P2P"
+            }
+            {
+                for (i = 1; i <= 8; i++) {
+                    if ($i == "") {
+                        $i = "-"
+                    }
+                }
+                printf fmt, $1, $2, $3, $4, $5, $6, $7, $8
+            }
+        '
+
+    force_remove "${tmp_dir}"
+    gcm_disarm_trap "${tmp_trap}"
+}
