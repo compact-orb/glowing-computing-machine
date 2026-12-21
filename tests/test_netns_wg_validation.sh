@@ -4,11 +4,16 @@ IFS=$'\n\t'
 
 # shellcheck source=./test_helpers.sh
 source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
+# shellcheck source=./test_stubs.sh
+source "${REPO_ROOT}/tests/test_stubs.sh"
 
 test_require_tools curl jq openssl python3
 
 cfg_dir=""
 test_init_sandbox
+
+# Provide deterministic wg stub when wireguard-tools is not installed.
+stub_wg_keygen_fallback
 
 export GCM_P2P_REQUIRE_INET=0
 
