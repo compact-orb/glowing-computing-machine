@@ -146,6 +146,18 @@ if [[ "${1:-}" == "is-active" ]]; then
     [[ -f "${MOCK_STATE_DIR}/unbound_active" ]]
     exit $?
 fi
+if [[ "${1:-}" == "show" && "${2:-}" == "--property=InvocationID" &&
+    "${3:-}" == "--value" ]]; then
+    if [[ -f "${MOCK_STATE_DIR}/resolved_invocation_fail" ]]; then
+        exit 1
+    fi
+    if [[ -f "${MOCK_STATE_DIR}/resolved_invocation_id" ]]; then
+        cat "${MOCK_STATE_DIR}/resolved_invocation_id"
+    else
+        printf 'inv-default-1\n'
+    fi
+    exit 0
+fi
 printf 'systemctl %s\n' "$*" >>"${MOCK_CALL_LOG}"
 if [[ "${1:-}" == "start" || "${1:-}" == "reload-or-restart" ]]; then
     : >"${MOCK_STATE_DIR}/unbound_active"
@@ -882,6 +894,39 @@ _reset_log
 unbound_dns_apply "ws-inet" "10.255.255.1" 0 "${peers_file}"
 _assert_gt 0 "$(_count_calls '^resolvectl ')" \
     "uplink change invalidates early DNS gate"
+
+# 10e: systemd-resolved InvocationID change reapplies resolvectl without reload
+printf 'inv-restarted-2\n' >"${state_mock}/resolved_invocation_id"
+_reset_log
+unbound_dns_apply "ws-inet" "10.255.255.1" 0 "${peers_file}"
+_assert_gt 0 "$(_count_calls '^resolvectl ')" \
+    "resolved InvocationID change reapplies resolvectl"
+_assert_eq 0 "$(_count_calls '^systemctl (start|reload-or-restart) ')" \
+    "resolved InvocationID change skips unbound reload"
+_reset_log
+unbound_dns_apply "ws-inet" "10.255.255.1" 0 "${peers_file}"
+_assert_eq 0 "$(_count_calls '^resolvectl ')" \
+    "unchanged resolved InvocationID re-hits fast-path"
+
+# 10f: Empty or failed InvocationID bypasses both fingerprint skips
+: >"${state_mock}/resolved_invocation_id"
+_reset_log
+unbound_dns_apply "ws-inet" "10.255.255.1" 0 "${peers_file}"
+_assert_gt 0 "$(_count_calls '^resolvectl ')" \
+    "empty InvocationID reapplies resolvectl on first tick"
+_assert_eq 0 "$(_count_calls '^systemctl (start|reload-or-restart) ')" \
+    "empty InvocationID skips unbound reload"
+_reset_log
+unbound_dns_apply "ws-inet" "10.255.255.1" 0 "${peers_file}"
+_assert_gt 0 "$(_count_calls '^resolvectl ')" \
+    "empty InvocationID bypasses cache on repeated ticks"
+: >"${state_mock}/resolved_invocation_fail"
+_reset_log
+unbound_dns_apply "ws-inet" "10.255.255.1" 0 "${peers_file}"
+_assert_gt 0 "$(_count_calls '^resolvectl ')" \
+    "failed systemctl show bypasses cache and reapplies resolvectl"
+rm -f "${state_mock}/resolved_invocation_id" \
+    "${state_mock}/resolved_invocation_fail"
 
 # === Test 11: Backward-compatible legacy function signatures ===
 _reset_log
