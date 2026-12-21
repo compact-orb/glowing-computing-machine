@@ -5,7 +5,7 @@
 #include <string_view>
 
 #include "crypto.hpp"
-#include "store.hpp"
+#include "json_codec.hpp"
 
 namespace gcm {
 

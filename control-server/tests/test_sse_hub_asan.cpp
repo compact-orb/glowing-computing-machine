@@ -1,67 +1,20 @@
 #include "http_session.hpp"
 #include "store.hpp"
+#include "test_common.hpp"
 
 #include <chrono>
-#include <cstdio>
-#include <cstdlib>
 #include <fcntl.h>
 #include <iostream>
 #include <memory>
-#include <openssl/evp.h>
 #include <string>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
 
-#define CHECK(cond)                                                          \
-    do {                                                                     \
-        if (!(cond)) {                                                       \
-            std::cerr << __FILE__ << ":" << __LINE__                         \
-                      << ": CHECK failed: " << #cond << "\n";                \
-            std::abort();                                                    \
-        }                                                                    \
-    } while (0)
-
 namespace {
 
-std::string make_wg_pubkey(unsigned int tag) {
-    unsigned char raw[32];
-    for (int i = 0; i < 32; ++i) {
-        raw[i] = static_cast<unsigned char>((tag * 37u + static_cast<unsigned int>(i)) & 0xFFu);
-    }
-    raw[0] &= 248;
-    raw[31] &= 127;
-    raw[31] |= 64;
-    char b64[64] = {};
-    int len = EVP_EncodeBlock(reinterpret_cast<unsigned char *>(b64), raw, 32);
-    CHECK(len == 44);
-    return std::string(b64, static_cast<std::size_t>(len));
-}
-
-void cleanup_db(const std::string &path) {
-    std::remove(path.c_str());
-    std::remove((path + "-wal").c_str());
-    std::remove((path + "-shm").c_str());
-}
-
-struct TempDb {
-    std::string dir;
-    std::string db_path;
-
-    TempDb() {
-        char tmpl[] = "/tmp/gcm-sse-hub-asan-XXXXXX";
-        char *ptr = ::mkdtemp(tmpl);
-        CHECK(ptr != nullptr);
-        dir = ptr;
-        db_path = dir + "/control.db";
-        cleanup_db(db_path);
-    }
-
-    ~TempDb() {
-        cleanup_db(db_path);
-        ::rmdir(dir.c_str());
-    }
-};
+using gcm::test::TempDb;
+using gcm::test::make_wg_pubkey;
 
 gcm::ServerConfig make_cfg() {
     gcm::ServerConfig cfg;

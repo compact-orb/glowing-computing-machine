@@ -1,9 +1,9 @@
 #include "http_parsing.hpp"
 #include "server_config.hpp"
+#include "test_common.hpp"
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -13,15 +13,6 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
-
-#define CHECK(cond)                                                          \
-    do {                                                                     \
-        if (!(cond)) {                                                       \
-            std::cerr << __FILE__ << ":" << __LINE__                         \
-                      << ": CHECK failed: " << #cond << "\n";                \
-            std::abort();                                                    \
-        }                                                                    \
-    } while (0)
 
 namespace {
 
