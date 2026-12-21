@@ -282,10 +282,10 @@ _p2p_sync_apps_root_nft() {
     local use_lock="${2:-0}"
     compgen -G "${GCM_APPS_RUN_DIR:-/run/gcm/apps}/*.json" >/dev/null ||
         return 0
-    if [[ -z "${_GCM_APPS_PF_LOADED:-}" ]] &&
+    if [[ -z "${_GCM_APPS_NFT_LOADED:-}" ]] &&
         ! declare -F _app_sync_root_nft >/dev/null 2>&1; then
-        # shellcheck source=../lib/apps_pf.sh
-        source "${GCM_LIB_DIR}/apps_pf.sh"
+        # shellcheck source=../lib/apps_nft.sh
+        source "${GCM_LIB_DIR}/apps_nft.sh"
     fi
     if ((use_lock == 1)); then
         with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" \

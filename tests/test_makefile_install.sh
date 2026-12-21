@@ -119,6 +119,10 @@ for ws_mod in ws_http.sh ws_cidr.sh ws_inventory.sh ws_awg.sh ws_auth.sh \
     windscribe_api.sh; do
     _assert_mode "${destdir}${libdir}/${ws_mod}" "644" "lib/${ws_mod}"
 done
+for app_mod in apps_state.sh apps_nft.sh apps_lifecycle.sh apps_ops.sh \
+    apps_pf.sh; do
+    _assert_mode "${destdir}${libdir}/${app_mod}" "644" "lib/${app_mod}"
+done
 _assert_mode "${destdir}${libdir}/p2p_sync.sh" "644" "lib/p2p_sync.sh"
 _assert_mode "${destdir}${libdir}/p2p_lifecycle.sh" "644" \
     "lib/p2p_lifecycle.sh"

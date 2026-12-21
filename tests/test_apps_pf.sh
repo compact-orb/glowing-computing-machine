@@ -640,4 +640,31 @@ _assert_eq "null" "$(jq -r '.latest_handshake_age_sec' <<<"${esc_status}")" \
     "app_status sets null handshake age when absent"
 rm -f "${apps_dir}/esc.json"
 
+# === Test 12: apps_nft.sh isolation & _app_list_state_files ===
+bash -c '
+    set -euo pipefail
+    source "$1/lib/apps_nft.sh"
+    [[ "${_GCM_APPS_STATE_LOADED:-}" == "1" ]] || exit 31
+    [[ "${_GCM_APPS_NFT_LOADED:-}" == "1" ]] || exit 32
+    [[ -z "${_GCM_WS_PROVISION_LOADED:-}" ]] || exit 33
+    [[ -z "${_GCM_WG_RECOVER_LOADED:-}" ]] || exit 34
+    [[ -z "${_GCM_APPS_LIFECYCLE_LOADED:-}" ]] || exit 35
+    [[ -z "${_GCM_APPS_OPS_LOADED:-}" ]] || exit 36
+    [[ -z "${_GCM_APPS_PF_LOADED:-}" ]] || exit 37
+' _ "${REPO_ROOT}"
+
+printf '{"name":"z"}\n' >"${apps_dir}/z.json"
+printf '{"name":"a"}\n' >"${apps_dir}/a.json"
+listed_files=()
+_app_list_state_files listed_files
+_assert_eq "2" "${#listed_files[@]}" "list_state_files count"
+_assert_eq "${apps_dir}/a.json" "${listed_files[0]}" "list_state_files[0]"
+_assert_eq "${apps_dir}/z.json" "${listed_files[1]}" "list_state_files[1]"
+rm -f "${apps_dir}/a.json" "${apps_dir}/z.json"
+
+declare -F _app_restart_check_state >/dev/null ||
+    die "_app_restart_check_state must be a top-level function"
+declare -F _app_restart_reap_one >/dev/null ||
+    die "_app_restart_reap_one must be a top-level function"
+
 printf 'PASS: apps_pf.sh unit tests verified.\n'

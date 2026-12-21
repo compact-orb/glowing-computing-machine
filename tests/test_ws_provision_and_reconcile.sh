@@ -43,6 +43,22 @@ assert_unset() {
     assert_unset "_GCM_RECOVER_CTX" \
         "wg_link.sh must not define _GCM_RECOVER_CTX"
 
+    # shellcheck source=../lib/apps_nft.sh
+    source "${REPO_ROOT}/lib/apps_nft.sh"
+
+    assert_eq "1" "${_GCM_APPS_STATE_LOADED:-}" "apps_state.sh loaded"
+    assert_eq "1" "${_GCM_APPS_NFT_LOADED:-}" "apps_nft.sh loaded"
+    assert_eq "" "${_GCM_WS_PROVISION_LOADED:-}" \
+        "apps_nft.sh must not source ws_provision.sh"
+    assert_eq "" "${_GCM_WG_RECOVER_LOADED:-}" \
+        "apps_nft.sh must not source wg_recover.sh"
+    assert_eq "" "${_GCM_APPS_LIFECYCLE_LOADED:-}" \
+        "apps_nft.sh must not source apps_lifecycle.sh"
+    assert_eq "" "${_GCM_APPS_OPS_LOADED:-}" \
+        "apps_nft.sh must not source apps_ops.sh"
+    assert_eq "" "${_GCM_APPS_PF_LOADED:-}" \
+        "apps_nft.sh must not source apps_pf.sh"
+
     # shellcheck source=../lib/ws_provision.sh
     source "${REPO_ROOT}/lib/ws_provision.sh"
 
