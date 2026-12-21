@@ -104,9 +104,10 @@ _collect_status_json() {
 
     local sync_def='{"schema_version":1,"status":"inactive","revision":0}'
     sync_j="${sync_def}"
-    if [[ -r /run/gcm-sync/state.json ]]; then
+    local sync_state_f="${GCM_SYNC_RUN_DIR:-/run/gcm-sync}/state.json"
+    if [[ -r "${sync_state_f}" ]]; then
         local raw_sync
-        raw_sync="$(</run/gcm-sync/state.json)"
+        raw_sync="$(<"${sync_state_f}")"
         if printf '%s' "${raw_sync}" | jq --exit-status . >/dev/null 2>&1; then
             sync_j="${raw_sync}"
         fi
@@ -168,7 +169,8 @@ _collect_status_json() {
             }'
     )"
 
-    local stub_ok=0 res_status="" rc_path="/etc/resolv.conf"
+    local stub_ok=0 res_status=""
+    local rc_path="${GCM_RESOLV_CONF:-/etc/resolv.conf}"
     local stub_re='^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.53\b'
     if [[ -r "${rc_path}" ]] && grep -Eq "${stub_re}" "${rc_path}"; then
         stub_ok=1
@@ -209,7 +211,8 @@ _collect_status_json() {
 
     local rt_mode mod_loaded=0 mod_ver="" direct_j="null"
     rt_mode="$(gcm_runtime_mode)"
-    [[ -d /sys/module/amneziawg ]] && mod_loaded=1
+    local mod_dir="${GCM_SYS_MODULE_DIR:-/sys/module}/amneziawg"
+    [[ -d "${mod_dir}" ]] && mod_loaded=1
     if command -v modinfo >/dev/null 2>&1; then
         mod_ver="$(modinfo -F version amneziawg 2>/dev/null || true)"
     fi

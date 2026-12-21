@@ -101,7 +101,7 @@ _ns_ip() {
     local ns="${1:?missing netns}"
     shift
     log_debug "netns(${ns}): ip $*"
-    nsenter --net="/run/netns/${ns}" -- ip "$@"
+    nsenter --net="${GCM_NETNS_RUN_DIR:-/run/netns}/${ns}" -- ip "$@"
 }
 
 _run_wg() {
@@ -209,7 +209,7 @@ _ns_wg_kind() {
     local tool
     tool="$(_wg_tool_for_kind "${kind}")"
     log_debug "netns(${ns}): ${tool} $*"
-    nsenter --net="/run/netns/${ns}" -- "${tool}" "$@"
+    nsenter --net="${GCM_NETNS_RUN_DIR:-/run/netns}/${ns}" -- "${tool}" "$@"
 }
 
 _awg_preflight() {

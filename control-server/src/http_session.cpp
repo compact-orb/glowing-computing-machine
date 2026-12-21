@@ -447,21 +447,14 @@ void HttpSession::handle_endpoint(const http::request<http::string_body> &req,
                                        &ep_msg)) {
                     err = HttpError{http::status::unprocessable_entity,
                                     std::move(ep_code), std::move(ep_msg)};
-                } else if (auth.endpoint_ip == ep.ip &&
-                           auth.endpoint_port == ep.port &&
-                           auth.endpoint_mode ==
-                               endpoint_mode_to_string(ep.mode)) {
-                    if (!auth.revision.has_value()) {
-                        err = HttpError{http::status::internal_server_error,
-                                        "db_error",
-                                        "Failed to read meta.revision"};
-                    } else {
-                        out.res.ok = true;
-                        out.res.changed = false;
-                        out.res.http_status = 200;
-                        out.res.revision = *auth.revision;
-                        out.res.resolved_ip = ep.ip;
-                        out.res.resolved_port = ep.port;
+                } else if (evaluate_unchanged_endpoint(
+                               auth.endpoint_ip, auth.endpoint_port,
+                               auth.endpoint_mode, auth.revision, ep.ip,
+                               ep.port, ep.mode, &out.res)) {
+                    if (!out.res.ok) {
+                        err = HttpError{
+                            static_cast<http::status>(out.res.http_status),
+                            out.res.error_code, out.res.error_message};
                     }
                 } else {
                     out.res = self->store_.update_endpoint(

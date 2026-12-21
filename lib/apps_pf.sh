@@ -17,6 +17,23 @@ source "${GCM_LIB_DIR}/ws_provision.sh"
 readonly GCM_APPS_RUN_DIR="${GCM_APPS_RUN_DIR:-/run/gcm/apps}"
 readonly GCM_APPS_NFT_TABLE="inet gcm_apps"
 
+_run_sysctl() {
+    log_debug "sysctl $*"
+    sysctl "$@"
+}
+
+_ns_nft() {
+    local ns="${1:?missing netns}"
+    shift
+    log_debug "netns(${ns}): nft $*"
+    nsenter --net="${GCM_NETNS_RUN_DIR:-/run/netns}/${ns}" -- nft "$@"
+}
+
+_ns_exists() {
+    local ns="${1:?missing netns}"
+    nsenter --net="${GCM_NETNS_RUN_DIR:-/run/netns}/${ns}" -- true 2>/dev/null
+}
+
 _app_validate_name() {
     local name="${1:-}"
     [[ "${name}" =~ ^[a-z0-9]([a-z0-9_-]{0,30}[a-z0-9])?$ ]] ||
@@ -151,8 +168,8 @@ _app_sync_root_nft() {
     fi
 
     if ((${#state_files[@]} == 0)); then
-        if nft list table "${GCM_APPS_NFT_TABLE}" >/dev/null 2>&1; then
-            nft delete table "${GCM_APPS_NFT_TABLE}"
+        if _run_nft list table "${GCM_APPS_NFT_TABLE}" >/dev/null 2>&1; then
+            _run_nft delete table "${GCM_APPS_NFT_TABLE}"
         fi
         _gcm_fp_clear apps_nft
         return 0
@@ -167,7 +184,7 @@ _app_sync_root_nft() {
     app_hashes="$(openssl dgst -sha256 -r "${state_files[@]}")"
     fp="$(_gcm_fp_hash "${p2p_self}" "${P2P_SUBNET}" "${app_hashes}")"
     if _gcm_fp_matches "apps_nft" "${fp}" &&
-        nft list table "${GCM_APPS_NFT_TABLE}" >/dev/null 2>&1; then
+        _run_nft list table "${GCM_APPS_NFT_TABLE}" >/dev/null 2>&1; then
         log_debug "App nftables fingerprint unchanged; skipping flush."
         return 0
     fi
@@ -251,7 +268,7 @@ _app_sync_root_nft() {
         fi
     done
 
-    nft -f - <<<"${batch}"
+    _run_nft -f - <<<"${batch}"
     _gcm_fp_write "apps_nft" "${fp}"
 }
 
@@ -305,7 +322,7 @@ _app_apply_ns_nft() {
     batch+="add rule inet gcm_app output oifname \"vp-host\""
     batch+=" ct state established,related counter accept"$'\n'
 
-    nsenter --net="/run/netns/${ns}" -- nft -f - <<<"${batch}"
+    _ns_nft "${ns}" -f - <<<"${batch}"
 }
 
 _app_login() {
@@ -347,7 +364,7 @@ _app_logout_impl() {
     local ns="ns_app_${name}"
     if [[ -e "${GCM_APPS_RUN_DIR}/${name}.json" ]] ||
         [[ -e "${GCM_APPS_RUN_DIR}/${name}.pending" ]] ||
-        nsenter --net="/run/netns/${ns}" -- true 2>/dev/null; then
+        _ns_exists "${ns}"; then
         die "App '${name}' is still active; run 'gcm app down ${name}' first."
     fi
     ws_logout_session "${app_dir}" "${purge_keys}"
@@ -418,15 +435,16 @@ _app_up_cleanup() {
         local name="${_GCM_APP_UP_CTX[name]:-}"
         local pending="${_GCM_APP_UP_CTX[pending]:-}"
         if [[ -n "${slot}" ]]; then
-            ip link del "app_tmp_${slot}" 2>/dev/null || true
-            ip link del "vp_${slot}" 2>/dev/null || true
+            _run_ip link del "app_tmp_${slot}" 2>/dev/null || true
+            _run_ip link del "vp_${slot}" 2>/dev/null || true
         fi
         if [[ -n "${ns}" ]]; then
-            ip netns del "${ns}" 2>/dev/null || true
+            _run_ip netns del "${ns}" 2>/dev/null || true
             if [[ -n "${name}" ]]; then
+                local ns_etc="${GCM_NETNS_ETC_DIR:-/etc/netns}"
                 force_remove "${GCM_APPS_RUN_DIR}/${name}.json" \
                     "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" \
-                    "/etc/netns/${ns}"
+                    "${ns_etc}/${ns}"
             fi
         fi
         if [[ -n "${pending}" ]]; then
@@ -534,42 +552,44 @@ _app_up() {
 
     write_file_atomic "${app_dir}/wg_inet.psk" "0600" "${psk_val}"$'\n'
 
-    create_directory /run/netns "${GCM_APPS_RUN_DIR}" "/etc/netns/${ns}"
-    if ! nsenter --net="/run/netns/${ns}" -- true 2>/dev/null; then
-        force_remove "/run/netns/${ns}"
-        ip netns add "${ns}"
+    local ns_run="${GCM_NETNS_RUN_DIR:-/run/netns}"
+    local ns_etc="${GCM_NETNS_ETC_DIR:-/etc/netns}"
+    create_directory "${ns_run}" "${GCM_APPS_RUN_DIR}" "${ns_etc}/${ns}"
+    if ! _ns_exists "${ns}"; then
+        force_remove "${ns_run}/${ns}"
+        _run_ip netns add "${ns}"
     fi
     _ns_ip "${ns}" link set lo up
 
     _ns_ip "${ns}" link del ws-pf 2>/dev/null || true
-    ip link del "app_tmp_${slot}" 2>/dev/null || true
-    ip link add "app_tmp_${slot}" type "${proto}"
+    _run_ip link del "app_tmp_${slot}" 2>/dev/null || true
+    _run_ip link add "app_tmp_${slot}" type "${proto}"
     _apply_outer_wg_link "app_tmp_${slot}" "${proto}" "${app_mark}" \
         "${app_dir}/wg_inet.key" "${app_dir}/wg_inet.psk" "${peer_key}" \
         "${ep_ip}" "${ep_port}" "0.0.0.0/0" "${awg_json}"
-    ip link set "app_tmp_${slot}" netns "${ns}" name ws-pf
+    _run_ip link set "app_tmp_${slot}" netns "${ns}" name ws-pf
     _ns_ip "${ns}" addr add "${ws_v4}" dev ws-pf
     _ns_ip "${ns}" link set ws-pf mtu "${outer_mtu}" up
     _ns_ip "${ns}" route replace default dev ws-pf
     _ns_ip "${ns}" route replace blackhole default metric 10000
 
     local vp_mtu=""
-    if ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
+    if _run_ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
         _wg_get_iface_mtu "${GCM_IF_P2P}" "" vp_mtu
     fi
-    ip link del "${vp_if}" 2>/dev/null || true
-    ip link add "${vp_if}" type veth peer name vp-host netns "${ns}"
-    ip addr add "${host_ip}/30" dev "${vp_if}"
+    _run_ip link del "${vp_if}" 2>/dev/null || true
+    _run_ip link add "${vp_if}" type veth peer name vp-host netns "${ns}"
+    _run_ip addr add "${host_ip}/30" dev "${vp_if}"
     if [[ -n "${vp_mtu}" ]]; then
-        ip link set "${vp_if}" mtu "${vp_mtu}" up
+        _run_ip link set "${vp_if}" mtu "${vp_mtu}" up
     else
-        ip link set "${vp_if}" up
+        _run_ip link set "${vp_if}" up
     fi
-    sysctl -w "net.ipv4.conf.${vp_if}.forwarding=1" >/dev/null
-    sysctl -w "net.ipv4.conf.${vp_if}.route_localnet=1" >/dev/null
+    _run_sysctl -w "net.ipv4.conf.${vp_if}.forwarding=1" >/dev/null
+    _run_sysctl -w "net.ipv4.conf.${vp_if}.route_localnet=1" >/dev/null
     if ((allow_p2p == 1)) &&
-        ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
-        sysctl -w "net.ipv4.conf.${GCM_IF_P2P}.forwarding=1" >/dev/null
+        _run_ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
+        _run_sysctl -w "net.ipv4.conf.${GCM_IF_P2P}.forwarding=1" >/dev/null
     fi
 
     _ns_ip "${ns}" addr add "${app_ip}/30" dev vp-host
@@ -584,7 +604,7 @@ _app_up() {
     fi
 
     local resolv_body="nameserver ${ws_dns}"$'\n'
-    write_file_atomic "/etc/netns/${ns}/resolv.conf" "0644" "${resolv_body}"
+    write_file_atomic "${ns_etc}/${ns}/resolv.conf" "0644" "${resolv_body}"
     write_file_atomic "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" "0644" \
         "${resolv_body}"
 
@@ -622,11 +642,11 @@ _app_up() {
         if ((${_GCM_APP_RESTART:-0} == 1)) &&
             [[ ! -r "${GCM_APPS_RUN_DIR}/${name}.json" ]]; then
             restart_aborted=1
-            ip link del "app_tmp_${slot}" 2>/dev/null || true
-            ip link del "${vp_if}" 2>/dev/null || true
-            ip netns del "${ns}" 2>/dev/null || true
+            _run_ip link del "app_tmp_${slot}" 2>/dev/null || true
+            _run_ip link del "${vp_if}" 2>/dev/null || true
+            _run_ip netns del "${ns}" 2>/dev/null || true
             force_remove "${pending_file}" \
-                "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" "/etc/netns/${ns}"
+                "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" "${ns_etc}/${ns}"
             _GCM_APP_UP_CTX[pending]=""
             _app_sync_root_nft "${cfg_dir}"
             _GCM_APP_UP_CTX[committed]=1
@@ -674,10 +694,11 @@ _app_down() {
         vp_if="$(jq -r '.vp_if // empty' "${st_file}" 2>/dev/null || true)"
     fi
 
-    [[ -n "${vp_if}" ]] && ip link del "${vp_if}" 2>/dev/null || true
-    ip netns del "${ns}" 2>/dev/null || true
+    local ns_etc="${GCM_NETNS_ETC_DIR:-/etc/netns}"
+    [[ -n "${vp_if}" ]] && _run_ip link del "${vp_if}" 2>/dev/null || true
+    _run_ip netns del "${ns}" 2>/dev/null || true
     force_remove "${st_file}" "${GCM_APPS_RUN_DIR}/${name}.pending" \
-        "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" "/etc/netns/${ns}"
+        "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" "${ns_etc}/${ns}"
     _app_sync_root_nft "${GCM_CONFIG_DIR:-/etc/gcm}"
     log_info "Stopped app namespace ns_app_${name}."
 }
@@ -839,7 +860,7 @@ _app_reconcile_active() {
             local fwd_val=""
             [[ -r "${fwd_proc}" ]] && fwd_val="$(<"${fwd_proc}")"
             if [[ "${fwd_val}" != "1" ]]; then
-                sysctl -w "net.ipv4.conf.${GCM_IF_P2P}.forwarding=1" \
+                _run_sysctl -w "net.ipv4.conf.${GCM_IF_P2P}.forwarding=1" \
                     >/dev/null 2>&1 || true
             fi
         fi
@@ -865,7 +886,7 @@ _app_reconcile_active() {
         if [[ -n "${p2p_mtu}" ]]; then
             local cur_vp="${_GCM_HOST_LINK_MTU[${vp_if}]:-}"
             if [[ -n "${cur_vp}" && "${cur_vp}" != "${p2p_mtu}" ]]; then
-                ip link set "${vp_if}" mtu "${p2p_mtu}" 2>/dev/null || true
+                _run_ip link set "${vp_if}" mtu "${p2p_mtu}" 2>/dev/null || true
                 _ns_ip "${ns}" link set vp-host mtu "${p2p_mtu}" \
                     2>/dev/null || true
             fi

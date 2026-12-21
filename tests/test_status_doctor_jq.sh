@@ -61,6 +61,8 @@ chmod 0755 "${stub_bin}/jq" "${stub_bin}/ip" "${stub_bin}/nft" \
     "${stub_bin}/resolvectl" "${stub_bin}/awg"
 export PATH="${stub_bin}:${PATH}"
 
+# shellcheck source=../lib/config.sh
+source "${REPO_ROOT}/lib/config.sh"
 # shellcheck source=../lib/status_doctor.sh
 source "${REPO_ROOT}/lib/status_doctor.sh"
 
@@ -314,6 +316,11 @@ _run_ip() {
     printf '50: from all lookup 51801\n'
     printf '600: from all lookup 51801\n'
 }
+# Save original find_peers_json and _dns_effective_policy before Test 6 stubs.
+eval "$(declare -f find_peers_json |
+    sed '1s/^find_peers_json/_orig_find_peers_json/')"
+eval "$(declare -f _dns_effective_policy |
+    sed '1s/^_dns_effective_policy/_orig_dns_effective_policy/')"
 find_peers_json() { return 1; }
 _dns_effective_policy() { printf -v "$2" '%s' "dot"; }
 gcm_runtime_mode() { printf 'full_tunnel\n'; }
@@ -355,5 +362,76 @@ status_empty="$(_orig_collect_status_json)"
 _assert_eq 4 "$(_jq_count)" "collect_status_json empty nft_json jq count"
 _assert_eq "0 0" "$(_fw_pair "${status_empty}")" \
     "empty nft_json falls back to 0 0"
+
+# === Test 7: _collect_status_json host-path fixtures without root ===
+sync_run="${tmp_dir}/sync-run"
+sync_state="${tmp_dir}/sync-state"
+sys_mod="${tmp_dir}/sys-module"
+resolv_f="${tmp_dir}/resolv.conf"
+create_directory "${sync_run}" "${sync_state}" "${sys_mod}/amneziawg"
+
+export GCM_SYNC_RUN_DIR="${sync_run}"
+export GCM_SYNC_STATE_DIR="${sync_state}"
+export GCM_RESOLV_CONF="${resolv_f}"
+export GCM_SYS_MODULE_DIR="${sys_mod}"
+
+# Restore real find_peers_json and _dns_effective_policy for fixture tests.
+find_peers_json() { _orig_find_peers_json "$@"; }
+_dns_effective_policy() { _orig_dns_effective_policy "$@"; }
+
+cat >"${sync_run}/state.json" <<'EOF'
+{"schema_version":1,"status":"ok","revision":42,"http_code":200}
+EOF
+cat >"${sync_state}/peers.json" <<'EOF'
+{"dns":{"domain":"mesh.example","upstreams":["1.1.1.1@853#cloudflare-dns.com"]}}
+EOF
+printf 'nameserver 127.0.0.53\n' >"${resolv_f}"
+cat >"${GCM_STATE_DIR}/tunnels.json" <<'EOF'
+{"ws_inet":{"host":"de-fra.windscribe.com"}}
+EOF
+
+status_fix="$(_orig_collect_status_json)"
+_assert_eq "ok" "$("${real_jq}" -r '.sync.status' <<<"${status_fix}")" \
+    "fixture sync state status"
+_assert_eq "42" "$("${real_jq}" -r '.sync.revision' <<<"${status_fix}")" \
+    "fixture sync state revision"
+_assert_eq "true" \
+    "$("${real_jq}" -r '.dns.resolv_conf_stub_127_0_0_53' <<<"${status_fix}")" \
+    "fixture resolv.conf stub true"
+_assert_eq "dot" "$("${real_jq}" -r '.dns.mode' <<<"${status_fix}")" \
+    "fixture dns mode from GCM_SYNC_STATE_DIR peers.json"
+_assert_eq "true" \
+    "$("${real_jq}" -r '.awg.module_loaded' <<<"${status_fix}")" \
+    "fixture awg module_loaded true"
+_assert_eq "de-fra.windscribe.com" \
+    "$("${real_jq}" -r '.ws_inet.host' <<<"${status_fix}")" \
+    "fixture tunnels.json ws_inet host"
+
+# Malformed sync state, non-stub resolv.conf, missing module dir, direct_wan
+printf '{bad json' >"${sync_run}/state.json"
+printf 'nameserver 9.9.9.9\n' >"${resolv_f}"
+rm -rf "${sys_mod}/amneziawg"
+printf '{}\n' >"${sync_run}/peers.json"
+printf '51900\n' >"${GCM_STATE_DIR}/p2p_port"
+printf '203.0.113.5:51900\n' >"${GCM_STATE_DIR}/p2p_endpoint"
+gcm_runtime_mode() { printf 'direct_wan\n'; }
+
+status_fb="$(_orig_collect_status_json)"
+_assert_eq "inactive" "$("${real_jq}" -r '.sync.status' <<<"${status_fb}")" \
+    "malformed sync state falls back to inactive"
+_assert_eq "false" \
+    "$("${real_jq}" -r '.dns.resolv_conf_stub_127_0_0_53' <<<"${status_fb}")" \
+    "non-stub resolv.conf sets stub false"
+_assert_eq "robert" "$("${real_jq}" -r '.dns.mode' <<<"${status_fb}")" \
+    "GCM_SYNC_RUN_DIR peers.json overrides state dir"
+_assert_eq "false" \
+    "$("${real_jq}" -r '.awg.module_loaded' <<<"${status_fb}")" \
+    "missing module dir sets module_loaded false"
+_assert_eq "51900" \
+    "$("${real_jq}" -r '.direct_wan.listen_port' <<<"${status_fb}")" \
+    "direct_wan reads p2p_port fixture"
+_assert_eq "203.0.113.5:51900" \
+    "$("${real_jq}" -r '.direct_wan.endpoint' <<<"${status_fb}")" \
+    "direct_wan reads p2p_endpoint fixture"
 
 printf 'PASS: status_doctor.sh jq consolidation tests verified.\n'
