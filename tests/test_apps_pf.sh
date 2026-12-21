@@ -63,12 +63,22 @@ netns)
     if [[ "${2:-}" == "add" ]]; then
         : >"${GCM_NETNS_RUN_DIR}/${3}"
     elif [[ "${2:-}" == "del" ]]; then
-        rm -f "${GCM_NETNS_RUN_DIR}/${3}"
+        rm -f "${GCM_NETNS_RUN_DIR}/${3}" "${MOCK_STATE_DIR}/ws_pf_${3}"
     fi
     exit 0
     ;;
 link)
-    if [[ "${2:-}" == "show" && "${3:-}" == "dev" ]]; then
+    if [[ "${2:-}" == "add" && "${3:-}" == vp_* ]]; then
+        : >"${MOCK_STATE_DIR}/link_${3}"
+        exit 0
+    elif [[ "${2:-}" == "del" && "${3:-}" == vp_* ]]; then
+        rm -f "${MOCK_STATE_DIR}/link_${3}"
+        exit 0
+    elif [[ "${2:-}" == "set" && "${4:-}" == "netns" &&
+        "${6:-}" == "name" && "${7:-}" == "ws-pf" ]]; then
+        : >"${MOCK_STATE_DIR}/ws_pf_${5}"
+        exit 0
+    elif [[ "${2:-}" == "show" && "${3:-}" == "dev" ]]; then
         if [[ "${4:-}" == "wg-p2p" && -f "${MOCK_STATE_DIR}/has_wg_p2p" ]]; then
             printf '5: wg-p2p: <POINTOPOINT,UP> mtu 1340\n'
             exit 0
@@ -122,9 +132,19 @@ nft)
     exit 0
     ;;
 ip)
-    if [[ "${1:-}" == "-j" && "${2:-}" == "-d" && "${3:-}" == "link" ]]; then
-        printf '[{"ifname":"ws-pf","mtu":1360,'
-        printf '"linkinfo":{"info_kind":"wireguard"}}]\n'
+    ns_name="${ns_path##*/}"
+    if [[ "${1:-}" == "link" && "${2:-}" == "del" &&
+        "${3:-}" == "ws-pf" ]]; then
+        rm -f "${MOCK_STATE_DIR}/ws_pf_${ns_name}"
+        exit 0
+    elif [[ "${1:-}" == "-j" && "${2:-}" == "-d" &&
+        "${3:-}" == "link" ]]; then
+        if [[ -f "${MOCK_STATE_DIR}/ws_pf_${ns_name}" ]]; then
+            printf '[{"ifname":"ws-pf","mtu":1360,'
+            printf '"linkinfo":{"info_kind":"wireguard"}}]\n'
+            exit 0
+        fi
+        exit 1
     fi
     exit 0
     ;;
@@ -381,7 +401,11 @@ _apply_outer_wg_link() {
     printf 'apply_outer_wg_link %s\n' "$*" >>"${MOCK_CALL_LOG}"
 }
 MOCK_HS_FAIL=0
+MOCK_REMOVE_JSON_ON_HS=0
 wg_wait_handshake() {
+    if ((MOCK_REMOVE_JSON_ON_HS == 1)); then
+        with_flock "${GCM_APPS_LOCK}" force_remove "${apps_dir}/torrent.json"
+    fi
     ((MOCK_HS_FAIL == 0))
 }
 
@@ -477,6 +501,68 @@ if [[ -e "${apps_dir}/torrent.pending" ||
     printf 'FAIL: app_up cleanup trap left artifacts behind\n' >&2
     exit 1
 fi
+
+# === Test 7b: _app_restart_batch failure preserves active app state ===
+MOCK_HS_FAIL=0
+MOCK_REMOVE_JSON_ON_HS=0
+_app_up "torrent"
+if [[ ! -e "${apps_dir}/torrent.json" ||
+    ! -e "${mock_state}/link_vp_2" ||
+    ! -e "${mock_state}/ws_pf_ns_app_torrent" ]]; then
+    printf 'FAIL: restart_fail setup missing app state or links\n' >&2
+    exit 1
+fi
+
+MOCK_HS_FAIL=1
+_reset_log
+_app_restart_batch "torrent" 2>/dev/null
+log_body="$(<"${call_log}")"
+_assert_not_contains "${log_body}" "ip netns del ns_app_torrent" \
+    "restart_fail preserves ns_app_torrent"
+_assert_contains "${log_body}" \
+    "nsenter ${netns_run}/ns_app_torrent ip link del ws-pf" \
+    "restart_fail removes unverified ws-pf"
+if [[ ! -e "${apps_dir}/torrent.json" ||
+    ! -e "${netns_run}/ns_app_torrent" ||
+    ! -e "${mock_state}/link_vp_2" ]]; then
+    printf 'FAIL: restart_fail removed active app state or veth\n' >&2
+    exit 1
+fi
+if [[ -e "${apps_dir}/torrent.pending" ||
+    -e "${mock_state}/ws_pf_ns_app_torrent" ]]; then
+    printf 'FAIL: restart_fail left pending marker or ws-pf behind\n' >&2
+    exit 1
+fi
+
+queued_restarts=()
+_app_reconcile_active queued_restarts
+_assert_eq "torrent" "${queued_restarts[*]:-}" \
+    "reconcile_active queues torrent after failed restart"
+
+# === Test 7c: concurrent app down mid-restart tears down and syncs nft ===
+MOCK_HS_FAIL=1
+MOCK_REMOVE_JSON_ON_HS=1
+_reset_log
+_app_restart_batch "torrent" 2>/dev/null
+log_body="$(<"${call_log}")"
+_assert_contains "${log_body}" "ip link del vp_2" \
+    "concurrent app down cleanup deletes vp_2"
+_assert_contains "${log_body}" "ip netns del ns_app_torrent" \
+    "concurrent app down cleanup deletes ns_app_torrent"
+_assert_contains "${log_body}" "nft delete inet gcm_apps" \
+    "concurrent app down cleanup syncs root nft"
+if [[ -e "${apps_dir}/torrent.pending" ||
+    -e "${apps_dir}/torrent.json" ||
+    -e "${apps_dir}/torrent.resolv.conf" ||
+    -e "${netns_run}/ns_app_torrent" ||
+    -e "${netns_etc}/ns_app_torrent" ||
+    -e "${mock_state}/link_vp_2" ||
+    -e "${mock_state}/nft_apps_table" ]]; then
+    printf 'FAIL: concurrent app down cleanup left artifacts behind\n' >&2
+    exit 1
+fi
+MOCK_HS_FAIL=0
+MOCK_REMOVE_JSON_ON_HS=0
 
 # === Test 8: gcm app up/down help flags ===
 for help_flag in --help -h help; do
