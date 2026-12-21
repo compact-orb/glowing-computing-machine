@@ -185,6 +185,9 @@ gcm_disarm_trap() {
     return 0
 }
 
+# Bash defers TERM/INT traps while a foreground external command (such as
+# sleep) is running, whereas `wait` interrupts immediately on signals. Run
+# sleep in the background with a cleanup trap so loops exit promptly.
 gcm_interruptible_sleep() {
     local _is_dur="${1:?missing sleep duration}"
     local _is_pid="" _is_trap="" _is_rc=0
