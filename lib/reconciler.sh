@@ -624,7 +624,7 @@ _reconcile_init_impl() {
     IFS='|' read -r host api_port < <(_api_host_and_port)
 
     local -a api_ips=()
-    _recover_begin api_ips "${state_dir}" "" "" "" "10.255.255.1" 0 0 \
+    _recover_begin api_ips "${state_dir}" "" "" "" "10.255.255.1" 0 \
         "${tmp_dir}"
 
     local inv_dir="${tmp_dir}/inv"
@@ -696,7 +696,7 @@ _reconcile_init_impl() {
 
     fw_apply_ruleset "${i_v4}" "${i_v6}" "${wg_p2p_ip}" \
         "${api_port}" "${api_ips[@]}"
-    rules_install "${has_ws_p2p}" "${has_wg_p2p}" "${has_v6}"
+    rules_install "${has_wg_p2p}" "${has_v6}"
     dns_apply "${GCM_IF_INET}" "${i_dns}" "${has_v6}" "${peers_f}"
 
     if ! wg_wait_handshake "${GCM_IF_INET}" "${HANDSHAKE_WAIT_SEC}" "" \
@@ -767,11 +767,7 @@ _reconcile_inet_only_impl() {
     config_load_p2p "${cfg_dir}"
     [[ -n "${P2P_ASSIGNED_IP}" ]] && wg_p2p_v4="${P2P_ASSIGNED_IP}/32"
 
-    local prev_wsp2p=0 prev_wgp2p=0
-    if ((WS_P2P_ENABLED == 1)) && _ns_ip "${GCM_P2P_NS}" link show \
-        dev "${GCM_IF_WSP2P}" >/dev/null 2>&1; then
-        prev_wsp2p=1
-    fi
+    local prev_wgp2p=0
     if _wg_link_exists "${GCM_IF_P2P}"; then
         prev_wgp2p=1
     fi
@@ -782,8 +778,7 @@ _reconcile_inet_only_impl() {
 
     local -a api_ips=()
     _recover_begin api_ips "${state_dir}" "${prev_v4}" "${prev_v6}" \
-        "${wg_p2p_v4}" "${prev_dns}" "${prev_wsp2p}" "${prev_wgp2p}" \
-        "${tmp_dir}"
+        "${wg_p2p_v4}" "${prev_dns}" "${prev_wgp2p}" "${tmp_dir}"
 
     local inv_dir="${tmp_dir}/inv"
     local node_inet="${tmp_dir}/node_inet.json"
@@ -804,7 +799,7 @@ _reconcile_inet_only_impl() {
     IFS='|' read -r i_ep i_port i_key i_sv6 i_dns i_v4 i_v6 i_c4 i_mtu \
         <<<"${inet_line}"
 
-    local has_ws_p2p="${prev_wsp2p}" has_wg_p2p=0 has_v6=0
+    local has_wg_p2p=0 has_v6=0
     if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
         is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
         if ((WS_P2P_ENABLED == 0)); then
@@ -835,7 +830,7 @@ _reconcile_inet_only_impl() {
     peers_f="$(find_peers_json || true)"
     fw_apply_ruleset "${i_v4}" "${i_v6}" "${wg_p2p_v4}" \
         "${api_port}" "${api_ips[@]}"
-    rules_install "${has_ws_p2p}" "${has_wg_p2p}" "${has_v6}"
+    rules_install "${has_wg_p2p}" "${has_v6}"
     dns_apply "${GCM_IF_INET}" "${i_dns}" "${has_v6}" "${peers_f}"
 
     if ! wg_wait_handshake "${GCM_IF_INET}" "${HANDSHAKE_WAIT_SEC}" "" \
@@ -906,7 +901,7 @@ _reconcile_delta_impl() {
             return 0
         fi
         if declare -F _app_reconcile_active >/dev/null 2>&1; then
-            _app_reconcile_active "${cfg_dir}" "${restart_list_var}"
+            _app_reconcile_active "${restart_list_var}"
         fi
         return 0
     fi
@@ -948,7 +943,7 @@ _reconcile_delta_impl() {
             return 0
         fi
         if declare -F _app_reconcile_active >/dev/null 2>&1; then
-            _app_reconcile_active "${cfg_dir}" "${restart_list_var}"
+            _app_reconcile_active "${restart_list_var}"
         fi
         return 0
     fi
@@ -1059,7 +1054,7 @@ _reconcile_delta_impl() {
     fw_sync_dns_guard "${has_v6}"
     dns_apply "${GCM_IF_INET}" "${cur_dns}" "${has_v6}" "${peers_f}"
     if declare -F _app_reconcile_active >/dev/null 2>&1; then
-        _app_reconcile_active "${cfg_dir}" "${restart_list_var}"
+        _app_reconcile_active "${restart_list_var}"
     fi
     if compgen -G "${GCM_APPS_RUN_DIR:-/run/gcm/apps}/*.json" >/dev/null &&
         declare -F _app_sync_root_nft >/dev/null 2>&1; then

@@ -18,7 +18,6 @@ _GCM_RECOVER_PREV_V4=""
 _GCM_RECOVER_PREV_V6=""
 _GCM_RECOVER_PREV_WGP2P=""
 _GCM_RECOVER_API_PORT=443
-_GCM_RECOVER_HAS_WSP2P=0
 _GCM_RECOVER_HAS_WGP2P=0
 _GCM_RECOVER_HAS_V6=0
 _GCM_RECOVER_PREV_DNS="10.255.255.1"
@@ -145,9 +144,8 @@ _recover_cleanup() {
                 "${_GCM_RECOVER_PREV_V6}" "${_GCM_RECOVER_PREV_WGP2P}" \
                 "${_GCM_RECOVER_API_PORT}" "${cached_api[@]}" \
                 2>/dev/null || true
-            rules_install "${_GCM_RECOVER_HAS_WSP2P}" \
-                "${_GCM_RECOVER_HAS_WGP2P}" "${_GCM_RECOVER_HAS_V6}" \
-                2>/dev/null || true
+            rules_install "${_GCM_RECOVER_HAS_WGP2P}" \
+                "${_GCM_RECOVER_HAS_V6}" 2>/dev/null || true
             local rec_peers=""
             rec_peers="$(find_peers_json || true)"
             dns_apply "${GCM_IF_INET}" "${_GCM_RECOVER_PREV_DNS}" \
@@ -175,8 +173,8 @@ _recover_begin() {
     local state_dir="$2"
     local ws_inet_v4="${3:-}" ws_inet_v6="${4:-}" wg_p2p_v4="${5:-}"
     local prev_dns="${6:-10.255.255.1}"
-    local has_wsp2p="${7:-0}" has_wgp2p="${8:-0}"
-    local prev_awg_dir="${9:-}"
+    local has_wgp2p="${7:-0}"
+    local prev_awg_dir="${8:-}"
     local host api_port
     IFS='|' read -r host api_port < <(_api_host_and_port)
 
@@ -184,7 +182,6 @@ _recover_begin() {
     _GCM_RECOVER_PREV_V6="${ws_inet_v6}"
     _GCM_RECOVER_PREV_WGP2P="${wg_p2p_v4}"
     _GCM_RECOVER_API_PORT="${api_port}"
-    _GCM_RECOVER_HAS_WSP2P="${has_wsp2p}"
     _GCM_RECOVER_HAS_WGP2P="${has_wgp2p}"
     _GCM_RECOVER_HAS_V6=0
     [[ -n "${ws_inet_v6}" ]] && _GCM_RECOVER_HAS_V6=1

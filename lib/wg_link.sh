@@ -104,13 +104,6 @@ _ns_ip() {
     nsenter --net="/run/netns/${ns}" -- ip "$@"
 }
 
-_ns_wg() {
-    local ns="${1:?missing netns}"
-    shift
-    log_debug "netns(${ns}): wg $*"
-    nsenter --net="/run/netns/${ns}" -- wg "$@"
-}
-
 _run_wg() {
     log_debug "wg $*"
     wg "$@"

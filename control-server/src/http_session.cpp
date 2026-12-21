@@ -757,6 +757,7 @@ void HttpSession::do_read() {
                 return;
             }
             if (ec == http::error::end_of_stream) {
+                self->closed_ = true;
                 self->cancel_read_timer();
                 beast::error_code sec;
                 self->socket_.shutdown(stream_protocol::socket::shutdown_send,
@@ -772,10 +773,7 @@ void HttpSession::do_read() {
                                      "Malformed HTTP request",
                                      sanitize_request_id(""), false);
                 } else {
-                    beast::error_code sec;
-                    self->socket_.shutdown(
-                        stream_protocol::socket::shutdown_both, sec);
-                    self->socket_.close(sec);
+                    self->close();
                 }
                 return;
             }
@@ -837,10 +835,7 @@ void HttpSession::do_read() {
                                              "Malformed HTTP request", req_id,
                                              false);
                         } else {
-                            beast::error_code sec;
-                            self->socket_.shutdown(
-                                stream_protocol::socket::shutdown_both, sec);
-                            self->socket_.close(sec);
+                            self->close();
                         }
                         return;
                     }
@@ -1161,8 +1156,14 @@ void HttpSession::handle_endpoint(const http::request<http::string_body> &req,
             std::optional<Snapshot> snap;
 
             if (!auth.ok) {
-                err = HttpError{http::status::unauthorized, "invalid_token",
-                                "Invalid or removed bearer token"};
+                if (auth.db_error) {
+                    err = HttpError{http::status::internal_server_error,
+                                    "db_error",
+                                    "Failed to verify bearer token"};
+                } else {
+                    err = HttpError{http::status::unauthorized, "invalid_token",
+                                    "Invalid or removed bearer token"};
+                }
             } else if (!self->limiter_.consume_device(auth.device_id)) {
                 err = HttpError{http::status::too_many_requests, "rate_limited",
                                 "Too many requests"};
@@ -1338,6 +1339,7 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
                             frame = self->hub_.get_or_cache_snapshot_frame(
                                 *retry_snap);
                         }
+                        self->closed_ = true;
                         auto sess = std::make_shared<SseSession>(
                             std::move(self->socket_), self->hub_, self->cfg_,
                             std::move(auth.device_id),
@@ -1362,8 +1364,14 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
             std::optional<Snapshot> snap;
 
             if (!auth.ok) {
-                err = HttpError{http::status::unauthorized, "invalid_token",
-                                "Invalid or removed bearer token"};
+                if (auth.db_error) {
+                    err = HttpError{http::status::internal_server_error,
+                                    "db_error",
+                                    "Failed to verify bearer token"};
+                } else {
+                    err = HttpError{http::status::unauthorized, "invalid_token",
+                                    "Invalid or removed bearer token"};
+                }
             } else if (!self->limiter_.consume_device(auth.device_id)) {
                 err = HttpError{http::status::too_many_requests, "rate_limited",
                                 "Too many requests"};
@@ -1433,6 +1441,7 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
                             return;
                         }
                     }
+                    self->closed_ = true;
                     auto sess = std::make_shared<SseSession>(
                         std::move(self->socket_), self->hub_, self->cfg_,
                         std::move(auth.device_id), std::move(auth.token_hash),
@@ -1498,8 +1507,14 @@ void HttpSession::handle_unregister(
             std::optional<Snapshot> snap;
 
             if (!auth.ok) {
-                err = HttpError{http::status::unauthorized, "invalid_token",
-                                "Invalid or removed bearer token"};
+                if (auth.db_error) {
+                    err = HttpError{http::status::internal_server_error,
+                                    "db_error",
+                                    "Failed to verify bearer token"};
+                } else {
+                    err = HttpError{http::status::unauthorized, "invalid_token",
+                                    "Invalid or removed bearer token"};
+                }
             } else if (!self->limiter_.consume_device(auth.device_id)) {
                 err = HttpError{http::status::too_many_requests, "rate_limited",
                                 "Too many requests"};
@@ -1586,10 +1601,7 @@ void HttpSession::send_json(http::status status, const nlohmann::json &body,
             if (keep_alive) {
                 self->do_read();
             } else {
-                beast::error_code sec;
-                self->socket_.shutdown(stream_protocol::socket::shutdown_both,
-                                       sec);
-                self->socket_.close(sec);
+                self->close();
             }
         });
 }
