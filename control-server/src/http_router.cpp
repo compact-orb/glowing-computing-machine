@@ -27,14 +27,24 @@ std::optional<HttpError> check_pre_device_or_mismatch(
 
 } // namespace
 
-HttpRouter::HttpRouter(asio::any_io_executor db_exec, Store &store, SseHub &hub,
-                       const ServerConfig &cfg, KeyedRateLimiter &limiter)
+std::shared_ptr<HttpRouter> HttpRouter::create(asio::any_io_executor db_exec,
+                                               Store &store, SseHub &hub,
+                                               const ServerConfig &cfg,
+                                               KeyedRateLimiter &limiter) {
+    return std::make_shared<HttpRouter>(PassKey{}, std::move(db_exec), store,
+                                        hub, cfg, limiter);
+}
+
+HttpRouter::HttpRouter(PassKey, asio::any_io_executor db_exec, Store &store,
+                       SseHub &hub, const ServerConfig &cfg,
+                       KeyedRateLimiter &limiter)
     : db_exec_(db_exec),
       store_(store),
       hub_(hub),
       cfg_(cfg),
       limiter_(limiter),
-      sse_upgrader_(std::move(db_exec), store, hub, cfg, limiter) {}
+      sse_upgrader_(
+          SseUpgrader::create(std::move(db_exec), store, hub, cfg, limiter)) {}
 
 void HttpRouter::handle_request(const http::request<http::string_body> &req,
                                 const std::string &req_id,
@@ -63,7 +73,7 @@ void HttpRouter::handle_request(const http::request<http::string_body> &req,
                             respond)) {
             return;
         }
-        sse_upgrader_.handle_events(
+        sse_upgrader_->handle_events(
             req, req_id, keep_alive, std::move(io_exec),
             std::move(is_cancelled), std::move(respond),
             std::move(sse_handoff));
@@ -145,23 +155,31 @@ void HttpRouter::handle_register(const http::request<http::string_body> &req,
     dispatch_db_work(
         db_exec_, std::move(io_exec), hub_, /*check_hub_stopped=*/false,
         std::move(is_cancelled),
-        [this, device_id = std::move(device_id),
+        [weak_self = weak_from_this(), device_id = std::move(device_id),
          wg_pubkey = std::move(wg_pubkey), ep_ip = std::move(ep.ip),
-         ep_port = ep.port, ep_mode]() mutable {
-            return store_.register_device(device_id, wg_pubkey, ep_ip, ep_port,
-                                          ep_mode);
+         ep_port = ep.port, ep_mode]() mutable -> RegisterResult {
+            auto self = weak_self.lock();
+            if (!self) {
+                return {};
+            }
+            return self->store_.register_device(device_id, wg_pubkey, ep_ip,
+                                                ep_port, ep_mode);
         },
-        [this, ep_mode, req_id, keep_alive,
+        [weak_self = weak_from_this(), ep_mode, req_id, keep_alive,
          respond = std::move(respond)](RegisterResult res) mutable {
+            auto self = weak_self.lock();
+            if (!self) {
+                return;
+            }
             if (!res.ok) {
                 emit_http_error(respond, store_error_to_http_error(res.error),
                                 req_id, keep_alive);
                 return;
             }
 
-            hub_.evict_device_sessions(res.device_id, res.token_hash);
+            self->hub_.evict_device_sessions(res.device_id, res.token_hash);
             Snapshot snap{res.revision, res.peers, {}};
-            hub_.broadcast_snapshot(snap);
+            self->hub_.broadcast_snapshot(snap);
             std::cerr << "register req=" << req_id
                       << " device=" << res.device_id
                       << " ip=" << res.assigned_ip
@@ -175,9 +193,10 @@ void HttpRouter::handle_register(const http::request<http::string_body> &req,
                 {"assigned_ip", res.assigned_ip},
                 {"bearer_token", res.bearer_token.view()},
                 {"revision", res.revision},
-                {"dns", dns_policy_to_json(cfg_.dns)},
-                {"p2p_port", cfg_.p2p_port > 0 ? nlohmann::json(cfg_.p2p_port)
-                                               : nlohmann::json(nullptr)},
+                {"dns", dns_policy_to_json(self->cfg_.dns)},
+                {"p2p_port", self->cfg_.p2p_port > 0
+                                 ? nlohmann::json(self->cfg_.p2p_port)
+                                 : nlohmann::json(nullptr)},
                 {"peers", peers_to_json(res.peers)},
             };
             StringCleanseGuard tok_guard(
@@ -219,13 +238,18 @@ void HttpRouter::handle_endpoint(const http::request<http::string_body> &req,
         [](Store &store, std::string_view token) {
             return store.authenticate_token_for_endpoint(token);
         },
-        [this, pre_device_err = std::move(pre_device_err),
+        [weak_self = weak_from_this(),
+         pre_device_err = std::move(pre_device_err),
          post_device_err = std::move(post_device_err),
          req_device_id = std::move(body_parsed.device_id), ep = std::move(ep),
          had_clients](EndpointAuthResult &auth, std::optional<HttpError> &err,
                       bool &err_keep_alive) mutable -> EndpointDbOutcome {
             (void)err_keep_alive;
             EndpointDbOutcome out;
+            auto self = weak_self.lock();
+            if (!self) {
+                return out;
+            }
             if (auto dev_err = check_pre_device_or_mismatch(
                     pre_device_err, req_device_id, auth.device_id);
                 dev_err.has_value()) {
@@ -246,22 +270,26 @@ void HttpRouter::handle_endpoint(const http::request<http::string_body> &req,
                         err = store_error_to_http_error(out.res.error);
                     }
                 } else {
-                    out.res = store_.update_endpoint(
+                    out.res = self->store_.update_endpoint(
                         auth.device_id, auth.token_hash, req_device_id, ep.ip,
                         ep.port, ep.mode);
                     if (!out.res.ok) {
                         err = store_error_to_http_error(out.res.error);
                     } else if (out.res.changed && had_clients) {
-                        out.snap = store_.get_snapshot(false);
+                        out.snap = self->store_.get_snapshot(false);
                     }
                 }
             }
             return out;
         },
-        [this, req_id, keep_alive, respond](
+        [weak_self = weak_from_this(), req_id, keep_alive, respond](
             EndpointAuthResult auth, EndpointDbOutcome outcome) mutable {
+            auto self = weak_self.lock();
+            if (!self) {
+                return;
+            }
             if (outcome.res.changed) {
-                hub_.publish_mutation(outcome.snap, outcome.res.revision);
+                self->hub_.publish_mutation(outcome.snap, outcome.res.revision);
             }
             nlohmann::json resp = {
                 {"schema_version", 1},
@@ -306,31 +334,40 @@ void HttpRouter::handle_unregister(const http::request<http::string_body> &req,
         [](Store &store, std::string_view token) {
             return store.authenticate_token(token);
         },
-        [this, pre_device_err = std::move(pre_device_err),
+        [weak_self = weak_from_this(),
+         pre_device_err = std::move(pre_device_err),
          req_device_id = std::move(body_parsed.device_id),
          had_clients](AuthResult &auth, std::optional<HttpError> &err,
                       bool &err_keep_alive) mutable -> UnregisterDbOutcome {
             (void)err_keep_alive;
             UnregisterDbOutcome out;
+            auto self = weak_self.lock();
+            if (!self) {
+                return out;
+            }
             if (auto dev_err = check_pre_device_or_mismatch(
                     pre_device_err, req_device_id, auth.device_id);
                 dev_err.has_value()) {
                 err = std::move(dev_err);
             } else {
                 out.res =
-                    store_.remove_device(auth.device_id, auth.token_hash);
+                    self->store_.remove_device(auth.device_id, auth.token_hash);
                 if (!out.res.ok) {
                     err = store_error_to_http_error(out.res.error);
                 } else if (had_clients) {
-                    out.snap = store_.get_snapshot(false);
+                    out.snap = self->store_.get_snapshot(false);
                 }
             }
             return out;
         },
-        [this, req_id, keep_alive, respond](
+        [weak_self = weak_from_this(), req_id, keep_alive, respond](
             AuthResult auth, UnregisterDbOutcome outcome) mutable {
-            hub_.evict_device_sessions(auth.device_id, std::nullopt);
-            hub_.publish_mutation(outcome.snap, outcome.res.revision);
+            auto self = weak_self.lock();
+            if (!self) {
+                return;
+            }
+            self->hub_.evict_device_sessions(auth.device_id, std::nullopt);
+            self->hub_.publish_mutation(outcome.snap, outcome.res.revision);
             std::cerr << "unregister req=" << req_id
                       << " device=" << auth.device_id
                       << " ip=" << outcome.res.assigned_ip

@@ -126,7 +126,9 @@ void test_routing_methods_and_ip_rate_limit() {
     auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
     auto &hub = *hub_ptr;
     gcm::KeyedRateLimiter limiter(0.0, 100.0);
-    gcm::HttpRouter router(ioc.get_executor(), store, hub, cfg, limiter);
+    auto router_ptr =
+        gcm::HttpRouter::create(ioc.get_executor(), store, hub, cfg, limiter);
+    const auto &router = *router_ptr;
 
     // Unknown route with query string.
     {
@@ -162,13 +164,13 @@ void test_routing_methods_and_ip_rate_limit() {
     // Pre-auth IP rate limiting.
     {
         gcm::KeyedRateLimiter tight_limiter(0.001, 1.0);
-        gcm::HttpRouter rl_router(ioc.get_executor(), store, hub, cfg,
-                                  tight_limiter);
+        auto rl_router = gcm::HttpRouter::create(ioc.get_executor(), store, hub,
+                                                 cfg, tight_limiter);
         auto req = make_req(gcm::http::verb::get, "/v1/unknown");
         req.set("X-Real-IP", "203.0.113.5");
-        auto first = dispatch_sync(ioc, rl_router, req, "req-rl-1");
+        auto first = dispatch_sync(ioc, *rl_router, req, "req-rl-1");
         CHECK(first.response->status == gcm::http::status::not_found);
-        auto second = dispatch_sync(ioc, rl_router, req, "req-rl-2");
+        auto second = dispatch_sync(ioc, *rl_router, req, "req-rl-2");
         CHECK(second.response->status == gcm::http::status::too_many_requests);
         CHECK(second.response->body["error"] == "rate_limited");
     }
@@ -188,7 +190,9 @@ void test_register_endpoint_and_unregister() {
     auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
     auto &hub = *hub_ptr;
     gcm::KeyedRateLimiter limiter(0.0, 100.0);
-    gcm::HttpRouter router(ioc.get_executor(), store, hub, cfg, limiter);
+    auto router_ptr =
+        gcm::HttpRouter::create(ioc.get_executor(), store, hub, cfg, limiter);
+    const auto &router = *router_ptr;
 
     // Invalid bootstrap secret -> 403.
     {
@@ -333,7 +337,9 @@ void test_sse_upgrader_decisions() {
     auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
     auto &hub = *hub_ptr;
     gcm::KeyedRateLimiter limiter(0.0, 100.0);
-    gcm::HttpRouter router(ioc.get_executor(), store, hub, cfg, limiter);
+    auto router_ptr =
+        gcm::HttpRouter::create(ioc.get_executor(), store, hub, cfg, limiter);
+    const auto &router = *router_ptr;
 
     // Invalid Last-Event-ID -> 400 bad_request, no handoff.
     {
@@ -436,14 +442,14 @@ void test_sse_upgrader_decisions() {
         auto zero_hub_ptr =
             gcm::SseHub::create(ioc, ioc.get_executor(), store, zero_cfg);
         auto &zero_hub = *zero_hub_ptr;
-        gcm::SseUpgrader upgrader(ioc.get_executor(), store, zero_hub, zero_cfg,
-                                  limiter);
-        CHECK(upgrader.check_sse_capacity("dev-sse").has_value());
+        auto upgrader = gcm::SseUpgrader::create(ioc.get_executor(), store,
+                                                 zero_hub, zero_cfg, limiter);
+        CHECK(upgrader->check_sse_capacity("dev-sse").has_value());
 
         RouterResult res;
         auto req = make_req(gcm::http::verb::get, "/v1/events");
         req.set(gcm::http::field::authorization, "Bearer " + token);
-        upgrader.handle_events(
+        upgrader->handle_events(
             req, "req-sse-cap", false, ioc.get_executor(),
             []() { return false; },
             [&res](gcm::http::status status, const nlohmann::json &body,
@@ -472,6 +478,199 @@ void test_sse_upgrader_decisions() {
     }
 }
 
+void test_router_and_upgrader_destroyed_before_async_drain() {
+    TempDb tmp("gcm-router-lifetime");
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
+
+    gcm::Store store;
+    CHECK(store.open(tmp.db_path, subnet, &err));
+
+    auto reg = store.register_device("dev-live", make_wg_pubkey(11),
+                                     std::nullopt, std::nullopt);
+    CHECK(reg.ok);
+    const std::string token(reg.bearer_token.view());
+    const std::int64_t initial_rev = reg.revision;
+
+    gcm::asio::io_context ioc(1);
+    gcm::ServerConfig cfg = make_cfg();
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+    auto &hub = *hub_ptr;
+    gcm::KeyedRateLimiter limiter(0.0, 100.0);
+
+    auto dispatch_raw = [&](const gcm::HttpRouter &router,
+                            const gcm::http::request<gcm::http::string_body> &req,
+                            const std::string &req_id, RouterResult *out) {
+        router.handle_request(
+            req, req_id, ioc.get_executor(), []() { return false; },
+            [out](gcm::http::status status, const nlohmann::json &body,
+                  const std::string &rid, bool keep_alive, bool cleanse_body) {
+                out->response = CapturedResponse{status, body, rid, keep_alive,
+                                                 cleanse_body};
+            },
+            [out](gcm::SseUpgradeHandoff handoff) {
+                out->sse_handoff = std::move(handoff);
+            });
+    };
+
+    // 1. Drop HttpRouter before ioc.run() on /v1/register: db_fn and io_fn
+    //    exit early without touching store_ or emitting a response.
+    {
+        auto router = gcm::HttpRouter::create(ioc.get_executor(), store, hub,
+                                              cfg, limiter);
+        std::weak_ptr<gcm::HttpRouter> weak_router = router;
+        RouterResult res;
+        auto req = make_req(
+            gcm::http::verb::post, "/v1/register",
+            R"({"device_id":"dev-dropped","wg_p2p_pubkey":")" +
+                make_wg_pubkey(12) + R"("})");
+        req.set(gcm::http::field::authorization, "Bearer boot-secret-router");
+        dispatch_raw(*router, req, "req-drop-reg", &res);
+
+        router.reset();
+        CHECK(weak_router.expired());
+
+        ioc.restart();
+        ioc.run();
+        CHECK(!res.response.has_value());
+        CHECK(!res.sse_handoff.has_value());
+        CHECK(store.current_revision() == initial_rev);
+    }
+
+    // 2. Drop HttpRouter before ioc.run() on /v1/endpoint.
+    {
+        auto router = gcm::HttpRouter::create(ioc.get_executor(), store, hub,
+                                              cfg, limiter);
+        std::weak_ptr<gcm::HttpRouter> weak_router = router;
+        RouterResult res;
+        auto req = make_req(
+            gcm::http::verb::post, "/v1/endpoint",
+            R"({"endpoint_ip":"198.51.100.55","endpoint_port":51820})");
+        req.set(gcm::http::field::authorization, "Bearer " + token);
+        dispatch_raw(*router, req, "req-drop-ep", &res);
+
+        router.reset();
+        CHECK(weak_router.expired());
+
+        ioc.restart();
+        ioc.run();
+        CHECK(!res.response.has_value());
+        CHECK(store.current_revision() == initial_rev);
+    }
+
+    // 3. Drop HttpRouter before ioc.run() on /v1/unregister.
+    {
+        auto router = gcm::HttpRouter::create(ioc.get_executor(), store, hub,
+                                              cfg, limiter);
+        std::weak_ptr<gcm::HttpRouter> weak_router = router;
+        RouterResult res;
+        auto req = make_req(gcm::http::verb::post, "/v1/unregister", "");
+        req.set(gcm::http::field::authorization, "Bearer " + token);
+        dispatch_raw(*router, req, "req-drop-unreg", &res);
+
+        router.reset();
+        CHECK(weak_router.expired());
+
+        ioc.restart();
+        ioc.run();
+        CHECK(!res.response.has_value());
+        CHECK(store.current_revision() == initial_rev);
+    }
+
+    // 4. Drop HttpRouter between db_exec_ and io_exec on /v1/register so
+    //    io_fn observes expired weak_from_this() and skips respond/hub_.
+    {
+        auto router = gcm::HttpRouter::create(ioc.get_executor(), store, hub,
+                                              cfg, limiter);
+        std::weak_ptr<gcm::HttpRouter> weak_router = router;
+        RouterResult res;
+        auto req = make_req(
+            gcm::http::verb::post, "/v1/register",
+            R"({"device_id":"dev-drop-io","wg_p2p_pubkey":")" +
+                make_wg_pubkey(13) + R"("})");
+        req.set(gcm::http::field::authorization, "Bearer boot-secret-router");
+        dispatch_raw(*router, req, "req-drop-reg-io", &res);
+
+        ioc.restart();
+        CHECK(ioc.run_one() == 1); // runs db_fn while router is still alive
+        router.reset();
+        CHECK(weak_router.expired());
+        ioc.run(); // runs io_fn -> returns early
+        CHECK(!res.response.has_value());
+    }
+
+    // 5. Drop SseUpgrader before ioc.run() on handle_events.
+    {
+        auto upgrader = gcm::SseUpgrader::create(ioc.get_executor(), store, hub,
+                                                 cfg, limiter);
+        std::weak_ptr<gcm::SseUpgrader> weak_upgrader = upgrader;
+        const auto snap_calls_before = store.get_snapshot_calls();
+        RouterResult res;
+        auto req = make_req(gcm::http::verb::get, "/v1/events");
+        req.set(gcm::http::field::authorization, "Bearer " + token);
+        upgrader->handle_events(
+            req, "req-drop-sse", false, ioc.get_executor(),
+            []() { return false; },
+            [&res](gcm::http::status status, const nlohmann::json &body,
+                   const std::string &rid, bool ka, bool cleanse) {
+                res.response = CapturedResponse{status, body, rid, ka, cleanse};
+            },
+            [&res](gcm::SseUpgradeHandoff handoff) {
+                res.sse_handoff = std::move(handoff);
+            });
+
+        upgrader.reset();
+        CHECK(weak_upgrader.expired());
+
+        ioc.restart();
+        ioc.run();
+        CHECK(!res.response.has_value());
+        CHECK(!res.sse_handoff.has_value());
+        CHECK(store.get_snapshot_calls() == snap_calls_before);
+    }
+
+    // 6. Drop SseUpgrader before retry_sse_snapshot executes on db_exec_.
+    {
+        auto snap = store.get_snapshot(false);
+        CHECK(snap.has_value());
+        CHECK(hub.get_or_cache_snapshot_frame(*snap) != nullptr);
+
+        auto upgrader = gcm::SseUpgrader::create(ioc.get_executor(), store, hub,
+                                                 cfg, limiter);
+        std::weak_ptr<gcm::SseUpgrader> weak_upgrader = upgrader;
+        const auto active_calls_before = store.is_token_active_calls();
+        RouterResult res;
+        auto req = make_req(gcm::http::verb::get, "/v1/events");
+        req.set(gcm::http::field::authorization, "Bearer " + token);
+        upgrader->handle_events(
+            req, "req-drop-sse-retry", false, ioc.get_executor(),
+            []() { return false; },
+            [&res](gcm::http::status status, const nlohmann::json &body,
+                   const std::string &rid, bool ka, bool cleanse) {
+                res.response = CapturedResponse{status, body, rid, ka, cleanse};
+            },
+            [&res](gcm::SseUpgradeHandoff handoff) {
+                res.sse_handoff = std::move(handoff);
+            });
+
+        ioc.restart();
+        CHECK(ioc.run_one() == 1); // handle_events db_fn
+        hub.note_revision(snap->revision + 1);
+        CHECK(ioc.run_one() == 1); // handle_events io_fn -> queues retry
+
+        upgrader.reset();
+        CHECK(weak_upgrader.expired());
+
+        ioc.run(); // retry db_fn + io_fn see expired weak_self and exit early
+        CHECK(!res.response.has_value());
+        CHECK(!res.sse_handoff.has_value());
+        CHECK(store.is_token_active_calls() == active_calls_before);
+    }
+
+    hub.stop_all();
+}
+
 } // namespace
 
 int main() {
@@ -479,6 +678,7 @@ int main() {
     test_routing_methods_and_ip_rate_limit();
     test_register_endpoint_and_unregister();
     test_sse_upgrader_decisions();
+    test_router_and_upgrader_destroyed_before_async_drain();
     std::cout << "All test_http_router_asan checks passed.\n";
     return 0;
 }

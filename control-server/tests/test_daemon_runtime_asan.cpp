@@ -497,9 +497,10 @@ void test_listener_weak_from_this_destroyed_before_accept_callback() {
         gcm::stream_protocol::acceptor acceptor(ioc);
         CHECK(gcm::bind_unix_socket(ioc, ws.sock_path, &acceptor, &err));
 
+        auto router = gcm::HttpRouter::create(ioc.get_executor(), store, *hub,
+                                              cfg, limiter);
         auto listener = gcm::Listener::create(
-            ioc, ioc.get_executor(), std::move(acceptor), store, *hub, cfg,
-            limiter);
+            ioc, std::move(acceptor), *hub, cfg, std::move(router));
         std::weak_ptr<gcm::Listener> weak_listener = listener;
         listener->start();
 

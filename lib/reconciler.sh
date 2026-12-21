@@ -17,6 +17,10 @@ if [[ -z "${GCM_LIB_DIR:-}" ]]; then
     fi
     unset _gcm_self
 fi
+if [[ -z "${_GCM_ROUTING_FW_LOADED:-}" ]]; then
+    # shellcheck source=../lib/routing_fw.sh
+    source "${GCM_LIB_DIR}/routing_fw.sh"
+fi
 if [[ -z "${_GCM_WG_LINK_LOADED:-}" ]]; then
     # shellcheck source=../lib/wg_link.sh
     source "${GCM_LIB_DIR}/wg_link.sh"
@@ -28,10 +32,6 @@ fi
 if [[ -z "${_GCM_WG_RECOVER_LOADED:-}" ]]; then
     # shellcheck source=../lib/wg_recover.sh
     source "${GCM_LIB_DIR}/wg_recover.sh"
-fi
-if [[ -z "${_GCM_P2P_CONTROL_LOADED:-}" ]]; then
-    # shellcheck source=../lib/p2p_control.sh
-    source "${GCM_LIB_DIR}/p2p_control.sh"
 fi
 if [[ -z "${_GCM_P2P_ENDPOINT_LOADED:-}" ]]; then
     # shellcheck source=../lib/p2p_endpoint.sh
@@ -460,7 +460,9 @@ _reconcile_delta_full_tunnel() {
         if [[ -n "${INVOCATION_ID:-}" ]] &&
             command -v systemctl >/dev/null 2>&1 &&
             systemctl is-failed --quiet gcm-tunnel.service 2>/dev/null; then
-            systemctl start --no-block gcm-tunnel.service 2>/dev/null || true
+            systemctl start --no-block gcm-tunnel.service ||
+                log_warn "Failed to queue gcm-tunnel.service recovery;" \
+                    "check 'systemctl status gcm-tunnel.service'."
             return 0
         fi
         _reconcile_init_impl
@@ -669,15 +671,26 @@ gcm_cmd_connect() {
             "to stop."
         while true; do
             gcm_interruptible_sleep 45
-            local rc=0
-            # Run delta in a backgrounded subshell with `wait "$!" || rc=$?`
-            # so Bash preserves set -e inside it, and reset inherited parent
-            # traps via gcm_init_traps.
+            local rc=0 delta_pid="" delta_trap="" delta_cleanup=""
+            # Run delta in a backgrounded subshell and wait on delta_pid so
+            # Bash preserves set -e inside it; gcm_init_traps resets inherited
+            # parent traps while the parent LIFO trap reaps delta_pid on exit.
             (
                 gcm_init_traps
                 gcm_cmd_reconcile --delta
             ) &
-            wait "$!" || rc=$?
+            delta_pid="$!"
+            [[ "${delta_pid}" =~ ^[0-9]+$ ]] ||
+                die "Invalid delta PID '${delta_pid}'."
+            delta_cleanup="kill -TERM ${delta_pid} 2>/dev/null || true; "
+            delta_cleanup+="wait ${delta_pid} 2>/dev/null || true"
+            gcm_push_trap "${delta_cleanup}" delta_trap
+            wait "${delta_pid}" || rc=$?
+            if ((rc != 0)); then
+                kill -TERM "${delta_pid}" 2>/dev/null || true
+                wait "${delta_pid}" 2>/dev/null || true
+            fi
+            gcm_disarm_trap "${delta_trap}"
             ((rc == 0)) || log_warn "Foreground delta failed; will retry."
         done
     else
@@ -687,8 +700,11 @@ gcm_cmd_connect() {
         }
         log_info "Starting gcm-tunnel.service (may take up to 240s)..."
         systemctl enable --now gcm-tunnel.service
-        systemctl start gcm-reconcile.path gcm-reconcile-watchdog.timer \
-            2>/dev/null || true
+        systemctl start gcm-reconcile.path gcm-reconcile-watchdog.timer ||
+            log_warn "Failed to start gcm-reconcile.path or" \
+                "gcm-reconcile-watchdog.timer; check" \
+                "'systemctl status gcm-reconcile.path" \
+                "gcm-reconcile-watchdog.timer'."
         if [[ -f "${GCM_CONFIG_DIR}/p2p.token" ]]; then
             systemctl start gcm-sync.service
         fi

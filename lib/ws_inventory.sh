@@ -78,12 +78,20 @@ readonly _WS_JQ_INVENTORY_HELPERS='
         {s: ., d: $d};
 '
 
-_ws_fetch_inventory() {
+readonly _WS_JQ_INVENTORY_OK_EXPR='
+    ($pmap_a | length) == 1 and
+    ($locs_a | length) == 1 and
+    ($srvs_a | length) == 1 and
+    (($pmap_a[0].errorCode // 0) | tostring) == "0" and
+    (($locs_a[0].errorCode // 0) | tostring) == "0" and
+    (($srvs_a[0].errorCode // 0) | tostring) == "0"
+'
+
+_ws_fetch_inventory_raw() {
     local session_hash="$1"
     local pmap_f="$2"
     local locs_f="$3"
     local srvs_f="$4"
-    local login_cmd="${5:-gcm login}"
 
     local pmap_hc_f="${pmap_f}.hc"
     local locs_hc_f="${locs_f}.hc"
@@ -126,10 +134,46 @@ _ws_fetch_inventory() {
     ((srvs_rc == 0)) ||
         die "Inventory/servers failed" \
             "(curl exit ${srvs_rc}, HTTP ${srvs_hc:-000})."
+}
 
+_ws_diagnose_inventory_files() {
+    local pmap_f="$1"
+    local locs_f="$2"
+    local srvs_f="$3"
+    local login_cmd="${4:-gcm login}"
     _ws_check_api_json "${pmap_f}" "PortMap" "${login_cmd}"
     _ws_check_api_json "${locs_f}" "Inventory/locations" "${login_cmd}"
     _ws_check_api_json "${srvs_f}" "Inventory/servers" "${login_cmd}"
+}
+
+_ws_validate_inventory_files() {
+    local pmap_f="$1"
+    local locs_f="$2"
+    local srvs_f="$3"
+    local login_cmd="${4:-gcm login}"
+    if jq --exit-status --null-input \
+        --slurpfile locs_a "${locs_f}" \
+        --slurpfile pmap_a "${pmap_f}" \
+        --slurpfile srvs_a "${srvs_f}" \
+        "${_WS_JQ_INVENTORY_OK_EXPR}" >/dev/null 2>&1; then
+        return 0
+    fi
+    _ws_diagnose_inventory_files "${pmap_f}" "${locs_f}" "${srvs_f}" \
+        "${login_cmd}"
+    die "Inventory validation failed."
+}
+
+_ws_fetch_inventory() {
+    local session_hash="$1"
+    local pmap_f="$2"
+    local locs_f="$3"
+    local srvs_f="$4"
+    local login_cmd="${5:-gcm login}"
+
+    _ws_fetch_inventory_raw "${session_hash}" "${pmap_f}" "${locs_f}" \
+        "${srvs_f}"
+    _ws_validate_inventory_files "${pmap_f}" "${locs_f}" "${srvs_f}" \
+        "${login_cmd}"
 }
 
 ws_fetch_inventory_dir() {
@@ -153,7 +197,45 @@ _ws_query_inventory() {
     local require_p2p="$6"
     local is_prem="$7"
     local jq_tail="$8"
-    shift 8
+    local login_cmd="${9:-}"
+    if (($# >= 9)); then
+        shift 9
+    else
+        shift 8
+    fi
+
+    local jq_guard=""
+    if [[ -n "${login_cmd}" ]]; then
+        jq_guard="if (${_WS_JQ_INVENTORY_OK_EXPR}) then .
+            else error(\"ws_api_err\") end |"
+    fi
+    local jq_prog="${_WS_JQ_INVENTORY_HELPERS}
+        ${jq_guard}
+        (\$pmap_a[0].data.portmap[] |
+          select(.heading == \"WireGuard\")) as \$wg |
+        (\$wg.use // \"\") as \$use |
+        ${jq_tail}"
+
+    if [[ -n "${login_cmd}" ]]; then
+        local rc=0
+        jq "${jq_flags}" \
+            --arg loc_f "${loc_filter}" \
+            --argjson is_prem "${is_prem}" \
+            --argjson req_p2p "${require_p2p}" \
+            --null-input \
+            --slurpfile locs_a "${locs_f}" \
+            --slurpfile pmap_a "${pmap_f}" \
+            --slurpfile srvs_a "${srvs_f}" \
+            "$@" \
+            "${jq_prog}" 2>/dev/null || rc=$?
+        if ((rc != 0)); then
+            _ws_diagnose_inventory_files "${pmap_f}" "${locs_f}" \
+                "${srvs_f}" "${login_cmd}"
+            return "${rc}"
+        fi
+        return 0
+    fi
+
     jq "${jq_flags}" \
         --arg loc_f "${loc_filter}" \
         --argjson is_prem "${is_prem}" \
@@ -163,11 +245,7 @@ _ws_query_inventory() {
         --slurpfile pmap_a "${pmap_f}" \
         --slurpfile srvs_a "${srvs_f}" \
         "$@" \
-        "${_WS_JQ_INVENTORY_HELPERS}
-        (\$pmap_a[0].data.portmap[] |
-          select(.heading == \"WireGuard\")) as \$wg |
-        (\$wg.use // \"\") as \$use |
-        ${jq_tail}"
+        "${jq_prog}"
 }
 
 _ws_run_node_selection() {
@@ -179,6 +257,7 @@ _ws_run_node_selection() {
     local _rns_is_prem="${6:-0}"
     local _rns_port_ovr="${7:-}"
     local -n _rns_out="${8:?missing out map}"
+    local _rns_login_cmd="${9:-}"
     _rns_out=()
 
     local _rns_tail='
@@ -229,7 +308,7 @@ _ws_run_node_selection() {
     } < <(
         _ws_query_inventory "-rj" "${_rns_pmap}" "${_rns_locs}" \
             "${_rns_srvs}" "${_rns_loc_f}" "${_rns_req_p2p}" \
-            "${_rns_is_prem}" "${_rns_tail}" \
+            "${_rns_is_prem}" "${_rns_tail}" "${_rns_login_cmd}" \
             --arg port_ovr "${_rns_port_ovr}"
     ); then
         _rns_ok=1
@@ -281,6 +360,7 @@ ws_select_node() {
     local login_cmd="${8:-gcm login}"
 
     local tmp_dir="" tmp_trap="" pmap_f="" locs_f="" srvs_f=""
+    local sel_login_cmd=""
     if [[ -n "${inv_dir}" ]]; then
         pmap_f="${inv_dir}/portmap.json"
         locs_f="${inv_dir}/locs.json"
@@ -292,15 +372,23 @@ ws_select_node() {
         pmap_f="${tmp_dir}/portmap.json"
         locs_f="${tmp_dir}/locs.json"
         srvs_f="${tmp_dir}/srvs.json"
-        _ws_fetch_inventory "${session_hash}" "${pmap_f}" "${locs_f}" \
-            "${srvs_f}" "${login_cmd}"
+        _ws_fetch_inventory_raw "${session_hash}" "${pmap_f}" "${locs_f}" \
+            "${srvs_f}"
+        sel_login_cmd="${login_cmd}"
     fi
 
     : >"${out_file}"
     local -A sel=()
+    local sel_rc=0
     _ws_run_node_selection "${pmap_f}" "${locs_f}" "${srvs_f}" \
         "${location_filter}" "${require_p2p}" "${is_prem}" \
-        "${port_override}" sel
+        "${port_override}" sel "${sel_login_cmd}" || sel_rc=$?
+    if ((sel_rc != 0)); then
+        if [[ -n "${tmp_dir}" ]]; then
+            gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
+        fi
+        return "${sel_rc}"
+    fi
     printf '%s\n' "${sel[json]}" >"${out_file}"
     _ws_validate_selected_node "${sel[host]}" "${sel[ip]}" "${sel[port]}" \
         "${sel[pub]}" "${sel[sv6]}"
@@ -348,13 +436,14 @@ ws_list_locations() {
         return 0
     fi
 
-    local tmp_dir tmp_trap="" pmap_f locs_f srvs_f
+    local tmp_dir tmp_trap="" pmap_f locs_f srvs_f rows_f
     gcm_mktemp_dir tmp_dir tmp_trap
     pmap_f="${tmp_dir}/portmap.json"
     locs_f="${tmp_dir}/locations.json"
     srvs_f="${tmp_dir}/servers.json"
-    _ws_fetch_inventory "${auth[SESSION_AUTH_HASH]}" "${pmap_f}" "${locs_f}" \
-        "${srvs_f}" "${login_cmd}"
+    rows_f="${tmp_dir}/rows.tsv"
+    _ws_fetch_inventory_raw "${auth[SESSION_AUTH_HASH]}" "${pmap_f}" \
+        "${locs_f}" "${srvs_f}"
 
     local list_tail='
         def clean_field:
@@ -378,10 +467,15 @@ ws_list_locations() {
         | [.cc, .city, .nick, .host, .ping_ip, .wg_ip, .load, .p2p]
         | @tsv
     '
+    local q_rc=0
     _ws_query_inventory "-r" "${pmap_f}" "${locs_f}" "${srvs_f}" \
         "${loc_filter}" "${req_p2p}" "${auth[WS_IS_PREMIUM]:-0}" \
-        "${list_tail}" |
-        strip_ansi --utf8 |
+        "${list_tail}" "${login_cmd}" >"${rows_f}" || q_rc=$?
+    if ((q_rc != 0)); then
+        gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
+        return "${q_rc}"
+    fi
+    strip_ansi --utf8 <"${rows_f}" |
         awk -F '\t' '
             BEGIN {
                 fmt = "%-4s %-16s %-16s %-28s %-16s %-16s %-5s %s\n"

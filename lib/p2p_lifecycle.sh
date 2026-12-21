@@ -33,9 +33,13 @@ if [[ -z "${_GCM_P2P_API_LOADED:-}" ]]; then
     # shellcheck source=../lib/p2p_api.sh
     source "${GCM_LIB_DIR}/p2p_api.sh"
 fi
-if [[ -z "${_GCM_WS_API_LOADED:-}" ]]; then
-    # shellcheck source=../lib/windscribe_api.sh
-    source "${GCM_LIB_DIR}/windscribe_api.sh"
+if [[ -z "${_GCM_WS_AUTH_LOADED:-}" ]]; then
+    # shellcheck source=../lib/ws_auth.sh
+    source "${GCM_LIB_DIR}/ws_auth.sh"
+fi
+if [[ -z "${_GCM_ROUTING_FW_LOADED:-}" ]]; then
+    # shellcheck source=../lib/routing_fw.sh
+    source "${GCM_LIB_DIR}/routing_fw.sh"
 fi
 if [[ -z "${_GCM_WG_LINK_LOADED:-}" ]]; then
     # shellcheck source=../lib/wg_link.sh
@@ -140,7 +144,9 @@ _p2p_register_post_sync() {
         systemctl restart gcm-sync.service ||
             log_warn "Failed to restart gcm-sync.service;" \
                 "check 'systemctl status gcm-sync.service'."
-        systemctl start --no-block gcm-reconcile.service 2>/dev/null || true
+        systemctl start --no-block gcm-reconcile.service ||
+            log_warn "Failed to queue gcm-reconcile.service;" \
+                "check 'systemctl status gcm-reconcile.service'."
     fi
     _p2p_sync_apps_root_nft "${cfg_dir}" 1
 }
