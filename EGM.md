@@ -9,7 +9,7 @@ In **Full-Tunnel mode** (`WS_INET_ENABLED=1`), host egress and DNS are fail-clos
 flowchart TD
     CLI["bin/gcm (CLI & systemd entrypoint)"]
     Sysd["systemd/ (11 units + NM dispatcher + sysctl + sysusers + resolved drop-in)"]
-    Libs["lib/ (26 shell modules)"]
+    Libs["lib/ (32 shell modules)"]
     NetHost["Host Netns (ws-inet, wg-p2p, inet gcm, rules 50..600)"]
     NetP2P["ns_p2p Netns (ws-p2p + wg-p2p UDP socket)"]
     NetApp["ns_app_<name> Netns (ws-pf + vp-host + inet gcm_app)"]
@@ -35,7 +35,7 @@ flowchart TD
 
 ## Subdirectories & System Boundaries
 - [bin](./bin/EGM.md) - Sole user/systemd CLI entrypoint (`bin/gcm`), global flags, inline `locations`/`presets`/`login`/`logout`, and lazy module loading.
-- [lib](./lib/EGM.md) - All 26 client runtime modules (config allowlist, Windscribe REST/HashedCIDR, policy routing/`inet gcm` kill switch, `ns_p2p`, `ns_app_<name>` NAT/FW, Unbound/`resolvectl`, P2P SSE client, `status`/`doctor`).
+- [lib](./lib/EGM.md) - All 32 client runtime modules (config allowlist, Windscribe REST/HashedCIDR, policy routing/`inet gcm` kill switch, `ns_p2p`, `ns_app_<name>` NAT/FW, Unbound/`resolvectl`, P2P SSE client, `status`/`doctor`).
 - [systemd](./systemd/EGM.md) - Systemd service/path/timer graph, credential snapshots (`LoadCredential=`), host mount-namespace constraint for netns oneshots, sysctl, and NetworkManager integration.
 - [control-server](./control-server/EGM.md) - Standalone C++17 `gcm-control` daemon and ASan/UBSan build matrix, rolling up [src](./control-server/src/EGM.md).
 
