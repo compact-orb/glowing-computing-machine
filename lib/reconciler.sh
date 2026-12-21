@@ -180,9 +180,9 @@ _reconcile_init_impl() {
     [[ -r "${cfg_dir}/wg_inet.key" ]] ||
         die "Missing ${cfg_dir}/wg_inet.key; run 'gcm login'."
 
-    local tmp_dir tmp_trap="" api_port host
+    local tmp_dir tmp_trap="" api_port
     gcm_mktemp_dir tmp_dir tmp_trap
-    IFS='|' read -r host api_port < <(_api_host_and_port)
+    IFS='|' read -r _ api_port < <(_api_host_and_port)
 
     # shellcheck disable=SC2034
     local -a api_ips=()
@@ -287,9 +287,9 @@ _reconcile_inet_only_impl() {
     [[ -n "${P2P_ASSIGNED_IP}" ]] && wg_p2p_v4="${P2P_ASSIGNED_IP}/32"
     _wg_link_exists "${GCM_IF_P2P}" && prev_wgp2p=1
 
-    local tmp_dir tmp_trap="" host api_port
+    local tmp_dir tmp_trap="" api_port
     gcm_mktemp_dir tmp_dir tmp_trap
-    IFS='|' read -r host api_port < <(_api_host_and_port)
+    IFS='|' read -r _ api_port < <(_api_host_and_port)
 
     # shellcheck disable=SC2034
     local -a api_ips=()
