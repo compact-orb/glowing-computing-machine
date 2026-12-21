@@ -103,7 +103,9 @@ readonly _P2P_JQ_VALIDATE_SNAPSHOT='
             (floor == .) and . >= 1 and . <= 65535
         elif type == "string" then
             test("\\A[0-9]+\\z") and
-            (sub("\\A0+(?=[0-9])"; "") | tonumber | . >= 1 and . <= 65535)
+            (sub("\\A0+"; "") |
+                length > 0 and length <= 5 and
+                (tonumber | . >= 1 and . <= 65535))
         else false end;
     def valid_dns_domain:
         (type == "string") and
@@ -134,17 +136,21 @@ readonly _P2P_JQ_VALIDATE_SNAPSHOT='
         (type == "string") and (length > 0) and
         (test("[\\s\"\\\\;]") | not) and
         (index("#") as $hi |
-            $hi != null and
-            (.[0:$hi]) as $hp |
-            (.[$hi + 1:]) as $sni |
-            ($sni | ascii_downcase | valid_dns_domain) and
-            (($hp | index("@")) as $ai |
-                $ai != null and
-                ($hp[0:$ai] | ltrimstr("[") | rtrimstr("]")) as $ip |
-                ($hp[$ai + 1:]) as $port |
-                ($port | valid_port) and
-                (if ($ip | contains(":")) then ($ip | valid_ipv6)
-                    else (($ip | parse_ipv4) != null) end)));
+            if $hi == null then false
+            else
+                (.[0:$hi]) as $hp |
+                (.[$hi + 1:]) as $sni |
+                ($sni | ascii_downcase | valid_dns_domain) and
+                (($hp | index("@")) as $ai |
+                    if $ai == null then false
+                    else
+                        ($hp[0:$ai] | ltrimstr("[") | rtrimstr("]")) as $ip |
+                        ($hp[$ai + 1:]) as $port |
+                        ($port | valid_port) and
+                        (if ($ip | contains(":")) then ($ip | valid_ipv6)
+                            else (($ip | parse_ipv4) != null) end)
+                    end)
+            end);
     def valid_peer:
         type == "object" and
         (.device_id | type == "string" and test(
