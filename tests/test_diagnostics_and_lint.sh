@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=$'\n\t'
+
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
+
+test_require_tools python3
+
+test_init_sandbox
+
+# === Test 5: Diagnostics (mode wording, handshake wrapper, strict lint) ===
+(
+    # shellcheck source=../lib/common.sh
+    source "${REPO_ROOT}/lib/common.sh"
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/windscribe_api.sh
+    source "${REPO_ROOT}/lib/windscribe_api.sh"
+    # shellcheck source=../lib/reconciler.sh
+    source "${REPO_ROOT}/lib/reconciler.sh"
+
+    gcm_init_traps
+    tmp_dir=""
+    gcm_mktemp_dir tmp_dir
+    err_f="${tmp_dir}/err.txt"
+
+    # 5a) ws_provision_fetch_tunnel forwards optional login_cmd key.
+    fwd_log="${tmp_dir}/fwd.log"
+    ws_prefetch_tunnel_api() {
+        printf 'prefetch|%s\n' "${10:-}" >>"${fwd_log}"
+        create_directory "$2"
+        printf '{"init":1}\n' >"$5"
+    }
+    ws_select_node() {
+        printf 'select|%s\n' "${8:-}" >>"${fwd_log}"
+        printf '{}\n' >"$6"
+    }
+    export WS_PROTOCOL="wireguard"
+    # shellcheck disable=SC2034
+    declare -A fwd_req=(
+        [session_hash]="sess"
+        [pub_key]="pub"
+        [device_id]="dev1"
+        [location]="US"
+        [require_p2p]="1"
+        [ws_port]="443"
+        [state_dir]="${tmp_dir}/st"
+        [tmp_dir]="${tmp_dir}"
+        [node_out]="${tmp_dir}/n.json"
+        [init_out]="${tmp_dir}/i.json"
+        [inv_dir]="${tmp_dir}/inv"
+        [reuse_inv]="0"
+        [login_cmd]="gcm app login demo"
+    )
+    ws_provision_fetch_tunnel fwd_req
+    _assert_eq "1" "$(grep -c '^prefetch|gcm app login demo$' "${fwd_log}")" \
+        "ws_provision_fetch_tunnel forwards login_cmd to prefetch"
+    _assert_eq "1" "$(grep -c '^select|gcm app login demo$' "${fwd_log}")" \
+        "ws_provision_fetch_tunnel forwards login_cmd to select_node"
+
+    # 5b) _reconcile_inet_only_impl reports actual gcm_runtime_mode.
+    cfg_dir="${tmp_dir}/cfg"
+    create_directory "${cfg_dir}"
+    export GCM_CONFIG_DIR="${cfg_dir}"
+    export GCM_STATE_DIR="${tmp_dir}/st"
+
+    printf 'WS_INET_ENABLED=0\nWS_P2P_ENABLED=0\nP2P_DIRECT_WAN=1\n' \
+        >"${cfg_dir}/config.env"
+    if (_reconcile_inet_only_impl) 2>"${err_f}"; then
+        printf 'FAIL: expected _reconcile_inet_only_impl to fail\n' >&2
+        exit 1
+    fi
+    err_txt="$(<"${err_f}")"
+    if [[ "${err_txt}" != *"direct_wan"* ||
+        "${err_txt}" == *"P2P-only mode"* ]]; then
+        printf 'FAIL [direct_wan mode]: %s\n' "${err_txt}" >&2
+        exit 1
+    fi
+
+    printf 'WS_INET_ENABLED=0\nWS_P2P_ENABLED=1\n' >"${cfg_dir}/config.env"
+    if (_reconcile_inet_only_impl) 2>"${err_f}"; then
+        printf 'FAIL: expected _reconcile_inet_only_impl to fail\n' >&2
+        exit 1
+    fi
+    err_txt="$(<"${err_f}")"
+    if [[ "${err_txt}" != *"ws_p2p_only"* ]]; then
+        printf 'FAIL [ws_p2p_only mode]: %s\n' "${err_txt}" >&2
+        exit 1
+    fi
+
+    # 5c) wg_wait_handshake_or_die includes wait duration, context, and hints.
+    wg_wait_handshake() { return 1; }
+    if (wg_wait_handshake_or_die "ws-p2p" 12 "ns_p2p" "peer" "wireguard" \
+        "ws-p2p handshake") 2>"${err_f}"; then
+        printf 'FAIL: expected wg_wait_handshake_or_die to fail\n' >&2
+        exit 1
+    fi
+    err_txt="$(<"${err_f}")"
+    if [[ "${err_txt}" != *"12s"* ||
+        "${err_txt}" != *"ws-p2p handshake"* ||
+        "${err_txt}" != *"HANDSHAKE_WAIT_SEC"* ]]; then
+        printf 'FAIL [ws-p2p timeout]: %s\n' "${err_txt}" >&2
+        exit 1
+    fi
+
+    # 5d) tests/lint.sh --require-tools prints ERROR without SKIP prefix.
+    mini_bin="${tmp_dir}/mini_bin"
+    create_directory "${mini_bin}"
+    for cmd in bash env find realpath sort; do
+        cmd_p="$(command -v "${cmd}" 2>/dev/null || true)"
+        if [[ -n "${cmd_p}" ]]; then
+            ln -s "${cmd_p}" "${mini_bin}/${cmd}"
+        fi
+    done
+    py_exe="$(python3 -c 'import sys; print(sys.executable)')"
+    ln -s "${py_exe}" "${mini_bin}/python3"
+
+    rc=0
+    out_lint="$(PATH="${mini_bin}" "${REPO_ROOT}/tests/lint.sh" \
+        --require-tools 2>&1)" || rc=$?
+    _assert_eq "1" "${rc}" "lint --require-tools fails without shellcheck"
+    if [[ "${out_lint}" != *"ERROR: shellcheck is not installed"* ||
+        "${out_lint}" == *"ERROR: SKIP:"* ]]; then
+        printf 'FAIL [lint missing shellcheck]: %s\n' "${out_lint}" >&2
+        exit 1
+    fi
+
+    cat >"${mini_bin}/shellcheck" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+    chmod 0755 "${mini_bin}/shellcheck"
+    rc=0
+    out_lint="$(PATH="${mini_bin}" "${REPO_ROOT}/tests/lint.sh" \
+        --require-tools 2>&1)" || rc=$?
+    _assert_eq "1" "${rc}" "lint --require-tools fails without shfmt"
+    if [[ "${out_lint}" != *"ERROR: shfmt is not installed"* ||
+        "${out_lint}" == *"ERROR: SKIP:"* ]]; then
+        printf 'FAIL [lint missing shfmt]: %s\n' "${out_lint}" >&2
+        exit 1
+    fi
+
+    out_skip="$(PATH="${mini_bin}" "${REPO_ROOT}/tests/lint.sh" 2>&1)"
+    if [[ "${out_skip}" != *"SKIP: shfmt is not installed"* ]]; then
+        printf 'FAIL [lint non-strict skip]: %s\n' "${out_skip}" >&2
+        exit 1
+    fi
+)
+
+printf 'PASS: diagnostics and lint strict-mode tests verified.\n'
