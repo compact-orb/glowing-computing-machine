@@ -91,7 +91,9 @@ private:
     std::shared_ptr<SseHub> hub_;
     std::shared_ptr<HttpRouter> router_;
     std::shared_ptr<Listener> listener_;
-    // Declared last so db_pool_ is destroyed first on any unwind path.
+    // Declared after ioc_, limiter_, hub_, router_, and listener_ so its
+    // worker joins before they unwind; trailing scalar/string fields
+    // (socket_path_, stopped_, drained_) do not depend on worker teardown.
     asio::thread_pool db_pool_{1};
     std::string socket_path_;
     bool stopped_ = false;
