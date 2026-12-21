@@ -281,6 +281,57 @@ _p2p_http_post() {
         --silent <<<"${payload}" || return 1
 }
 
+_p2p_post_json() {
+    local -n _pj_res="${1:?missing result assoc var}"
+    local _pj_url="${2:?missing url}"
+    local _pj_ctrl="${3:?missing control secret}"
+    local _pj_bearer="${4:?missing bearer}"
+    local _pj_payload="${5:?missing payload}"
+
+    _pj_res["http_code"]="0"
+    _pj_res["req_id"]=""
+    _pj_res["body"]=""
+    _pj_res["err_code"]="unknown"
+    _pj_res["err_msg"]=""
+    _pj_res["err_detail"]="unknown error"
+    _pj_res["err_json"]="error"
+
+    local _pj_tmp="" _pj_trap="" _pj_resp="" _pj_hdr="" _pj_req_id=""
+    gcm_mktemp_dir _pj_tmp _pj_trap
+    _pj_resp="${_pj_tmp}/resp.json"
+    _pj_hdr="${_pj_tmp}/resp.hdr"
+    generate_uuid _pj_req_id
+
+    local _pj_rc=0 _pj_hc="0" _pj_srid="${_pj_req_id}" _pj_body=""
+    _p2p_http_post "${_pj_url}" "${_pj_ctrl}" "${_pj_bearer}" "${_pj_payload}" \
+        "${_pj_resp}" "${_pj_hdr}" "${_pj_req_id}" || _pj_rc=$?
+    if ((_pj_rc == 0)); then
+        _p2p_parse_http_code "${_pj_hdr}" _pj_hc
+        _p2p_parse_req_id "${_pj_hdr}" "${_pj_req_id}" _pj_srid
+        if [[ -r "${_pj_resp}" ]]; then
+            if [[ "${_pj_hc}" == "200" ]]; then
+                _pj_body="$(<"${_pj_resp}")"
+            else
+                _pj_res["err_code"]="$(_p2p_extract_http_error "${_pj_resp}" \
+                    '.error // empty' 'unknown')"
+                _pj_res["err_msg"]="$(_p2p_extract_http_error "${_pj_resp}" \
+                    '.message // empty' '')"
+                _pj_res["err_detail"]="$(_p2p_extract_http_error "${_pj_resp}" \
+                    '.message // .error // empty' 'unknown error' 1)"
+                _pj_res["err_json"]="$(_p2p_extract_http_error "${_pj_resp}" \
+                    '.message // .error // empty' 'error')"
+            fi
+        fi
+    fi
+
+    _p2p_cleanup_tmp "${_pj_tmp}" "${_pj_trap}"
+
+    _pj_res["http_code"]="${_pj_hc}"
+    _pj_res["req_id"]="${_pj_srid}"
+    _pj_res["body"]="${_pj_body}"
+    return "${_pj_rc}"
+}
+
 _p2p_sync_apps_root_nft() {
     local cfg_dir="$1"
     local use_lock="${2:-0}"
@@ -297,6 +348,35 @@ _p2p_sync_apps_root_nft() {
     else
         _app_sync_root_nft "${cfg_dir}"
     fi
+}
+
+_p2p_register_commit() {
+    local cfg_dir="${1:?missing config dir}"
+    local state_dir="${2:?missing state dir}"
+    local stage_dir="${3:?missing stage dir}"
+    local control_url="${4:?missing control url}"
+    local device_id="${5:?missing device id}"
+    local assigned_ip="${6:?missing assigned ip}"
+    local bearer_tok="${7:?missing bearer token}"
+    local filtered_snap="${8:?missing snapshot json}"
+    local rev="${9:?missing revision}"
+
+    commit_wg_keypair "${cfg_dir}/wg_p2p.key" "${cfg_dir}/wg_p2p.pub" \
+        "${stage_dir}" "0600"
+    write_secret_file "${cfg_dir}/p2p.token" "0600" "${bearer_tok}"
+
+    CONTROL_URL="${control_url}"
+    P2P_ASSIGNED_IP="${assigned_ip}"
+    P2P_DEVICE_ID="${device_id}"
+    _p2p_write_env "${cfg_dir}"
+
+    force_remove "${state_dir}/p2p_endpoint"
+    if command -v systemctl >/dev/null 2>&1 &&
+        systemctl is-active --quiet gcm-sync.service 2>/dev/null; then
+        systemctl stop gcm-sync.service ||
+            log_warn "Failed to stop gcm-sync.service before seeding peers."
+    fi
+    _p2p_seed_sync_dirs "${filtered_snap}" "${rev}"
 }
 
 p2p_register_device() {
@@ -338,10 +418,8 @@ p2p_register_device() {
         return 0
     fi
 
-    local tmp_dir tmp_trap="" stage_dir resp_file hdr_file req_id
-    gcm_mktemp_dir tmp_dir tmp_trap
-    stage_dir="${tmp_dir}/stage"
-    create_directory "${stage_dir}"
+    local stage_dir="" stage_trap=""
+    gcm_mktemp_dir stage_dir stage_trap
 
     local key_file="${cfg_dir}/wg_p2p.key"
     local pub_file="${cfg_dir}/wg_p2p.pub"
@@ -376,28 +454,24 @@ p2p_register_device() {
             }'
     )"
 
-    resp_file="${tmp_dir}/register.json"
-    hdr_file="${tmp_dir}/register.hdr"
-    generate_uuid req_id
-
-    _p2p_http_post "${control_url}/v1/register" "${control_secret}" \
-        "${bootstrap_secret}" "${payload}" "${resp_file}" "${hdr_file}" \
-        "${req_id}" ||
+    local -A post_res=()
+    _p2p_post_json post_res "${control_url}/v1/register" \
+        "${control_secret}" "${bootstrap_secret}" "${payload}" ||
         die "POST ${control_url}/v1/register failed;" \
             "check connectivity and URL."
 
-    local http_code srv_req_id
-    _p2p_parse_http_code "${hdr_file}" http_code
-    _p2p_parse_req_id "${hdr_file}" "${req_id}" srv_req_id
+    local http_code="${post_res[http_code]}"
+    local srv_req_id="${post_res[req_id]}"
+    local resp_body="${post_res[body]}"
     if [[ "${http_code}" != "200" ]]; then
-        _p2p_die_http_error "Registration" "${http_code}" "${srv_req_id}" \
-            "${resp_file}"
+        die "Registration failed (HTTP ${http_code}, id=${srv_req_id}):" \
+            "${post_res[err_detail]}"
     fi
 
     local assigned_ip bearer_tok rev
-    assigned_ip="$(jq -r '.assigned_ip // empty' "${resp_file}")"
-    bearer_tok="$(jq -r '.bearer_token // empty' "${resp_file}")"
-    rev="$(jq -r '.revision // empty' "${resp_file}")"
+    assigned_ip="$(jq -r '.assigned_ip // empty' <<<"${resp_body}")"
+    bearer_tok="$(jq -r '.bearer_token // empty' <<<"${resp_body}")"
+    rev="$(jq -r '.revision // empty' <<<"${resp_body}")"
 
     is_valid_ipv4 "${assigned_ip}" &&
         _p2p_ip_in_subnet "${assigned_ip}" "${P2P_SUBNET}" ||
@@ -411,33 +485,19 @@ p2p_register_device() {
     raw_snap="$(
         jq -c '{schema_version: 1, revision: .revision,
             dns: (.dns // null), p2p_port: (.p2p_port // null),
-            peers: .peers}' "${resp_file}"
+            peers: .peers}' <<<"${resp_body}"
     )"
     filtered_snap="$(
         _p2p_validate_and_filter_snapshot "${raw_snap}" "${wg_pub}" \
             "${P2P_SUBNET}"
     )" || die "Registration peer snapshot failed validation."
 
-    _p2p_register_commit() {
-        commit_wg_keypair "${key_file}" "${pub_file}" "${stage_dir}" "0600"
-        write_secret_file "${cfg_dir}/p2p.token" "0600" "${bearer_tok}"
+    with_flock "${state_dir}/state.lock" _p2p_register_commit \
+        "${cfg_dir}" "${state_dir}" "${stage_dir}" "${control_url}" \
+        "${device_id}" "${assigned_ip}" "${bearer_tok}" \
+        "${filtered_snap}" "${rev}"
 
-        CONTROL_URL="${control_url}"
-        P2P_ASSIGNED_IP="${assigned_ip}"
-        P2P_DEVICE_ID="${device_id}"
-        _p2p_write_env "${cfg_dir}"
-
-        force_remove "${state_dir}/p2p_endpoint"
-        if command -v systemctl >/dev/null 2>&1 &&
-            systemctl is-active --quiet gcm-sync.service 2>/dev/null; then
-            systemctl stop gcm-sync.service ||
-                log_warn "Failed to stop gcm-sync.service before seeding peers."
-        fi
-        _p2p_seed_sync_dirs "${filtered_snap}" "${rev}"
-    }
-    with_flock "${state_dir}/state.lock" _p2p_register_commit
-
-    _p2p_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
+    _p2p_cleanup_tmp "${stage_dir}" "${stage_trap}"
 
     if command -v systemctl >/dev/null 2>&1 &&
         systemctl is-active --quiet gcm-tunnel.service 2>/dev/null; then
@@ -530,47 +590,37 @@ p2p_publish_endpoint() {
         )"
     fi
 
-    local _pe_tmp _pe_trap="" _pe_resp _pe_hdr _pe_req_id
-    gcm_mktemp_dir _pe_tmp _pe_trap
-    _pe_resp="${_pe_tmp}/endpoint.json"
-    _pe_hdr="${_pe_tmp}/endpoint.hdr"
-    generate_uuid _pe_req_id
-
     local _pe_url="${CONTROL_URL%/}/v1/endpoint"
-    if ! _p2p_http_post "${_pe_url}" "${_pe_ctrl_sec}" "${_pe_tok}" \
-        "${_pe_payload}" "${_pe_resp}" "${_pe_hdr}" "${_pe_req_id}"; then
+    local -A _pe_res=()
+    if ! _p2p_post_json _pe_res "${_pe_url}" "${_pe_ctrl_sec}" "${_pe_tok}" \
+        "${_pe_payload}"; then
         log_warn "POST ${_pe_url} failed; will retry."
-        _p2p_cleanup_tmp "${_pe_tmp}" "${_pe_trap}"
         return 1
     fi
 
-    local _pe_hc _pe_srid _pe_rev _pe_res_ip
-    _p2p_parse_http_code "${_pe_hdr}" _pe_hc
-    _p2p_parse_req_id "${_pe_hdr}" "${_pe_req_id}" _pe_srid
+    local _pe_hc="${_pe_res[http_code]}"
+    local _pe_srid="${_pe_res[req_id]}"
+    local _pe_body="${_pe_res[body]}"
     if [[ "${_pe_hc}" != "200" ]]; then
-        local _pe_ecode _pe_emsg
-        _pe_ecode="$(_p2p_extract_http_error "${_pe_resp}" \
-            '.error // empty' 'unknown')"
-        _pe_emsg="$(_p2p_extract_http_error "${_pe_resp}" \
-            '.message // empty' '')"
+        local _pe_ecode="${_pe_res[err_code]}"
+        local _pe_emsg="${_pe_res[err_msg]}"
         log_warn "Endpoint update returned HTTP ${_pe_hc}" \
             "(error=${_pe_ecode}, req=${_pe_srid}${_pe_emsg:+, ${_pe_emsg}})."
-        _p2p_cleanup_tmp "${_pe_tmp}" "${_pe_trap}"
         return 1
     fi
-    _pe_rev="$(jq -r '.revision // 0' "${_pe_resp}" 2>/dev/null || printf '0')"
-    _pe_res_ip="$(jq -r '.endpoint_ip // empty' "${_pe_resp}" 2>/dev/null ||
+    local _pe_rev _pe_res_ip
+    _pe_rev="$(jq -r '.revision // 0' <<<"${_pe_body}" 2>/dev/null ||
+        printf '0')"
+    _pe_res_ip="$(jq -r '.endpoint_ip // empty' <<<"${_pe_body}" 2>/dev/null ||
         printf '')"
     if [[ ! "${_pe_rev}" =~ ^[0-9]+$ ]]; then
         log_warn "Endpoint response has invalid revision (req=${_pe_srid})."
-        _p2p_cleanup_tmp "${_pe_tmp}" "${_pe_trap}"
         return 1
     fi
     if [[ "${_pe_mode}" == "direct" ]]; then
         if ! _p2p_is_valid_unicast_ipv4 "${_pe_res_ip}"; then
             log_warn "Direct endpoint response missing valid endpoint_ip" \
                 "(req=${_pe_srid})."
-            _p2p_cleanup_tmp "${_pe_tmp}" "${_pe_trap}"
             return 1
         fi
     else
@@ -578,11 +628,9 @@ p2p_publish_endpoint() {
         if ! _p2p_is_valid_unicast_ipv4 "${_pe_res_ip}"; then
             log_warn "EPF endpoint response missing valid endpoint_ip" \
                 "(req=${_pe_srid})."
-            _p2p_cleanup_tmp "${_pe_tmp}" "${_pe_trap}"
             return 1
         fi
     fi
-    _p2p_cleanup_tmp "${_pe_tmp}" "${_pe_trap}"
 
     if [[ -n "${_pe_out_ip}" ]]; then
         printf -v "${_pe_out_ip}" '%s' "${_pe_res_ip}"
@@ -635,66 +683,48 @@ _p2p_cmd_register() {
         "${control_url}" "${device_id}"
 }
 
-_p2p_unregister_impl() {
-    local cfg_dir="$1"
-    local state_dir="$2"
-    local local_only="$3"
+_p2p_unregister_remote() {
+    local cfg_dir="${1:?missing config dir}"
+    local dev_label="${2:?missing device label}"
+
+    if [[ -z "${CONTROL_URL}" || ! -r "${cfg_dir}/p2p.token" ]]; then
+        die "Missing CONTROL_URL or p2p.token;" \
+            "re-run with '--local-only' for offline cleanup."
+    fi
+    local ctrl_sec bearer_tok
+    _p2p_read_secret_file "${cfg_dir}/control.secret" ctrl_sec
+    _p2p_read_secret_file "${cfg_dir}/p2p.token" bearer_tok
+    # shellcheck disable=SC2034
+    local GCM_CURL_FORCE_IPV4=0
+    if [[ "$(gcm_runtime_mode)" == "direct_wan" ]]; then
+        # shellcheck disable=SC2034
+        GCM_CURL_FORCE_IPV4=1
+    fi
+
+    local url="${CONTROL_URL%/}/v1/unregister"
+    local -A res=()
+    if ! _p2p_post_json res "${url}" "${ctrl_sec}" "${bearer_tok}" '{}'; then
+        die "POST ${url} failed; local credentials preserved." \
+            "Use '--local-only' for offline cleanup."
+    fi
+    local hc="${res[http_code]}"
+    local srid="${res[req_id]}"
+    if [[ "${hc}" == "200" ]]; then
+        log_info "Unregistered ${dev_label} from control plane (req=${srid})."
+    elif [[ "${hc}" == "401" ]]; then
+        log_warn "Device ${dev_label} was already removed server-side" \
+            "(HTTP 401, req=${srid}); cleaning local state."
+    else
+        die "Unregister rejected (HTTP ${hc}, req=${srid}):" \
+            "${res[err_json]}. Local credentials preserved."
+    fi
+}
+
+_p2p_unregister_local_teardown() {
+    local cfg_dir="${1:?missing config dir}"
+    local state_dir="${2:?missing state dir}"
     local sync_state_dir="${GCM_SYNC_STATE_DIR:-/var/lib/gcm-sync}"
     local sync_run_dir="${GCM_SYNC_RUN_DIR:-/run/gcm-sync}"
-
-    config_load "${cfg_dir}"
-    config_load_p2p "${cfg_dir}"
-    local dev_label="${P2P_DEVICE_ID:-<device_id>}"
-
-    if ((local_only == 0)); then
-        if [[ -z "${CONTROL_URL}" || ! -r "${cfg_dir}/p2p.token" ]]; then
-            die "Missing CONTROL_URL or p2p.token;" \
-                "re-run with '--local-only' for offline cleanup."
-        fi
-        local ctrl_sec bearer_tok
-        _p2p_read_secret_file "${cfg_dir}/control.secret" ctrl_sec
-        _p2p_read_secret_file "${cfg_dir}/p2p.token" bearer_tok
-        # shellcheck disable=SC2034
-        local GCM_CURL_FORCE_IPV4=0
-        if [[ "$(gcm_runtime_mode)" == "direct_wan" ]]; then
-            # shellcheck disable=SC2034
-            GCM_CURL_FORCE_IPV4=1
-        fi
-        local tmp_dir tmp_trap="" resp_f hdr_f req_id
-        gcm_mktemp_dir tmp_dir tmp_trap
-        resp_f="${tmp_dir}/unreg.json"
-        hdr_f="${tmp_dir}/unreg.hdr"
-        generate_uuid req_id
-        local url="${CONTROL_URL%/}/v1/unregister"
-        if ! _p2p_http_post "${url}" "${ctrl_sec}" "${bearer_tok}" '{}' \
-            "${resp_f}" "${hdr_f}" "${req_id}"; then
-            _p2p_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
-            die "POST ${url} failed; local credentials preserved." \
-                "Use '--local-only' for offline cleanup."
-        fi
-        local hc srid
-        _p2p_parse_http_code "${hdr_f}" hc
-        _p2p_parse_req_id "${hdr_f}" "${req_id}" srid
-        if [[ "${hc}" == "200" ]]; then
-            log_info "Unregistered ${dev_label} from control plane" \
-                "(req=${srid})."
-        elif [[ "${hc}" == "401" ]]; then
-            log_warn "Device ${dev_label} was already removed server-side" \
-                "(HTTP 401, req=${srid}); cleaning local state."
-        else
-            local em
-            em="$(_p2p_extract_http_error "${resp_f}" \
-                '.message // .error // empty' 'error')"
-            _p2p_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
-            die "Unregister rejected (HTTP ${hc}, req=${srid}): ${em}." \
-                "Local credentials preserved."
-        fi
-        _p2p_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
-    else
-        log_warn "Local-only unregister: remove '${dev_label}' on the" \
-            "control server via 'sudo -u gcm-control gcm-control --db" \
-            "/var/lib/gcm-control/control.db --remove ${dev_label}'."
-    fi
 
     if command -v systemctl >/dev/null 2>&1; then
         systemctl stop gcm-sync.service 2>/dev/null || true
@@ -756,6 +786,26 @@ _p2p_unregister_impl() {
     _p2p_sync_apps_root_nft "${cfg_dir}" 0
     local IFS=' '
     log_info "Cleaned local P2P state: ${cleaned[*]}"
+}
+
+_p2p_unregister_impl() {
+    local cfg_dir="$1"
+    local state_dir="$2"
+    local local_only="$3"
+
+    config_load "${cfg_dir}"
+    config_load_p2p "${cfg_dir}"
+    local dev_label="${P2P_DEVICE_ID:-<device_id>}"
+
+    if ((local_only == 0)); then
+        _p2p_unregister_remote "${cfg_dir}" "${dev_label}"
+    else
+        log_warn "Local-only unregister: remove '${dev_label}' on the" \
+            "control server via 'sudo -u gcm-control gcm-control --db" \
+            "/var/lib/gcm-control/control.db --remove ${dev_label}'."
+    fi
+
+    _p2p_unregister_local_teardown "${cfg_dir}" "${state_dir}"
 }
 
 _p2p_cmd_unregister() {

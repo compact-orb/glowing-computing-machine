@@ -327,8 +327,13 @@ _app_apply_ns_nft() {
 }
 
 _app_login() {
-    local name="$1"
-    shift
+    local name="${1:-}"
+    shift || true
+    if [[ "${name}" == "-h" || "${name}" == "--help" ||
+        "${name}" == "help" ]]; then
+        printf 'Usage: gcm app login <name> [options]\n'
+        return 0
+    fi
     _app_validate_name "${name}"
 
     local force_init=0 username=""
@@ -643,6 +648,8 @@ _app_up_commit() {
     local cfg_dir="$1" name="$2" ns="$3" slot="$4" vp_if="$5"
     local pending_file="$6" state_json="$7" out_aborted="$8"
 
+    # Abort a watchdog restart if `gcm app down` removed the state file while
+    # apps.lock was released, so the restart does not revive a stopped app.
     if ((${_GCM_APP_RESTART:-0} == 1)) &&
         [[ ! -r "${GCM_APPS_RUN_DIR}/${name}.json" ]]; then
         printf -v "${out_aborted}" '1'
@@ -778,6 +785,8 @@ _app_up() {
     with_flock "${apps_lock}" _app_up_commit "${cfg_dir}" "${name}" \
         "${ns}" "${slot}" "${vp_if}" "${pending_file}" "${state_json}" \
         restart_aborted
+    # Bail out if _app_up_commit saw `gcm app down` stop the app while
+    # apps.lock was released, preventing a watchdog restart from reviving it.
     if ((restart_aborted == 1)); then
         _app_up_finish_traps "${tmp_dir}" "${tmp_trap}" "${app_trap}"
         log_info "App '${name}' stopped during restart; cleaned up."
@@ -1116,6 +1125,12 @@ gcm_cmd_app() {
         _app_logout "$@"
         ;;
     status)
+        if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ||
+            "${1:-}" == "help" ]]; then
+            printf 'Usage: gcm app status\n'
+            return 0
+        fi
+        (($# == 0)) || die "Usage: gcm app status"
         _app_status
         ;;
     up)

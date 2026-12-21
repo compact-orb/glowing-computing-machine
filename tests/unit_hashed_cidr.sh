@@ -287,6 +287,9 @@ _assert_eq "pubB:1700000000" "${seen_nonzero}" "wg show tab + 0 ts"
 # CLI surface & cli_parse checks.
 "${REPO_ROOT}/bin/gcm" --help >/dev/null
 "${REPO_ROOT}/bin/gcm" -h >/dev/null
+loc_help="$("${REPO_ROOT}/bin/gcm" locations --help)"
+[[ "${loc_help}" == *"IATA"* ]] ||
+    die "Expected IATA in gcm locations --help: ${loc_help}"
 _assert_fails "unknown global option" "${REPO_ROOT}/bin/gcm" --bogus
 _assert_fails "unknown subcommand" "${REPO_ROOT}/bin/gcm" boguscmd
 _assert_fails "mutually exclusive reconcile" \
@@ -326,6 +329,24 @@ _assert_fails "nft api_ips newline injection" fw_render_ruleset \
     "10.0.0.2/32" "" "" "443" $'198.51.100.1\ndrop table inet gcm'
 _assert_fails "nft api_ips semicolon injection" fw_render_ruleset \
     "10.0.0.2/32" "" "" "443" '198.51.100.1; drop'
+for fw_case in \
+    "Invalid api_port|10.0.0.2/32|||badport|" \
+    "Invalid ws_inet_v4|badcidr|||443|" \
+    "Invalid ws_inet_v6||badv6||443|" \
+    "Invalid wg_p2p_v4|||badp2p|443|" \
+    "Invalid API IP|10.0.0.2/32|||443|badip"; do
+    IFS='|' read -r fw_exp fw_v4 fw_v6 fw_p2p fw_port fw_ip <<<"${fw_case}"
+    fw_err=""
+    fw_rc=0
+    fw_err="$(
+        fw_render_ruleset "${fw_v4}" "${fw_v6}" "${fw_p2p}" "${fw_port}" \
+            "${fw_ip}" 2>&1
+    )" || fw_rc=$?
+    ((fw_rc != 0)) || die "Expected fw_render_ruleset to fail for ${fw_exp}"
+    [[ "${fw_err}" == *"${fw_exp}"* &&
+        "${fw_err}" != *"fw_render_ruleset:"* ]] ||
+        die "Unexpected fw_render_ruleset error (${fw_exp}): ${fw_err}"
+done
 nft_out="$(fw_render_ruleset "10.0.0.2/32" "" "" "443" "198.51.100.1")"
 [[ "${nft_out}" == *"add chain inet gcm dns_guard"* ]] ||
     die "Missing dns_guard chain"
@@ -383,13 +404,14 @@ SH
         set_permissions 0755 "${dry_run_bin}/${cmd}"
     fi
 done
+dry_run_path="${PATH}"
 if ((dry_run_stubbed == 1)); then
-    export PATH="${dry_run_bin}:${PATH}"
+    dry_run_path="${dry_run_bin}:${PATH}"
 fi
-GCM_CONFIG_DIR="${cfg_dir}" GCM_DRY_RUN=1 \
+PATH="${dry_run_path}" GCM_CONFIG_DIR="${cfg_dir}" GCM_DRY_RUN=1 \
     "${REPO_ROOT}/bin/gcm" --config-dir "${cfg_dir}" \
     --dry-run reconcile --init >/dev/null
-if GCM_CONFIG_DIR="${cfg_dir}" GCM_DRY_RUN=1 \
+if PATH="${dry_run_path}" GCM_CONFIG_DIR="${cfg_dir}" GCM_DRY_RUN=1 \
     "${REPO_ROOT}/bin/gcm" --config-dir "${cfg_dir}" \
     --dry-run switch --location US >/dev/null 2>&1; then
     die "Should refuse switch when WS_INET_ENABLED=0"
@@ -444,7 +466,7 @@ a_ip=""
 _app_slot_ips "${APP_SLOT}" h_ip a_ip
 _assert_eq "169.254.240.5" "${h_ip}" "app slot host IP"
 _assert_eq "169.254.240.6" "${a_ip}" "app slot app IP"
-GCM_CONFIG_DIR="${cfg_dir}" "${REPO_ROOT}/bin/gcm" \
+PATH="${dry_run_path}" GCM_CONFIG_DIR="${cfg_dir}" "${REPO_ROOT}/bin/gcm" \
     --config-dir "${cfg_dir}" --dry-run app up qbittorrent >/dev/null
 
 # F-45: slot and port collisions across apps.d and GCM_APPS_RUN_DIR.
@@ -740,6 +762,28 @@ ansi_utf8="$(
 _assert_eq $'M\xc3\xbcnchenZ\xc3\xbcrich' "${ansi_utf8}" "strip_ansi --utf8"
 
 # stage_wg_keypair / commit_wg_keypair: missing key, missing pubkey, existing.
+kp_orig_path="${PATH}"
+if ! command -v wg >/dev/null 2>&1; then
+    wg_stub_bin="${tmp_dir}/wg_stub_bin"
+    create_directory "${wg_stub_bin}"
+    cat >"${wg_stub_bin}/wg" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+genkey)
+    openssl rand -base64 32
+    ;;
+pubkey)
+    tr -d '[:space:]' | openssl dgst -sha256 -binary | base64
+    ;;
+*)
+    exit 1
+    ;;
+esac
+SH
+    set_permissions 0755 "${wg_stub_bin}/wg"
+    PATH="${wg_stub_bin}:${PATH}"
+fi
 for kp_case in "wg_inet:0644" "wg_p2p:0600"; do
     kp_name="${kp_case%%:*}"
     kp_mode="${kp_case#*:}"
@@ -799,10 +843,11 @@ for kp_case in "wg_inet:0644" "wg_p2p:0600"; do
     _assert_eq "${orig_priv}" "$(<"${kp_priv}")" \
         "commit_wg_keypair(${kp_name}) existing noop"
 done
+PATH="${kp_orig_path}"
 
 # ws_cmd_login / ws_cmd_logout CLI delegation, lock ordering, and dry-run.
 auth_trace="${tmp_dir}/auth_cmd.trace"
-bash -c '
+PATH="${dry_run_path}" bash -c '
     set -euo pipefail
     source "$1/lib/common.sh"
     source "$1/lib/config.sh"
@@ -853,19 +898,28 @@ _assert_eq "$(
 dry_cfg="${tmp_dir}/dry_cfg"
 dry_st="${tmp_dir}/dry_st"
 create_directory "${dry_cfg}" "${dry_st}"
-gcm_out="$("${REPO_ROOT}/bin/gcm" -n -c "${dry_cfg}" -s "${dry_st}" \
-    login -u alice)"
+gcm_out="$(
+    PATH="${dry_run_path}" "${REPO_ROOT}/bin/gcm" -n -c "${dry_cfg}" \
+        -s "${dry_st}" login -u alice
+)"
 [[ "${gcm_out}" == *"Dry-run: would authenticate 'alice'"* ]] ||
     die "bin/gcm -n login unexpected output: ${gcm_out}"
-gcm_out="$("${REPO_ROOT}/bin/gcm" -n -c "${dry_cfg}" -s "${dry_st}" logout -p)"
+gcm_out="$(
+    PATH="${dry_run_path}" "${REPO_ROOT}/bin/gcm" -n -c "${dry_cfg}" \
+        -s "${dry_st}" logout -p
+)"
 [[ "${gcm_out}" == *"Dry-run: would remove ${dry_cfg}/auth.env"* ]] ||
     die "bin/gcm -n logout unexpected output: ${gcm_out}"
-gcm_out="$("${REPO_ROOT}/bin/gcm" -n -c "${dry_cfg}" -s "${dry_st}" \
-    p2p login -u bob)"
+gcm_out="$(
+    PATH="${dry_run_path}" "${REPO_ROOT}/bin/gcm" -n -c "${dry_cfg}" \
+        -s "${dry_st}" p2p login -u bob
+)"
 [[ "${gcm_out}" == *"Dry-run: would authenticate 'bob'"*"${dry_cfg}/p2p"* ]] ||
     die "bin/gcm -n p2p login unexpected output: ${gcm_out}"
-gcm_out="$("${REPO_ROOT}/bin/gcm" -n -c "${dry_cfg}" -s "${dry_st}" \
-    p2p logout -p)"
+gcm_out="$(
+    PATH="${dry_run_path}" "${REPO_ROOT}/bin/gcm" -n -c "${dry_cfg}" \
+        -s "${dry_st}" p2p logout -p
+)"
 [[ "${gcm_out}" == *"Dry-run: would remove ${dry_cfg}/p2p/auth.env"* ]] ||
     die "bin/gcm -n p2p logout unexpected output: ${gcm_out}"
 

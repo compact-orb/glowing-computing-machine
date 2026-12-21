@@ -145,7 +145,7 @@ sudo sh -c 'umask 077 && openssl rand -hex 32 > /etc/gcm-control/control.secret'
 ```
 
 2. Optionally configure `/etc/gcm-control/config.env` (`0600`): `DNS_DOMAIN`, `DNS_UPSTREAMS` (comma-separated `ip@port#sni`), `P2P_PORT` (Windscribe Ephemeral Port Forward port), `SUBNET`.
-3. If NGINX runs as `nginx` instead of `www-data`, add it to the `gcm-control` group (`sudo usermod -aG gcm-control nginx`).
+3. By default, `/run/gcm-control/control.sock` is owned by group `gcm-control`. Add your NGINX user (such as `www-data` or `nginx`) to the `gcm-control` group (`sudo usermod -aG gcm-control www-data` or `sudo usermod -aG gcm-control nginx`), or override `Group=` with a `gcm-control.service` drop-in (see `examples/nginx-gcm.conf.example`).
 4. Enable TLS 1.3 in NGINX 1.30+ and proxy `/v1/` to `http://unix:/run/gcm-control/control.sock` with `proxy_set_header X-Real-IP $remote_addr;` (see `examples/nginx-gcm.conf.example`). **Rollout order for Direct-WAN:** (1) deploy NGINX `X-Real-IP` config and reload NGINX, (2) upgrade and restart `gcm-control.service`, (3) upgrade clients and enable `P2P_DIRECT_WAN=1`.
 5. If placing NGINX behind a CDN or reverse proxy, disable response buffering, compression, caching, and origin shielding on `/v1/events`, forward or inject `X-Control-Secret`, and restrict origin traffic with `set_real_ip_from` / `allow` CIDRs.
 6. Enable the daemon and back up its SQLite WAL state periodically:
