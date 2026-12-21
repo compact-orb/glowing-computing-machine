@@ -378,9 +378,11 @@ p2p_register_device() {
         die "Invalid WireGuard public key in '${pub_file}'."
 
     local ep_mode="epf"
+    # shellcheck disable=SC2034
     local GCM_CURL_FORCE_IPV4=0
     if [[ "$(gcm_runtime_mode)" == "direct_wan" ]]; then
         ep_mode="direct"
+        # shellcheck disable=SC2034
         GCM_CURL_FORCE_IPV4=1
     fi
 
@@ -489,6 +491,7 @@ p2p_publish_endpoint() {
     local _pe_ep_port="${3:?missing endpoint port}"
     local _pe_mode="${4:-epf}"
     local _pe_out_ip="${5:-}"
+    # shellcheck disable=SC2034
     local GCM_CURL_FORCE_IPV4=0
 
     is_valid_port "${_pe_ep_port}" || {
@@ -497,6 +500,7 @@ p2p_publish_endpoint() {
         return 1
     }
     if [[ "${_pe_mode}" == "direct" ]]; then
+        # shellcheck disable=SC2034
         GCM_CURL_FORCE_IPV4=1
     elif [[ "${_pe_mode}" == "epf" ]]; then
         _p2p_is_valid_unicast_ipv4 "${_pe_ep_ip}" || {
@@ -709,8 +713,10 @@ _p2p_unregister_impl() {
         local ctrl_sec bearer_tok
         _p2p_read_secret_file "${cfg_dir}/control.secret" ctrl_sec
         _p2p_read_secret_file "${cfg_dir}/p2p.token" bearer_tok
+        # shellcheck disable=SC2034
         local GCM_CURL_FORCE_IPV4=0
         if [[ "$(gcm_runtime_mode)" == "direct_wan" ]]; then
+            # shellcheck disable=SC2034
             GCM_CURL_FORCE_IPV4=1
         fi
         local tmp_dir tmp_trap="" resp_f hdr_f req_id
