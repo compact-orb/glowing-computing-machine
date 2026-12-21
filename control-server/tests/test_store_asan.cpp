@@ -97,17 +97,17 @@ void test_validators_and_crypto() {
     CHECK(gcm::constant_time_equal_fixed(nul_a, nul_b));
     CHECK(!gcm::constant_time_equal_fixed(nul_a, nul_c));
 
-    gcm::Sha256Digest d_secret{};
+    gcm::SecretDigest d_secret;
     CHECK(gcm::sha256_raw("secret123", &d_secret));
     CHECK(gcm::constant_time_equal_prehashed("secret123", d_secret));
     CHECK(!gcm::constant_time_equal_prehashed("secret124", d_secret));
     CHECK(!gcm::constant_time_equal_prehashed("secret", d_secret));
     CHECK(!gcm::constant_time_equal_prehashed("secret1234", d_secret));
     CHECK(!gcm::constant_time_equal_prehashed("", d_secret));
-    gcm::Sha256Digest d_empty{};
+    gcm::SecretDigest d_empty;
     CHECK(gcm::sha256_raw("", &d_empty));
     CHECK(!gcm::constant_time_equal_prehashed("", d_empty));
-    gcm::Sha256Digest d_nul{};
+    gcm::SecretDigest d_nul;
     CHECK(gcm::sha256_raw(std::string_view("a\0b", 3), &d_nul));
     CHECK(gcm::constant_time_equal_prehashed(std::string_view("a\0b", 3),
                                              d_nul));
@@ -218,7 +218,7 @@ void test_store_ipam_and_lifecycle() {
             CHECK(res.http_status == 200);
             CHECK(res.assigned_ip == "198.19.241." + std::to_string(i + 1));
             if (i == 1) {
-                tok1 = res.bearer_token;
+                tok1 = std::string(res.bearer_token.view());
             }
         }
 
@@ -234,11 +234,11 @@ void test_store_ipam_and_lifecycle() {
                                          std::string("198.51.100.10"), 11135);
         CHECK(rot.ok);
         CHECK(rot.assigned_ip == "198.19.241.2");
-        CHECK(rot.bearer_token != tok1);
+        CHECK(rot.bearer_token.view() != tok1);
         CHECK(!store.authenticate_token(tok1).ok);
-        auto auth1 = store.authenticate_token(rot.bearer_token);
+        auto auth1 = store.authenticate_token(rot.bearer_token.view());
         CHECK(auth1.ok && auth1.device_id == "dev-1");
-        tok1 = rot.bearer_token;
+        tok1 = std::string(rot.bearer_token.view());
 
         // Same device_id + different pubkey -> 409.
         auto bad_key = store.register_device("dev-1", make_wg_pubkey(99),
@@ -497,7 +497,7 @@ void test_endpoint_readonly_fast_path() {
             "dev-1", make_wg_pubkey(11), std::string("203.0.113.10"), 51820,
             gcm::EndpointMode::kDirect);
         CHECK(reg.ok);
-        const std::string tok = reg.bearer_token;
+        const std::string tok(reg.bearer_token.view());
         const std::string tok_hash = gcm::sha256_hex(tok);
         const std::string wrong_hash = gcm::sha256_hex("wrong-token");
 
@@ -643,7 +643,7 @@ void test_endpoint_readonly_fast_path() {
             "dev-race", make_wg_pubkey(12), std::string("203.0.113.30"), 51820,
             gcm::EndpointMode::kDirect);
         CHECK(reg2.ok);
-        const std::string tok_hash = gcm::sha256_hex(reg2.bearer_token);
+        const std::string tok_hash = gcm::sha256_hex(reg2.bearer_token.view());
 
         // Race A: concurrent writer updates endpoint to the same target value
         // before update_endpoint acquires BEGIN IMMEDIATE -> changed == false.
@@ -732,39 +732,43 @@ void test_prepared_statement_reuse_and_lifecycle() {
                                         std::nullopt, std::nullopt,
                                         gcm::EndpointMode::kEpf);
         CHECK(r1.ok && r2.ok);
-        const std::string h1 = gcm::sha256_hex(r1.bearer_token);
-        const std::string h2 = gcm::sha256_hex(r2.bearer_token);
+        const std::string h1 = gcm::sha256_hex(r1.bearer_token.view());
+        const std::string h2 = gcm::sha256_hex(r2.bearer_token.view());
         const std::string bad_h = gcm::sha256_hex("not-a-valid-token");
 
         for (int i = 0; i < 5; ++i) {
             // Alternate valid / invalid / empty tokens on authenticate_token
             // and authenticate_token_with_revision.
-            auto a1 = store.authenticate_token(r1.bearer_token);
+            auto a1 = store.authenticate_token(r1.bearer_token.view());
             CHECK(a1.ok && a1.device_id == "dev-a" && a1.token_hash == h1);
             CHECK(!store.authenticate_token("bogus-token").ok);
             CHECK(!store.authenticate_token("").ok);
-            auto a2 = store.authenticate_token(r2.bearer_token);
+            auto a2 = store.authenticate_token(r2.bearer_token.view());
             CHECK(a2.ok && a2.device_id == "dev-b" && a2.token_hash == h2);
 
-            auto ar1 = store.authenticate_token_with_revision(r1.bearer_token);
+            auto ar1 =
+                store.authenticate_token_with_revision(r1.bearer_token.view());
             CHECK(ar1.ok && ar1.device_id == "dev-a" && ar1.token_hash == h1 &&
                   ar1.revision.has_value());
             CHECK(!store.authenticate_token_with_revision("bogus-token").ok);
             CHECK(!store.authenticate_token_with_revision("").ok);
-            auto ar2 = store.authenticate_token_with_revision(r2.bearer_token);
+            auto ar2 =
+                store.authenticate_token_with_revision(r2.bearer_token.view());
             CHECK(ar2.ok && ar2.device_id == "dev-b" && ar2.token_hash == h2 &&
                   ar2.revision == ar1.revision);
 
             // Alternate non-null endpoint, null endpoint, and invalid tokens on
             // authenticate_token_for_endpoint.
-            auto e1 = store.authenticate_token_for_endpoint(r1.bearer_token);
+            auto e1 =
+                store.authenticate_token_for_endpoint(r1.bearer_token.view());
             CHECK(e1.ok && e1.device_id == "dev-a" &&
                   e1.endpoint_ip ==
                       std::optional<std::string>("203.0.113.10") &&
                   e1.endpoint_port == std::optional<int>(51820) &&
                   e1.endpoint_mode == "direct" && e1.revision.has_value());
             CHECK(!store.authenticate_token_for_endpoint("bogus-token").ok);
-            auto e2 = store.authenticate_token_for_endpoint(r2.bearer_token);
+            auto e2 =
+                store.authenticate_token_for_endpoint(r2.bearer_token.view());
             CHECK(e2.ok && e2.device_id == "dev-b" &&
                   !e2.endpoint_ip.has_value() &&
                   !e2.endpoint_port.has_value() && e2.endpoint_mode == "epf" &&
@@ -833,24 +837,26 @@ void test_prepared_statement_reuse_and_lifecycle() {
         // open, and back to the first DB.
         CHECK(store.open(db_b, subnet, &err));
         CHECK(store.current_revision() == 0);
-        CHECK(!store.authenticate_token(r1.bearer_token).ok);
+        CHECK(!store.authenticate_token(r1.bearer_token.view()).ok);
         auto rb = store.register_device("dev-other", make_wg_pubkey(23),
                                         std::nullopt, std::nullopt);
         CHECK(rb.ok);
-        CHECK(store.authenticate_token(rb.bearer_token).ok);
+        CHECK(store.authenticate_token(rb.bearer_token.view()).ok);
 
         CHECK(!store.open(missing_db, subnet, &err, 5000, false));
         // Methods on a closed Store fail cleanly without crashing.
         CHECK(!store.current_revision().has_value());
-        CHECK(!store.authenticate_token(rb.bearer_token).ok);
-        CHECK(!store.authenticate_token_with_revision(rb.bearer_token).ok);
-        CHECK(!store.authenticate_token_for_endpoint(rb.bearer_token).ok);
+        CHECK(!store.authenticate_token(rb.bearer_token.view()).ok);
+        CHECK(!store.authenticate_token_with_revision(rb.bearer_token.view())
+                   .ok);
+        CHECK(
+            !store.authenticate_token_for_endpoint(rb.bearer_token.view()).ok);
         CHECK(!store.is_token_active("dev-other", rb.token_hash).has_value());
         CHECK(!store.get_snapshot().has_value());
 
         CHECK(store.open(db_a, subnet, &err));
-        CHECK(store.authenticate_token(r1.bearer_token).ok);
-        CHECK(!store.authenticate_token(rb.bearer_token).ok);
+        CHECK(store.authenticate_token(r1.bearer_token.view()).ok);
+        CHECK(!store.authenticate_token(rb.bearer_token.view()).ok);
     }
 
     // 3. Legacy DB without endpoint_mode column (and with both active and
@@ -922,7 +928,7 @@ void test_authenticate_token_with_revision() {
             "dev-sse", make_wg_pubkey(21), std::string("203.0.113.40"), 51820,
             gcm::EndpointMode::kDirect);
         CHECK(reg.ok);
-        const std::string tok = reg.bearer_token;
+        const std::string tok(reg.bearer_token.view());
         const std::string tok_hash = gcm::sha256_hex(tok);
 
         // Valid token returns device_id, token_hash, and current revision.
@@ -1042,7 +1048,7 @@ void test_authenticate_token_db_error_vs_invalid() {
             "dev-lock", make_wg_pubkey(31), std::string("203.0.113.50"), 51820,
             gcm::EndpointMode::kDirect);
         CHECK(reg.ok);
-        const std::string tok = reg.bearer_token;
+        const std::string tok(reg.bearer_token.view());
 
         // Valid token succeeds with db_error == false.
         auto ok1 = store.authenticate_token(tok);
@@ -1136,7 +1142,7 @@ void test_db_error_sanitization_and_stderr_logging() {
             "dev-err", make_wg_pubkey(31), std::string("203.0.113.10"), 51820,
             gcm::EndpointMode::kDirect);
         CHECK(reg.ok);
-        const std::string tok_hash = gcm::sha256_hex(reg.bearer_token);
+        const std::string tok_hash = gcm::sha256_hex(reg.bearer_token.view());
 
         sqlite3 *locker = nullptr;
         CHECK(sqlite3_open(db_path.c_str(), &locker) == SQLITE_OK);
