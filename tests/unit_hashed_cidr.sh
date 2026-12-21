@@ -189,7 +189,7 @@ slv_fast_zero="$(
     strip_ansi() {
         return 99
     }
-    PATH="/nonexistent"
+    PATH="/nonexistent:/nonexistent"
     sanitize_log_value '0'
 )"
 _assert_eq '0' "${slv_fast_zero}" "sanitize_log_value fast path zero execve"
@@ -197,7 +197,7 @@ slv_fast_host="$(
     strip_ansi() {
         return 99
     }
-    PATH="/nonexistent"
+    PATH="/nonexistent:/nonexistent"
     sanitize_log_value 'us-east.windscribe.com'
 )"
 _assert_eq 'us-east.windscribe.com' "${slv_fast_host}" \
@@ -206,7 +206,7 @@ slv_fast_trunc="$(
     strip_ansi() {
         return 99
     }
-    PATH="/nonexistent"
+    PATH="/nonexistent:/nonexistent"
     sanitize_log_value 'abcdefghij' 5
 )"
 _assert_eq 'abcde...' "${slv_fast_trunc}" \
