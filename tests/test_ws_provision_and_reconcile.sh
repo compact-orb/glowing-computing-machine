@@ -60,12 +60,12 @@ assert_unset() {
     # shellcheck source=../lib/p2p_lifecycle.sh
     source "${REPO_ROOT}/lib/p2p_lifecycle.sh"
 
-    assert_eq "1" "${_GCM_P2P_LIFECYCLE_LOADED:-}" "p2p_lifecycle.sh loaded"
-    assert_eq "1" "${_GCM_P2P_ENDPOINT_LOADED:-}" \
+    _assert_eq "1" "${_GCM_P2P_LIFECYCLE_LOADED:-}" "p2p_lifecycle.sh loaded"
+    _assert_eq "1" "${_GCM_P2P_ENDPOINT_LOADED:-}" \
         "p2p_lifecycle.sh sources p2p_endpoint.sh"
-    assert_eq "" "${_GCM_RECONCILER_LOADED:-}" \
+    _assert_eq "" "${_GCM_RECONCILER_LOADED:-}" \
         "p2p_lifecycle.sh must not source reconciler.sh"
-    assert_eq "" "${_GCM_RECONCILE_STATE_LOADED:-}" \
+    _assert_eq "" "${_GCM_RECONCILE_STATE_LOADED:-}" \
         "p2p_lifecycle.sh must not source reconcile_state.sh"
     if ! declare -F _p2p_sync_endpoint >/dev/null 2>&1; then
         printf 'FAIL: p2p_lifecycle.sh must define _p2p_sync_endpoint\n' >&2
@@ -80,9 +80,9 @@ assert_unset() {
     # shellcheck source=../lib/reconcile_state.sh
     source "${REPO_ROOT}/lib/reconcile_state.sh"
 
-    assert_eq "1" "${_GCM_RECONCILE_STATE_LOADED:-}" \
+    _assert_eq "1" "${_GCM_RECONCILE_STATE_LOADED:-}" \
         "reconcile_state.sh loaded"
-    assert_eq "" "${_GCM_RECONCILER_LOADED:-}" \
+    _assert_eq "" "${_GCM_RECONCILER_LOADED:-}" \
         "reconcile_state.sh must not source reconciler.sh"
     if ! declare -F _reconcile_state_load >/dev/null 2>&1; then
         printf 'FAIL: reconcile_state.sh must define _reconcile_state_load\n' \
@@ -916,16 +916,16 @@ SH
     st_json+='"hashed_v4":"100.65.0.0/16"}}'
     tunnels_state_write "${state_dir}" "${st_json}"
     _reconcile_state_load st_map "${state_dir}"
-    assert_eq "full_tunnel" "${st_map[p2p_mode]}" "state_load p2p_mode"
-    assert_eq "h|1" "${st_map[config_hash]}" "state_load preserves pipe char"
-    assert_eq "pk|1" "${st_map[ws_inet_wg_pubkey]}" \
+    _assert_eq "full_tunnel" "${st_map[p2p_mode]}" "state_load p2p_mode"
+    _assert_eq "h|1" "${st_map[config_hash]}" "state_load preserves pipe char"
+    _assert_eq "pk|1" "${st_map[ws_inet_wg_pubkey]}" \
         "state_load pubkey preserves pipe char"
-    assert_eq "10.255.255.1" "${st_map[ws_inet_dns]}" \
+    _assert_eq "10.255.255.1" "${st_map[ws_inet_dns]}" \
         "state_load defaults empty dns"
-    assert_eq "16" "${st_map[awg_s4]}" "state_load awg_s4"
-    assert_eq "16" "${st_map[ws_p2p_awg_s4]}" \
+    _assert_eq "16" "${st_map[awg_s4]}" "state_load awg_s4"
+    _assert_eq "16" "${st_map[ws_p2p_awg_s4]}" \
         "state_load ws_p2p_awg_s4 falls back to awg.s4"
-    assert_eq "198.51.100.2" "${st_map[ws_p2p_endpoint_ip]}" \
+    _assert_eq "198.51.100.2" "${st_map[ws_p2p_endpoint_ip]}" \
         "state_load ws_p2p_endpoint_ip"
     if _reconcile_state_parse_json st_map ""; then
         printf 'FAIL: empty json must fail _reconcile_state_parse_json\n' >&2
