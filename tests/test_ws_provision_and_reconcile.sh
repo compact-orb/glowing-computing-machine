@@ -71,12 +71,61 @@ assert_unset() {
         "apps_pf.sh must not define _GCM_RECOVER_CTX"
 )
 
-# === Test 1b: Module isolation for p2p_lifecycle.sh and reconcile_state.sh ===
+# === Test 1b: Module isolation for p2p_{api,endpoint,lifecycle} & state ===
+(
+    # shellcheck source=../lib/p2p_api.sh
+    source "${REPO_ROOT}/lib/p2p_api.sh"
+
+    _assert_eq "1" "${_GCM_P2P_API_LOADED:-}" "p2p_api.sh loaded"
+    _assert_eq "1" "${_GCM_P2P_SYNC_LOADED:-}" "p2p_api.sh sources p2p_sync.sh"
+    _assert_eq "" "${_GCM_P2P_ENDPOINT_LOADED:-}" \
+        "p2p_api.sh must not source p2p_endpoint.sh"
+    _assert_eq "" "${_GCM_WG_LINK_LOADED:-}" \
+        "p2p_api.sh must not source wg_link.sh"
+    _assert_eq "" "${_GCM_WS_API_LOADED:-}" \
+        "p2p_api.sh must not source windscribe_api.sh"
+    _assert_eq "" "${_GCM_P2P_LIFECYCLE_LOADED:-}" \
+        "p2p_api.sh must not source p2p_lifecycle.sh"
+    _assert_eq "" "${_GCM_RECONCILER_LOADED:-}" \
+        "p2p_api.sh must not source reconciler.sh"
+    _assert_eq "" "${_GCM_RECONCILE_STATE_LOADED:-}" \
+        "p2p_api.sh must not source reconcile_state.sh"
+    for fn in _p2p_is_valid_unicast_ipv4 p2p_ensure_direct_port \
+        _p2p_post_json p2p_publish_endpoint; do
+        if ! declare -F "${fn}" >/dev/null 2>&1; then
+            printf 'FAIL: p2p_api.sh must define %s\n' "${fn}" >&2
+            exit 1
+        fi
+    done
+)
+(
+    # shellcheck source=../lib/p2p_endpoint.sh
+    source "${REPO_ROOT}/lib/p2p_endpoint.sh"
+
+    _assert_eq "1" "${_GCM_P2P_ENDPOINT_LOADED:-}" "p2p_endpoint.sh loaded"
+    _assert_eq "1" "${_GCM_P2P_API_LOADED:-}" \
+        "p2p_endpoint.sh sources p2p_api.sh"
+    _assert_eq "" "${_GCM_P2P_LIFECYCLE_LOADED:-}" \
+        "p2p_endpoint.sh must not source p2p_lifecycle.sh"
+    _assert_eq "" "${_GCM_RECONCILER_LOADED:-}" \
+        "p2p_endpoint.sh must not source reconciler.sh"
+    _assert_eq "" "${_GCM_RECONCILE_STATE_LOADED:-}" \
+        "p2p_endpoint.sh must not source reconcile_state.sh"
+    for fn in _p2p_sync_endpoint p2p_ensure_direct_port \
+        _p2p_is_valid_unicast_ipv4 p2p_publish_endpoint; do
+        if ! declare -F "${fn}" >/dev/null 2>&1; then
+            printf 'FAIL: p2p_endpoint.sh must define %s\n' "${fn}" >&2
+            exit 1
+        fi
+    done
+)
 (
     # shellcheck source=../lib/p2p_lifecycle.sh
     source "${REPO_ROOT}/lib/p2p_lifecycle.sh"
 
     _assert_eq "1" "${_GCM_P2P_LIFECYCLE_LOADED:-}" "p2p_lifecycle.sh loaded"
+    _assert_eq "1" "${_GCM_P2P_API_LOADED:-}" \
+        "p2p_lifecycle.sh sources p2p_api.sh"
     _assert_eq "1" "${_GCM_P2P_ENDPOINT_LOADED:-}" \
         "p2p_lifecycle.sh sources p2p_endpoint.sh"
     _assert_eq "" "${_GCM_RECONCILER_LOADED:-}" \

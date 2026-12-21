@@ -5,45 +5,6 @@
 
 namespace gcm {
 
-namespace {
-
-bool bump_revision_adhoc(sqlite3 *db, std::int64_t *new_rev,
-                         std::string *err_msg) {
-    char *err = nullptr;
-    int rc = sqlite3_exec(
-        db,
-        "UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) "
-        "WHERE key = 'revision';",
-        nullptr, nullptr, &err);
-    if (rc != SQLITE_OK) {
-        if (err_msg != nullptr) {
-            *err_msg = err ? err : sqlite3_errmsg(db);
-        }
-        sqlite3_free(err);
-        return false;
-    }
-    SqliteStmt stmt;
-    if (!stmt.prepare(
-            db,
-            "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'revision';",
-            0, err_msg)) {
-        return false;
-    }
-    auto st = stmt.use();
-    int step_rc = st.step();
-    if (step_rc == SQLITE_ROW) {
-        *new_rev = st.col_int64(0);
-        return true;
-    }
-    if (err_msg != nullptr) {
-        *err_msg = (step_rc == SQLITE_DONE) ? "Missing meta.revision"
-                                            : sqlite3_errmsg(db);
-    }
-    return false;
-}
-
-} // namespace
-
 Store::Store() = default;
 
 Store::~Store() {
@@ -52,6 +13,39 @@ Store::~Store() {
 
 std::string Store::db_errmsg() const {
     return db_ != nullptr ? sqlite3_errmsg(db_) : "Store not open";
+}
+
+StoreError Store::make_db_error(std::string_view op,
+                                std::string_view detail) const {
+    return make_db_store_error(op, detail);
+}
+
+StoreError Store::make_db_error(std::string_view op) const {
+    return make_db_error(op, db_errmsg());
+}
+
+bool Store::begin_write_tx(TxGuard *tx, std::string_view op,
+                           StoreError *err_out) const {
+    std::string err_msg;
+    if (!tx->begin(&err_msg)) {
+        *err_out = make_db_error(op, err_msg);
+        return false;
+    }
+    if (!stmts_) {
+        *err_out = make_db_error(op);
+        return false;
+    }
+    return true;
+}
+
+bool Store::commit_revision_bump(TxGuard *tx, std::string_view op,
+                                 std::int64_t *rev_out, StoreError *err_out) {
+    std::string err_msg;
+    if (!bump_revision_locked(rev_out, &err_msg) || !tx->commit(&err_msg)) {
+        *err_out = make_db_error(op, err_msg);
+        return false;
+    }
+    return true;
 }
 
 void Store::finalize_statements() {
@@ -86,16 +80,7 @@ bool Store::prepare_statements(std::string *err_msg) {
 }
 
 bool Store::exec_sql(const char *sql, std::string *err_msg) {
-    char *err = nullptr;
-    int rc = sqlite3_exec(db_, sql, nullptr, nullptr, &err);
-    if (rc != SQLITE_OK) {
-        if (err_msg) {
-            *err_msg = err ? err : sqlite3_errmsg(db_);
-        }
-        sqlite3_free(err);
-        return false;
-    }
-    return true;
+    return sqlite_exec(db_, sql, err_msg);
 }
 
 bool Store::check_schema_version(std::string *err_msg) {
@@ -161,7 +146,7 @@ bool Store::run_migrations(int *purged_out, std::int64_t *new_rev_out,
     }
     int purged = sqlite3_changes(db_);
     std::int64_t new_rev = 0;
-    if (purged > 0 && !bump_revision_adhoc(db_, &new_rev, err_msg)) {
+    if (purged > 0 && !bump_revision_locked(&new_rev, err_msg)) {
         return false;
     }
     if (!exec_sql("CREATE INDEX IF NOT EXISTS idx_devices_token_hash "

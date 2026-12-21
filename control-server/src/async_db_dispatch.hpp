@@ -35,10 +35,28 @@ inline HttpError make_invalid_token_error() {
                      "Invalid or removed bearer token"};
 }
 
-template <typename StoreResultT>
-HttpError store_result_to_http_error(const StoreResultT &res) {
-    return HttpError{static_cast<http::status>(res.http_status),
-                     res.error_code, res.error_message};
+inline http::status store_error_kind_to_http_status(StoreErrorKind kind) {
+    switch (kind) {
+    case StoreErrorKind::kInvalidInput:
+        return http::status::unprocessable_entity;
+    case StoreErrorKind::kUnauthorized:
+        return http::status::unauthorized;
+    case StoreErrorKind::kForbidden:
+        return http::status::forbidden;
+    case StoreErrorKind::kNotFound:
+        return http::status::not_found;
+    case StoreErrorKind::kConflict:
+        return http::status::conflict;
+    case StoreErrorKind::kInternal:
+    case StoreErrorKind::kNone:
+        return http::status::internal_server_error;
+    }
+    return http::status::internal_server_error;
+}
+
+inline HttpError store_error_to_http_error(const StoreError &err) {
+    return HttpError{store_error_kind_to_http_status(err.kind), err.code,
+                     err.message};
 }
 
 inline nlohmann::json format_http_error_json(http::status status,

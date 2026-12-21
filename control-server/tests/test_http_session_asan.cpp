@@ -587,6 +587,40 @@ void test_sse_cache_miss_retry_paths() {
     }
 }
 
+void test_store_error_to_http_error_mapping() {
+    struct Case {
+        gcm::StoreErrorKind kind;
+        gcm::http::status expected_status;
+        const char *code;
+        const char *message;
+    };
+    const Case cases[] = {
+        {gcm::StoreErrorKind::kInvalidInput,
+         gcm::http::status::unprocessable_entity, "invalid_device_id",
+         "Invalid device_id"},
+        {gcm::StoreErrorKind::kUnauthorized, gcm::http::status::unauthorized,
+         "invalid_token", "Invalid or removed bearer token"},
+        {gcm::StoreErrorKind::kForbidden, gcm::http::status::forbidden,
+         "device_mismatch", "device_id does not match bearer token"},
+        {gcm::StoreErrorKind::kNotFound, gcm::http::status::not_found,
+         "not_found", "Device not found: dev-x"},
+        {gcm::StoreErrorKind::kConflict, gcm::http::status::conflict,
+         "pubkey_conflict", "wg_p2p_pubkey belongs to another device"},
+        {gcm::StoreErrorKind::kInternal,
+         gcm::http::status::internal_server_error, "db_error",
+         gcm::kInternalDbErrorMessage},
+        {gcm::StoreErrorKind::kNone, gcm::http::status::internal_server_error,
+         "unexpected", "Unexpected empty store error"},
+    };
+    for (const auto &c : cases) {
+        gcm::StoreError se{c.kind, c.code, c.message};
+        gcm::HttpError he = gcm::store_error_to_http_error(se);
+        CHECK(he.status == c.expected_status);
+        CHECK(he.code == c.code);
+        CHECK(he.message == c.message);
+    }
+}
+
 void test_per_client_rate_limit_isolation() {
     StoreFixture fx("gcm-http-rl");
     auto r1 = fx.store.register_device("dev-a", make_wg_pubkey(101),
@@ -1053,6 +1087,7 @@ void test_http_session_write_timeout() {
 } // namespace
 
 int main() {
+    test_store_error_to_http_error_mapping();
     test_framing_unknown_endpoint_and_request_id();
     test_control_secret_precedence_and_413_limits();
     test_method_not_allowed_guards();

@@ -11,6 +11,25 @@
 
 namespace gcm {
 
+inline bool sqlite_exec(sqlite3 *db, const char *sql, std::string *err_msg) {
+    if (db == nullptr) {
+        if (err_msg != nullptr) {
+            *err_msg = "Store not open";
+        }
+        return false;
+    }
+    char *err = nullptr;
+    int rc = sqlite3_exec(db, sql, nullptr, nullptr, &err);
+    if (rc != SQLITE_OK) {
+        if (err_msg != nullptr) {
+            *err_msg = err ? err : sqlite3_errmsg(db);
+        }
+        sqlite3_free(err);
+        return false;
+    }
+    return true;
+}
+
 class TxGuard {
 public:
     explicit TxGuard(sqlite3 *db) : db_(db) {}
@@ -23,20 +42,8 @@ public:
     TxGuard &operator=(const TxGuard &) = delete;
 
     bool begin(std::string *err_msg, bool deferred = false) {
-        if (db_ == nullptr) {
-            if (err_msg) {
-                *err_msg = "Store not open";
-            }
-            return false;
-        }
         const char *sql = deferred ? "BEGIN DEFERRED;" : "BEGIN IMMEDIATE;";
-        char *err = nullptr;
-        int rc = sqlite3_exec(db_, sql, nullptr, nullptr, &err);
-        if (rc != SQLITE_OK) {
-            if (err_msg) {
-                *err_msg = err ? err : sqlite3_errmsg(db_);
-            }
-            sqlite3_free(err);
+        if (!sqlite_exec(db_, sql, err_msg)) {
             return false;
         }
         active_ = true;
@@ -44,13 +51,7 @@ public:
     }
 
     bool commit(std::string *err_msg) {
-        char *err = nullptr;
-        int rc = sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, &err);
-        if (rc != SQLITE_OK) {
-            if (err_msg) {
-                *err_msg = err ? err : sqlite3_errmsg(db_);
-            }
-            sqlite3_free(err);
+        if (!sqlite_exec(db_, "COMMIT;", err_msg)) {
             return false;
         }
         active_ = false;
