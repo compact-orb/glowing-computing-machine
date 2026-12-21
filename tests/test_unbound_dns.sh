@@ -236,6 +236,102 @@ _assert_not_contains "${conf_p2p}" 'forward-zone:' \
 # shellcheck disable=SC2034
 WS_INET_ENABLED=1
 
+# Edge cases for single-pass jq peer validation in _unbound_render_conf
+label63="a1234567890123456789012345678901234567890123456789012345678901b"
+label64="${label63}c"
+empty_cfg_dir="${tmp_dir}/empty-cfg"
+create_directory "${empty_cfg_dir}"
+
+peers_edge="${tmp_dir}/peers_edge.json"
+cat >"${peers_edge}" <<EOF
+{
+  "peers": [
+    {"device_id": "a", "assigned_ip": "0.0.0.0"},
+    {"device_id": "0", "assigned_ip": "255.255.255.255"},
+    {"device_id": "${label63}", "assigned_ip": "10.0.0.1"},
+    {"device_id": "${label64}", "assigned_ip": "10.0.0.2"},
+    {"device_id": "Upper-Case", "assigned_ip": "10.0.0.3"},
+    {"device_id": "-leading", "assigned_ip": "10.0.0.4"},
+    {"device_id": "trailing-", "assigned_ip": "10.0.0.5"},
+    {"device_id": "bad space", "assigned_ip": "10.0.0.6"},
+    {"device_id": "bad\\nline", "assigned_ip": "10.0.0.7"},
+    {"device_id": "bad\\rcarriage", "assigned_ip": "10.0.0.8"},
+    {"device_id": "bad|pipe", "assigned_ip": "10.0.0.9"},
+    {"device_id": "dup-node", "assigned_ip": "198.18.0.10"},
+    {"device_id": "dup-node", "assigned_ip": "198.18.0.10"},
+    {"device_id": "lead-zero-1", "assigned_ip": "10.01.0.1"},
+    {"device_id": "lead-zero-2", "assigned_ip": "00.0.0.1"},
+    {"device_id": "overflow-1", "assigned_ip": "256.0.0.1"},
+    {"device_id": "overflow-2", "assigned_ip": "10.0.0.999"},
+    {"device_id": "short-ip", "assigned_ip": "10.0.1"},
+    {"device_id": "long-ip", "assigned_ip": "10.0.1.2.3"},
+    {"device_id": "nl-ip", "assigned_ip": "10.0.0.11\\n"},
+    {"device_id": 12345, "assigned_ip": "10.0.0.12"},
+    {"device_id": null, "assigned_ip": "10.0.0.13"},
+    {"device_id": ["arr"], "assigned_ip": "10.0.0.14"},
+    {"device_id": "num-ip", "assigned_ip": 167772161},
+    {"device_id": "null-ip", "assigned_ip": null},
+    {"device_id": "obj-ip", "assigned_ip": {"ip": "10.0.0.15"}},
+    null,
+    42,
+    "not-an-object",
+    ["not-an-object"],
+    {"device_id": "after-bad", "assigned_ip": "198.18.0.99"}
+  ]
+}
+EOF
+
+conf_edge="$(
+    _unbound_render_conf "robert" "gcm.internal" "" 0 "10.255.255.1" \
+        "${empty_cfg_dir}" "${peers_edge}"
+)"
+edge_records="$(grep '^[[:space:]]*local-data:' <<<"${conf_edge}")"
+expected_edge_records="$(
+    printf '%s\n' \
+        '    local-data: "a.gcm.internal. 60 IN A 0.0.0.0"' \
+        '    local-data: "0.gcm.internal. 60 IN A 255.255.255.255"' \
+        "    local-data: \"${label63}.gcm.internal. 60 IN A 10.0.0.1\"" \
+        '    local-data: "dup-node.gcm.internal. 60 IN A 198.18.0.10"' \
+        '    local-data: "dup-node.gcm.internal. 60 IN A 198.18.0.10"' \
+        '    local-data: "after-bad.gcm.internal. 60 IN A 198.18.0.99"'
+)"
+_assert_eq "${expected_edge_records}" "${edge_records}" \
+    "render edge-case validation, order, and duplicate preservation"
+
+# Missing, empty, non-array .peers, non-object root, and malformed JSON
+for bad_case in '{}' '{"peers":[]}' '{"peers":null}' '{"peers":"bad"}' \
+    '[]' '{broken'; do
+    bad_f="${tmp_dir}/peers_bad_struct.json"
+    printf '%s\n' "${bad_case}" >"${bad_f}"
+    conf_bad="$(
+        _unbound_render_conf "robert" "gcm.internal" "" 0 "10.255.255.1" \
+            "${empty_cfg_dir}" "${bad_f}"
+    )"
+    _assert_not_contains "${conf_bad}" 'local-data:' \
+        "render emits no local-data for ${bad_case}"
+done
+
+# Regression: _unbound_render_conf must not call bash validators for peers.json
+bash_val_calls="${tmp_dir}/bash_val_calls"
+: >"${bash_val_calls}"
+conf_no_bash_val="$(
+    is_valid_hostname_label() {
+        printf 'host:%s\n' "$1" >>"${bash_val_calls}"
+        return 1
+    }
+    is_valid_ipv4() {
+        printf 'ip:%s\n' "$1" >>"${bash_val_calls}"
+        return 1
+    }
+    _unbound_render_conf "robert" "gcm.internal" "" 0 "10.255.255.1" \
+        "${empty_cfg_dir}" "${peers_dot}"
+)"
+_assert_eq "" "$(<"${bash_val_calls}")" \
+    "render peers does not call bash is_valid_hostname_label or is_valid_ipv4"
+_assert_contains "${conf_no_bash_val}" \
+    'local-data: "node-b.gcm.internal. 60 IN A 198.18.0.2"' \
+    "render peers still emits valid peer without bash validators"
+
 # === Test 5: dns_require_resolved ===
 resolv_f="${tmp_dir}/resolv.conf"
 export GCM_RESOLV_CONF="${resolv_f}"
