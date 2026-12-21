@@ -298,10 +298,10 @@ EndpointResult Store::update_endpoint(
     const std::optional<int> &endpoint_port,
     EndpointMode endpoint_mode) {
     EndpointResult out;
-    if (req_device_id.has_value() && *req_device_id != auth_device_id) {
+    if (has_device_id_mismatch(req_device_id, auth_device_id)) {
         out.http_status = 403;
-        out.error_code = "device_mismatch";
-        out.error_message = "device_id does not match bearer token";
+        out.error_code = kDeviceMismatchCode;
+        out.error_message = kDeviceMismatchMessage;
         return out;
     }
     std::string ep_code, ep_msg;

@@ -33,6 +33,16 @@ bool validate_endpoint(const std::optional<std::string> &endpoint_ip,
                        const std::optional<int> &endpoint_port,
                        EndpointMode endpoint_mode,
                        std::string *err_code, std::string *err_msg);
+inline constexpr const char *kDeviceMismatchCode = "device_mismatch";
+inline constexpr const char *kDeviceMismatchMessage =
+    "device_id does not match bearer token";
+
+inline bool has_device_id_mismatch(
+    const std::optional<std::string> &req_device_id,
+    std::string_view auth_device_id) {
+    return req_device_id.has_value() && *req_device_id != auth_device_id;
+}
+
 std::string sanitize_request_id(std::string_view raw);
 
 } // namespace gcm
