@@ -298,6 +298,31 @@ ws_select_node() {
     fi
 }
 
+_ws_load_any_auth() {
+    local _la_cfg_dir="${1:?missing config dir}"
+    local _la_out_name="${2:?missing auth map var}"
+    local _la_cmd_var="${3:-}"
+    local -n _la_auth="${_la_out_name}"
+    local _la_login_cmd=""
+
+    if [[ -r "${_la_cfg_dir}/auth.env" ]]; then
+        config_load_auth "${_la_cfg_dir}" "${_la_out_name}"
+        if [[ -n "${_la_cmd_var}" ]]; then
+            _la_login_cmd="$(_ws_login_cmd_for_dir "${_la_cfg_dir}")"
+        fi
+    elif [[ -r "${_la_cfg_dir}/p2p/auth.env" ]]; then
+        config_load_auth "${_la_cfg_dir}/p2p" "${_la_out_name}"
+        _la_login_cmd="gcm p2p login"
+    else
+        die "Not logged in; run 'gcm login' or 'gcm p2p login'."
+    fi
+    [[ -n "${_la_auth["SESSION_AUTH_HASH"]:-}" ]] ||
+        die "Not logged in; run 'gcm login' or 'gcm p2p login'."
+    if [[ -n "${_la_cmd_var}" ]]; then
+        printf -v "${_la_cmd_var}" '%s' "${_la_login_cmd}"
+    fi
+}
+
 ws_list_locations() {
     local cfg_dir="${1:?missing config dir}"
     local req_p2p="${2:-0}"
@@ -305,17 +330,7 @@ ws_list_locations() {
 
     local login_cmd=""
     local -A auth=()
-    if [[ -r "${cfg_dir}/auth.env" ]]; then
-        config_load_auth "${cfg_dir}" auth
-        login_cmd="$(_ws_login_cmd_for_dir "${cfg_dir}")"
-    elif [[ -r "${cfg_dir}/p2p/auth.env" ]]; then
-        config_load_auth "${cfg_dir}/p2p" auth
-        login_cmd="gcm p2p login"
-    else
-        die "Not logged in; run 'gcm login' or 'gcm p2p login'."
-    fi
-    [[ -n "${auth[SESSION_AUTH_HASH]}" ]] ||
-        die "Not logged in; run 'gcm login' or 'gcm p2p login'."
+    _ws_load_any_auth "${cfg_dir}" auth login_cmd
 
     if ((${GCM_DRY_RUN:-0} == 1)); then
         log_info "Dry-run: would query Windscribe Inventory/locations"
