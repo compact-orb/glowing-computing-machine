@@ -819,7 +819,6 @@ RegisterResult Store::register_device(
         return res;
     };
 
-    // Check existing device_id row first.
     {
         auto st = stmts_->use(PreparedStmtTable::Id::kRegisterSelectDevice);
         if (!st || !st.bind_text(1, device_id)) {
@@ -851,7 +850,6 @@ RegisterResult Store::register_device(
         }
     }
 
-    // Check whether pubkey is already owned by another device_id.
     {
         auto st = stmts_->use(PreparedStmtTable::Id::kRegisterSelectPubkey);
         if (!st || !st.bind_text(1, wg_pubkey)) {
@@ -869,7 +867,6 @@ RegisterResult Store::register_device(
         }
     }
 
-    // Allocate first unused host IP in subnet_.
     std::unordered_set<std::uint32_t> used_ips;
     {
         auto st = stmts_->use(PreparedStmtTable::Id::kRegisterSelectActiveIps);
@@ -981,7 +978,7 @@ EndpointResult Store::update_endpoint(
     }
 
     // Read-only autocommit pre-check: short-circuit unchanged refreshes and
-    // invalid/revoked tokens without acquiring the SQLite write lock.
+    // invalid or removed tokens without acquiring the SQLite write lock.
     {
         DeviceEndpointState pre_state;
         if (!load_verified_endpoint_state(auth_device_id, auth_token_hash,

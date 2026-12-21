@@ -12,6 +12,8 @@ namespace {
 
 constexpr std::size_t kMaxRequestBodyBytes = 64 * 1024;
 constexpr int kHttpReadTimeoutSec = 15;
+// Allow one active SSE stream plus one overlapping reconnect per device.
+constexpr std::size_t kMaxSseStreamsPerDevice = 2;
 
 } // namespace
 
@@ -98,6 +100,8 @@ void HttpSession::do_read() {
         return;
     }
     parser_.emplace();
+    // Keep body_limit unbounded while reading headers so unauthenticated
+    // oversized requests fail with 403 on X-Control-Secret before 413.
     parser_->body_limit(std::numeric_limits<std::uint64_t>::max());
     arm_read_timer();
 
@@ -138,6 +142,8 @@ void HttpSession::do_read() {
                 return;
             }
 
+            // Now that X-Control-Secret succeeded, enforce the 64 KiB body
+            // limit for both Content-Length and chunked/streamed bodies.
             auto cl = self->parser_->content_length();
             if (cl.has_value() && *cl > kMaxRequestBodyBytes) {
                 self->cancel_read_timer();
@@ -497,7 +503,7 @@ HttpSession::SseUpgradeStatus HttpSession::upgrade_to_sse(
     const std::optional<Snapshot> &snap,
     std::optional<std::int64_t> last_event_id, const std::string &req_id) {
     if (hub_.client_count() >= cfg_.max_sse_clients ||
-        hub_.device_client_count(auth.device_id) >= 2) {
+        hub_.device_client_count(auth.device_id) >= kMaxSseStreamsPerDevice) {
         send_error(http::status::service_unavailable, "too_many_clients",
                    "Maximum SSE client limit reached", req_id, false);
         return SseUpgradeStatus::kRejected;
@@ -552,6 +558,9 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
     auto io_exec = socket_.get_executor();
     const std::optional<std::int64_t> cached_rev = hub_.cached_revision();
 
+    // Cache-miss fallback: re-read the snapshot on db_exec_ and re-check
+    // is_token_active because the device may have been removed or rotated
+    // across the io_exec/db_exec_ hop before SseHub tracks this session.
     auto retry_snapshot = [self, io_exec, last_event_id,
                            req_id](AuthResult retry_auth) mutable {
         asio::post(
@@ -637,6 +646,8 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
         },
         [self, retry_snapshot = std::move(retry_snapshot), last_event_id,
          req_id](AuthResult auth, EventsDbOutcome outcome) mutable {
+            // A concurrent update can advance or evict the cached frame
+            // between db_exec_ and io_exec; retry with a fresh snapshot.
             if (self->upgrade_to_sse(auth, outcome.initial_revision,
                                      outcome.snap, last_event_id,
                                      req_id) == SseUpgradeStatus::kCacheMiss) {
