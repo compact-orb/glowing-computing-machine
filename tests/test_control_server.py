@@ -1898,6 +1898,39 @@ class TestControlServer(unittest.TestCase):
             sock.close()
         self.fix.stop()
 
+    def test_cli_missing_value_messages_preserved(self) -> None:
+        binary = resolve_binary()
+        flag_cases = [
+            ("--dns-domain", "bad.local"),
+            ("--p2p-port", "70000"),
+            ("--max-sse-clients", "0"),
+            ("--max-sse-queue-bytes", "512"),
+            ("--ping-interval-sec", "-1"),
+            ("--sse-max-age-sec", "-1"),
+            ("--rate-limit-rps", "-0.5"),
+            ("--rate-limit-burst", "0.5"),
+        ]
+        for flag, bad_val in flag_cases:
+            with self.subTest(flag=flag, mode="missing"):
+                proc = subprocess.run(
+                    [binary, flag],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(f"Missing value for {flag}", proc.stderr)
+                self.assertNotIn(f"Invalid {flag}", proc.stderr)
+            with self.subTest(flag=flag, mode="invalid"):
+                proc = subprocess.run(
+                    [binary, flag, bad_val],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(f"Invalid {flag}", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

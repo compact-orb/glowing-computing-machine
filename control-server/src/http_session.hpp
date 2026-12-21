@@ -29,6 +29,7 @@ public:
 
     void start();
     void close();
+    bool is_closed() const { return closed_; }
 
 private:
     enum class SseUpgradeStatus { kUpgraded, kRejected, kCacheMiss };

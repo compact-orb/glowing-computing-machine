@@ -97,18 +97,17 @@ std::string to_hex(const unsigned char *buf, std::size_t len) {
     return out;
 }
 
-void bind_optional_endpoint(sqlite3_stmt *stmt, int ip_col, int port_col,
+bool bind_optional_endpoint(sqlite3_stmt *stmt, int ip_col, int port_col,
                             const std::optional<std::string> &endpoint_ip,
                             const std::optional<int> &endpoint_port) {
     if (endpoint_ip.has_value()) {
-        sqlite3_bind_text(stmt, ip_col, endpoint_ip->c_str(),
-                          static_cast<int>(endpoint_ip->size()),
-                          SQLITE_TRANSIENT);
-        sqlite3_bind_int(stmt, port_col, *endpoint_port);
-    } else {
-        sqlite3_bind_null(stmt, ip_col);
-        sqlite3_bind_null(stmt, port_col);
+        return sqlite3_bind_text(stmt, ip_col, endpoint_ip->c_str(),
+                                 static_cast<int>(endpoint_ip->size()),
+                                 SQLITE_TRANSIENT) == SQLITE_OK &&
+               sqlite3_bind_int(stmt, port_col, *endpoint_port) == SQLITE_OK;
     }
+    return sqlite3_bind_null(stmt, ip_col) == SQLITE_OK &&
+           sqlite3_bind_null(stmt, port_col) == SQLITE_OK;
 }
 
 std::optional<std::string> col_opt_text(sqlite3_stmt *s, int col) {
@@ -924,8 +923,11 @@ std::optional<bool> Store::is_token_active(const std::string &device_id,
         return std::nullopt;
     }
     StmtResetGuard guard(stmt_is_token_active_);
-    sqlite3_bind_text(stmt_is_token_active_, 1, device_id.c_str(),
-                      static_cast<int>(device_id.size()), SQLITE_TRANSIENT);
+    if (sqlite3_bind_text(stmt_is_token_active_, 1, device_id.c_str(),
+                          static_cast<int>(device_id.size()),
+                          SQLITE_TRANSIENT) != SQLITE_OK) {
+        return std::nullopt;
+    }
     int rc = sqlite3_step(stmt_is_token_active_);
     if (rc == SQLITE_ROW) {
         auto db_hash = col_opt_text(stmt_is_token_active_, 0).value_or("");
@@ -941,17 +943,31 @@ std::optional<bool> Store::is_token_active(const std::string &device_id,
 
 AuthResult Store::authenticate_token(std::string_view bearer_token) {
     AuthResult res;
-    if (bearer_token.empty() || stmt_authenticate_token_ == nullptr) {
+    if (bearer_token.empty()) {
+        return res;
+    }
+    if (stmt_authenticate_token_ == nullptr) {
+        res.db_error = true;
         return res;
     }
     std::string hash = sha256_hex(bearer_token);
     if (hash.empty()) {
+        res.db_error = true;
         return res;
     }
     StmtResetGuard guard(stmt_authenticate_token_);
-    sqlite3_bind_text(stmt_authenticate_token_, 1, hash.c_str(),
-                      static_cast<int>(hash.size()), SQLITE_TRANSIENT);
-    if (sqlite3_step(stmt_authenticate_token_) != SQLITE_ROW) {
+    if (sqlite3_bind_text(stmt_authenticate_token_, 1, hash.c_str(),
+                          static_cast<int>(hash.size()),
+                          SQLITE_TRANSIENT) != SQLITE_OK) {
+        res.db_error = true;
+        return res;
+    }
+    int rc = sqlite3_step(stmt_authenticate_token_);
+    if (rc == SQLITE_DONE) {
+        return res;
+    }
+    if (rc != SQLITE_ROW) {
+        res.db_error = true;
         return res;
     }
     auto db_hash = col_opt_text(stmt_authenticate_token_, 1).value_or("");
@@ -968,18 +984,31 @@ AuthResult Store::authenticate_token(std::string_view bearer_token) {
 AuthResult Store::authenticate_token_with_revision(
     std::string_view bearer_token) {
     AuthResult res;
-    if (bearer_token.empty() ||
-        stmt_authenticate_token_with_revision_ == nullptr) {
+    if (bearer_token.empty()) {
+        return res;
+    }
+    if (stmt_authenticate_token_with_revision_ == nullptr) {
+        res.db_error = true;
         return res;
     }
     std::string hash = sha256_hex(bearer_token);
     if (hash.empty()) {
+        res.db_error = true;
         return res;
     }
     StmtResetGuard guard(stmt_authenticate_token_with_revision_);
-    sqlite3_bind_text(stmt_authenticate_token_with_revision_, 1, hash.c_str(),
-                      static_cast<int>(hash.size()), SQLITE_TRANSIENT);
-    if (sqlite3_step(stmt_authenticate_token_with_revision_) != SQLITE_ROW) {
+    if (sqlite3_bind_text(stmt_authenticate_token_with_revision_, 1,
+                          hash.c_str(), static_cast<int>(hash.size()),
+                          SQLITE_TRANSIENT) != SQLITE_OK) {
+        res.db_error = true;
+        return res;
+    }
+    int rc = sqlite3_step(stmt_authenticate_token_with_revision_);
+    if (rc == SQLITE_DONE) {
+        return res;
+    }
+    if (rc != SQLITE_ROW) {
+        res.db_error = true;
         return res;
     }
     auto db_hash =
@@ -1004,18 +1033,31 @@ AuthResult Store::authenticate_token_with_revision(
 EndpointAuthResult Store::authenticate_token_for_endpoint(
     std::string_view bearer_token) {
     EndpointAuthResult res;
-    if (bearer_token.empty() ||
-        stmt_authenticate_token_for_endpoint_ == nullptr) {
+    if (bearer_token.empty()) {
+        return res;
+    }
+    if (stmt_authenticate_token_for_endpoint_ == nullptr) {
+        res.db_error = true;
         return res;
     }
     std::string hash = sha256_hex(bearer_token);
     if (hash.empty()) {
+        res.db_error = true;
         return res;
     }
     StmtResetGuard guard(stmt_authenticate_token_for_endpoint_);
-    sqlite3_bind_text(stmt_authenticate_token_for_endpoint_, 1, hash.c_str(),
-                      static_cast<int>(hash.size()), SQLITE_TRANSIENT);
-    if (sqlite3_step(stmt_authenticate_token_for_endpoint_) != SQLITE_ROW) {
+    if (sqlite3_bind_text(stmt_authenticate_token_for_endpoint_, 1,
+                          hash.c_str(), static_cast<int>(hash.size()),
+                          SQLITE_TRANSIENT) != SQLITE_OK) {
+        res.db_error = true;
+        return res;
+    }
+    int rc = sqlite3_step(stmt_authenticate_token_for_endpoint_);
+    if (rc == SQLITE_DONE) {
+        return res;
+    }
+    if (rc != SQLITE_ROW) {
+        res.db_error = true;
         return res;
     }
     auto db_hash =
@@ -1087,6 +1129,12 @@ RegisterResult Store::register_device(
         return out;
     }
     std::string tok_hash = sha256_hex(raw_tok);
+    if (tok_hash.empty()) {
+        out.http_status = 500;
+        out.error_code = "crypto_error";
+        out.error_message = "Failed to hash token";
+        return out;
+    }
     std::string_view mode_sv = endpoint_mode_to_string(endpoint_mode);
     std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
 
@@ -1110,8 +1158,13 @@ RegisterResult Store::register_device(
             out.error_message = sqlite3_errmsg(db_);
             return out;
         }
-        sqlite3_bind_text(st.stmt, 1, device_id.c_str(),
-                          static_cast<int>(device_id.size()), SQLITE_TRANSIENT);
+        if (sqlite3_bind_text(st.stmt, 1, device_id.c_str(),
+                              static_cast<int>(device_id.size()),
+                              SQLITE_TRANSIENT) != SQLITE_OK) {
+            out.error_code = "db_error";
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
         int step = sqlite3_step(st.stmt);
         if (step != SQLITE_ROW && step != SQLITE_DONE) {
             out.error_code = "db_error";
@@ -1139,17 +1192,22 @@ RegisterResult Store::register_device(
                 out.error_message = sqlite3_errmsg(db_);
                 return out;
             }
-            sqlite3_bind_text(upd.stmt, 1, tok_hash.c_str(),
-                              static_cast<int>(tok_hash.size()),
-                              SQLITE_TRANSIENT);
-            bind_optional_endpoint(upd.stmt, 2, 3, endpoint_ip, endpoint_port);
-            sqlite3_bind_text(upd.stmt, 4, mode_sv.data(),
-                              static_cast<int>(mode_sv.size()),
-                              SQLITE_TRANSIENT);
-            sqlite3_bind_int64(upd.stmt, 5, now);
-            sqlite3_bind_text(upd.stmt, 6, device_id.c_str(),
-                              static_cast<int>(device_id.size()),
-                              SQLITE_TRANSIENT);
+            if (sqlite3_bind_text(upd.stmt, 1, tok_hash.c_str(),
+                                  static_cast<int>(tok_hash.size()),
+                                  SQLITE_TRANSIENT) != SQLITE_OK ||
+                !bind_optional_endpoint(upd.stmt, 2, 3, endpoint_ip,
+                                        endpoint_port) ||
+                sqlite3_bind_text(upd.stmt, 4, mode_sv.data(),
+                                  static_cast<int>(mode_sv.size()),
+                                  SQLITE_TRANSIENT) != SQLITE_OK ||
+                sqlite3_bind_int64(upd.stmt, 5, now) != SQLITE_OK ||
+                sqlite3_bind_text(upd.stmt, 6, device_id.c_str(),
+                                  static_cast<int>(device_id.size()),
+                                  SQLITE_TRANSIENT) != SQLITE_OK) {
+                out.error_code = "db_error";
+                out.error_message = sqlite3_errmsg(db_);
+                return out;
+            }
             if (sqlite3_step(upd.stmt) != SQLITE_DONE) {
                 out.error_code = "db_error";
                 out.error_message = sqlite3_errmsg(db_);
@@ -1191,8 +1249,13 @@ RegisterResult Store::register_device(
             out.error_message = sqlite3_errmsg(db_);
             return out;
         }
-        sqlite3_bind_text(st.stmt, 1, wg_pubkey.c_str(),
-                          static_cast<int>(wg_pubkey.size()), SQLITE_TRANSIENT);
+        if (sqlite3_bind_text(st.stmt, 1, wg_pubkey.c_str(),
+                              static_cast<int>(wg_pubkey.size()),
+                              SQLITE_TRANSIENT) != SQLITE_OK) {
+            out.error_code = "db_error";
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
         int step = sqlite3_step(st.stmt);
         if (step == SQLITE_ROW) {
             out.http_status = 409;
@@ -1260,18 +1323,28 @@ RegisterResult Store::register_device(
             out.error_message = sqlite3_errmsg(db_);
             return out;
         }
-        sqlite3_bind_text(ins.stmt, 1, device_id.c_str(),
-                          static_cast<int>(device_id.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_text(ins.stmt, 2, wg_pubkey.c_str(),
-                          static_cast<int>(wg_pubkey.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_text(ins.stmt, 3, chosen_ip.c_str(),
-                          static_cast<int>(chosen_ip.size()), SQLITE_TRANSIENT);
-        bind_optional_endpoint(ins.stmt, 4, 5, endpoint_ip, endpoint_port);
-        sqlite3_bind_text(ins.stmt, 6, mode_sv.data(),
-                          static_cast<int>(mode_sv.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_text(ins.stmt, 7, tok_hash.c_str(),
-                          static_cast<int>(tok_hash.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_int64(ins.stmt, 8, now);
+        if (sqlite3_bind_text(ins.stmt, 1, device_id.c_str(),
+                              static_cast<int>(device_id.size()),
+                              SQLITE_TRANSIENT) != SQLITE_OK ||
+            sqlite3_bind_text(ins.stmt, 2, wg_pubkey.c_str(),
+                              static_cast<int>(wg_pubkey.size()),
+                              SQLITE_TRANSIENT) != SQLITE_OK ||
+            sqlite3_bind_text(ins.stmt, 3, chosen_ip.c_str(),
+                              static_cast<int>(chosen_ip.size()),
+                              SQLITE_TRANSIENT) != SQLITE_OK ||
+            !bind_optional_endpoint(ins.stmt, 4, 5, endpoint_ip,
+                                    endpoint_port) ||
+            sqlite3_bind_text(ins.stmt, 6, mode_sv.data(),
+                              static_cast<int>(mode_sv.size()),
+                              SQLITE_TRANSIENT) != SQLITE_OK ||
+            sqlite3_bind_text(ins.stmt, 7, tok_hash.c_str(),
+                              static_cast<int>(tok_hash.size()),
+                              SQLITE_TRANSIENT) != SQLITE_OK ||
+            sqlite3_bind_int64(ins.stmt, 8, now) != SQLITE_OK) {
+            out.error_code = "db_error";
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
         if (sqlite3_step(ins.stmt) != SQLITE_DONE) {
             out.error_code = "db_error";
             out.error_message = sqlite3_errmsg(db_);
@@ -1339,10 +1412,14 @@ EndpointResult Store::update_endpoint(
             return out;
         }
         StmtResetGuard guard(stmt_update_endpoint_precheck_);
-        sqlite3_bind_text(stmt_update_endpoint_precheck_, 1,
-                          auth_device_id.c_str(),
-                          static_cast<int>(auth_device_id.size()),
-                          SQLITE_TRANSIENT);
+        if (sqlite3_bind_text(stmt_update_endpoint_precheck_, 1,
+                              auth_device_id.c_str(),
+                              static_cast<int>(auth_device_id.size()),
+                              SQLITE_TRANSIENT) != SQLITE_OK) {
+            out.error_code = "db_error";
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
         int step = sqlite3_step(stmt_update_endpoint_precheck_);
         if (step != SQLITE_ROW && step != SQLITE_DONE) {
             out.error_code = "db_error";
@@ -1410,10 +1487,14 @@ EndpointResult Store::update_endpoint(
             return out;
         }
         StmtResetGuard guard(stmt_update_endpoint_select_);
-        sqlite3_bind_text(stmt_update_endpoint_select_, 1,
-                          auth_device_id.c_str(),
-                          static_cast<int>(auth_device_id.size()),
-                          SQLITE_TRANSIENT);
+        if (sqlite3_bind_text(stmt_update_endpoint_select_, 1,
+                              auth_device_id.c_str(),
+                              static_cast<int>(auth_device_id.size()),
+                              SQLITE_TRANSIENT) != SQLITE_OK) {
+            out.error_code = "db_error";
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
         int step = sqlite3_step(stmt_update_endpoint_select_);
         if (step != SQLITE_ROW && step != SQLITE_DONE) {
             out.error_code = "db_error";
@@ -1472,14 +1553,19 @@ EndpointResult Store::update_endpoint(
             return out;
         }
         StmtResetGuard guard(stmt_update_endpoint_);
-        bind_optional_endpoint(stmt_update_endpoint_, 1, 2, endpoint_ip,
-                               endpoint_port);
-        sqlite3_bind_text(stmt_update_endpoint_, 3, mode_sv.data(),
-                          static_cast<int>(mode_sv.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_int64(stmt_update_endpoint_, 4, now);
-        sqlite3_bind_text(stmt_update_endpoint_, 5, auth_device_id.c_str(),
-                          static_cast<int>(auth_device_id.size()),
-                          SQLITE_TRANSIENT);
+        if (!bind_optional_endpoint(stmt_update_endpoint_, 1, 2, endpoint_ip,
+                                    endpoint_port) ||
+            sqlite3_bind_text(stmt_update_endpoint_, 3, mode_sv.data(),
+                              static_cast<int>(mode_sv.size()),
+                              SQLITE_TRANSIENT) != SQLITE_OK ||
+            sqlite3_bind_int64(stmt_update_endpoint_, 4, now) != SQLITE_OK ||
+            sqlite3_bind_text(stmt_update_endpoint_, 5, auth_device_id.c_str(),
+                              static_cast<int>(auth_device_id.size()),
+                              SQLITE_TRANSIENT) != SQLITE_OK) {
+            out.error_code = "db_error";
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
         if (sqlite3_step(stmt_update_endpoint_) != SQLITE_DONE) {
             out.error_code = "db_error";
             out.error_message = sqlite3_errmsg(db_);
@@ -1528,8 +1614,14 @@ RemoveResult Store::remove_device(
             return out;
         }
         StmtResetGuard guard(stmt_remove_device_select_);
-        sqlite3_bind_text(stmt_remove_device_select_, 1, device_id.c_str(),
-                          static_cast<int>(device_id.size()), SQLITE_TRANSIENT);
+        if (sqlite3_bind_text(stmt_remove_device_select_, 1, device_id.c_str(),
+                              static_cast<int>(device_id.size()),
+                              SQLITE_TRANSIENT) != SQLITE_OK) {
+            out.http_status = 500;
+            out.error_code = "db_error";
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
         int step = sqlite3_step(stmt_remove_device_select_);
         if (step != SQLITE_ROW && step != SQLITE_DONE) {
             out.http_status = 500;
@@ -1573,8 +1665,14 @@ RemoveResult Store::remove_device(
             return out;
         }
         StmtResetGuard guard(stmt_remove_device_delete_);
-        sqlite3_bind_text(stmt_remove_device_delete_, 1, device_id.c_str(),
-                          static_cast<int>(device_id.size()), SQLITE_TRANSIENT);
+        if (sqlite3_bind_text(stmt_remove_device_delete_, 1, device_id.c_str(),
+                              static_cast<int>(device_id.size()),
+                              SQLITE_TRANSIENT) != SQLITE_OK) {
+            out.http_status = 500;
+            out.error_code = "db_error";
+            out.error_message = sqlite3_errmsg(db_);
+            return out;
+        }
         if (sqlite3_step(stmt_remove_device_delete_) != SQLITE_DONE) {
             out.http_status = 500;
             out.error_code = "db_error";
@@ -1676,9 +1774,12 @@ bool Store::sync_policy_revision(std::string_view policy_hash,
             if (err_msg) *err_msg = sqlite3_errmsg(db_);
             return false;
         }
-        sqlite3_bind_text(st.stmt, 1, policy_hash.data(),
-                          static_cast<int>(policy_hash.size()),
-                          SQLITE_TRANSIENT);
+        if (sqlite3_bind_text(st.stmt, 1, policy_hash.data(),
+                              static_cast<int>(policy_hash.size()),
+                              SQLITE_TRANSIENT) != SQLITE_OK) {
+            if (err_msg) *err_msg = sqlite3_errmsg(db_);
+            return false;
+        }
         if (sqlite3_step(st.stmt) != SQLITE_DONE) {
             if (err_msg) *err_msg = sqlite3_errmsg(db_);
             return false;

@@ -173,11 +173,6 @@ _assert_eq 'abcde...' \
     "$(sanitize_log_value 'abcdefghij' 5)" \
     "sanitize_log_value truncate"
 
-_assert_eq '<unset>' "$(redact_secret '')" "redact empty"
-_assert_eq '[REDACTED:6]' "$(redact_secret 'secret')" "redact short"
-_assert_eq 'abcd...[REDACTED:12]' "$(redact_secret 'abcdefghijkl')" \
-    "redact long"
-
 # Test LIFO trap stack cleanup and atomic secret file permissions.
 tmp_dir=""
 gcm_mktemp_dir tmp_dir

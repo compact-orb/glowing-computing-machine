@@ -89,9 +89,7 @@ void HttpSession::handle_read_error(const beast::error_code &ec,
         send_error(http::status::bad_request, "bad_request",
                    "Malformed HTTP request", req_id, false);
     } else {
-        beast::error_code sec;
-        socket_.shutdown(stream_protocol::socket::shutdown_both, sec);
-        socket_.close(sec);
+        close();
     }
 }
 
@@ -112,6 +110,7 @@ void HttpSession::do_read() {
                 return;
             }
             if (ec == http::error::end_of_stream) {
+                self->closed_ = true;
                 self->cancel_read_timer();
                 beast::error_code sec;
                 self->socket_.shutdown(stream_protocol::socket::shutdown_send,
@@ -347,8 +346,14 @@ void HttpSession::dispatch_authenticated_db(
             OutcomeT outcome{};
 
             if (!auth.ok) {
-                err = HttpError{http::status::unauthorized, "invalid_token",
-                                "Invalid or removed bearer token"};
+                if (auth.db_error) {
+                    err = HttpError{http::status::internal_server_error,
+                                    "db_error",
+                                    "Failed to verify bearer token"};
+                } else {
+                    err = HttpError{http::status::unauthorized, "invalid_token",
+                                    "Invalid or removed bearer token"};
+                }
             } else if (!self->limiter_.consume_device(auth.device_id)) {
                 err = HttpError{http::status::too_many_requests, "rate_limited",
                                 "Too many requests"};
@@ -517,6 +522,7 @@ HttpSession::SseUpgradeStatus HttpSession::upgrade_to_sse(
             return SseUpgradeStatus::kCacheMiss;
         }
     }
+    closed_ = true;
     auto sess = std::make_shared<SseSession>(
         std::move(socket_), hub_, cfg_, std::move(auth.device_id),
         std::move(auth.token_hash), req_id, last_event_id);
@@ -762,10 +768,7 @@ void HttpSession::send_json(http::status status, const nlohmann::json &body,
             if (keep_alive) {
                 self->do_read();
             } else {
-                beast::error_code sec;
-                self->socket_.shutdown(stream_protocol::socket::shutdown_both,
-                                       sec);
-                self->socket_.close(sec);
+                self->close();
             }
         });
 }
