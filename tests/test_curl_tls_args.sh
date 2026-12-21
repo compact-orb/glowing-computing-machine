@@ -97,10 +97,10 @@ done
     unset GCM_CURL_CA_FILE GCM_CURL_FORCE_IPV4 GCM_CURL_INTERFACE \
         GCM_CURL_RESOLVE WS_CURL_CA_FILE WS_CURL_FORCE_IPV4 \
         WS_CURL_INTERFACE WS_CURL_RESOLVE
-    WS_CURL_FORCE_IPV4=1
-    WS_CURL_CA_FILE="/tmp/ws.crt"
-    WS_CURL_INTERFACE="eth0"
-    WS_CURL_RESOLVE="api.test:443:198.51.100.1"
+    export WS_CURL_FORCE_IPV4=1
+    export WS_CURL_CA_FILE="/tmp/ws.crt"
+    export WS_CURL_INTERFACE="eth0"
+    export WS_CURL_RESOLVE="api.test:443:198.51.100.1"
     args=(--silent)
     curl_common_args args "https://api.test/Session"
     exp=$'--silent\n--proto\n=https\n--tlsv1.3\n--ipv4\n--cacert\n/tmp/ws.crt'
@@ -112,10 +112,10 @@ done
     fi
 
     # GCM_CURL_* takes precedence over WS_CURL_* (including FORCE_IPV4=0).
-    GCM_CURL_FORCE_IPV4=0
-    GCM_CURL_CA_FILE="/tmp/gcm.crt"
-    GCM_CURL_INTERFACE="wg0"
-    GCM_CURL_RESOLVE="ctl.test:443:198.51.100.2"
+    export GCM_CURL_FORCE_IPV4=0
+    export GCM_CURL_CA_FILE="/tmp/gcm.crt"
+    export GCM_CURL_INTERFACE="wg0"
+    export GCM_CURL_RESOLVE="ctl.test:443:198.51.100.2"
     args=()
     curl_common_args args "http://127.0.0.1:8080/v1/events"
     exp=$'--cacert\n/tmp/gcm.crt\n--interface\nwg0\n--resolve'

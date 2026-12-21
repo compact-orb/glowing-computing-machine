@@ -1102,8 +1102,10 @@ _p2p_unregister_impl() {
         local ctrl_sec bearer_tok
         _p2p_read_secret_file "${cfg_dir}/control.secret" ctrl_sec
         _p2p_read_secret_file "${cfg_dir}/p2p.token" bearer_tok
+        # shellcheck disable=SC2034
         local GCM_CURL_FORCE_IPV4=0
         if [[ "$(gcm_runtime_mode)" == "direct_wan" ]]; then
+            # shellcheck disable=SC2034
             GCM_CURL_FORCE_IPV4=1
         fi
         local tmp_dir tmp_trap="" resp_f hdr_f req_id

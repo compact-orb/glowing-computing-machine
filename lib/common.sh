@@ -515,6 +515,7 @@ generate_uuid() {
     printf '%s\n' "${_gu_uuid}"
 }
 
+# shellcheck disable=SC2120
 strip_ansi() {
     # Strip 7-bit/8-bit OSC, DCS/SOS/PM/APC, CSI, and 2-byte/nF ESC sequences,
     # then drop remaining C0 (except \t and \n) and DEL. Without --utf8, also
