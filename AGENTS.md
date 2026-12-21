@@ -54,9 +54,20 @@ Sibling checkouts may exist alongside this repo at `../<repo>`:
 - Fast unprivileged local checks:
   ```bash
   ./tests/lint.sh
+  ./tests/test_curl_tls_args.sh
   ./tests/unit_hashed_cidr.sh
+  ./tests/test_delta_fingerprints.sh
   ./tests/test_windscribe_api.sh
   ./tests/test_p2p_control.sh
+  ./tests/test_sse_bounds.sh
+  ./tests/test_lock_contention.sh
+  ./tests/test_rule_del_batch.sh
+  ./tests/test_ipv4_host_mask_outvar.sh
+  ./tests/test_status_doctor_jq.sh
+  ./tests/test_unbound_dns.sh
+  ./tests/test_apps_pf.sh
+  ./tests/test_makefile_install.sh
+  ./tests/test_ws_provision_and_reconcile.sh
   ```
 - Full Linux test suite (requires `shellcheck`, `shfmt`, `g++`/`clang++`, `nlohmann-json`, SQLite, OpenSSL, and Boost):
   ```bash
