@@ -436,7 +436,7 @@ ws_select_node() {
     local out_file="${6:?missing out file}"
     local inv_dir="${7:-}"
 
-    local tmp_dir="" pmap_f="" locs_f="" srvs_f=""
+    local tmp_dir="" tmp_trap="" pmap_f="" locs_f="" srvs_f=""
     if [[ -n "${inv_dir}" ]]; then
         pmap_f="${inv_dir}/portmap.json"
         locs_f="${inv_dir}/locs.json"
@@ -444,7 +444,7 @@ ws_select_node() {
         [[ -r "${pmap_f}" && -r "${locs_f}" && -r "${srvs_f}" ]] ||
             die "Pre-fetched inventory directory missing required JSON files."
     else
-        gcm_mktemp_dir tmp_dir
+        gcm_mktemp_dir tmp_dir tmp_trap
         pmap_f="${tmp_dir}/portmap.json"
         locs_f="${tmp_dir}/locs.json"
         srvs_f="${tmp_dir}/srvs.json"
@@ -584,7 +584,7 @@ ws_select_node() {
         die "Invalid srv_ipv6 from API: $(sanitize_log_value "${sel_sv6}")"
     if [[ -n "${tmp_dir}" ]]; then
         force_remove "${tmp_dir}"
-        gcm_pop_trap
+        gcm_disarm_trap "${tmp_trap}"
     fi
 }
 
@@ -674,8 +674,8 @@ ws_fetch_awg_params() {
         _ws_fa_fail "${_fa_errvar}" "invalid session token"
         return 1
     fi
-    local tmp_dir raw_f
-    if ! gcm_mktemp_dir tmp_dir; then
+    local tmp_dir tmp_trap="" raw_f
+    if ! gcm_mktemp_dir tmp_dir tmp_trap; then
         _ws_fa_fail "${_fa_errvar}" "failed to create temp directory"
         return 1
     fi
@@ -685,7 +685,7 @@ ws_fetch_awg_params() {
         --data-urlencode "amneziawg_version=${WS_AWG_VER}")" || rc=$?
     if ((rc != 0)); then
         force_remove "${tmp_dir}"
-        gcm_pop_trap
+        gcm_disarm_trap "${tmp_trap}"
         _ws_fa_fail "${_fa_errvar}" "curl exit ${rc}, HTTP ${hc:-000}"
         return 1
     fi
@@ -694,7 +694,7 @@ ws_fetch_awg_params() {
         "${raw_f}" 2>/dev/null || printf 'parse_err')"
     if [[ "${ec}" == "parse_err" ]]; then
         force_remove "${tmp_dir}"
-        gcm_pop_trap
+        gcm_disarm_trap "${tmp_trap}"
         _ws_fa_fail "${_fa_errvar}" "invalid JSON (HTTP ${hc:-000})"
         return 1
     fi
@@ -704,7 +704,7 @@ ws_fetch_awg_params() {
             "${_WS_JQ_STRIP_CTRL} (.errorMessage // \"error\") | strip_ctrl" \
             "${raw_f}" 2>/dev/null || printf 'error')"
         force_remove "${tmp_dir}"
-        gcm_pop_trap
+        gcm_disarm_trap "${tmp_trap}"
         _ws_fa_fail "${_fa_errvar}" "API error ${ec}: ${em}"
         return 1
     fi
@@ -776,7 +776,7 @@ ws_fetch_awg_params() {
         )
     ' "${raw_f}" >"${parsed_f}" 2>/dev/null; then
         force_remove "${tmp_dir}"
-        gcm_pop_trap
+        gcm_disarm_trap "${tmp_trap}"
         _ws_fa_fail "${_fa_errvar}" "no valid AmneziaWG presets returned"
         return 1
     fi
@@ -794,7 +794,7 @@ ws_fetch_awg_params() {
 
     if ! [[ "${count}" =~ ^[0-9]+$ ]] || ((count < 1)); then
         force_remove "${tmp_dir}"
-        gcm_pop_trap
+        gcm_disarm_trap "${tmp_trap}"
         _ws_fa_fail "${_fa_errvar}" "no valid AmneziaWG presets returned"
         return 1
     fi
@@ -805,13 +805,13 @@ ws_fetch_awg_params() {
         '{awg_version: $ver, fetched_at: $ts, params: .params}' \
         "${parsed_f}" >"${_fa_out}"; then
         force_remove "${tmp_dir}"
-        gcm_pop_trap
+        gcm_disarm_trap "${tmp_trap}"
         _ws_fa_fail "${_fa_errvar}" "failed to write normalized presets"
         return 1
     fi
 
     force_remove "${tmp_dir}"
-    gcm_pop_trap
+    gcm_disarm_trap "${tmp_trap}"
     if [[ -n "${_fa_errvar}" ]]; then
         printf -v "${_fa_errvar}" '%s' ""
     fi
@@ -966,8 +966,8 @@ ws_resolve_awg_preset() {
     local pre_presets="${7:-}"
     local pre_meta="${8:-}"
 
-    local tmp_dir presets_f meta_f
-    gcm_mktemp_dir tmp_dir
+    local tmp_dir tmp_trap="" presets_f meta_f
+    gcm_mktemp_dir tmp_dir tmp_trap
     if [[ -n "${pre_presets}" && -r "${pre_presets}" &&
         -n "${pre_meta}" && -r "${pre_meta}" ]]; then
         presets_f="${pre_presets}"
@@ -1154,7 +1154,7 @@ ws_resolve_awg_preset() {
         }' --args "${ovr_keys[@]}" >"${out_json}"
     set_permissions 0600 "${out_json}"
     force_remove "${tmp_dir}"
-    gcm_pop_trap
+    gcm_disarm_trap "${tmp_trap}"
 }
 
 ws_list_awg_presets() {
@@ -1176,13 +1176,13 @@ ws_list_awg_presets() {
     [[ -n "${SESSION_AUTH_HASH}" ]] ||
         die "Not logged in; run 'gcm login' or 'gcm p2p login'."
 
-    local tmp_dir presets_f fetch_err=""
-    gcm_mktemp_dir tmp_dir
+    local tmp_dir tmp_trap="" presets_f fetch_err=""
+    gcm_mktemp_dir tmp_dir tmp_trap
     presets_f="${tmp_dir}/presets.json"
     if ! ws_fetch_awg_params "${SESSION_AUTH_HASH}" "${presets_f}" \
         fetch_err; then
         force_remove "${tmp_dir}"
-        gcm_pop_trap
+        gcm_disarm_trap "${tmp_trap}"
         die "Failed to fetch AmneziaWG presets (${fetch_err})."
     fi
     with_flock "${state_dir}/awg_presets.lock" \
@@ -1230,12 +1230,12 @@ ws_list_awg_presets() {
         ' "${eff_f}"
     fi
     force_remove "${tmp_dir}"
-    gcm_pop_trap
+    gcm_disarm_trap "${tmp_trap}"
 }
 
 ws_myip() {
-    local tmp_dir
-    gcm_mktemp_dir tmp_dir
+    local tmp_dir tmp_trap=""
+    gcm_mktemp_dir tmp_dir tmp_trap
     local body="${tmp_dir}/myip.json"
     local rc=0 hc=""
     hc="$(ws_http_call GET "MyIp" "0" "${body}" "$@")" || rc=$?
@@ -1245,7 +1245,7 @@ ws_myip() {
     is_valid_ipv4 "${ip}" ||
         die "Failed to obtain valid public IP from Windscribe MyIp."
     force_remove "${tmp_dir}"
-    gcm_pop_trap
+    gcm_disarm_trap "${tmp_trap}"
     printf '%s\n' "${ip}"
 }
 
@@ -1269,8 +1269,8 @@ ws_list_locations() {
         return 0
     fi
 
-    local tmp_dir pmap_f locs_f srvs_f
-    gcm_mktemp_dir tmp_dir
+    local tmp_dir tmp_trap="" pmap_f locs_f srvs_f
+    gcm_mktemp_dir tmp_dir tmp_trap
     pmap_f="${tmp_dir}/portmap.json"
     locs_f="${tmp_dir}/locations.json"
     srvs_f="${tmp_dir}/servers.json"
@@ -1369,7 +1369,7 @@ ws_list_locations() {
     '
 
     force_remove "${tmp_dir}"
-    gcm_pop_trap
+    gcm_disarm_trap "${tmp_trap}"
 }
 
 _ws_run_with_locks() {
@@ -1426,8 +1426,8 @@ ws_login_interactive() {
     _ws_tty_prompt "Windscribe password: " 1 password
     [[ -n "${password}" ]] || die "Password cannot be empty."
 
-    local tmp_dir
-    gcm_mktemp_dir tmp_dir
+    local tmp_dir tmp_trap=""
+    gcm_mktemp_dir tmp_dir tmp_trap
     local auth_f="${tmp_dir}/auth_token.json"
     local sess_f="${tmp_dir}/session.json"
     local two_fa="" tries_708=0
@@ -1565,7 +1565,7 @@ ws_login_interactive() {
         _ws_login_commit "${config_dir}" "${state_dir}" "${stage_dir}"
 
     force_remove "${tmp_dir}"
-    gcm_pop_trap
+    gcm_disarm_trap "${tmp_trap}"
     log_info "Login succeeded (is_premium=${WS_IS_PREMIUM}, dir=${config_dir})."
 }
 
@@ -1578,8 +1578,8 @@ ws_logout_session() {
         if ((GCM_DRY_RUN == 1)); then
             log_info "Dry-run: would call DELETE Session"
         else
-            local tmp_dir body rc=0 hc=""
-            gcm_mktemp_dir tmp_dir
+            local tmp_dir tmp_trap="" body rc=0 hc=""
+            gcm_mktemp_dir tmp_dir tmp_trap
             body="${tmp_dir}/logout.json"
             hc="$(ws_http_call DELETE "Session" "${SESSION_AUTH_HASH}" \
                 "${body}")" || rc=$?
@@ -1607,7 +1607,7 @@ ws_logout_session() {
                 fi
             fi
             force_remove "${tmp_dir}"
-            gcm_pop_trap
+            gcm_disarm_trap "${tmp_trap}"
         fi
     fi
 
