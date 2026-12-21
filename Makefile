@@ -26,7 +26,8 @@ SHELL_TESTS := \
 	./tests/test_status_doctor_jq.sh \
 	./tests/test_unbound_dns.sh \
 	./tests/test_apps_pf.sh \
-	./tests/test_makefile_install.sh
+	./tests/test_makefile_install.sh \
+	./tests/test_ws_provision_and_reconcile.sh
 SYSTEMD_UNITS := \
 	systemd/gcm-app@.service \
 	systemd/gcm-boot-killswitch.service \

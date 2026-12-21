@@ -1,0 +1,364 @@
+# shellcheck shell=bash
+# Shared Windscribe tunnel provisioning pipeline and outer device setup.
+
+[[ -n "${_GCM_WS_PROVISION_LOADED:-}" ]] && return 0
+readonly _GCM_WS_PROVISION_LOADED=1
+
+if [[ -z "${GCM_LIB_DIR:-}" ]]; then
+    _gcm_wsp_self="$(realpath "${BASH_SOURCE[0]}")"
+    GCM_LIB_DIR="${_gcm_wsp_self%/*}"
+    unset _gcm_wsp_self
+fi
+# shellcheck source=../lib/wg_link.sh
+source "${GCM_LIB_DIR}/wg_link.sh"
+
+# Fetch Windscribe inventory/init/node and resolve AmneziaWG preset (if needed).
+# Args:
+#   1: session_hash  2: pub_key      3: device_id    4: location
+#   5: require_p2p   6: ws_port      7: state_dir    8: tmp_dir
+#   9: node_out     10: init_out    11: awg_out_var 12: inv_dir
+#  13: reuse_inv    14: pre_init    15: extra_wait_pid
+ws_provision_fetch_tunnel() {
+    local _wpf_session="${1:?missing session hash}"
+    local _wpf_pub="${2:?missing pubkey}"
+    local _wpf_dev_id="${3:-}"
+    local _wpf_loc="${4:-}"
+    local _wpf_req_p2p="${5:-0}"
+    local _wpf_port="${6:-}"
+    local _wpf_state_dir="${7:?missing state dir}"
+    local _wpf_tmp_dir="${8:?missing tmp dir}"
+    local _wpf_node_out="${9:?missing node out}"
+    local _wpf_init_out="${10:?missing init out}"
+    local _wpf_awg_var="${11:-}"
+    local _wpf_inv_dir="${12:-${_wpf_tmp_dir}/inv}"
+    local _wpf_reuse_inv="${13:-0}"
+    local _wpf_pre_init="${14:-}"
+    local _wpf_extra_pid="${15:-}"
+
+    local _wpf_proto="${WS_PROTOCOL:-wireguard}"
+    local _wpf_awg_path=""
+    if [[ -n "${_wpf_awg_var}" ]]; then
+        _wpf_awg_path="${!_wpf_awg_var:-}"
+    fi
+    local _wpf_need_awg=0 _wpf_awg_st="" _wpf_awg_pre="" _wpf_awg_meta=""
+    if [[ "${_wpf_proto}" == "amneziawg" &&
+        (-z "${_wpf_awg_path}" || ! -r "${_wpf_awg_path}") ]]; then
+        _awg_preflight
+        _wpf_need_awg=1
+        [[ -n "${_wpf_awg_path}" ]] ||
+            _wpf_awg_path="${_wpf_tmp_dir}/next_awg.json"
+    fi
+
+    if ((_wpf_reuse_inv == 1)); then
+        if [[ -n "${_wpf_pre_init}" && -r "${_wpf_pre_init}" ]]; then
+            if [[ "${_wpf_pre_init}" != "${_wpf_init_out}" ]]; then
+                copy_file "${_wpf_pre_init}" "${_wpf_init_out}"
+            fi
+        else
+            ws_wg_init "${_wpf_session}" "${_wpf_pub}" "${_wpf_dev_id}" 0 \
+                "${_wpf_init_out}"
+        fi
+        ws_select_node "${_wpf_session}" "${_wpf_loc}" "${_wpf_req_p2p}" \
+            "${WS_IS_PREMIUM:-0}" "${_wpf_port}" "${_wpf_node_out}" \
+            "${_wpf_inv_dir}"
+    else
+        if ((_wpf_need_awg == 1)); then
+            _wpf_awg_st="${_wpf_state_dir}"
+            _wpf_awg_pre="${_wpf_tmp_dir}/awg_presets.json"
+            _wpf_awg_meta="${_wpf_tmp_dir}/awg_meta.txt"
+        fi
+        ws_prefetch_tunnel_api "${_wpf_session}" "${_wpf_inv_dir}" \
+            "${_wpf_pub}" "${_wpf_dev_id}" "${_wpf_init_out}" \
+            "${_wpf_awg_st}" "${_wpf_awg_pre}" "${_wpf_awg_meta}" \
+            "${_wpf_extra_pid}"
+        ws_select_node "${_wpf_session}" "${_wpf_loc}" "${_wpf_req_p2p}" \
+            "${WS_IS_PREMIUM:-0}" "${_wpf_port}" "${_wpf_node_out}" \
+            "${_wpf_inv_dir}"
+    fi
+
+    if ((_wpf_need_awg == 1)); then
+        local _wpf_hint
+        _wpf_hint="$(jq -r '.amneziawg_config_id // ""' "${_wpf_node_out}")"
+        ws_resolve_awg_preset "${_wpf_session}" "${_wpf_state_dir}" \
+            "${WS_AWG_PRESET:-}" "${_wpf_hint}" "${_wpf_awg_path}" 1 \
+            "${_wpf_awg_pre}" "${_wpf_awg_meta}"
+    fi
+
+    if [[ -n "${_wpf_awg_var}" ]]; then
+        printf -v "${_wpf_awg_var}" '%s' "${_wpf_awg_path}"
+    fi
+}
+
+_ws_provision_die_field() {
+    local ctx="$1" field="$2" raw_val="${3:-}" has_val="${4:-0}"
+    local safe_val=""
+    if ((has_val == 1)); then
+        safe_val="$(sanitize_log_value "${raw_val}")"
+    fi
+    case "${ctx}" in
+    inet)
+        if ((has_val == 1)); then
+            die "Invalid ${field} from API: ${safe_val}"
+        elif [[ "${field}" == "PresharedKey" ]]; then
+            die "Invalid PresharedKey from WgConfigs/init."
+        else
+            die "Invalid ${field} from API."
+        fi
+        ;;
+    p2p)
+        if ((has_val == 1)); then
+            die "Invalid P2P ${field}: ${safe_val}"
+        elif [[ "${field}" == "PresharedKey" ]]; then
+            die "Invalid P2P PresharedKey from WgConfigs/init."
+        else
+            die "Invalid P2P ${field} from API."
+        fi
+        ;;
+    *)
+        if ((has_val == 1)); then
+            die "Invalid ${field} for ${ctx}: ${safe_val}"
+        else
+            die "Invalid ${field} for ${ctx}."
+        fi
+        ;;
+    esac
+}
+
+# Parse and validate Windscribe node/init/AWG JSON, derive hashed IPs and MTU.
+# Args:
+#   1: out_assoc_var 2: node_json 3: init_json 4: pub_key
+#   5: fwmark        6: awg_json  7: allow_v6  8: dns_mode (any|ipv4|none)
+#   9: err_ctx (inet|p2p|"app '<name>'")
+ws_provision_parse_tunnel() {
+    local -n _wsp_out="${1:?missing out assoc var}"
+    local _wsp_node="${2:?missing node json}"
+    local _wsp_init="${3:?missing init json}"
+    local _wsp_pub="${4:-}"
+    local _wsp_mark="${5:-0x51801}"
+    local _wsp_awg="${6:-}"
+    local _wsp_allow_v6="${7:-0}"
+    local _wsp_dns_mode="${8:-none}"
+    local _wsp_ctx="${9:-inet}"
+
+    local _wsp_proto="${WS_PROTOCOL:-wireguard}"
+    local _wsp_ep _wsp_port _wsp_key _wsp_srv_v6 _wsp_dns="" _wsp_psk
+    local _wsp_cidr_v4 _wsp_cidr_v6="" _wsp_ip_v4 _wsp_ip_v6="" _wsp_s4=0
+    local _wsp_mtu _wsp_allowed="0.0.0.0/0" _wsp_eff_v6=0
+
+    _wsp_ep="$(jq -r '.endpoint_ip // empty' "${_wsp_node}")"
+    _wsp_port="$(jq -r '.port // empty' "${_wsp_node}")"
+    _wsp_key="$(jq -r '.wg_pubkey // empty' "${_wsp_node}")"
+    if [[ "${_wsp_proto}" == "amneziawg" && -n "${_wsp_awg}" &&
+        -r "${_wsp_awg}" ]]; then
+        _wsp_s4="$(jq -r '.s4 // 0' "${_wsp_awg}")"
+    fi
+
+    is_valid_ipv4 "${_wsp_ep}" ||
+        _ws_provision_die_field "${_wsp_ctx}" "endpoint_ip" "${_wsp_ep}" 1
+    is_valid_port "${_wsp_port}" ||
+        _ws_provision_die_field "${_wsp_ctx}" "port" "${_wsp_port}" 1
+    is_valid_b64_key "${_wsp_key}" ||
+        _ws_provision_die_field "${_wsp_ctx}" "wg_pubkey" "" 0
+
+    if ((_wsp_allow_v6 == 1)); then
+        _wsp_srv_v6="$(jq -r '.srv_ipv6 // 0' "${_wsp_node}")"
+        [[ "${_wsp_srv_v6}" =~ ^[01]$ ]] ||
+            _ws_provision_die_field "${_wsp_ctx}" "srv_ipv6" "${_wsp_srv_v6}" 1
+    else
+        _wsp_srv_v6=0
+    fi
+
+    if [[ "${_wsp_dns_mode}" != "none" ]]; then
+        _wsp_dns="$(jq -r '.data.config.DNS // "10.255.255.1"' "${_wsp_init}")"
+        _wsp_dns="${_wsp_dns%%,*}"
+        [[ -n "${_wsp_dns}" ]] || _wsp_dns="10.255.255.1"
+        if [[ "${_wsp_dns_mode}" == "any" && "${_wsp_dns}" == *:* ]]; then
+            local _wsp_u
+            ipv6_expand_bytes "${_wsp_dns}" _wsp_u ||
+                _ws_provision_die_field "${_wsp_ctx}" "DNS IPv6" "${_wsp_dns}" 1
+        elif [[ "${_wsp_dns_mode}" == "any" ]]; then
+            is_valid_ipv4 "${_wsp_dns}" ||
+                _ws_provision_die_field "${_wsp_ctx}" "DNS IPv4" "${_wsp_dns}" 1
+        else
+            is_valid_ipv4 "${_wsp_dns}" ||
+                _ws_provision_die_field "${_wsp_ctx}" "DNS" "${_wsp_dns}" 1
+        fi
+    fi
+
+    _wsp_psk="$(jq -r '.data.config.PresharedKey // empty' "${_wsp_init}")"
+    is_valid_b64_key "${_wsp_psk}" ||
+        _ws_provision_die_field "${_wsp_ctx}" "PresharedKey" "" 0
+
+    [[ -n "${_wsp_pub}" ]] || die "Missing WireGuard public key."
+    _wsp_cidr_v4="$(jq -r '.data.config.HashedCIDR[0]' "${_wsp_init}")"
+    _wsp_ip_v4="$(derive_hashed_ip "${_wsp_pub}" "${_wsp_cidr_v4}")"
+    _wsp_mtu="$(wg_compute_outer_mtu "${_wsp_ep}" "${_wsp_mark}" "${_wsp_s4}")"
+
+    if ((_wsp_allow_v6 == 1 && _wsp_srv_v6 == 1)); then
+        if ((_wsp_mtu < _GCM_MIN_MTU)); then
+            log_warn "ws-inet outer MTU ${_wsp_mtu} < ${_GCM_MIN_MTU}" \
+                "(AWG S4=${_wsp_s4}); disabling IPv6 on ws-inet (RFC 8200)."
+        else
+            _wsp_cidr_v6="$(jq -r '.data.config.HashedCIDRv6[0] // empty' \
+                "${_wsp_init}")"
+            if [[ -n "${_wsp_cidr_v6}" ]]; then
+                _wsp_ip_v6="$(derive_hashed_ip "${_wsp_pub}" "${_wsp_cidr_v6}")"
+                _wsp_allowed="0.0.0.0/0, ::/0"
+                _wsp_eff_v6=1
+            fi
+        fi
+    fi
+
+    _wsp_out=(
+        ["ep_ip"]="${_wsp_ep}"
+        ["ep_port"]="${_wsp_port}"
+        ["peer_key"]="${_wsp_key}"
+        ["psk"]="${_wsp_psk}"
+        ["dns"]="${_wsp_dns}"
+        ["cidr_v4"]="${_wsp_cidr_v4}"
+        ["ip_v4"]="${_wsp_ip_v4}"
+        ["ip_v6"]="${_wsp_ip_v6}"
+        ["effective_v6"]="${_wsp_eff_v6}"
+        ["awg_s4"]="${_wsp_s4}"
+        ["outer_mtu"]="${_wsp_mtu}"
+        ["allowed_ips"]="${_wsp_allowed}"
+    )
+}
+
+_configure_ws_inet_dev() {
+    local cfg_dir="$1"
+    local node_json="$2"
+    local init_json="$3"
+    local awg_json="${4:-}"
+
+    local proto="${WS_PROTOCOL:-wireguard}"
+    local pub_inet=""
+    [[ -r "${cfg_dir}/wg_inet.pub" ]] && pub_inet="$(<"${cfg_dir}/wg_inet.pub")"
+
+    local -A prov=()
+    ws_provision_parse_tunnel prov "${node_json}" "${init_json}" \
+        "${pub_inet}" "${MARK_INET}" "${awg_json}" 1 "any" "inet"
+
+    local psk_file="${cfg_dir}/wg_inet.psk"
+    write_file_atomic "${psk_file}" "0600" "${prov[psk]}"$'\n'
+
+    if command -v sysctl >/dev/null 2>&1; then
+        sysctl -w net.ipv4.conf.all.src_valid_mark=1 >/dev/null 2>&1 || true
+    fi
+
+    if _wg_link_exists "${GCM_IF_INET}"; then
+        local cur_kind
+        cur_kind="$(_wg_link_kind "${GCM_IF_INET}")"
+        if [[ "${cur_kind}" != "${proto}" ]]; then
+            _run_ip link del "${GCM_IF_INET}"
+            _run_ip link add "${GCM_IF_INET}" type "${proto}"
+        elif [[ "${proto}" == "wireguard" ]]; then
+            local _old_peer
+            while IFS= read -r _old_peer; do
+                [[ -n "${_old_peer}" &&
+                    "${_old_peer}" != "${prov[peer_key]}" ]] &&
+                    _run_wg set "${GCM_IF_INET}" peer "${_old_peer}" \
+                        remove || true
+            done < <(_run_wg show "${GCM_IF_INET}" peers 2>/dev/null || true)
+        fi
+    else
+        _run_ip link add "${GCM_IF_INET}" type "${proto}"
+    fi
+    _apply_outer_wg_link "${GCM_IF_INET}" "${proto}" "${MARK_INET}" \
+        "${cfg_dir}/wg_inet.key" "${psk_file}" "${prov[peer_key]}" \
+        "${prov[ep_ip]}" "${prov[ep_port]}" "${prov[allowed_ips]}" \
+        "${awg_json}"
+
+    _run_ip -4 addr flush dev "${GCM_IF_INET}" 2>/dev/null || true
+    _run_ip -6 addr flush dev "${GCM_IF_INET}" scope global \
+        2>/dev/null || true
+    _run_ip -4 addr add "${prov[ip_v4]}" dev "${GCM_IF_INET}"
+    if [[ -n "${prov[ip_v6]}" ]]; then
+        _run_ip -6 addr add "${prov[ip_v6]}" dev "${GCM_IF_INET}"
+    fi
+    _run_ip link set "${GCM_IF_INET}" mtu "${prov[outer_mtu]}" up
+
+    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+        "${prov[ep_ip]}" "${prov[ep_port]}" "${prov[peer_key]}" \
+        "${prov[effective_v6]}" "${prov[dns]}" "${prov[ip_v4]}" \
+        "${prov[ip_v6]}" "${prov[cidr_v4]}" "${prov[outer_mtu]}"
+}
+
+_configure_ws_p2p_dev() {
+    local p2p_cfg_dir="$1"
+    local node_json="$2"
+    local init_json="$3"
+    local awg_json="${4:-}"
+
+    local proto="${WS_PROTOCOL:-wireguard}"
+    local pub_p2p=""
+    [[ -r "${p2p_cfg_dir}/wg_inet.pub" ]] &&
+        pub_p2p="$(<"${p2p_cfg_dir}/wg_inet.pub")"
+
+    local -A prov=()
+    ws_provision_parse_tunnel prov "${node_json}" "${init_json}" \
+        "${pub_p2p}" "${MARK_P2P}" "${awg_json}" 0 "none" "p2p"
+
+    local psk_file="${p2p_cfg_dir}/wg_inet.psk"
+    write_file_atomic "${psk_file}" "0600" "${prov[psk]}"$'\n'
+
+    create_directory /run/netns
+    if ! nsenter --net="/run/netns/${GCM_P2P_NS}" -- true 2>/dev/null; then
+        force_remove "/run/netns/${GCM_P2P_NS}"
+        _run_ip netns add "${GCM_P2P_NS}"
+    fi
+    _ns_ip "${GCM_P2P_NS}" link set lo up
+
+    _ns_ip "${GCM_P2P_NS}" link del "${GCM_IF_WSP2P}" 2>/dev/null || true
+    _run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
+    _run_ip link add "${GCM_IF_WSP2P}" type "${proto}"
+    _apply_outer_wg_link "${GCM_IF_WSP2P}" "${proto}" "${MARK_P2P}" \
+        "${p2p_cfg_dir}/wg_inet.key" "${psk_file}" "${prov[peer_key]}" \
+        "${prov[ep_ip]}" "${prov[ep_port]}" "0.0.0.0/0" "${awg_json}"
+    _run_ip link set "${GCM_IF_WSP2P}" netns "${GCM_P2P_NS}"
+    _ns_ip "${GCM_P2P_NS}" addr add "${prov[ip_v4]}" dev "${GCM_IF_WSP2P}"
+    _ns_ip "${GCM_P2P_NS}" link set "${GCM_IF_WSP2P}" \
+        mtu "${prov[outer_mtu]}" up
+    _ns_ip "${GCM_P2P_NS}" route replace default dev "${GCM_IF_WSP2P}"
+
+    printf '%s|%s|%s|%s|%s|%s\n' \
+        "${prov[ep_ip]}" "${prov[ep_port]}" "${prov[peer_key]}" \
+        "${prov[ip_v4]}" "${prov[cidr_v4]}" "${prov[outer_mtu]}"
+}
+
+_init_ws_p2p_transport() {
+    local cfg_dir="$1"
+    local tmp_dir="$2"
+    local _out_line="$3"
+    local awg_json="${4:-}"
+    local inv_dir="${5:-}"
+    local pre_init_p2p="${6:-}"
+    local p2p_cfg="${cfg_dir}/p2p"
+    config_load_auth "${p2p_cfg}"
+    [[ -n "${SESSION_AUTH_HASH}" && -r "${p2p_cfg}/wg_inet.key" ]] ||
+        die "WS_P2P_ENABLED=1 requires P2P Windscribe auth;" \
+            "run 'gcm p2p login'."
+
+    local node_p2p="${tmp_dir}/node_p2p.json"
+    local init_p2p="${tmp_dir}/init_p2p.json"
+    local reuse_inv=0
+    if [[ -n "${inv_dir}" ]]; then
+        reuse_inv=1
+    else
+        inv_dir="${tmp_dir}/inv_p2p"
+    fi
+
+    ws_provision_fetch_tunnel "${SESSION_AUTH_HASH}" \
+        "$(<"${p2p_cfg}/wg_inet.pub")" "${DEVICE_ID_INET}" \
+        "${WS_P2P_LOCATION}" 1 "${WS_PORT}" "${GCM_STATE_DIR}" "${tmp_dir}" \
+        "${node_p2p}" "${init_p2p}" awg_json "${inv_dir}" "${reuse_inv}" \
+        "${pre_init_p2p}"
+
+    local line
+    line="$(
+        gcm_init_traps
+        _configure_ws_p2p_dev "${p2p_cfg}" "${node_p2p}" "${init_p2p}" \
+            "${awg_json}"
+    )"
+    printf -v "${_out_line}" '%s' "${line}"
+}

@@ -1,0 +1,654 @@
+# shellcheck shell=bash
+# Low-level WireGuard/AmneziaWG link primitives, MTU helpers, and CIDR checks.
+
+[[ -n "${_GCM_WG_LINK_LOADED:-}" ]] && return 0
+readonly _GCM_WG_LINK_LOADED=1
+
+if [[ -z "${GCM_LIB_DIR:-}" ]]; then
+    _gcm_wgl_self="$(realpath "${BASH_SOURCE[0]}")"
+    GCM_LIB_DIR="${_gcm_wgl_self%/*}"
+    unset _gcm_wgl_self
+fi
+# shellcheck source=../lib/routing_fw.sh
+source "${GCM_LIB_DIR}/routing_fw.sh"
+
+# shellcheck disable=SC2034
+readonly GCM_P2P_NS="ns_p2p"
+# shellcheck disable=SC2034
+readonly GCM_IF_INET="ws-inet"
+# shellcheck disable=SC2034
+readonly GCM_IF_WSP2P="ws-p2p"
+# shellcheck disable=SC2034
+readonly GCM_IF_P2P="wg-p2p"
+readonly _GCM_WG_OVERHEAD=80
+readonly _GCM_MIN_MTU=1280
+
+_ipv4_cidrs_overlap() {
+    local c1="$1" c2="$2"
+    [[ "${c1}" == */* ]] || c1="${c1}/32"
+    [[ "${c2}" == */* ]] || c2="${c2}/32"
+    local ip1="${c1%/*}" p1="${c1#*/}"
+    local ip2="${c2%/*}" p2="${c2#*/}"
+    local i1 i2
+    ipv4_to_int "${ip1}" i1 || return 1
+    ipv4_to_int "${ip2}" i2 || return 1
+    local min_p=$((10#${p1} < 10#${p2} ? 10#${p1} : 10#${p2}))
+    if ((min_p == 0)); then
+        return 0
+    fi
+    local host_mask
+    ipv4_host_mask "${min_p}" host_mask
+    local mask=$(((~host_mask) & 0xFFFFFFFF))
+    (((i1 & mask) == (i2 & mask)))
+}
+
+wg_check_p2p_collision() {
+    local p2p_subnet="${1:?missing p2p subnet}"
+    shift || true
+    local h_cidr
+    for h_cidr in "$@"; do
+        [[ -n "${h_cidr}" ]] || continue
+        if _ipv4_cidrs_overlap "${p2p_subnet}" "${h_cidr}"; then
+            log_error "P2P_SUBNET ${p2p_subnet} overlaps ${h_cidr}"
+            return 1
+        fi
+    done
+    local line dst
+    while IFS= read -r line; do
+        dst="${line%% *}"
+        [[ "${dst}" == "default" || "${dst}" == *:* ]] && continue
+        is_valid_cidr "${dst}" || is_valid_ipv4 "${dst}" || continue
+        if _ipv4_cidrs_overlap "${p2p_subnet}" "${dst}"; then
+            log_error "P2P_SUBNET ${p2p_subnet} overlaps main route ${dst}"
+            return 1
+        fi
+    done < <(_run_ip -4 route show table main 2>/dev/null || true)
+    return 0
+}
+
+declare -gA _GCM_HOST_LINK_MTU=()
+declare -gA _GCM_OUTER_WAN_MTU_CACHE=()
+_GCM_HOST_LINK_MTU_LOADED=0
+
+_wg_host_links_snapshot() {
+    _GCM_HOST_LINK_MTU=()
+    _GCM_OUTER_WAN_MTU_CACHE=()
+    _GCM_HOST_LINK_MTU_LOADED=1
+    local _hl_raw="" _hl_line _hl_name
+    local _hl_mtu_re='[[:space:]]mtu[[:space:]]+([0-9]+)'
+    _hl_raw="$(_run_ip -o link show 2>/dev/null || true)"
+    while IFS= read -r _hl_line; do
+        [[ "${_hl_line}" == *": "* ]] || continue
+        _hl_name="${_hl_line#*: }"
+        _hl_name="${_hl_name%%: *}"
+        _hl_name="${_hl_name%%@*}"
+        [[ -n "${_hl_name}" ]] || continue
+        if [[ "${_hl_line}" =~ ${_hl_mtu_re} ]]; then
+            _GCM_HOST_LINK_MTU["${_hl_name}"]="${BASH_REMATCH[1]}"
+        else
+            _GCM_HOST_LINK_MTU["${_hl_name}"]=""
+        fi
+    done <<<"${_hl_raw}"
+}
+
+_wg_host_links_clear() {
+    _GCM_HOST_LINK_MTU=()
+    _GCM_OUTER_WAN_MTU_CACHE=()
+    _GCM_HOST_LINK_MTU_LOADED=0
+}
+
+_ns_ip() {
+    local ns="${1:?missing netns}"
+    shift
+    log_debug "netns(${ns}): ip $*"
+    nsenter --net="${GCM_NETNS_RUN_DIR:-/run/netns}/${ns}" -- ip "$@"
+}
+
+_run_wg() {
+    log_debug "wg $*"
+    wg "$@"
+}
+
+_wg_get_iface_mtu() {
+    local _gm_iface="$1"
+    local _gm_ns="${2:-}"
+    local _gm_out="${3:-}"
+    local _gm_info="" _gm_mtu=""
+    if [[ -n "${_gm_ns}" ]]; then
+        _gm_info="$(_ns_ip "${_gm_ns}" link show dev "${_gm_iface}" \
+            2>/dev/null || true)"
+    else
+        _gm_info="$(_run_ip link show dev "${_gm_iface}" 2>/dev/null || true)"
+    fi
+    if [[ "${_gm_info}" =~ [[:space:]]mtu[[:space:]]+([0-9]+) ]]; then
+        _gm_mtu="${BASH_REMATCH[1]}"
+    fi
+    if [[ -n "${_gm_out}" ]]; then
+        printf -v "${_gm_out}" '%s' "${_gm_mtu}"
+    else
+        printf '%s\n' "${_gm_mtu}"
+    fi
+}
+
+_wg_link_exists() {
+    local iface="${1:?missing iface}"
+    local ns="${2:-}"
+    if [[ -n "${ns}" ]]; then
+        _ns_ip "${ns}" link show dev "${iface}" >/dev/null 2>&1
+    else
+        _run_ip link show dev "${iface}" >/dev/null 2>&1
+    fi
+}
+
+_wg_link_kind_mtu() {
+    local _lkm_iface="${1:?missing iface}"
+    local _lkm_ns="${2:-}"
+    local _lkm_kind_out="${3:-}"
+    local _lkm_mtu_out="${4:-}"
+    local _lkm_raw="" _lkm_kind="" _lkm_mtu=""
+    if [[ -n "${_lkm_ns}" ]]; then
+        _lkm_raw="$(
+            _ns_ip "${_lkm_ns}" -j -d link show dev "${_lkm_iface}" \
+                2>/dev/null || true
+        )"
+    else
+        _lkm_raw="$(
+            _run_ip -j -d link show dev "${_lkm_iface}" 2>/dev/null || true
+        )"
+    fi
+    if [[ -n "${_lkm_raw}" ]]; then
+        local _lkm_kind_re='"info_kind"[[:space:]]*:[[:space:]]*"([^"]+)"'
+        local _lkm_mtu_re='"mtu"[[:space:]]*:[[:space:]]*([0-9]+)'
+        if [[ "${_lkm_raw}" =~ ${_lkm_kind_re} ]]; then
+            _lkm_kind="${BASH_REMATCH[1]}"
+        fi
+        if [[ "${_lkm_raw}" =~ ${_lkm_mtu_re} ]]; then
+            _lkm_mtu="${BASH_REMATCH[1]}"
+        fi
+    fi
+    if [[ -n "${_lkm_kind_out}" ]]; then
+        printf -v "${_lkm_kind_out}" '%s' "${_lkm_kind}"
+    fi
+    if [[ -n "${_lkm_mtu_out}" ]]; then
+        printf -v "${_lkm_mtu_out}" '%s' "${_lkm_mtu}"
+    fi
+    if [[ -z "${_lkm_kind_out}" && -z "${_lkm_mtu_out}" ]]; then
+        printf '%s|%s\n' "${_lkm_kind}" "${_lkm_mtu}"
+    fi
+}
+
+_wg_link_kind() {
+    local _lk_kind=""
+    _wg_link_kind_mtu "${1:?missing iface}" "${2:-}" _lk_kind
+    [[ -n "${_lk_kind}" ]] && printf '%s\n' "${_lk_kind}"
+    return 0
+}
+
+_wg_tool_for_kind() {
+    local kind="${1:-wireguard}"
+    if [[ "${kind}" == "amneziawg" ]]; then
+        printf 'awg\n'
+    else
+        printf 'wg\n'
+    fi
+}
+
+_run_wg_kind() {
+    local kind="${1:?missing kind}"
+    shift
+    local tool
+    tool="$(_wg_tool_for_kind "${kind}")"
+    log_debug "${tool} $*"
+    "${tool}" "$@"
+}
+
+_ns_wg_kind() {
+    local ns="${1:?missing netns}"
+    local kind="${2:?missing kind}"
+    shift 2
+    local tool
+    tool="$(_wg_tool_for_kind "${kind}")"
+    log_debug "netns(${ns}): ${tool} $*"
+    nsenter --net="${GCM_NETNS_RUN_DIR:-/run/netns}/${ns}" -- "${tool}" "$@"
+}
+
+_awg_preflight() {
+    command -v awg >/dev/null 2>&1 ||
+        die "WS_PROTOCOL=amneziawg requires 'awg' (net-vpn/amneziawg-tools)."
+    if [[ ! -d /sys/module/amneziawg ]]; then
+        modprobe amneziawg 2>/dev/null || true
+    fi
+    if [[ ! -d /sys/module/amneziawg ]]; then
+        local probe
+        printf -v probe 'awg_%x' "${BASHPID}"
+        if _run_ip link add "${probe}" type amneziawg 2>/dev/null; then
+            _run_ip link del "${probe}" 2>/dev/null || true
+        fi
+    fi
+    if [[ ! -d /sys/module/amneziawg ]]; then
+        die "AmneziaWG kernel module is not loaded. Install" \
+            "net-vpn/amneziawg-modules, add 'amneziawg' to" \
+            "/etc/modules-load.d/amneziawg.conf (run 'emerge @module-rebuild'" \
+            "after kernel upgrades), or set WS_PROTOCOL=wireguard."
+    fi
+}
+
+_awg_emit_kv_if_set() {
+    local key="$1" val="$2"
+    [[ -n "${val}" && "${val}" != "0" ]] || return 0
+    printf '%s = %s\n' "${key}" "${val}"
+}
+
+_awg_summary_json() {
+    local awg_json="${1:-}"
+    if [[ -z "${awg_json}" || ! -r "${awg_json}" ]]; then
+        printf 'null\n'
+        return 0
+    fi
+    jq -c '{
+        id, title, source, fetch_error, awg_version,
+        jc, jmin, jmax, s1, s2, s3, s4,
+        overrides, config_hash
+    }' "${awg_json}" 2>/dev/null || printf 'null\n'
+}
+
+_apply_outer_wg_link() {
+    local iface="${1:?missing iface}"
+    local kind="${2:?missing kind}"
+    local fwmark="${3:?missing fwmark}"
+    local priv_key_file="${4:?missing priv key file}"
+    local psk_file="${5:?missing psk file}"
+    local peer_key="${6:?missing peer key}"
+    local ep_ip="${7:?missing ep ip}"
+    local ep_port="${8:?missing ep port}"
+    local allowed_ips="${9:?missing allowed ips}"
+    local awg_json="${10:-}"
+
+    if [[ "${kind}" == "wireguard" ]]; then
+        _run_wg set "${iface}" \
+            fwmark "${fwmark}" \
+            private-key "${priv_key_file}" \
+            peer "${peer_key}" \
+            preshared-key "${psk_file}" \
+            endpoint "${ep_ip}:${ep_port}" \
+            allowed-ips "${allowed_ips}" \
+            persistent-keepalive 25
+        return 0
+    fi
+
+    [[ -n "${awg_json}" && -r "${awg_json}" ]] ||
+        die "Missing resolved AmneziaWG preset JSON for ${iface}."
+    [[ -r "${priv_key_file}" && -r "${psk_file}" ]] ||
+        die "Missing WireGuard key/psk files for ${iface}."
+
+    # Validate & extract all fields BEFORE creating temp dir so early
+    # errors never leak secret files when invoked inside $(...).
+    local priv_key psk_val
+    priv_key="$(<"${priv_key_file}")"
+    priv_key="${priv_key//[$'\r\n ']/}"
+    psk_val="$(<"${psk_file}")"
+    psk_val="${psk_val//[$'\r\n ']/}"
+    is_valid_b64_key "${priv_key}" || die "Invalid private key for ${iface}."
+    is_valid_b64_key "${psk_val}" || die "Invalid preshared key for ${iface}."
+
+    local jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5
+    local jq_fd="" jq_pid="" jq_rc=0 read_rc=0
+    exec {jq_fd}< <(
+        jq -j '
+            [
+                (.jc // 0),
+                (.jmin // 0),
+                (.jmax // 0),
+                (.s1 // 0),
+                (.s2 // 0),
+                (.s3 // 0),
+                (.s4 // 0),
+                (.h1 // ""),
+                (.h2 // ""),
+                (.h3 // ""),
+                (.h4 // ""),
+                (.i1 // ""),
+                (.i2 // ""),
+                (.i3 // ""),
+                (.i4 // ""),
+                (.i5 // "")
+            ] | map(
+                tostring |
+                if contains("\u0000") then
+                    error("NUL byte in AWG field")
+                else . end
+            ) | .[] | . + "\u0000"
+        ' "${awg_json}"
+    )
+    jq_pid=$!
+    {
+        IFS= read -r -d '' jc &&
+            IFS= read -r -d '' jmin &&
+            IFS= read -r -d '' jmax &&
+            IFS= read -r -d '' s1 &&
+            IFS= read -r -d '' s2 &&
+            IFS= read -r -d '' s3 &&
+            IFS= read -r -d '' s4 &&
+            IFS= read -r -d '' h1 &&
+            IFS= read -r -d '' h2 &&
+            IFS= read -r -d '' h3 &&
+            IFS= read -r -d '' h4 &&
+            IFS= read -r -d '' i1 &&
+            IFS= read -r -d '' i2 &&
+            IFS= read -r -d '' i3 &&
+            IFS= read -r -d '' i4 &&
+            IFS= read -r -d '' i5
+    } <&"${jq_fd}" || read_rc=$?
+    exec {jq_fd}<&-
+    wait "${jq_pid}" || jq_rc=$?
+    if ((jq_rc != 0 || read_rc != 0)); then
+        die "Failed to parse AmneziaWG preset JSON for ${iface}."
+    fi
+
+    local fk fv
+    for fk in h1 h2 h3 h4 i1 i2 i3 i4 i5; do
+        fv="${!fk}"
+        if [[ -n "${fv}" ]] &&
+            ! is_printable_single_line_ascii "${fv}" 4096; then
+            die "Non-printable AmneziaWG field ${fk^^} for ${iface}."
+        fi
+    done
+
+    local tmp_dir tmp_trap="" conf_f rc=0
+    gcm_mktemp_dir tmp_dir tmp_trap
+    conf_f="${tmp_dir}/${iface}.awg.conf"
+    (
+        gcm_init_traps
+        umask 077
+        {
+            printf '[Interface]\n'
+            printf 'PrivateKey = %s\n' "${priv_key}"
+            printf 'FwMark = %s\n' "${fwmark}"
+            _awg_emit_kv_if_set "Jc" "${jc}"
+            _awg_emit_kv_if_set "Jmin" "${jmin}"
+            _awg_emit_kv_if_set "Jmax" "${jmax}"
+            _awg_emit_kv_if_set "S1" "${s1}"
+            _awg_emit_kv_if_set "S2" "${s2}"
+            _awg_emit_kv_if_set "S3" "${s3}"
+            _awg_emit_kv_if_set "S4" "${s4}"
+            _awg_emit_kv_if_set "H1" "${h1}"
+            _awg_emit_kv_if_set "H2" "${h2}"
+            _awg_emit_kv_if_set "H3" "${h3}"
+            _awg_emit_kv_if_set "H4" "${h4}"
+            _awg_emit_kv_if_set "I1" "${i1}"
+            _awg_emit_kv_if_set "I2" "${i2}"
+            _awg_emit_kv_if_set "I3" "${i3}"
+            _awg_emit_kv_if_set "I4" "${i4}"
+            _awg_emit_kv_if_set "I5" "${i5}"
+            printf '\n[Peer]\n'
+            printf 'PublicKey = %s\n' "${peer_key}"
+            printf 'PresharedKey = %s\n' "${psk_val}"
+            printf 'Endpoint = %s:%s\n' "${ep_ip}" "${ep_port}"
+            printf 'AllowedIPs = %s\n' "${allowed_ips}"
+            printf 'PersistentKeepalive = 25\n'
+        } >"${conf_f}"
+    ) &
+    wait "$!" || rc=$?
+    if ((rc == 0)); then
+        _run_wg_kind amneziawg setconf "${iface}" "${conf_f}" || rc=$?
+    fi
+    force_remove "${tmp_dir}"
+    gcm_disarm_trap "${tmp_trap}"
+    return "${rc}"
+}
+
+wg_compute_outer_mtu() {
+    local _wco_ep_ip="${1:?missing endpoint ip}"
+    local _wco_mark="${2:-${MARK_INET:-0x51801}}"
+    local _wco_extra="${3:-0}"
+    local _wco_out="${4:-}"
+    [[ "${_wco_extra}" =~ ^[0-9]+$ ]] || _wco_extra=0
+    local _wco_key="${_wco_ep_ip}|${_wco_mark}"
+    local _wco_wan_mtu=""
+    if ((_GCM_HOST_LINK_MTU_LOADED == 1)) &&
+        [[ -n "${_GCM_OUTER_WAN_MTU_CACHE[${_wco_key}]:-}" ]]; then
+        _wco_wan_mtu="${_GCM_OUTER_WAN_MTU_CACHE[${_wco_key}]}"
+    else
+        local _wco_route_line=""
+        _wco_wan_mtu=1500
+        IFS= read -r _wco_route_line < <(
+            _run_ip route get "${_wco_ep_ip}" mark "${_wco_mark}" \
+                2>/dev/null || true
+        ) || true
+        local _wco_mtu_re='(^|[[:space:]])mtu[[:space:]]+([0-9]+)'
+        local _wco_dev_re='[[:space:]]dev[[:space:]]+([^[:space:]]+)'
+        if [[ "${_wco_route_line}" =~ ${_wco_mtu_re} ]]; then
+            _wco_wan_mtu="${BASH_REMATCH[2]}"
+        elif [[ "${_wco_route_line}" =~ ${_wco_dev_re} ]]; then
+            local _wco_dev="${BASH_REMATCH[1]}" _wco_found=""
+            if ((_GCM_HOST_LINK_MTU_LOADED == 1)) &&
+                [[ -n "${_GCM_HOST_LINK_MTU[${_wco_dev}]:-}" ]]; then
+                _wco_found="${_GCM_HOST_LINK_MTU[${_wco_dev}]}"
+            else
+                _wg_get_iface_mtu "${_wco_dev}" "" _wco_found
+            fi
+            [[ -n "${_wco_found}" ]] && _wco_wan_mtu="${_wco_found}"
+        fi
+        if ((_GCM_HOST_LINK_MTU_LOADED == 1)); then
+            _GCM_OUTER_WAN_MTU_CACHE["${_wco_key}"]="${_wco_wan_mtu}"
+        fi
+    fi
+    local _wco_mtu=$((_wco_wan_mtu - _GCM_WG_OVERHEAD - 10#${_wco_extra}))
+    if ((10#${_wco_extra} == 0 && _wco_mtu < _GCM_MIN_MTU)); then
+        _wco_mtu="${_GCM_MIN_MTU}"
+    fi
+    ((_wco_mtu >= 576)) ||
+        die "Computed outer MTU ${_wco_mtu} (< 576) is unusable" \
+            "(wan=${_wco_wan_mtu}, extra_overhead=${_wco_extra})."
+    if [[ -n "${_wco_out}" ]]; then
+        printf -v "${_wco_out}" '%d' "${_wco_mtu}"
+    else
+        printf '%d\n' "${_wco_mtu}"
+    fi
+}
+
+wg_compute_direct_wan_mtu() {
+    local route_line="" wan_mtu=1500
+    IFS= read -r route_line < <(
+        _run_ip -4 route get 1.1.1.1 2>/dev/null || true
+    ) || true
+    local dev_re='[[:space:]]dev[[:space:]]+([^[:space:]]+)'
+    if [[ "${route_line}" =~ (^|[[:space:]])mtu[[:space:]]+([0-9]+) ]]; then
+        wan_mtu="${BASH_REMATCH[2]}"
+    elif [[ "${route_line}" =~ ${dev_re} ]]; then
+        local found_mtu=""
+        _wg_get_iface_mtu "${BASH_REMATCH[1]}" "" found_mtu
+        [[ -n "${found_mtu}" ]] && wan_mtu="${found_mtu}"
+    fi
+    local mtu=$((wan_mtu - _GCM_WG_OVERHEAD))
+    ((mtu >= 576)) ||
+        die "Computed direct-WAN MTU ${mtu} (< 576) is unusable" \
+            "(wan=${wan_mtu})."
+    printf '%d\n' "${mtu}"
+}
+
+wg_compute_inner_mtu() {
+    local outer_iface="${1:?missing outer iface}"
+    local netns_name="${2:-}"
+    local outer_mtu=""
+    _wg_get_iface_mtu "${outer_iface}" "${netns_name}" outer_mtu
+    outer_mtu="${outer_mtu:-1420}"
+    local mtu=$((outer_mtu - _GCM_WG_OVERHEAD))
+    printf '%d\n' "${mtu}"
+}
+
+wg_apply_peers() {
+    local iface="${1:?missing wg iface}"
+    local priv_key_file="${2:?missing priv key file}"
+    local listen_port="${3:-0}"
+    local peers_json_file="${4:-}"
+
+    local own_pub cur_peers_raw cur_count=0
+    own_pub="$(_run_wg pubkey <"${priv_key_file}")"
+    cur_peers_raw="$(_run_wg show "${iface}" peers 2>/dev/null || true)"
+    if [[ -n "${cur_peers_raw}" ]]; then
+        local _p
+        while IFS= read -r _p; do
+            [[ -n "${_p}" ]] && cur_count=$((cur_count + 1))
+        done <<<"${cur_peers_raw}"
+    fi
+
+    local norm_port="0" peers_hash="" fp
+    if is_valid_port "${listen_port}"; then
+        norm_port="${listen_port}"
+    fi
+    if [[ -n "${peers_json_file}" && -r "${peers_json_file}" ]]; then
+        peers_hash="$(openssl dgst -sha256 -r "${peers_json_file}")"
+        peers_hash="${peers_hash%% *}"
+    fi
+    fp="$(_gcm_fp_hash "${iface}" "${own_pub}" "${norm_port}" \
+        "${P2P_SUBNET:-}" "${peers_hash}")"
+    if ((cur_count > 0)) && _gcm_fp_matches "wg_peers" "${fp}"; then
+        log_debug "wg_peers fingerprint unchanged; skipping wg syncconf."
+        return 0
+    fi
+
+    local tmp_dir tmp_trap="" cfg_file priv_key
+    gcm_mktemp_dir tmp_dir tmp_trap
+    cfg_file="${tmp_dir}/${iface}.conf"
+    priv_key="$(<"${priv_key_file}")"
+    priv_key="${priv_key//[$'\n\r ']/}"
+    {
+        printf '[Interface]\n'
+        printf 'PrivateKey = %s\n' "${priv_key}"
+        if is_valid_port "${listen_port}"; then
+            printf 'ListenPort = %s\n' "${listen_port}"
+        else
+            printf 'ListenPort = 0\n'
+        fi
+    } >"${cfg_file}"
+
+    local target_count=0
+    if [[ -n "${peers_json_file}" && -r "${peers_json_file}" ]]; then
+        local rows
+        rows="$(
+            jq -r '
+                .peers[]? |
+                [
+                  (.wg_p2p_pubkey // ""),
+                  (.assigned_ip // ""),
+                  (.endpoint_ip // ""),
+                  ((.endpoint_port // "") | tostring)
+                ] |
+                select(any(.[]; test("[|\\r\\n]")) | not) |
+                join("|")
+            ' "${peers_json_file}" 2>/dev/null || true
+        )"
+        local pub aip ep_ip ep_port
+        while IFS='|' read -r pub aip ep_ip ep_port; do
+            [[ -n "${pub}" ]] || continue
+            [[ "${pub}" == "${own_pub}" ]] && continue
+            is_valid_b64_key "${pub}" || continue
+            [[ "${aip}" == */* ]] || aip="${aip}/32"
+            local aip_addr="${aip%/*}" aip_pref="${aip#*/}"
+            [[ "${aip_pref}" == "32" ]] || continue
+            is_valid_ipv4 "${aip_addr}" || continue
+            if ! _ipv4_cidrs_overlap "${P2P_SUBNET}" "${aip}"; then
+                continue
+            fi
+            {
+                printf '\n[Peer]\n'
+                printf 'PublicKey = %s\n' "${pub}"
+                printf 'AllowedIPs = %s\n' "${aip}"
+                if is_valid_ipv4 "${ep_ip}" && is_valid_port "${ep_port}"; then
+                    printf 'Endpoint = %s:%s\n' "${ep_ip}" "${ep_port}"
+                    printf 'PersistentKeepalive = 25\n'
+                fi
+            } >>"${cfg_file}"
+            target_count=$((target_count + 1))
+        done <<<"${rows}"
+    fi
+
+    if ((cur_count == 0 || target_count == 0)); then
+        _run_wg setconf "${iface}" "${cfg_file}"
+    else
+        _run_wg syncconf "${iface}" "${cfg_file}"
+    fi
+    _gcm_fp_write "wg_peers" "${fp}"
+    force_remove "${tmp_dir}"
+    gcm_disarm_trap "${tmp_trap}"
+}
+
+_wg_latest_handshakes() {
+    local iface="$1"
+    local netns_name="${2:-}"
+    local kind="${3:-}"
+    if [[ -z "${kind}" ]]; then
+        kind="$(_wg_link_kind "${iface}" "${netns_name}")"
+    fi
+    if [[ -n "${netns_name}" ]]; then
+        _ns_wg_kind "${netns_name}" "${kind:-wireguard}" \
+            show "${iface}" latest-handshakes 2>/dev/null || true
+    else
+        _run_wg_kind "${kind:-wireguard}" \
+            show "${iface}" latest-handshakes 2>/dev/null || true
+    fi
+}
+
+_monotonic_sec() {
+    local _ms_out="${1:-}"
+    local _ms_up _ms_rest
+    IFS='.' read -r _ms_up _ms_rest </proc/uptime
+    if [[ -n "${_ms_out}" ]]; then
+        printf -v "${_ms_out}" '%s' "${_ms_up}"
+    else
+        printf '%s\n' "${_ms_up}"
+    fi
+}
+
+wg_has_stale_handshake() {
+    local stale_sec="${1:?missing stale sec}"
+    local iface="${2:?missing iface}"
+    local netns_name="${3:-}"
+    local expected_peer="${4:-}"
+    local link_kind="${5:-}"
+    local now
+    printf -v now '%(%s)T' -1
+    local pub ts
+    while IFS=$'\t' read -r pub ts; do
+        [[ -n "${pub}" && -n "${ts}" ]] || continue
+        [[ -z "${expected_peer}" || "${pub}" == "${expected_peer}" ]] ||
+            continue
+        [[ "${ts}" =~ ^[0-9]+$ ]] || continue
+        if ((ts == 0 || now - ts >= stale_sec)); then
+            return 0
+        fi
+    done < <(_wg_latest_handshakes "${iface}" "${netns_name}" "${link_kind}")
+    return 1
+}
+
+wg_wait_handshake() {
+    local iface="${1:?missing iface}"
+    local wait_sec="${2:-15}"
+    local netns_name="${3:-}"
+    local expected_peer="${4:-}"
+    local link_kind="${5:-}"
+    local now_sec
+    _monotonic_sec now_sec
+    local deadline=$((now_sec + wait_sec))
+    while true; do
+        if [[ -z "${link_kind}" ]]; then
+            link_kind="$(_wg_link_kind "${iface}" "${netns_name}")"
+        fi
+        local pub ts
+        while IFS=$'\t' read -r pub ts; do
+            [[ -n "${pub}" && "${ts}" =~ ^[0-9]+$ ]] || continue
+            [[ -z "${expected_peer}" || "${pub}" == "${expected_peer}" ]] ||
+                continue
+            if ((ts > 0)); then
+                return 0
+            fi
+        done < <(_wg_latest_handshakes "${iface}" "${netns_name}" \
+            "${link_kind:-wireguard}")
+        _monotonic_sec now_sec
+        if ((now_sec >= deadline)); then
+            return 1
+        fi
+        sleep 0.2
+    done
+}
