@@ -12,6 +12,7 @@ namespace {
 
 constexpr std::size_t kMaxRequestBodyBytes = 64 * 1024;
 constexpr int kHttpReadTimeoutSec = 15;
+constexpr const char *kInternalDbErrorMessage = "Internal database error";
 
 } // namespace
 
@@ -492,14 +493,25 @@ void HttpSession::handle_endpoint(const http::request<http::string_body> &req,
         });
 }
 
+std::optional<std::string_view> HttpSession::check_sse_capacity(
+    const std::string &device_id) const {
+    if (hub_.client_count() >= cfg_.max_sse_clients) {
+        return std::string_view("Maximum SSE client limit reached");
+    }
+    if (hub_.device_client_count(device_id) >= 2) {
+        return std::string_view("Maximum SSE streams per device reached");
+    }
+    return std::nullopt;
+}
+
 HttpSession::SseUpgradeStatus HttpSession::upgrade_to_sse(
     AuthResult &auth, std::int64_t initial_revision,
     const std::optional<Snapshot> &snap,
     std::optional<std::int64_t> last_event_id, const std::string &req_id) {
-    if (hub_.client_count() >= cfg_.max_sse_clients ||
-        hub_.device_client_count(auth.device_id) >= 2) {
+    if (auto cap_msg = check_sse_capacity(auth.device_id);
+        cap_msg.has_value()) {
         send_error(http::status::service_unavailable, "too_many_clients",
-                   "Maximum SSE client limit reached", req_id, false);
+                   std::string(*cap_msg), req_id, false);
         return SseUpgradeStatus::kRejected;
     }
     const bool need_frame =
@@ -772,10 +784,14 @@ void HttpSession::send_error(http::status status, const std::string &code,
     std::cerr << "http_error req=" << req_id
               << " status=" << static_cast<unsigned>(status)
               << " error=" << code << " msg=" << msg << "\n";
+    const std::string_view client_msg =
+        (status == http::status::internal_server_error && code == "db_error")
+            ? std::string_view(kInternalDbErrorMessage)
+            : std::string_view(msg);
     nlohmann::json err = {
         {"schema_version", 1},
         {"error", code},
-        {"message", msg},
+        {"message", client_msg},
     };
     send_json(status, err, req_id, keep_alive);
 }

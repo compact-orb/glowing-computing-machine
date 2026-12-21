@@ -134,6 +134,10 @@ private:
     struct DeviceEndpointState;
 
     std::string db_errmsg() const;
+    template <typename ResultT>
+    ResultT make_db_error(std::string_view op, std::string_view detail) const;
+    template <typename ResultT>
+    ResultT make_db_error(std::string_view op) const;
     bool exec_sql(const char *sql, std::string *err_msg);
     bool check_schema_version(std::string *err_msg);
     bool run_migrations(int *purged_out, std::int64_t *new_rev_out,

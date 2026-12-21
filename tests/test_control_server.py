@@ -255,6 +255,7 @@ class DaemonFixture:
         control_secret: Optional[str] = None,
         bearer: Optional[str] = None,
         on_sent: Optional[threading.Event] = None,
+        timeout: float = 5.0,
     ) -> Tuple[int, Dict[str, str], dict]:
         hdrs: Dict[str, str] = {}
         if control_secret is not None:
@@ -273,7 +274,7 @@ class DaemonFixture:
             raw_body = json.dumps(body).encode("utf-8")
             hdrs.setdefault("Content-Type", "application/json")
 
-        conn = UnixHTTPConnection(self.sock_path, timeout=5.0)
+        conn = UnixHTTPConnection(self.sock_path, timeout=timeout)
         try:
             try:
                 conn.request(method, path, body=raw_body, headers=hdrs)
@@ -628,10 +629,14 @@ class TestControlServer(unittest.TestCase):
 
         # 3rd concurrent SSE rejected with 503 (--max-sse-clients 2).
         st, _, sock_c, fp_c = self.fix.open_sse(r1["bearer_token"])
-        fp_c.read()
+        body_c = json.loads(fp_c.read().decode("utf-8"))
         fp_c.close()
         sock_c.close()
         self.assertEqual(st, 503)
+        self.assertEqual(body_c["error"], "too_many_clients")
+        self.assertEqual(
+            body_c["message"], "Maximum SSE client limit reached"
+        )
 
         # Live endpoint update pushes snapshot to both streams.
         st, _, ep = self.fix.request(
@@ -1930,6 +1935,168 @@ class TestControlServer(unittest.TestCase):
                 )
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn(f"Invalid {flag}", proc.stderr)
+
+    def test_cli_help_stdout_and_numeric_flag_ranges(self) -> None:
+        binary = resolve_binary()
+        for flag in ("-h", "--help"):
+            with self.subTest(flag=flag):
+                proc = subprocess.run(
+                    [binary, flag],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(proc.returncode, 0)
+                self.assertEqual(proc.stderr, "")
+                out = proc.stdout
+                for expected in (
+                    "/var/lib/gcm-control/control.db",
+                    "gcm.internal",
+                    "1.1.1.1@853#cloudflare-dns.com",
+                    "9.9.9.9@853#dns.quad9.net",
+                    "default: 128",
+                    "default: 262144",
+                    "default: 0",
+                    "default: 20",
+                    "default: 30.0",
+                    "--rate-limit-rps <float>",
+                    "(0=off, default: 10.0)",
+                    "/run/gcm-control/control.sock",
+                    "198.19.240.0/24",
+                    "CREDENTIALS_DIRECTORY",
+                    "DNS_DOMAIN",
+                    "DNS_UPSTREAMS",
+                    "P2P_PORT",
+                    "SUBNET",
+                ):
+                    self.assertIn(expected, out)
+
+        range_cases = [
+            ("--max-sse-clients", "0", "(min 1)"),
+            ("--ping-interval-sec", "-1", "(min 0)"),
+            ("--sse-max-age-sec", "-1", "(min 0)"),
+            ("--rate-limit-rps", "-0.5", "(min 0)"),
+            ("--rate-limit-burst", "0.5", "(min 1)"),
+        ]
+        for flag, bad_val, expected_range in range_cases:
+            with self.subTest(flag=flag, bad_val=bad_val):
+                proc = subprocess.run(
+                    [binary, flag, bad_val],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(proc.stdout, "")
+                self.assertIn(f"Invalid {flag} {expected_range}", proc.stderr)
+
+    def test_sse_per_device_503_message_below_global_cap(self) -> None:
+        self.fix = DaemonFixture(extra_args=["--max-sse-clients", "4"])
+        self.fix.start()
+
+        st, _, r1 = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={"device_id": "dev-per-cap", "wg_p2p_pubkey": make_pubkey(41)},
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 200)
+
+        st1, _, s1, fp1 = self.fix.open_sse(r1["bearer_token"])
+        st2, _, s2, fp2 = self.fix.open_sse(r1["bearer_token"])
+        self.assertEqual(st1, 200)
+        self.assertEqual(st2, 200)
+
+        st3, _, s3, fp3 = self.fix.open_sse(r1["bearer_token"])
+        body3 = json.loads(fp3.read().decode("utf-8"))
+        fp3.close()
+        s3.close()
+        self.assertEqual(st3, 503)
+        self.assertEqual(body3["schema_version"], 1)
+        self.assertEqual(body3["error"], "too_many_clients")
+        self.assertEqual(
+            body3["message"], "Maximum SSE streams per device reached"
+        )
+
+        fp1.close()
+        s1.close()
+        fp2.close()
+        s2.close()
+        self.fix.stop()
+
+    def test_http_db_error_sanitized_and_logged_to_stderr(self) -> None:
+        self.fix = DaemonFixture()
+        self.fix.start()
+
+        st, _, r1 = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={
+                "device_id": "dev-lock",
+                "wg_p2p_pubkey": make_pubkey(51),
+                "endpoint_ip": "198.51.100.10",
+                "endpoint_port": 51820,
+            },
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 200)
+
+        locker = sqlite3.connect(self.fix.db_path, isolation_level=None)
+        try:
+            locker.execute("BEGIN IMMEDIATE;")
+
+            st_reg, _, body_reg = self.fix.request(
+                "POST",
+                "/v1/register",
+                body={
+                    "device_id": "dev-lock-2",
+                    "wg_p2p_pubkey": make_pubkey(52),
+                },
+                bearer=self.fix.boot_secret,
+                timeout=12.0,
+            )
+            st_ep, _, body_ep = self.fix.request(
+                "POST",
+                "/v1/endpoint",
+                body={
+                    "endpoint_ip": "198.51.100.20",
+                    "endpoint_port": 51821,
+                },
+                bearer=r1["bearer_token"],
+                timeout=12.0,
+            )
+            st_unreg, _, body_unreg = self.fix.request(
+                "POST",
+                "/v1/unregister",
+                bearer=r1["bearer_token"],
+                timeout=12.0,
+            )
+        finally:
+            locker.execute("ROLLBACK;")
+            locker.close()
+
+        expected_body = {
+            "schema_version": 1,
+            "error": "db_error",
+            "message": "Internal database error",
+        }
+        for name, status, body in (
+            ("register", st_reg, body_reg),
+            ("endpoint", st_ep, body_ep),
+            ("unregister", st_unreg, body_unreg),
+        ):
+            with self.subTest(endpoint=name):
+                self.assertEqual(status, 500)
+                self.assertEqual(body, expected_body)
+                self.assertNotIn("locked", json.dumps(body).lower())
+                self.assertNotIn("sqlite", json.dumps(body).lower())
+
+        self.fix.stop()
+        stderr = self.fix.stderr_text()
+        self.assertIn("db_error op=register_device", stderr)
+        self.assertIn("db_error op=update_endpoint", stderr)
+        self.assertIn("db_error op=remove_device", stderr)
+        self.assertIn("database is locked", stderr)
 
 
 if __name__ == "__main__":

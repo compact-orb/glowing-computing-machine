@@ -42,22 +42,49 @@ struct CliOptions {
     std::string subnet_cidr = "198.19.240.0/24";
 };
 
-void print_usage(const char *prog) {
-    std::cerr << "Usage: " << prog << " [OPTIONS]\n"
-              << "  --db <path>                      SQLite DB path\n"
-              << "  --dns-domain <domain>            Internal P2P DNS suffix\n"
-              << "  --dns-upstream <ip@port#sni>     DoT upstream (repeat)\n"
-              << "  -h, --help                       Show this help message\n"
-              << "  --max-sse-clients <N>            Max SSE client count\n"
-              << "  --max-sse-queue-bytes <N>        Slow-client drop limit\n"
-              << "  --p2p-port <port>                EPF port (0=off)\n"
-              << "  --ping-interval-sec <N>          SSE ping seconds (0=off)\n"
-              << "  --rate-limit-burst <float>       Per-client burst cap\n"
-              << "  --rate-limit-rps <float>         Per-client refill RPS\n"
-              << "  --remove <device_id>             Remove peer locally\n"
-              << "  --socket <path>                  Unix socket path\n"
-              << "  --sse-max-age-sec <N>            SSE recycle age (0=off)\n"
-              << "  --subnet <cidr>                  RFC2544 CIDR\n";
+void print_usage(std::ostream &os, const char *prog) {
+    os << "Usage: " << prog << " [OPTIONS]\n"
+       << "  --db <path>                      SQLite DB path\n"
+       << "                                   "
+          "(default: /var/lib/gcm-control/control.db)\n"
+       << "  --dns-domain <domain>            Internal P2P DNS suffix\n"
+       << "                                   (default: gcm.internal)\n"
+       << "  --dns-upstream <ip@port#sni>     DoT upstream, repeatable/CSV\n"
+       << "                                   (default: "
+          "1.1.1.1@853#cloudflare-dns.com,\n"
+       << "                                    "
+          "9.9.9.9@853#dns.quad9.net)\n"
+       << "  -h, --help                       Show this help message\n"
+       << "  --max-sse-clients <N>            Max SSE client count "
+          "(default: 128)\n"
+       << "  --max-sse-queue-bytes <N>        Slow-client drop limit in bytes\n"
+       << "                                   (default: 262144)\n"
+       << "  --p2p-port <port>                EPF port (0=off, default: 0)\n"
+       << "  --ping-interval-sec <N>          SSE ping seconds "
+          "(0=off, default: 20)\n"
+       << "  --rate-limit-burst <float>       Per-client burst cap "
+          "(default: 30.0)\n"
+       << "  --rate-limit-rps <float>         Per-client refill RPS\n"
+       << "                                   (0=off, default: 10.0)\n"
+       << "  --remove <device_id>             Remove peer locally\n"
+       << "  --socket <path>                  Unix socket path\n"
+       << "                                   "
+          "(default: /run/gcm-control/control.sock)\n"
+       << "  --sse-max-age-sec <N>            SSE recycle age "
+          "(0=off, default: 0)\n"
+       << "  --subnet <cidr>                  RFC2544 CIDR "
+          "(default: 198.19.240.0/24)\n"
+       << "\nEnvironment variables:\n"
+       << "  CREDENTIALS_DIRECTORY            Directory for bootstrap_secret\n"
+       << "                                   and control_secret (default:\n"
+       << "                                   "
+          "/etc/gcm-control/{bootstrap,control}.secret)\n"
+       << "  DNS_DOMAIN                       Default value for --dns-domain\n"
+       << "  DNS_UPSTREAMS                    Comma-separated default list\n"
+       << "                                   for --dns-upstream\n"
+       << "  P2P_PORT                         Default value for --p2p-port "
+          "(0..65535)\n"
+       << "  SUBNET                           Default value for --subnet\n";
 }
 
 void resolve_secret_paths(CliOptions *opts) {
@@ -238,7 +265,7 @@ bool parse_args(int argc, char **argv, CliOptions *opts, std::string *err) {
             if (!need_val(&v)) return false;
             if (!parse_size(v, &opts->max_sse_clients) ||
                 opts->max_sse_clients == 0) {
-                *err = "Invalid --max-sse-clients";
+                *err = "Invalid --max-sse-clients (min 1)";
                 return false;
             }
         } else if (key == "--max-sse-queue-bytes") {
@@ -252,28 +279,28 @@ bool parse_args(int argc, char **argv, CliOptions *opts, std::string *err) {
             if (!need_val(&v)) return false;
             if (!parse_int(v, &opts->ping_interval_sec) ||
                 opts->ping_interval_sec < 0) {
-                *err = "Invalid --ping-interval-sec";
+                *err = "Invalid --ping-interval-sec (min 0)";
                 return false;
             }
         } else if (key == "--sse-max-age-sec") {
             if (!need_val(&v)) return false;
             if (!parse_int(v, &opts->sse_max_age_sec) ||
                 opts->sse_max_age_sec < 0) {
-                *err = "Invalid --sse-max-age-sec";
+                *err = "Invalid --sse-max-age-sec (min 0)";
                 return false;
             }
         } else if (key == "--rate-limit-rps") {
             if (!need_val(&v)) return false;
             if (!parse_double(v, &opts->rate_limit_rps) ||
                 opts->rate_limit_rps < 0.0) {
-                *err = "Invalid --rate-limit-rps";
+                *err = "Invalid --rate-limit-rps (min 0)";
                 return false;
             }
         } else if (key == "--rate-limit-burst") {
             if (!need_val(&v)) return false;
             if (!parse_double(v, &opts->rate_limit_burst) ||
                 opts->rate_limit_burst < 1.0) {
-                *err = "Invalid --rate-limit-burst";
+                *err = "Invalid --rate-limit-burst (min 1)";
                 return false;
             }
         } else {
@@ -456,11 +483,11 @@ int main(int argc, char **argv) {
     if (!load_env_defaults(&opts, &err) ||
         !parse_args(argc, argv, &opts, &err)) {
         std::cerr << "Error: " << err << "\n";
-        print_usage(argv[0]);
+        print_usage(std::cerr, argv[0]);
         return 1;
     }
     if (opts.show_help) {
-        print_usage(argv[0]);
+        print_usage(std::cout, argv[0]);
         return 0;
     }
 

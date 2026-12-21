@@ -49,6 +49,8 @@ private:
                        const std::string &req_id, bool keep_alive);
     void handle_unregister(const http::request<http::string_body> &req,
                            const std::string &req_id, bool keep_alive);
+    std::optional<std::string_view> check_sse_capacity(
+        const std::string &device_id) const;
     SseUpgradeStatus upgrade_to_sse(AuthResult &auth,
                                     std::int64_t initial_revision,
                                     const std::optional<Snapshot> &snap,

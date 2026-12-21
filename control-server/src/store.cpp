@@ -218,12 +218,15 @@ private:
     sqlite3_stmt *stmt_ = nullptr;
 };
 
+constexpr const char *kInternalDbErrorMessage = "Internal database error";
+
 template <typename ResultT>
-ResultT make_db_error(std::string msg) {
+ResultT build_db_error(std::string_view op, std::string_view detail) {
+    std::cerr << "db_error op=" << op << " detail=" << detail << "\n";
     ResultT out;
     out.http_status = 500;
     out.error_code = "db_error";
-    out.error_message = std::move(msg);
+    out.error_message = kInternalDbErrorMessage;
     return out;
 }
 
@@ -333,7 +336,8 @@ bool evaluate_unchanged_endpoint(
         return false;
     }
     if (!current_revision.has_value()) {
-        *out = make_db_error<EndpointResult>("Failed to read meta.revision");
+        *out = build_db_error<EndpointResult>("update_endpoint",
+                                              "Failed to read meta.revision");
         return true;
     }
     out->ok = true;
@@ -353,6 +357,17 @@ Store::~Store() {
 
 std::string Store::db_errmsg() const {
     return db_ != nullptr ? sqlite3_errmsg(db_) : "Store not open";
+}
+
+template <typename ResultT>
+ResultT Store::make_db_error(std::string_view op,
+                             std::string_view detail) const {
+    return build_db_error<ResultT>(op, detail);
+}
+
+template <typename ResultT>
+ResultT Store::make_db_error(std::string_view op) const {
+    return make_db_error<ResultT>(op, db_errmsg());
 }
 
 void Store::finalize_statements() {
@@ -787,24 +802,24 @@ RegisterResult Store::register_device(
     std::string err_msg;
     TxGuard tx(db_);
     if (!tx.begin(&err_msg)) {
-        return make_db_error<RegisterResult>(std::move(err_msg));
+        return make_db_error<RegisterResult>("register_device", err_msg);
     }
     if (!stmts_) {
-        return make_db_error<RegisterResult>(db_errmsg());
+        return make_db_error<RegisterResult>("register_device");
     }
 
     auto commit_register = [&](bool is_new,
                                std::string assigned_ip) -> RegisterResult {
         std::int64_t rev = 0;
         if (!bump_revision_locked(&rev, &err_msg)) {
-            return make_db_error<RegisterResult>(std::move(err_msg));
+            return make_db_error<RegisterResult>("register_device", err_msg);
         }
         auto peers = fetch_active_peers_locked();
         if (!peers.has_value()) {
-            return make_db_error<RegisterResult>(db_errmsg());
+            return make_db_error<RegisterResult>("register_device");
         }
         if (!tx.commit(&err_msg)) {
-            return make_db_error<RegisterResult>(std::move(err_msg));
+            return make_db_error<RegisterResult>("register_device", err_msg);
         }
         RegisterResult res;
         res.ok = true;
@@ -823,11 +838,11 @@ RegisterResult Store::register_device(
     {
         auto st = stmts_->use(PreparedStmtTable::Id::kRegisterSelectDevice);
         if (!st || !st.bind_text(1, device_id)) {
-            return make_db_error<RegisterResult>(db_errmsg());
+            return make_db_error<RegisterResult>("register_device");
         }
         int step = st.step();
         if (step != SQLITE_ROW && step != SQLITE_DONE) {
-            return make_db_error<RegisterResult>(db_errmsg());
+            return make_db_error<RegisterResult>("register_device");
         }
         if (step == SQLITE_ROW) {
             std::string cur_pub = st.col_text(0);
@@ -845,7 +860,7 @@ RegisterResult Store::register_device(
                 !upd.bind_optional_endpoint(2, 3, endpoint_ip, endpoint_port) ||
                 !upd.bind_text(4, mode_sv) || !upd.bind_int64(5, now) ||
                 !upd.bind_text(6, device_id) || upd.step() != SQLITE_DONE) {
-                return make_db_error<RegisterResult>(db_errmsg());
+                return make_db_error<RegisterResult>("register_device");
             }
             return commit_register(false, std::move(cur_ip));
         }
@@ -855,7 +870,7 @@ RegisterResult Store::register_device(
     {
         auto st = stmts_->use(PreparedStmtTable::Id::kRegisterSelectPubkey);
         if (!st || !st.bind_text(1, wg_pubkey)) {
-            return make_db_error<RegisterResult>(db_errmsg());
+            return make_db_error<RegisterResult>("register_device");
         }
         int step = st.step();
         if (step == SQLITE_ROW) {
@@ -865,7 +880,7 @@ RegisterResult Store::register_device(
             return out;
         }
         if (step != SQLITE_DONE) {
-            return make_db_error<RegisterResult>(db_errmsg());
+            return make_db_error<RegisterResult>("register_device");
         }
     }
 
@@ -874,7 +889,7 @@ RegisterResult Store::register_device(
     {
         auto st = stmts_->use(PreparedStmtTable::Id::kRegisterSelectActiveIps);
         if (!st) {
-            return make_db_error<RegisterResult>(db_errmsg());
+            return make_db_error<RegisterResult>("register_device");
         }
         int step = SQLITE_OK;
         while ((step = st.step()) == SQLITE_ROW) {
@@ -884,7 +899,7 @@ RegisterResult Store::register_device(
             }
         }
         if (step != SQLITE_DONE) {
-            return make_db_error<RegisterResult>(db_errmsg());
+            return make_db_error<RegisterResult>("register_device");
         }
     }
 
@@ -910,7 +925,7 @@ RegisterResult Store::register_device(
             !ins.bind_optional_endpoint(4, 5, endpoint_ip, endpoint_port) ||
             !ins.bind_text(6, mode_sv) || !ins.bind_text(7, tok_hash) ||
             !ins.bind_int64(8, now) || ins.step() != SQLITE_DONE) {
-            return make_db_error<RegisterResult>(db_errmsg());
+            return make_db_error<RegisterResult>("register_device");
         }
     }
 
@@ -922,17 +937,17 @@ bool Store::load_verified_endpoint_state(const std::string &device_id,
                                          DeviceEndpointState *state,
                                          EndpointResult *err_out) {
     if (!stmts_) {
-        *err_out = make_db_error<EndpointResult>(db_errmsg());
+        *err_out = make_db_error<EndpointResult>("update_endpoint");
         return false;
     }
     auto st = stmts_->use(PreparedStmtTable::Id::kSelectDeviceEndpointState);
     if (!st || !st.bind_text(1, device_id)) {
-        *err_out = make_db_error<EndpointResult>(db_errmsg());
+        *err_out = make_db_error<EndpointResult>("update_endpoint");
         return false;
     }
     int step = st.step();
     if (step != SQLITE_ROW && step != SQLITE_DONE) {
-        *err_out = make_db_error<EndpointResult>(db_errmsg());
+        *err_out = make_db_error<EndpointResult>("update_endpoint");
         return false;
     }
     if (step != SQLITE_ROW) {
@@ -999,7 +1014,7 @@ EndpointResult Store::update_endpoint(
     std::string err_msg;
     TxGuard tx(db_);
     if (!tx.begin(&err_msg)) {
-        return make_db_error<EndpointResult>(std::move(err_msg));
+        return make_db_error<EndpointResult>("update_endpoint", err_msg);
     }
 
     {
@@ -1013,7 +1028,8 @@ EndpointResult Store::update_endpoint(
                 locked_state.endpoint_mode, locked_state.revision, endpoint_ip,
                 endpoint_port, endpoint_mode, &out)) {
             if (out.ok && !tx.commit(&err_msg)) {
-                return make_db_error<EndpointResult>(std::move(err_msg));
+                return make_db_error<EndpointResult>("update_endpoint",
+                                                     err_msg);
             }
             return out;
         }
@@ -1027,13 +1043,13 @@ EndpointResult Store::update_endpoint(
             !upd.bind_optional_endpoint(1, 2, endpoint_ip, endpoint_port) ||
             !upd.bind_text(3, mode_sv) || !upd.bind_int64(4, now) ||
             !upd.bind_text(5, auth_device_id) || upd.step() != SQLITE_DONE) {
-            return make_db_error<EndpointResult>(db_errmsg());
+            return make_db_error<EndpointResult>("update_endpoint");
         }
     }
 
     std::int64_t rev = 0;
     if (!bump_revision_locked(&rev, &err_msg) || !tx.commit(&err_msg)) {
-        return make_db_error<EndpointResult>(std::move(err_msg));
+        return make_db_error<EndpointResult>("update_endpoint", err_msg);
     }
 
     out.ok = true;
@@ -1052,10 +1068,10 @@ RemoveResult Store::remove_device(
     std::string err_msg;
     TxGuard tx(db_);
     if (!tx.begin(&err_msg)) {
-        return make_db_error<RemoveResult>(std::move(err_msg));
+        return make_db_error<RemoveResult>("remove_device", err_msg);
     }
     if (!stmts_) {
-        return make_db_error<RemoveResult>(db_errmsg());
+        return make_db_error<RemoveResult>("remove_device");
     }
 
     std::string assigned_ip;
@@ -1065,11 +1081,11 @@ RemoveResult Store::remove_device(
     {
         auto st = stmts_->use(PreparedStmtTable::Id::kRemoveDeviceSelect);
         if (!st || !st.bind_text(1, device_id)) {
-            return make_db_error<RemoveResult>(db_errmsg());
+            return make_db_error<RemoveResult>("remove_device");
         }
         int step = st.step();
         if (step != SQLITE_ROW && step != SQLITE_DONE) {
-            return make_db_error<RemoveResult>(db_errmsg());
+            return make_db_error<RemoveResult>("remove_device");
         }
         if (step != SQLITE_ROW) {
             out.found = false;
@@ -1102,13 +1118,13 @@ RemoveResult Store::remove_device(
     {
         auto del = stmts_->use(PreparedStmtTable::Id::kRemoveDeviceDelete);
         if (!del || !del.bind_text(1, device_id) || del.step() != SQLITE_DONE) {
-            return make_db_error<RemoveResult>(db_errmsg());
+            return make_db_error<RemoveResult>("remove_device");
         }
     }
 
     std::int64_t rev = 0;
     if (!bump_revision_locked(&rev, &err_msg) || !tx.commit(&err_msg)) {
-        return make_db_error<RemoveResult>(std::move(err_msg));
+        return make_db_error<RemoveResult>("remove_device", err_msg);
     }
 
     out.ok = true;
