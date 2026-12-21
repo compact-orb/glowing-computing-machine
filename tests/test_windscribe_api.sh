@@ -9,6 +9,7 @@ source "${REPO_ROOT}/tests/test_stubs.sh"
 
 test_require_tools curl jq openssl
 
+tmp_dir=""
 test_init_sandbox
 
 # shellcheck source=../lib/config.sh

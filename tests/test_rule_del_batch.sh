@@ -7,6 +7,7 @@ source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 # shellcheck source=./test_stubs.sh
 source "${REPO_ROOT}/tests/test_stubs.sh"
 
+tmp_dir="" stub_bin="" mock_state="" call_log=""
 test_init_sandbox
 
 export MOCK_IP_LOG="${call_log}"

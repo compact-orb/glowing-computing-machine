@@ -9,6 +9,7 @@ source "${REPO_ROOT}/tests/test_stubs.sh"
 
 test_require_tools jq openssl
 
+tmp_dir="" stub_bin="" cfg_dir="" run_dir="" mock_state="" call_log=""
 test_init_sandbox
 
 apps_dir="${run_dir}/apps"

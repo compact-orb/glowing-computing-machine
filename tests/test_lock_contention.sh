@@ -9,6 +9,7 @@ source "${REPO_ROOT}/tests/test_stubs.sh"
 
 test_require_tools curl flock jq openssl python3
 
+tmp_dir=""
 test_init_sandbox
 
 # Provide deterministic wg stub when wireguard-tools is not installed.

@@ -14,6 +14,8 @@ REAL_REALPATH="$(command -v realpath)"
 REAL_CMP="$(command -v cmp)"
 REAL_AWK="$(command -v awk)"
 
+tmp_dir="" stub_bin="" cfg_dir="" state_dir="" run_dir=""
+mock_state="" call_log=""
 test_init_sandbox
 
 apps_dir="${run_dir}/apps"

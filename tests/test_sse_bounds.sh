@@ -7,6 +7,7 @@ source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 
 test_require_tools curl jq openssl python3
 
+tmp_dir="" cfg_dir=""
 test_init_sandbox
 
 # shellcheck disable=SC2034
@@ -168,6 +169,7 @@ PY
 
 python3 "${tmp_dir}/mock_sse.py" "${peer_b_pub}" "${port_file}" \
     "${log_file}" &
+# shellcheck disable=SC2034
 mock_pid="$!"
 
 for ((_i = 0; _i < 50; _i++)); do

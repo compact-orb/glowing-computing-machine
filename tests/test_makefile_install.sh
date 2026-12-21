@@ -5,6 +5,7 @@ IFS=$'\n\t'
 # shellcheck source=./test_helpers.sh
 source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 
+tmp_dir=""
 test_init_sandbox
 
 MAKE_BIN="$(command -v make)"

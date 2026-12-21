@@ -11,6 +11,7 @@ test_require_tools jq
 
 real_jq="$(command -v jq)"
 
+tmp_dir="" stub_bin=""
 test_init_sandbox
 
 jq_log="${tmp_dir}/jq_calls.log"

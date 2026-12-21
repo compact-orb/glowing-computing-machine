@@ -7,6 +7,7 @@ source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 
 test_require_tools curl jq openssl python3 wg
 
+tmp_dir="" cfg_dir="" state_dir=""
 test_init_sandbox
 
 export GCM_APPS_RUN_DIR="${tmp_dir}/run-apps"
@@ -284,6 +285,7 @@ PY
 
 python3 "${tmp_dir}/mock_ctrl.py" "${peer_b_pub}" "${port_file}" \
     "${log_file}" "${ctrl_sec}" "${boot_sec}" &
+# shellcheck disable=SC2034
 mock_pid="$!"
 
 for ((_i = 0; _i < 50; _i++)); do
