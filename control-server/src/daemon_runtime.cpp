@@ -17,6 +17,61 @@
 
 namespace gcm {
 
+namespace {
+
+class UmaskGuard {
+public:
+    explicit UmaskGuard(mode_t mask) noexcept : prev_(::umask(mask)) {}
+    ~UmaskGuard() { ::umask(prev_); }
+
+    UmaskGuard(const UmaskGuard &) = delete;
+    UmaskGuard &operator=(const UmaskGuard &) = delete;
+
+private:
+    mode_t prev_;
+};
+
+class UnlinkGuard {
+public:
+    explicit UnlinkGuard(std::string path) noexcept
+        : path_(std::move(path)), armed_(true) {}
+    ~UnlinkGuard() {
+        if (armed_) {
+            ::unlink(path_.c_str());
+        }
+    }
+
+    UnlinkGuard(const UnlinkGuard &) = delete;
+    UnlinkGuard &operator=(const UnlinkGuard &) = delete;
+
+    void release() noexcept { armed_ = false; }
+
+private:
+    std::string path_;
+    bool armed_ = false;
+};
+
+class FdGuard {
+public:
+    explicit FdGuard(int fd) noexcept : fd_(fd) {}
+    ~FdGuard() {
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
+    }
+
+    FdGuard(const FdGuard &) = delete;
+    FdGuard &operator=(const FdGuard &) = delete;
+
+    int get() const noexcept { return fd_; }
+    explicit operator bool() const noexcept { return fd_ >= 0; }
+
+private:
+    int fd_ = -1;
+};
+
+} // namespace
+
 Listener::Listener(asio::io_context &ioc, asio::any_io_executor db_exec,
                    stream_protocol::acceptor acceptor, Store &store,
                    SseHub &hub, const ServerConfig &cfg,
@@ -105,27 +160,27 @@ bool bind_unix_socket(asio::io_context &ioc, const std::string &socket_path,
     }
     // Widen startup umask (0077 in main.cpp) to 0027 across bind() so the
     // socket is created group-readable without a TOCTOU window before
-    // chmod(0660), then restore 0077 on all paths to protect SQLite WAL files.
-    ::umask(0027);
-    acceptor.bind(ep, bec);
+    // chmod(0660), then restore the caller's prior umask on all paths to
+    // protect SQLite WAL files.
+    {
+        UmaskGuard umask_guard(0027);
+        acceptor.bind(ep, bec);
+    }
     if (bec) {
-        ::umask(0077);
         *err = "Socket bind error (" + socket_path + "): " + bec.message();
         return false;
     }
+    UnlinkGuard unlink_guard(socket_path);
     if (::chmod(socket_path.c_str(), 0660) != 0) {
-        ::umask(0077);
         *err = std::string("Socket chmod error: ") + std::strerror(errno);
-        ::unlink(socket_path.c_str());
         return false;
     }
-    ::umask(0077);
     acceptor.listen(asio::socket_base::max_listen_connections, bec);
     if (bec) {
         *err = "Socket listen error: " + bec.message();
-        ::unlink(socket_path.c_str());
         return false;
     }
+    unlink_guard.release();
     *acceptor_out = std::move(acceptor);
     return true;
 }
@@ -133,9 +188,7 @@ bool bind_unix_socket(asio::io_context &ioc, const std::string &socket_path,
 bool reload_secrets_from_disk(const CliOptions &opts, ServerConfig *cfg,
                               std::ostream &log_os,
                               const EnvLookup &env_lookup) {
-    const char *cred_dir =
-        env_lookup ? env_lookup("CREDENTIALS_DIRECTORY")
-                   : std::getenv("CREDENTIALS_DIRECTORY");
+    const char *cred_dir = lookup_env(env_lookup, "CREDENTIALS_DIRECTORY");
     if (cred_dir != nullptr && cred_dir[0] != '\0') {
         log_os << "SIGHUP: systemd CREDENTIALS_DIRECTORY is active;"
                << " restart gcm-control.service to reload secrets\n";
@@ -158,11 +211,11 @@ bool reload_secrets_from_disk(const CliOptions &opts, ServerConfig *cfg,
     return true;
 }
 
-void sd_notify_state(const char *state) {
+void sd_notify_state(const char *state, const EnvLookup &env_lookup) {
     if (state == nullptr || state[0] == '\0') {
         return;
     }
-    const char *notify_socket = std::getenv("NOTIFY_SOCKET");
+    const char *notify_socket = lookup_env(env_lookup, "NOTIFY_SOCKET");
     if (notify_socket == nullptr || notify_socket[0] == '\0') {
         return;
     }
@@ -193,20 +246,19 @@ void sd_notify_state(const char *state) {
         addr_len = static_cast<socklen_t>(
             offsetof(struct sockaddr_un, sun_path) + path_len + 1);
     }
-    int fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
+    FdGuard fd(::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0));
+    if (!fd) {
         std::cerr << "Warning: NOTIFY_SOCKET socket() failed: "
                   << std::strerror(errno) << "\n";
         return;
     }
     const ssize_t sent = ::sendto(
-        fd, state, std::strlen(state), MSG_NOSIGNAL,
+        fd.get(), state, std::strlen(state), MSG_NOSIGNAL,
         reinterpret_cast<const struct sockaddr *>(&addr), addr_len);
     if (sent < 0) {
         std::cerr << "Warning: NOTIFY_SOCKET sendto(" << state
                   << ") failed: " << std::strerror(errno) << "\n";
     }
-    ::close(fd);
 }
 
 int run_daemon(const CliOptions &opts, Store &store, ServerConfig &cfg) {

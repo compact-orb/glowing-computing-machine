@@ -1,73 +1,33 @@
 #include "daemon_runtime.hpp"
+#include "test_common.hpp"
 
 #include <chrono>
-#include <cstdio>
-#include <cstdlib>
+#include <cstddef>
+#include <cstring>
 #include <dirent.h>
-#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <thread>
 #include <unistd.h>
-#include <unordered_map>
 #include <vector>
-
-#define CHECK(cond)                                                          \
-    do {                                                                     \
-        if (!(cond)) {                                                       \
-            std::cerr << __FILE__ << ":" << __LINE__                         \
-                      << ": CHECK failed: " << #cond << "\n";                \
-            std::abort();                                                    \
-        }                                                                    \
-    } while (0)
 
 namespace {
 
-void cleanup_db(const std::string &path) {
-    std::remove(path.c_str());
-    std::remove((path + "-wal").c_str());
-    std::remove((path + "-shm").c_str());
-}
-
 struct TempWorkspace {
-    std::string dir;
-    std::string db_path;
-    std::string sock_path;
-
-    TempWorkspace() {
-        char tmpl[] = "/tmp/gcm-runtime-test-XXXXXX";
-        char *ptr = ::mkdtemp(tmpl);
-        CHECK(ptr != nullptr);
-        dir = ptr;
-        db_path = dir + "/control.db";
-        sock_path = dir + "/control.sock";
-    }
-
-    ~TempWorkspace() {
-        std::remove(sock_path.c_str());
-        for (const auto &f : extra_files) {
-            std::remove(f.c_str());
-        }
-        cleanup_db(db_path);
-        ::rmdir(dir.c_str());
-    }
+    gcm::test::TempDir tmp{"gcm-runtime-test"};
+    const std::string &dir = tmp.path;
+    std::string db_path = tmp.path + "/control.db";
+    std::string sock_path = tmp.path + "/control.sock";
 
     std::string write_file(const std::string &name,
-                           const std::string &content) {
-        std::string full = dir + "/" + name;
-        std::ofstream ofs(full, std::ios::binary | std::ios::trunc);
-        CHECK(ofs.is_open());
-        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
-        ofs.close();
-        CHECK(ofs.good());
-        extra_files.push_back(full);
-        return full;
+                           const std::string &content) const {
+        return tmp.write_file(name, content);
     }
-
-    std::vector<std::string> extra_files;
 };
 
 int count_open_fds() {
@@ -113,6 +73,10 @@ void test_bind_unix_socket_permissions_and_cleanup() {
     // Create a stale file at sock_path to verify unlink-before-bind.
     ws.write_file("control.sock", "stale");
 
+    // Set a non-0077 initial mask to verify caller umask restoration.
+    const mode_t initial_mask = 0022;
+    const mode_t saved_mask = ::umask(initial_mask);
+
     gcm::stream_protocol::acceptor acceptor(ioc);
     std::string err;
     CHECK(gcm::bind_unix_socket(ioc, ws.sock_path, &acceptor, &err));
@@ -122,20 +86,21 @@ void test_bind_unix_socket_permissions_and_cleanup() {
     CHECK(::stat(ws.sock_path.c_str(), &st) == 0);
     CHECK((st.st_mode & 0777) == 0660);
 
-    // Verify umask was restored to 0077.
-    mode_t prev = ::umask(0077);
-    CHECK(prev == 0077);
+    // Verify umask was restored to the caller's prior mask (not hardcoded 0077).
+    CHECK(::umask(initial_mask) == initial_mask);
 
     gcm::beast::error_code ec;
     acceptor.close(ec);
     CHECK(::unlink(ws.sock_path.c_str()) == 0);
 
-    // Invalid parent directory fails cleanly and still restores umask(0077).
+    // Invalid parent directory fails cleanly and still restores prior umask.
+    const mode_t fail_mask = 0026;
+    ::umask(fail_mask);
     gcm::stream_protocol::acceptor bad_acc(ioc);
     CHECK(!gcm::bind_unix_socket(ioc, ws.dir + "/no-such-dir/control.sock",
                                  &bad_acc, &err));
     CHECK(err.find("Socket bind error") != std::string::npos);
-    CHECK(::umask(0077) == 0077);
+    CHECK(::umask(saved_mask) == fail_mask);
 }
 
 void test_listener_request_and_clean_shutdown() {
@@ -344,6 +309,112 @@ void test_reload_secrets_from_disk() {
     }
 }
 
+void test_sd_notify_state() {
+    TempWorkspace ws;
+    const int base_fds = count_open_fds();
+
+    auto make_notify_env = [](const std::string &val) -> gcm::EnvLookup {
+        return [val](const char *name) -> const char * {
+            return std::strcmp(name, "NOTIFY_SOCKET") == 0 ? val.c_str()
+                                                           : nullptr;
+        };
+    };
+    auto unset_env = [](const char *) -> const char * { return nullptr; };
+
+    // Null/empty state and unset/empty NOTIFY_SOCKET are no-ops.
+    gcm::sd_notify_state(nullptr, unset_env);
+    gcm::sd_notify_state("", unset_env);
+    gcm::sd_notify_state("READY=1", unset_env);
+    gcm::sd_notify_state("READY=1", make_notify_env(""));
+    CHECK(count_open_fds() == base_fds);
+
+    // Invalid prefix, too-short, oversized, and nonexistent socket paths.
+    gcm::sd_notify_state("READY=1", make_notify_env("relative/notify.sock"));
+    gcm::sd_notify_state("READY=1", make_notify_env("/"));
+    gcm::sd_notify_state("READY=1", make_notify_env("@"));
+    gcm::sd_notify_state(
+        "READY=1",
+        make_notify_env("/" + std::string(sizeof(sockaddr_un::sun_path), 'a')));
+    gcm::sd_notify_state(
+        "READY=1",
+        make_notify_env(
+            "@" + std::string(sizeof(sockaddr_un::sun_path) + 1, 'a')));
+    gcm::sd_notify_state("READY=1",
+                         make_notify_env(ws.dir + "/nonexistent-notify.sock"));
+    CHECK(count_open_fds() == base_fds);
+
+    // Filesystem AF_UNIX SOCK_DGRAM delivery.
+    {
+        const std::string notify_path = ws.dir + "/notify.sock";
+        int srv_fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        CHECK(srv_fd >= 0);
+
+        struct sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        CHECK(notify_path.size() < sizeof(addr.sun_path));
+        std::memcpy(addr.sun_path, notify_path.c_str(), notify_path.size() + 1);
+        const socklen_t addr_len = static_cast<socklen_t>(
+            offsetof(struct sockaddr_un, sun_path) + notify_path.size() + 1);
+        CHECK(::bind(srv_fd, reinterpret_cast<const struct sockaddr *>(&addr),
+                     addr_len) == 0);
+
+        const int fds_with_srv = count_open_fds();
+        CHECK(fds_with_srv == base_fds + 1);
+
+        auto notify_env = make_notify_env(notify_path);
+        gcm::sd_notify_state("READY=1", notify_env);
+        CHECK(count_open_fds() == fds_with_srv);
+
+        char buf[64]{};
+        ssize_t n = ::recv(srv_fd, buf, sizeof(buf), MSG_DONTWAIT);
+        CHECK(n == 7);
+        CHECK(std::string(buf, static_cast<std::size_t>(n)) == "READY=1");
+
+        gcm::sd_notify_state("STOPPING=1", notify_env);
+        CHECK(count_open_fds() == fds_with_srv);
+
+        n = ::recv(srv_fd, buf, sizeof(buf), MSG_DONTWAIT);
+        CHECK(n == 10);
+        CHECK(std::string(buf, static_cast<std::size_t>(n)) == "STOPPING=1");
+
+        CHECK(::close(srv_fd) == 0);
+    }
+    CHECK(count_open_fds() == base_fds);
+
+    // Linux abstract (@) AF_UNIX SOCK_DGRAM delivery.
+    {
+        const std::string abs_name =
+            "gcm-notify-test-" + std::to_string(::getpid());
+        const std::string notify_val = "@" + abs_name;
+        int srv_fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        CHECK(srv_fd >= 0);
+
+        struct sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        CHECK(notify_val.size() <= sizeof(addr.sun_path));
+        addr.sun_path[0] = '\0';
+        std::memcpy(addr.sun_path + 1, abs_name.data(), abs_name.size());
+        const socklen_t addr_len = static_cast<socklen_t>(
+            offsetof(struct sockaddr_un, sun_path) + notify_val.size());
+        CHECK(::bind(srv_fd, reinterpret_cast<const struct sockaddr *>(&addr),
+                     addr_len) == 0);
+
+        const int fds_with_srv = count_open_fds();
+        CHECK(fds_with_srv == base_fds + 1);
+
+        gcm::sd_notify_state("READY=1", make_notify_env(notify_val));
+        CHECK(count_open_fds() == fds_with_srv);
+
+        char buf[64]{};
+        ssize_t n = ::recv(srv_fd, buf, sizeof(buf), MSG_DONTWAIT);
+        CHECK(n == 7);
+        CHECK(std::string(buf, static_cast<std::size_t>(n)) == "READY=1");
+
+        CHECK(::close(srv_fd) == 0);
+    }
+    CHECK(count_open_fds() == base_fds);
+}
+
 } // namespace
 
 int main() {
@@ -359,6 +430,7 @@ int main() {
     }
 
     test_reload_secrets_from_disk();
+    test_sd_notify_state();
     std::cout << "test_daemon_runtime_asan: ALL PASSED\n";
     return 0;
 }

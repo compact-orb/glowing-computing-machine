@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <dirent.h>
+#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -114,6 +115,39 @@ inline std::string make_wg_pubkey(unsigned int tag) {
     CHECK(out.size() == 44);
     return out;
 }
+
+struct TempDir {
+    std::string path;
+
+    explicit TempDir(const char *prefix = "gcm-test") {
+        std::string tmpl = std::string("/tmp/") + prefix + "-XXXXXX";
+        char *ptr = ::mkdtemp(tmpl.data());
+        CHECK(ptr != nullptr);
+        path = ptr;
+        register_temp_dir(path);
+    }
+
+    TempDir(const TempDir &) = delete;
+    TempDir &operator=(const TempDir &) = delete;
+    TempDir(TempDir &&) = delete;
+    TempDir &operator=(TempDir &&) = delete;
+
+    ~TempDir() {
+        remove_temp_dir(path);
+        unregister_temp_dir(path);
+    }
+
+    std::string write_file(const std::string &name,
+                           const std::string &content) const {
+        std::string full = path + "/" + name;
+        std::ofstream ofs(full, std::ios::binary | std::ios::trunc);
+        CHECK(ofs.is_open());
+        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+        ofs.close();
+        CHECK(ofs.good());
+        return full;
+    }
+};
 
 struct TempDb {
     std::string dir;
