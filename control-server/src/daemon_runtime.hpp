@@ -25,14 +25,13 @@ private:
 
 public:
     static std::shared_ptr<Listener> create(
-        asio::io_context &ioc, asio::any_io_executor db_exec,
-        stream_protocol::acceptor acceptor, Store &store, SseHub &hub,
-        const ServerConfig &cfg, KeyedRateLimiter &limiter,
+        asio::io_context &ioc, stream_protocol::acceptor acceptor, SseHub &hub,
+        const ServerConfig &cfg, std::shared_ptr<HttpRouter> router,
         std::size_t max_sessions = kMaxHttpSessions);
 
-    Listener(PassKey, asio::io_context &ioc, asio::any_io_executor db_exec,
-             stream_protocol::acceptor acceptor, Store &store, SseHub &hub,
-             const ServerConfig &cfg, KeyedRateLimiter &limiter,
+    Listener(PassKey, asio::io_context &ioc, stream_protocol::acceptor acceptor,
+             SseHub &hub, const ServerConfig &cfg,
+             std::shared_ptr<HttpRouter> router,
              std::size_t max_sessions = kMaxHttpSessions);
 
     Listener(const Listener &) = delete;
@@ -49,12 +48,10 @@ public:
 private:
     void do_accept();
 
-    asio::any_io_executor db_exec_;
     stream_protocol::acceptor acceptor_;
-    Store &store_;
     SseHub &hub_;
     const ServerConfig &cfg_;
-    KeyedRateLimiter &limiter_;
+    std::shared_ptr<HttpRouter> router_;
     asio::steady_timer retry_timer_;
     std::shared_ptr<std::size_t> active_sessions_;
     std::vector<std::weak_ptr<HttpSession>> sessions_;
@@ -92,6 +89,7 @@ private:
     asio::io_context ioc_{1};
     KeyedRateLimiter limiter_;
     std::shared_ptr<SseHub> hub_;
+    std::shared_ptr<HttpRouter> router_;
     std::shared_ptr<Listener> listener_;
     // Declared last so db_pool_ is destroyed first on any unwind path.
     asio::thread_pool db_pool_{1};

@@ -72,27 +72,23 @@ private:
 
 } // namespace
 
-std::shared_ptr<Listener> Listener::create(
-    asio::io_context &ioc, asio::any_io_executor db_exec,
-    stream_protocol::acceptor acceptor, Store &store, SseHub &hub,
-    const ServerConfig &cfg, KeyedRateLimiter &limiter,
-    std::size_t max_sessions) {
-    return std::make_shared<Listener>(PassKey{}, ioc, std::move(db_exec),
-                                      std::move(acceptor), store, hub, cfg,
-                                      limiter, max_sessions);
+std::shared_ptr<Listener> Listener::create(asio::io_context &ioc,
+                                           stream_protocol::acceptor acceptor,
+                                           SseHub &hub, const ServerConfig &cfg,
+                                           std::shared_ptr<HttpRouter> router,
+                                           std::size_t max_sessions) {
+    return std::make_shared<Listener>(PassKey{}, ioc, std::move(acceptor), hub,
+                                      cfg, std::move(router), max_sessions);
 }
 
 Listener::Listener(PassKey, asio::io_context &ioc,
-                   asio::any_io_executor db_exec,
-                   stream_protocol::acceptor acceptor, Store &store,
-                   SseHub &hub, const ServerConfig &cfg,
-                   KeyedRateLimiter &limiter, std::size_t max_sessions)
-    : db_exec_(std::move(db_exec)),
-      acceptor_(std::move(acceptor)),
-      store_(store),
+                   stream_protocol::acceptor acceptor, SseHub &hub,
+                   const ServerConfig &cfg, std::shared_ptr<HttpRouter> router,
+                   std::size_t max_sessions)
+    : acceptor_(std::move(acceptor)),
       hub_(hub),
       cfg_(cfg),
-      limiter_(limiter),
+      router_(std::move(router)),
       retry_timer_(ioc),
       active_sessions_(std::make_shared<std::size_t>(0)),
       max_sessions_(max_sessions) {}
@@ -150,8 +146,8 @@ void Listener::do_accept() {
                                    }),
                     self->sessions_.end());
                 auto sess = std::make_shared<HttpSession>(
-                    std::move(sock), self->db_exec_, self->store_, self->hub_,
-                    self->cfg_, self->limiter_, self->active_sessions_);
+                    std::move(sock), self->hub_, self->cfg_, self->router_,
+                    self->active_sessions_);
                 self->sessions_.push_back(sess);
                 sess->start();
             }
@@ -166,6 +162,8 @@ DaemonRuntime::DaemonRuntime(Store &store, const ServerConfig &cfg,
       max_sessions_(max_sessions),
       limiter_(cfg.rate_limit_rps, cfg.rate_limit_burst) {
     hub_ = SseHub::create(ioc_, db_pool_.get_executor(), store_, cfg_);
+    router_ = HttpRouter::create(db_pool_.get_executor(), store_, *hub_, cfg_,
+                                 limiter_);
 }
 
 DaemonRuntime::~DaemonRuntime() noexcept { shutdown(); }
@@ -182,9 +180,8 @@ bool DaemonRuntime::start(const std::string &socket_path, std::string *err) {
         return false;
     }
     socket_path_ = socket_path;
-    listener_ = Listener::create(ioc_, db_pool_.get_executor(),
-                                 std::move(acceptor), store_, *hub_, cfg_,
-                                 limiter_, max_sessions_);
+    listener_ = Listener::create(ioc_, std::move(acceptor), *hub_, cfg_,
+                                 router_, max_sessions_);
     listener_->start();
     return true;
 }

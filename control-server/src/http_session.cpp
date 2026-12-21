@@ -15,15 +15,14 @@ constexpr int kHttpReadTimeoutSec = 15;
 
 } // namespace
 
-HttpSession::HttpSession(stream_protocol::socket socket,
-                         asio::any_io_executor db_exec, Store &store,
-                         SseHub &hub, const ServerConfig &cfg,
-                         KeyedRateLimiter &limiter,
+HttpSession::HttpSession(stream_protocol::socket socket, SseHub &hub,
+                         const ServerConfig &cfg,
+                         std::shared_ptr<HttpRouter> router,
                          std::shared_ptr<std::size_t> active_sessions)
     : socket_(std::move(socket)),
       hub_(hub),
       cfg_(cfg),
-      router_(std::move(db_exec), store, hub, cfg, limiter),
+      router_(std::move(router)),
       io_timer_(socket_.get_executor()),
       active_sessions_(std::move(active_sessions)) {
     if (active_sessions_) {
@@ -169,7 +168,7 @@ void HttpSession::do_read() {
 void HttpSession::dispatch_request(const http::request<http::string_body> &req,
                                    const std::string &req_id) {
     auto self = shared_from_this();
-    router_.handle_request(
+    router_->handle_request(
         req, req_id, socket_.get_executor(),
         [self]() { return self->closed_; },
         [self](http::status status, const nlohmann::json &body,
