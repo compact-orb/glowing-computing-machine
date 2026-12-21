@@ -486,11 +486,12 @@ _reconcile_init_p2p_only() {
     rt_mode="$(gcm_runtime_mode)"
     cfg_hash="$(config_awg_fingerprint)"
 
-    local tmp_dir p_c4="" p_ep="" p_port="" p_key="" p_v4="" p_mtu=""
+    local tmp_dir tmp_trap="" cleanup_trap=""
+    local p_c4="" p_ep="" p_port="" p_key="" p_v4="" p_mtu=""
     local has_ws_p2p=0 has_wg_p2p=0 p2p_line="" awg_json="" awg_s4=0
-    gcm_mktemp_dir tmp_dir
+    gcm_mktemp_dir tmp_dir tmp_trap
     _clear_gcm_rules 2>/dev/null || true
-    gcm_push_trap "_reconcile_p2p_only_cleanup"
+    gcm_push_trap "_reconcile_p2p_only_cleanup" cleanup_trap
 
     local peers_f=""
     peers_f="$(find_peers_json || true)"
@@ -529,8 +530,8 @@ _reconcile_init_p2p_only() {
                 true
         fi
         force_remove "${tmp_dir}"
-        gcm_pop_trap
-        gcm_pop_trap
+        gcm_disarm_trap "${cleanup_trap}"
+        gcm_disarm_trap "${tmp_trap}"
         return 0
     fi
 
@@ -592,8 +593,8 @@ _reconcile_init_p2p_only() {
         _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 1 || true
     fi
     force_remove "${tmp_dir}"
-    gcm_pop_trap
-    gcm_pop_trap
+    gcm_disarm_trap "${cleanup_trap}"
+    gcm_disarm_trap "${tmp_trap}"
 }
 
 _reconcile_init_impl() {
@@ -617,10 +618,8 @@ _reconcile_init_impl() {
     [[ -r "${cfg_dir}/wg_inet.key" ]] ||
         die "Missing ${cfg_dir}/wg_inet.key; run 'gcm login'."
 
-    _recover_reset_prev_state
-
-    local tmp_dir api_port host
-    gcm_mktemp_dir tmp_dir
+    local tmp_dir tmp_trap="" api_port host
+    gcm_mktemp_dir tmp_dir tmp_trap
     IFS='|' read -r host api_port < <(_api_host_and_port)
 
     local -a api_ips=()
@@ -733,7 +732,7 @@ _reconcile_init_impl() {
         _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 1 || true
     fi
     force_remove "${tmp_dir}"
-    gcm_pop_trap
+    gcm_disarm_trap "${tmp_trap}"
 }
 
 _reconcile_inet_only_impl() {
@@ -756,13 +755,20 @@ _reconcile_inet_only_impl() {
 
     local prev_json="" prev_v4="" prev_v6="" prev_dns="10.255.255.1"
     local prev_c4_p2p="" wg_p2p_v4=""
+    local prev_ep="" prev_port="" prev_key="" prev_mtu="" prev_psk=""
+    if [[ -r "${cfg_dir}/wg_inet.psk" ]]; then
+        IFS= read -r prev_psk <"${cfg_dir}/wg_inet.psk" || true
+    fi
     prev_json="$(tunnels_state_read "${state_dir}" || true)"
-    _recover_capture_prev_ws_inet "${cfg_dir}" "${prev_json}"
     if [[ -n "${prev_json}" ]]; then
         prev_v4="$(jq -r '.ws_inet.ipv4 // empty' <<<"${prev_json}")"
         prev_v6="$(jq -r '.ws_inet.ipv6 // empty' <<<"${prev_json}")"
         prev_dns="$(jq -r '.ws_inet.dns // "10.255.255.1"' <<<"${prev_json}")"
         prev_c4_p2p="$(jq -r '.ws_p2p.hashed_v4 // empty' <<<"${prev_json}")"
+        prev_ep="$(jq -r '.ws_inet.endpoint_ip // empty' <<<"${prev_json}")"
+        prev_port="$(jq -r '.ws_inet.port // empty' <<<"${prev_json}")"
+        prev_key="$(jq -r '.ws_inet.wg_pubkey // empty' <<<"${prev_json}")"
+        prev_mtu="$(jq -r '.ws_inet.mtu // empty' <<<"${prev_json}")"
     fi
     config_load_p2p "${cfg_dir}"
     [[ -n "${P2P_ASSIGNED_IP}" ]] && wg_p2p_v4="${P2P_ASSIGNED_IP}/32"
@@ -772,13 +778,14 @@ _reconcile_inet_only_impl() {
         prev_wgp2p=1
     fi
 
-    local tmp_dir host api_port
-    gcm_mktemp_dir tmp_dir
+    local tmp_dir tmp_trap="" host api_port
+    gcm_mktemp_dir tmp_dir tmp_trap
     IFS='|' read -r host api_port < <(_api_host_and_port)
 
     local -a api_ips=()
     _recover_begin api_ips "${state_dir}" "${prev_v4}" "${prev_v6}" \
-        "${wg_p2p_v4}" "${prev_dns}" "${prev_wgp2p}" "${tmp_dir}"
+        "${wg_p2p_v4}" "${prev_dns}" "${prev_wgp2p}" "${tmp_dir}" \
+        "${prev_ep}" "${prev_port}" "${prev_key}" "${prev_mtu}" "${prev_psk}"
 
     local inv_dir="${tmp_dir}/inv"
     local node_inet="${tmp_dir}/node_inet.json"
@@ -859,7 +866,7 @@ _reconcile_inet_only_impl() {
         _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 1 || true
     fi
     force_remove "${tmp_dir}"
-    gcm_pop_trap
+    gcm_disarm_trap "${tmp_trap}"
 }
 
 _reconcile_delta_impl() {

@@ -15,6 +15,14 @@ assert_eq() {
     fi
 }
 
+assert_unset() {
+    local var="$1" msg="$2"
+    if declare -p "${var}" >/dev/null 2>&1; then
+        printf 'FAIL [%s]: %s is defined\n' "${msg}" "${var}" >&2
+        exit 1
+    fi
+}
+
 # === Test 1: Module isolation (no apps_pf.sh or recovery state leakage) ===
 (
     # shellcheck source=../lib/common.sh
@@ -32,8 +40,8 @@ assert_eq() {
         "wg_link.sh must not source wg_recover.sh"
     assert_eq "" "${_GCM_RECONCILER_LOADED:-}" \
         "wg_link.sh must not source reconciler.sh"
-    assert_eq "" "${_GCM_RECOVER_ACTIVE:-}" \
-        "wg_link.sh must not define _GCM_RECOVER_ACTIVE"
+    assert_unset "_GCM_RECOVER_CTX" \
+        "wg_link.sh must not define _GCM_RECOVER_CTX"
 
     # shellcheck source=../lib/ws_provision.sh
     source "${REPO_ROOT}/lib/ws_provision.sh"
@@ -42,8 +50,8 @@ assert_eq() {
         "ws_provision.sh must not source apps_pf.sh"
     assert_eq "" "${_GCM_WG_RECOVER_LOADED:-}" \
         "ws_provision.sh must not source wg_recover.sh"
-    assert_eq "" "${_GCM_RECOVER_ACTIVE:-}" \
-        "ws_provision.sh must not define _GCM_RECOVER_ACTIVE"
+    assert_unset "_GCM_RECOVER_CTX" \
+        "ws_provision.sh must not define _GCM_RECOVER_CTX"
 
     # shellcheck source=../lib/apps_pf.sh
     source "${REPO_ROOT}/lib/apps_pf.sh"
@@ -53,8 +61,8 @@ assert_eq() {
         "apps_pf.sh must not source wg_recover.sh"
     assert_eq "" "${_GCM_RECONCILER_LOADED:-}" \
         "apps_pf.sh must not source reconciler.sh"
-    assert_eq "" "${_GCM_RECOVER_ACTIVE:-}" \
-        "apps_pf.sh must not define _GCM_RECOVER_ACTIVE"
+    assert_unset "_GCM_RECOVER_CTX" \
+        "apps_pf.sh must not define _GCM_RECOVER_CTX"
 )
 
 # === Test 2: Shared ws_provision_parse_tunnel for ws-inet, ws-p2p, ws-pf ===

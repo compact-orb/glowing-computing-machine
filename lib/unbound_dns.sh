@@ -331,13 +331,13 @@ unbound_dns_apply() {
     if ((changed == 1)); then
         create_directory "${GCM_RUN_DIR:-/run/gcm}"
         if command -v unbound-checkconf >/dev/null 2>&1; then
-            local chk_dir chk_f
-            gcm_mktemp_dir chk_dir
+            local chk_dir chk_trap="" chk_f
+            gcm_mktemp_dir chk_dir chk_trap
             chk_f="${chk_dir}/unbound.conf"
             printf '%s\n' "${conf_body}" >"${chk_f}"
             unbound-checkconf "${chk_f}" >/dev/null
             force_remove "${chk_dir}"
-            gcm_pop_trap
+            gcm_disarm_trap "${chk_trap}"
         fi
         write_file_atomic "${GCM_UNBOUND_CONF}" "0644" "${conf_body}"$'\n'
     fi

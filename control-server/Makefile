@@ -19,7 +19,12 @@ SSE_TEST_BIN := test_sse_hub_asan
 SSE_UNIT_BIN := test_sse_hub
 RL_TEST_BIN := test_rate_limiter_asan
 RL_UNIT_BIN := test_rate_limiter
-SRCS := src/main.cpp src/store.cpp src/http_session.cpp
+PARSE_TEST_BIN := test_http_parsing_asan
+PARSE_UNIT_BIN := test_http_parsing
+SRCS := src/main.cpp src/store.cpp src/server_config.cpp src/http_parsing.cpp \
+	src/sse_hub.cpp src/http_session.cpp
+HEADERS := src/store.hpp src/server_config.hpp src/http_parsing.hpp \
+	src/sse_hub.hpp src/http_session.hpp src/rate_limiter.hpp
 OBJS := $(SRCS:.cpp=.o)
 SAN_OBJS := $(SRCS:.cpp=.asan.o)
 
@@ -30,10 +35,10 @@ all: $(BIN)
 $(BIN): $(OBJS)
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-src/%.o: src/%.cpp src/store.hpp src/http_session.hpp src/rate_limiter.hpp
+src/%.o: src/%.cpp $(HEADERS)
 	$(CXX) $(CPPFLAGS) $(BASE_CXXFLAGS) $(CXXFLAGS) -c -o $@ $<
 
-src/%.asan.o: src/%.cpp src/store.hpp src/http_session.hpp src/rate_limiter.hpp
+src/%.asan.o: src/%.cpp $(HEADERS)
 	$(CXX) $(CPPFLAGS) $(SAN_FLAGS) -c -o $@ $<
 
 asan-bin: $(BIN)-asan
@@ -48,10 +53,14 @@ $(UNIT_BIN): tests/test_store_asan.cpp src/store.o
 	$(CXX) $(CPPFLAGS) $(BASE_CXXFLAGS) $(CXXFLAGS) $(LDFLAGS) -Isrc \
 		-o $@ $^ $(LDLIBS)
 
-$(SSE_TEST_BIN): tests/test_sse_hub_asan.cpp src/store.asan.o src/http_session.asan.o
+$(SSE_TEST_BIN): tests/test_sse_hub_asan.cpp src/store.asan.o \
+	src/server_config.asan.o src/http_parsing.asan.o src/sse_hub.asan.o \
+	src/http_session.asan.o
 	$(CXX) $(CPPFLAGS) $(SAN_FLAGS) -Isrc -o $@ $^ $(LDLIBS)
 
-$(SSE_UNIT_BIN): tests/test_sse_hub_asan.cpp src/store.o src/http_session.o
+$(SSE_UNIT_BIN): tests/test_sse_hub_asan.cpp src/store.o \
+	src/server_config.o src/http_parsing.o src/sse_hub.o \
+	src/http_session.o
 	$(CXX) $(CPPFLAGS) $(BASE_CXXFLAGS) $(CXXFLAGS) $(LDFLAGS) -Isrc \
 		-o $@ $^ $(LDLIBS)
 
@@ -62,16 +71,28 @@ $(RL_UNIT_BIN): tests/test_rate_limiter_asan.cpp src/rate_limiter.hpp
 	$(CXX) $(CPPFLAGS) $(BASE_CXXFLAGS) $(CXXFLAGS) $(LDFLAGS) -Isrc \
 		-o $@ tests/test_rate_limiter_asan.cpp
 
-test: $(TEST_BIN) $(SSE_TEST_BIN) $(RL_TEST_BIN) asan-bin
+$(PARSE_TEST_BIN): tests/test_http_parsing_asan.cpp src/store.asan.o \
+	src/http_parsing.asan.o src/server_config.asan.o
+	$(CXX) $(CPPFLAGS) $(SAN_FLAGS) -Isrc -o $@ $^ $(LDLIBS)
+
+$(PARSE_UNIT_BIN): tests/test_http_parsing_asan.cpp src/store.o \
+	src/http_parsing.o src/server_config.o
+	$(CXX) $(CPPFLAGS) $(BASE_CXXFLAGS) $(CXXFLAGS) $(LDFLAGS) -Isrc \
+		-o $@ $^ $(LDLIBS)
+
+test: $(TEST_BIN) $(SSE_TEST_BIN) $(RL_TEST_BIN) $(PARSE_TEST_BIN) asan-bin
 	./$(TEST_BIN)
 	./$(SSE_TEST_BIN)
 	./$(RL_TEST_BIN)
+	./$(PARSE_TEST_BIN)
 
-test-unit: $(UNIT_BIN) $(SSE_UNIT_BIN) $(RL_UNIT_BIN)
+test-unit: $(UNIT_BIN) $(SSE_UNIT_BIN) $(RL_UNIT_BIN) $(PARSE_UNIT_BIN)
 	./$(UNIT_BIN)
 	./$(SSE_UNIT_BIN)
 	./$(RL_UNIT_BIN)
+	./$(PARSE_UNIT_BIN)
 
 clean:
 	rm -f $(OBJS) $(SAN_OBJS) $(BIN) $(BIN)-asan $(TEST_BIN) $(UNIT_BIN) \
-		$(SSE_TEST_BIN) $(SSE_UNIT_BIN) $(RL_TEST_BIN) $(RL_UNIT_BIN)
+		$(SSE_TEST_BIN) $(SSE_UNIT_BIN) $(RL_TEST_BIN) $(RL_UNIT_BIN) \
+		$(PARSE_TEST_BIN) $(PARSE_UNIT_BIN)

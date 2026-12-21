@@ -354,8 +354,8 @@ _apply_outer_wg_link() {
         fi
     done
 
-    local tmp_dir conf_f rc=0
-    gcm_mktemp_dir tmp_dir
+    local tmp_dir tmp_trap="" conf_f rc=0
+    gcm_mktemp_dir tmp_dir tmp_trap
     conf_f="${tmp_dir}/${iface}.awg.conf"
     (
         gcm_init_traps
@@ -393,7 +393,7 @@ _apply_outer_wg_link() {
         _run_wg_kind amneziawg setconf "${iface}" "${conf_f}" || rc=$?
     fi
     force_remove "${tmp_dir}"
-    gcm_pop_trap
+    gcm_disarm_trap "${tmp_trap}"
     return "${rc}"
 }
 
@@ -508,8 +508,8 @@ wg_apply_peers() {
         return 0
     fi
 
-    local tmp_dir cfg_file priv_key
-    gcm_mktemp_dir tmp_dir
+    local tmp_dir tmp_trap="" cfg_file priv_key
+    gcm_mktemp_dir tmp_dir tmp_trap
     cfg_file="${tmp_dir}/${iface}.conf"
     priv_key="$(<"${priv_key_file}")"
     priv_key="${priv_key//[$'\n\r ']/}"
@@ -571,7 +571,7 @@ wg_apply_peers() {
     fi
     _gcm_fp_write "wg_peers" "${fp}"
     force_remove "${tmp_dir}"
-    gcm_pop_trap
+    gcm_disarm_trap "${tmp_trap}"
 }
 
 _wg_latest_handshakes() {
