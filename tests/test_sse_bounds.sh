@@ -40,144 +40,15 @@ set_permissions 0600 "${cfg_dir}/control.secret" "${cfg_dir}/p2p.token"
 port_file="${tmp_dir}/mock.port"
 log_file="${tmp_dir}/mock.jsonl"
 
-cat >"${tmp_dir}/mock_sse.py" <<'PY'
-import http.server
-import json
-import sys
-import time
-from pathlib import Path
-
-PEER_B_PUB = sys.argv[1]
-PORT_FILE = Path(sys.argv[2])
-LOG_FILE = Path(sys.argv[3])
-STATE = {"calls": 0}
-
-
-def log_req(entry):
-    with LOG_FILE.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry) + "\n")
-
-
-class Handler(http.server.BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def log_message(self, fmt, *args):
-        return
-
-    def _send_sse_headers(self, req_id):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-store, no-cache")
-        self.send_header("Connection", "close")
-        self.send_header("X-Request-Id", req_id)
-        self.end_headers()
-
-    def do_GET(self):
-        if self.path != "/v1/events":
-            self.send_response(404)
-            self.end_headers()
-            return
-
-        STATE["calls"] += 1
-        call_n = STATE["calls"]
-        last_id = self.headers.get("Last-Event-ID", "")
-        req_id = self.headers.get("X-Request-Id", f"req-{call_n}")
-        log_req({
-            "call": call_n,
-            "last_event_id": last_id,
-            "ts": time.monotonic(),
-        })
-
-        try:
-            if call_n == 1:
-                self._send_sse_headers(req_id)
-                self.wfile.write(b": keepalive\n\n")
-                snap1 = {
-                    "schema_version": 1,
-                    "revision": 1,
-                    "peers": [{
-                        "device_id": "peer-b",
-                        "wg_p2p_pubkey": PEER_B_PUB,
-                        "assigned_ip": "198.19.240.3",
-                        "endpoint_ip": "198.51.100.10",
-                        "endpoint_port": 11135,
-                    }],
-                }
-                frame1 = (
-                    f"id: 1\nevent: snapshot\n"
-                    f"data: {json.dumps(snap1)}\n\n"
-                ).encode("utf-8")
-                self.wfile.write(frame1)
-                self.wfile.flush()
-                time.sleep(0.2)
-
-                # Stream 2 MiB (256 x 8 KiB) of unterminated data: lines.
-                line = b"data: " + (b"A" * 8192) + b"\n"
-                for _ in range(256):
-                    self.wfile.write(line)
-                    self.wfile.flush()
-                time.sleep(0.5)
-                return
-
-            if call_n == 2:
-                self._send_sse_headers(req_id)
-                self.wfile.write(b": keepalive\n\n")
-                self.wfile.flush()
-                # Stream a single 512 KiB data: line with no trailing newline.
-                self.wfile.write(b"data: " + (b"B" * 524288))
-                self.wfile.flush()
-                time.sleep(0.5)
-                return
-
-            if call_n == 3:
-                self._send_sse_headers(req_id)
-                snap2 = {
-                    "schema_version": 1,
-                    "revision": 2,
-                    "peers": [{
-                        "device_id": "peer-b",
-                        "wg_p2p_pubkey": PEER_B_PUB,
-                        "assigned_ip": "198.19.240.3",
-                        "endpoint_ip": "198.51.100.20",
-                        "endpoint_port": 11135,
-                    }],
-                }
-                frame2 = (
-                    f"id: 2\nevent: snapshot\n"
-                    f"data: {json.dumps(snap2)}\n\n"
-                ).encode("utf-8")
-                self.wfile.write(frame2)
-                self.wfile.flush()
-                time.sleep(0.2)
-                return
-
-            raw = b'{"schema_version":1,"error":"invalid_token"}'
-            self.send_response(401)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("X-Request-Id", req_id)
-            self.end_headers()
-            self.wfile.write(raw)
-        except (BrokenPipeError, ConnectionResetError):
-            return
-
-
-srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-PORT_FILE.write_text(str(srv.server_address[1]), encoding="utf-8")
-srv.serve_forever()
-PY
-
-python3 "${tmp_dir}/mock_sse.py" "${peer_b_pub}" "${port_file}" \
-    "${log_file}" &
+mock_port=""
 # shellcheck disable=SC2034
-mock_pid="$!"
-
-for ((_i = 0; _i < 50; _i++)); do
-    [[ -s "${port_file}" ]] && break
-    sleep 0.1
-done
-[[ -s "${port_file}" ]] || die "Mock SSE server failed to start"
-mock_url="http://127.0.0.1:$(<"${port_file}")"
+test_start_mock_server mock_port mock_pid "${port_file}" \
+    python3 "${REPO_ROOT}/tests/mock_http_server.py" \
+    --log-file "${log_file}" \
+    --mode sse_bounds \
+    --peer-b-pub "${peer_b_pub}" \
+    --port-file "${port_file}"
+mock_url="http://127.0.0.1:${mock_port}"
 
 cat >"${cfg_dir}/p2p.env" <<EOF
 CONTROL_URL=${mock_url}

@@ -31,14 +31,9 @@ NS_SRV="gcm_e2e_srv_$$"
 NS_CLI="gcm_e2e_cli_$$"
 TMP_DIR=""
 gcm_mktemp_dir TMP_DIR
-MOCK_PID=""
 
 _cleanup_e2e() {
     set +e
-    if [[ -n "${MOCK_PID}" ]]; then
-        kill "${MOCK_PID}" 2>/dev/null || true
-        wait "${MOCK_PID}" 2>/dev/null || true
-    fi
     nsenter --net="/run/netns/${NS_CLI}" -- \
         "${REPO_ROOT}/bin/gcm" --config-dir "${TMP_DIR}/cfg" \
         --state-dir "${TMP_DIR}/st" disconnect --system 2>/dev/null || true
@@ -105,120 +100,18 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
     >/dev/null 2>&1
 
 # Serve tailored Windscribe mock API inside NS_SRV pointing to local WG ports.
-cat >"${TMP_DIR}/srv_api.py" <<PY
-import hashlib, json, ssl
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
-
-SIG_TOKEN = "if_you_copy_this_you_might_die_a_painful_death"
-PSK = "cHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcHNrcGs="
-INIT_CALLS = []
-EP_CALLS = []
-
-class H(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-    def log_message(self, *a): return
-    def _send(self, obj):
-        b = json.dumps(obj).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(b)))
-        self.end_headers()
-        self.wfile.write(b)
-    def do_POST(self):
-        n = int(self.headers.get("Content-Length", "0"))
-        raw = self.rfile.read(n).decode()
-        path = urlparse(self.path).path
-        if path == "/v1/endpoint":
-            j = json.loads(raw)
-            ep_ip = j.get("endpoint_ip")
-            if j.get("endpoint_mode") == "direct":
-                ep_ip = "203.0.113.88"
-            EP_CALLS.append({"device_id": j.get("device_id"),
-                             "mode": j.get("endpoint_mode"),
-                             "ip": ep_ip,
-                             "port": j.get("endpoint_port")})
-            return self._send({"schema_version": 1, "revision": 5,
-                               "endpoint_ip": ep_ip,
-                               "endpoint_port": j.get("endpoint_port")})
-        p = {k: v[0] for k, v in parse_qs(raw, keep_blank_values=True).items()}
-        if path == "/AuthToken/login":
-            return self._send({"data": {"token": "tok1"}})
-        if path == "/Session":
-            return self._send({"data": {"session_auth_hash": "e2e-sess",
-                                        "is_premium": 1}})
-        if path == "/WgConfigs/init":
-            INIT_CALLS.append(p.get("device_id", ""))
-            return self._send({"data": {"config": {
-                "PresharedKey": PSK,
-                "AllowedIPs": "0.0.0.0/0",
-                "HashedCIDR": ["100.64.0.0/10"],
-                "DNS": "10.255.255.3"
-            }}})
-        self._send({"errorCode": 404})
-    def do_DELETE(self):
-        if urlparse(self.path).path == "/Session":
-            return self._send({"data": {"success": 1}})
-        self._send({"errorCode": 404})
-    def do_GET(self):
-        path = urlparse(self.path).path
-        if path == "/calls":
-            return self._send({"init_calls": INIT_CALLS, "ep_calls": EP_CALLS})
-        if path == "/MyIp":
-            return self._send({"data": {"user_ip": "198.51.100.77"}})
-        if path == "/PortMap":
-            return self._send({"data": {"portmap": [
-                {"heading": "WireGuard", "use": "ip3", "ports": ["51820"]}
-            ]}})
-        if path == "/Inventory/locations":
-            return self._send({"data": {"locations": [{
-                "id": 1, "name": "Test US", "country_code": "US",
-                "short_name": "US",
-                "datacenters": [
-                    {"id": 10, "city": "Primary", "nick": "p1", "iata": "TST",
-                     "status": 1, "p2p": 0, "premium": 0,
-                     "wg_pubkey": "${SRV_INET_PUB}", "wg_endpoint": "a",
-                     "ovpn_x509": "a", "link_speed": 10000},
-                    {"id": 11, "city": "P2P", "nick": "p2", "iata": "P2P",
-                     "status": 1, "p2p": 1, "premium": 0,
-                     "wg_pubkey": "${SRV_P2P_PUB}", "wg_endpoint": "b",
-                     "ovpn_x509": "b", "link_speed": 10000},
-                    {"id": 12, "city": "Switch", "nick": "sw", "iata": "SW",
-                     "status": 1, "p2p": 0, "premium": 0,
-                     "wg_pubkey": "${SRV_SW_PUB}", "wg_endpoint": "c",
-                     "ovpn_x509": "c", "link_speed": 10000}
-                ]
-            }]}})
-        if path == "/Inventory/servers":
-            return self._send({"data": {"servers": [
-                {"id": 1, "host": "inet1.test", "ip": "172.30.0.1",
-                 "ip2": "172.30.0.1", "ip3": "172.30.0.1", "ipv6": 0,
-                 "dc_id": 10, "weight": 10, "net_load": 10},
-                {"id": 2, "host": "p2p1.test", "ip": "172.30.11.2",
-                 "ip2": "172.30.11.2", "ip3": "172.30.11.2", "ipv6": 0,
-                 "dc_id": 11, "weight": 10, "net_load": 20},
-                {"id": 3, "host": "inet2.test", "ip": "172.30.12.2",
-                 "ip2": "172.30.12.2", "ip3": "172.30.12.2", "ipv6": 0,
-                 "dc_id": 12, "weight": 10, "net_load": 30}
-            ]}})
-        self._send({"errorCode": 404})
-    def do_DELETE(self):
-        if urlparse(self.path).path == "/Session":
-            return self._send({"data": {"success": 1}})
-        self._send({"errorCode": 404})
-
-srv = ThreadingHTTPServer(("172.30.0.1", 18080), H)
-ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-ctx.load_cert_chain("${TMP_DIR}/srv.crt", "${TMP_DIR}/srv.key")
-srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
-srv.serve_forever()
-PY
-
-nsenter --net="/run/netns/${NS_SRV}" -- \
-    python3 "${TMP_DIR}/srv_api.py" &
-MOCK_PID="$!"
-sleep 0.3
+test_start_mock_server "" "" "${TMP_DIR}/srv.port" \
+    nsenter --net="/run/netns/${NS_SRV}" -- \
+    python3 "${REPO_ROOT}/tests/mock_http_server.py" \
+    --host 172.30.0.1 \
+    --inet-pub "${SRV_INET_PUB}" \
+    --mode e2e_windscribe \
+    --p2p-pub "${SRV_P2P_PUB}" \
+    --port 18080 \
+    --port-file "${TMP_DIR}/srv.port" \
+    --sw-pub "${SRV_SW_PUB}" \
+    --tls-cert "${TMP_DIR}/srv.crt" \
+    --tls-key "${TMP_DIR}/srv.key"
 
 # Client config + login with WS_P2P_ENABLED=1.
 cat >"${TMP_DIR}/cfg/config.env" <<'EOF'

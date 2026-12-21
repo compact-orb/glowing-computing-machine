@@ -106,6 +106,65 @@ _cleanup_procs() {
     done
 }
 
+declare -Ag _GCM_MOCK_TRAPS=()
+
+# Start a background mock HTTP server, wait for port file, register LIFO trap.
+# Usage: test_start_mock_server <port_var> <pid_var> <port_file> <cmd...>
+test_start_mock_server() {
+    local _tms_port_var="$1"
+    local _tms_pid_var="$2"
+    local _tms_port_file="$3"
+    shift 3
+
+    rm -f "${_tms_port_file}"
+    "$@" &
+    local _tms_pid="$!"
+    local _tms_handle=""
+    gcm_push_trap "_cleanup_procs ${_tms_pid}" _tms_handle
+    _GCM_MOCK_TRAPS["${_tms_pid}"]="${_tms_handle}"
+
+    local _tms_max="${TEST_MOCK_TIMEOUT_TICKS:-100}"
+    local _tms_i=0
+    for ((_tms_i = 0; _tms_i < _tms_max; _tms_i++)); do
+        if [[ -s "${_tms_port_file}" ]]; then
+            break
+        fi
+        if ! kill -0 "${_tms_pid}" 2>/dev/null; then
+            wait "${_tms_pid}" 2>/dev/null || true
+            die "Mock HTTP server exited before writing ${_tms_port_file}"
+        fi
+        sleep 0.05
+    done
+    if [[ ! -s "${_tms_port_file}" ]]; then
+        test_stop_mock_server "${_tms_pid}"
+        die "Mock HTTP server failed to write ${_tms_port_file}"
+    fi
+
+    local _tms_port=""
+    _tms_port="$(<"${_tms_port_file}")"
+    _tms_port="${_tms_port//$'\r'/}"
+    _tms_port="${_tms_port//$'\n'/}"
+    if [[ -n "${_tms_port_var}" ]]; then
+        printf -v "${_tms_port_var}" '%s' "${_tms_port}"
+    fi
+    if [[ -n "${_tms_pid_var}" ]]; then
+        printf -v "${_tms_pid_var}" '%s' "${_tms_pid}"
+    fi
+}
+
+test_stop_mock_server() {
+    local _tms_pid="${1:-}"
+    [[ -n "${_tms_pid}" ]] || return 0
+    _cleanup_procs "${_tms_pid}"
+    local _tms_handle="${_GCM_MOCK_TRAPS[${_tms_pid}]:-}"
+    if [[ -n "${_tms_handle}" ]]; then
+        unset '_GCM_MOCK_TRAPS['"${_tms_pid}"']'
+        if [[ "${_tms_handle}" == "t_${_GCM_TRAP_OWNER_PID:-}_"* ]]; then
+            gcm_disarm_trap "${_tms_handle}"
+        fi
+    fi
+}
+
 _now_ms() {
     local now="${EPOCHREALTIME:-}"
     if [[ "${now}" == *.* || "${now}" == *,* ]]; then
