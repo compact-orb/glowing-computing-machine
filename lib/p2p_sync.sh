@@ -103,7 +103,7 @@ readonly _P2P_JQ_VALIDATE_SNAPSHOT='
             (floor == .) and . >= 1 and . <= 65535
         elif type == "string" then
             test("\\A[0-9]+\\z") and
-            (tonumber | . >= 1 and . <= 65535)
+            (sub("\\A0+(?=[0-9])"; "") | tonumber | . >= 1 and . <= 65535)
         else false end;
     def valid_dns_domain:
         (type == "string") and

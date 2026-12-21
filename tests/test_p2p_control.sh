@@ -452,7 +452,7 @@ dns_snap="$(
 )"
 clean_dns_snap="$(
     _p2p_validate_and_filter_snapshot "${dns_snap}" "" "198.19.240.0/24"
-)"
+)" || die "Should accept valid dns_snap"
 _assert_eq "corp.internal" "$(jq -r '.dns.domain' <<<"${clean_dns_snap}")" \
     "snapshot dns.domain preserved"
 _assert_eq "41234" "$(jq -r '.p2p_port' <<<"${clean_dns_snap}")" \
@@ -745,7 +745,7 @@ print(json.dumps({
 bench_t0="${EPOCHREALTIME}"
 bench_out="$(
     _p2p_validate_and_filter_snapshot "${bench_snap}" "" "198.18.0.0/15"
-)"
+)" || die "Should accept 200-peer bench_snap"
 bench_t1="${EPOCHREALTIME}"
 _assert_eq "200" "$(jq -r '.peers | length' <<<"${bench_out}")" \
     "200-peer snapshot validated"
@@ -760,19 +760,24 @@ bench_max_ms="${GCM_BENCH_MAX_MS:-2000}"
 
 # Regression check: ensure snapshot validation does not use per-byte read(2).
 if command -v strace >/dev/null 2>&1 &&
-    strace -f -e trace=read -c true >/dev/null 2>&1; then
+    strace -f -e trace=read -c bash -c 'true | true' >/dev/null 2>&1; then
     bench_snap_file="${tmp_dir}/bench_snap.json"
     bench_strace_log="${tmp_dir}/bench_strace.txt"
     printf '%s' "${bench_snap}" >"${bench_snap_file}"
-    strace -f -e trace=read -c -o "${bench_strace_log}" \
+    if ! strace -f -e trace=read -c -o "${bench_strace_log}" \
         bash -c '
+            set -euo pipefail
             source "$1"
             raw="$(<"$2")"
             _p2p_validate_and_filter_snapshot \
                 "${raw}" "" "198.18.0.0/15" >/dev/null
-        ' _ "${REPO_ROOT}/lib/p2p_sync.sh" "${bench_snap_file}"
+        ' _ "${REPO_ROOT}/lib/p2p_sync.sh" "${bench_snap_file}"; then
+        bench_strace_out="$(cat "${bench_strace_log}" 2>/dev/null || true)"
+        die "strace snapshot validation failed: ${bench_strace_out}"
+    fi
     bench_reads="$(
-        awk '$NF == "read" { print $4 }' "${bench_strace_log}"
+        awk '$NF == "read" && $4 ~ /^[0-9]+$/ { print $4; exit }' \
+            "${bench_strace_log}"
     )"
     bench_reads="${bench_reads:-0}"
     ((bench_reads > 0 && bench_reads < 500)) ||
