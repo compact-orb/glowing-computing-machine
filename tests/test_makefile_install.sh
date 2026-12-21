@@ -82,7 +82,11 @@ _assert_mode "${destdir}${localstatedir}/lib/gcm" "700" "localstatedir"
 
 _assert_mode "${destdir}${bindir}/gcm" "755" "gcm binary"
 _assert_mode "${destdir}${bindir}/gcm-control" "755" "gcm-control binary"
-_assert_mode "${destdir}${libdir}/common.sh" "644" "lib/common.sh"
+for common_mod in common_core.sh validate.sh cli.sh curl_helpers.sh \
+    fp_cache.sh wg_keys.sh common.sh; do
+    _assert_mode "${destdir}${libdir}/${common_mod}" "644" \
+        "lib/${common_mod}"
+done
 for ws_mod in ws_http.sh ws_cidr.sh ws_inventory.sh ws_awg.sh ws_auth.sh \
     windscribe_api.sh; do
     _assert_mode "${destdir}${libdir}/${ws_mod}" "644" "lib/${ws_mod}"

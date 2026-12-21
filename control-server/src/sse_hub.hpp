@@ -5,9 +5,10 @@
 #include <deque>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <vector>
 
 #include <boost/asio.hpp>
 #include <boost/beast/core.hpp>
@@ -30,10 +31,25 @@ std::string format_snapshot_frame(const Snapshot &snap, const DnsPolicy &dns,
 
 class SseSession;
 
-class SseHub {
+class SseHub : public std::enable_shared_from_this<SseHub> {
+private:
+    struct PassKey {
+        explicit PassKey() = default;
+    };
+
 public:
-    SseHub(asio::io_context &ioc, asio::any_io_executor db_exec, Store &store,
-           const ServerConfig &cfg);
+    static std::shared_ptr<SseHub> create(asio::io_context &ioc,
+                                          asio::any_io_executor db_exec,
+                                          Store &store,
+                                          const ServerConfig &cfg);
+
+    SseHub(PassKey, asio::io_context &ioc, asio::any_io_executor db_exec,
+           Store &store, const ServerConfig &cfg);
+
+    SseHub(const SseHub &) = delete;
+    SseHub &operator=(const SseHub &) = delete;
+    SseHub(SseHub &&) = delete;
+    SseHub &operator=(SseHub &&) = delete;
 
     bool is_stopped() const { return stopped_; }
     std::size_t client_count() const { return sessions_.size(); }
@@ -60,6 +76,7 @@ public:
 
 private:
     void arm_poll_timer();
+    std::vector<std::shared_ptr<SseSession>> snapshot_sessions() const;
 
     asio::any_io_executor io_exec_;
     asio::any_io_executor db_exec_;
@@ -69,7 +86,7 @@ private:
     std::int64_t last_seen_revision_ = 0;
     std::optional<std::int64_t> cached_revision_;
     SharedFrame cached_frame_;
-    std::set<std::shared_ptr<SseSession>> sessions_;
+    std::unordered_map<SseSession *, std::shared_ptr<SseSession>> sessions_;
     bool sync_in_flight_ = false;
     bool sync_pending_ = false;
     bool stopped_ = false;

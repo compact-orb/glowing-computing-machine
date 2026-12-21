@@ -110,7 +110,8 @@ void test_secret_rotation_updates_prehashed_digests() {
     CHECK(cfg.control_secret_digest.has_value());
     CHECK(cfg.bootstrap_secret_digest.has_value());
     gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
-    gcm::SseHub hub(ioc, ioc.get_executor(), fx.store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), fx.store, cfg);
+    auto &hub = *hub_ptr;
 
     auto make_reg_req = [](std::string_view ctrl, std::string_view boot,
                            const std::string &dev_id, const std::string &pk) {
