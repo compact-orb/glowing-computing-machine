@@ -364,8 +364,7 @@ _unbound_sync_conf_file() {
         chk_f="${chk_dir}/unbound.conf"
         printf '%s\n' "${conf_body}" >"${chk_f}"
         unbound-checkconf "${chk_f}" >/dev/null
-        force_remove "${chk_dir}"
-        gcm_disarm_trap "${chk_trap}"
+        gcm_cleanup_tmp "${chk_dir}" "${chk_trap}"
     fi
     write_file_atomic "${GCM_UNBOUND_CONF}" "0644" "${conf_body}"$'\n'
 }

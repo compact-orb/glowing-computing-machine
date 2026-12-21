@@ -293,8 +293,7 @@ ws_select_node() {
     _ws_validate_selected_node "${sel[host]}" "${sel[ip]}" "${sel[port]}" \
         "${sel[pub]}" "${sel[sv6]}"
     if [[ -n "${tmp_dir}" ]]; then
-        force_remove "${tmp_dir}"
-        gcm_disarm_trap "${tmp_trap}"
+        gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
     fi
 }
 
@@ -372,6 +371,5 @@ ws_list_locations() {
             }
         '
 
-    force_remove "${tmp_dir}"
-    gcm_disarm_trap "${tmp_trap}"
+    gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
 }

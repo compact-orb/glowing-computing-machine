@@ -154,9 +154,8 @@ _reconcile_init_p2p_only() {
         dns_apply "${GCM_IF_P2P}" "10.255.255.1" 0 "${peers_f}"
         _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 1 || true
     fi
-    force_remove "${tmp_dir}"
+    gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
     gcm_disarm_trap "${cleanup_trap}"
-    gcm_disarm_trap "${tmp_trap}"
 }
 
 _reconcile_init_impl() {
@@ -254,8 +253,7 @@ _reconcile_init_impl() {
         [ws_p2p_peer_key]="${ws_p2p_peer_key}"
     )
     _reconcile_activate_ws_inet act_req inet_dev api_ips
-    force_remove "${tmp_dir}"
-    gcm_disarm_trap "${tmp_trap}"
+    gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
 }
 
 _reconcile_inet_only_impl() {
@@ -354,8 +352,7 @@ _reconcile_inet_only_impl() {
         [ws_p2p_json]="${prev_state[ws_p2p_json]:-null}" [ws_p2p_peer_key]=""
     )
     _reconcile_activate_ws_inet act_req inet_dev api_ips
-    force_remove "${tmp_dir}"
-    gcm_disarm_trap "${tmp_trap}"
+    gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
 }
 
 _reconcile_delta_p2p_and_apps() {

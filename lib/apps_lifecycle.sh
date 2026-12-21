@@ -148,8 +148,7 @@ _app_up_cleanup() {
 }
 
 _app_up_finish_traps() {
-    force_remove "$1"
-    gcm_disarm_trap "$2"
+    gcm_cleanup_tmp "$1" "$2"
     gcm_disarm_trap "$3"
     _app_up_reset_ctx
 }

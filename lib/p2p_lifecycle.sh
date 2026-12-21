@@ -324,7 +324,7 @@ _p2p_post_json() {
         fi
     fi
 
-    _p2p_cleanup_tmp "${_pj_tmp}" "${_pj_trap}"
+    gcm_cleanup_tmp "${_pj_tmp}" "${_pj_trap}"
 
     _pj_res["http_code"]="${_pj_hc}"
     _pj_res["req_id"]="${_pj_srid}"
@@ -497,7 +497,7 @@ p2p_register_device() {
         "${device_id}" "${assigned_ip}" "${bearer_tok}" \
         "${filtered_snap}" "${rev}"
 
-    _p2p_cleanup_tmp "${stage_dir}" "${stage_trap}"
+    gcm_cleanup_tmp "${stage_dir}" "${stage_trap}"
 
     if command -v systemctl >/dev/null 2>&1 &&
         systemctl is-active --quiet gcm-tunnel.service 2>/dev/null; then

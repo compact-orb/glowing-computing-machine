@@ -391,8 +391,7 @@ _apply_outer_wg_link() {
     if ((rc == 0)); then
         _run_wg_kind amneziawg setconf "${iface}" "${conf_f}" || rc=$?
     fi
-    force_remove "${tmp_dir}"
-    gcm_disarm_trap "${tmp_trap}"
+    gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
     return "${rc}"
 }
 
@@ -569,8 +568,7 @@ wg_apply_peers() {
         _run_wg syncconf "${iface}" "${cfg_file}"
     fi
     _gcm_fp_write "wg_peers" "${fp}"
-    force_remove "${tmp_dir}"
-    gcm_disarm_trap "${tmp_trap}"
+    gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
 }
 
 _wg_latest_handshakes() {
