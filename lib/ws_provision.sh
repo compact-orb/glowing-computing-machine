@@ -17,7 +17,7 @@ source "${GCM_LIB_DIR}/wg_link.sh"
 #   1: session_hash  2: pub_key      3: device_id    4: location
 #   5: require_p2p   6: ws_port      7: state_dir    8: tmp_dir
 #   9: node_out     10: init_out    11: awg_out_var 12: inv_dir
-#  13: reuse_inv    14: pre_init    15: extra_wait_pid
+#  13: reuse_inv    14: pre_init    15: extra_wait_pid 16: login_cmd
 ws_provision_fetch_tunnel() {
     local _wpf_session="${1:?missing session hash}"
     local _wpf_pub="${2:?missing pubkey}"
@@ -34,6 +34,7 @@ ws_provision_fetch_tunnel() {
     local _wpf_reuse_inv="${13:-0}"
     local _wpf_pre_init="${14:-}"
     local _wpf_extra_pid="${15:-}"
+    local _wpf_login_cmd="${16:-gcm login}"
 
     local _wpf_proto="${WS_PROTOCOL:-wireguard}"
     local _wpf_awg_path=""
@@ -56,11 +57,11 @@ ws_provision_fetch_tunnel() {
             fi
         else
             ws_wg_init "${_wpf_session}" "${_wpf_pub}" "${_wpf_dev_id}" 0 \
-                "${_wpf_init_out}"
+                "${_wpf_init_out}" "${_wpf_login_cmd}"
         fi
         ws_select_node "${_wpf_session}" "${_wpf_loc}" "${_wpf_req_p2p}" \
             "${WS_IS_PREMIUM:-0}" "${_wpf_port}" "${_wpf_node_out}" \
-            "${_wpf_inv_dir}"
+            "${_wpf_inv_dir}" "${_wpf_login_cmd}"
     else
         if ((_wpf_need_awg == 1)); then
             _wpf_awg_st="${_wpf_state_dir}"
@@ -70,10 +71,10 @@ ws_provision_fetch_tunnel() {
         ws_prefetch_tunnel_api "${_wpf_session}" "${_wpf_inv_dir}" \
             "${_wpf_pub}" "${_wpf_dev_id}" "${_wpf_init_out}" \
             "${_wpf_awg_st}" "${_wpf_awg_pre}" "${_wpf_awg_meta}" \
-            "${_wpf_extra_pid}"
+            "${_wpf_extra_pid}" "${_wpf_login_cmd}"
         ws_select_node "${_wpf_session}" "${_wpf_loc}" "${_wpf_req_p2p}" \
             "${WS_IS_PREMIUM:-0}" "${_wpf_port}" "${_wpf_node_out}" \
-            "${_wpf_inv_dir}"
+            "${_wpf_inv_dir}" "${_wpf_login_cmd}"
     fi
 
     if ((_wpf_need_awg == 1)); then
@@ -352,7 +353,7 @@ _init_ws_p2p_transport() {
         "$(<"${p2p_cfg}/wg_inet.pub")" "${DEVICE_ID_INET}" \
         "${WS_P2P_LOCATION}" 1 "${WS_PORT}" "${GCM_STATE_DIR}" "${tmp_dir}" \
         "${node_p2p}" "${init_p2p}" awg_json "${inv_dir}" "${reuse_inv}" \
-        "${pre_init_p2p}"
+        "${pre_init_p2p}" "" "gcm p2p login"
 
     local line
     line="$(

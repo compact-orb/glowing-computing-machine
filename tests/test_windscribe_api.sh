@@ -978,11 +978,12 @@ _assert_inv_fault() {
 _assert_inv_fault "/PortMap:close" \
     "PortMap request failed (curl exit" "transport"
 _assert_inv_fault "/Inventory/locations:invalid_json" \
-    "Invalid JSON returned from f_json_lo.json" "json"
+    "Invalid JSON returned from Inventory/locations" "json"
 _assert_inv_fault "/Inventory/servers:701" \
     "Windscribe session expired (701)" "err701"
 _assert_inv_fault "/Inventory/servers:error500" \
-    "Inventory fetch failed on f_err500_sr.json (500): Injected error" "err500"
+    "Inventory fetch failed on Inventory/servers (500): Injected error" \
+    "err500"
 
 # 11. Terminal escape sequence sanitization (CWE-150).
 esc_dir="${tmp_dir}/esc_test"
@@ -1614,6 +1615,185 @@ JSON
     fi
     _assert_no_ctrl "${err_f}" "Invalid port from API: 70000" \
         "ws_select_node CSI port sanitize"
+)
+
+# 12. Slot-aware login hints and explicit endpoint labels.
+(
+    _assert_contains() {
+        local haystack="$1" needle="$2" label="$3"
+        if [[ "${haystack}" != *"${needle}"* ]]; then
+            die "FAIL [${label}]: missing ${needle} in ${haystack}"
+        fi
+    }
+
+    _assert_eq "gcm login" "$(_ws_login_cmd_for_dir "/etc/gcm")" \
+        "slot hint default"
+    _assert_eq "gcm p2p login" "$(_ws_login_cmd_for_dir "/etc/gcm/p2p")" \
+        "slot hint p2p"
+    _assert_eq "gcm p2p login" "$(_ws_login_cmd_for_dir "/etc/gcm/p2p/")" \
+        "slot hint p2p trailing slash"
+    _assert_eq "gcm app login torrent" \
+        "$(_ws_login_cmd_for_dir "/etc/gcm/apps.d/torrent")" \
+        "slot hint app"
+    _assert_eq "gcm app login torrent" \
+        "$(_ws_login_cmd_for_dir "/etc/gcm/apps.d/torrent/")" \
+        "slot hint app trailing slash"
+
+    slot_dir="${tmp_dir}/slot_hints"
+    create_directory "${slot_dir}"
+    err_f="${slot_dir}/err.txt"
+    bad_f="${slot_dir}/portmap.json"
+    err701_f="${slot_dir}/locs.json"
+    err500_f="${slot_dir}/srvs.json"
+    printf 'not-json\n' >"${bad_f}"
+    printf '{"errorCode":701,"errorMessage":"expired"}\n' >"${err701_f}"
+    printf '{"errorCode":500,"errorMessage":"boom"}\n' >"${err500_f}"
+
+    if (_ws_check_api_json "${bad_f}" "PortMap") 2>"${err_f}"; then
+        die "Expected _ws_check_api_json invalid JSON to fail"
+    fi
+    _assert_contains "$(<"${err_f}")" "Invalid JSON returned from PortMap" \
+        "_ws_check_api_json reports PortMap on invalid JSON"
+
+    if (_ws_check_api_json "${err500_f}" "Inventory/servers") 2>"${err_f}"; then
+        die "Expected _ws_check_api_json error 500 to fail"
+    fi
+    _assert_contains "$(<"${err_f}")" \
+        "Inventory fetch failed on Inventory/servers (500): boom" \
+        "_ws_check_api_json reports Inventory/servers on error 500"
+
+    if (_ws_check_api_json "${err701_f}" "Inventory/locations") \
+        2>"${err_f}"; then
+        die "Expected _ws_check_api_json 701 default to fail"
+    fi
+    _assert_contains "$(<"${err_f}")" "run 'gcm login' to re-authenticate." \
+        "_ws_check_api_json 701 default hint"
+
+    if (_ws_check_api_json "${err701_f}" "Inventory/locations" \
+        "gcm p2p login") 2>"${err_f}"; then
+        die "Expected _ws_check_api_json 701 p2p to fail"
+    fi
+    _assert_contains "$(<"${err_f}")" \
+        "run 'gcm p2p login' to re-authenticate." \
+        "_ws_check_api_json 701 p2p hint"
+
+    if (_ws_check_api_json "${err701_f}" "Inventory/locations" \
+        "gcm app login torrent") 2>"${err_f}"; then
+        die "Expected _ws_check_api_json 701 app to fail"
+    fi
+    _assert_contains "$(<"${err_f}")" \
+        "run 'gcm app login torrent' to re-authenticate." \
+        "_ws_check_api_json 701 app hint"
+
+    # Mock ws_http_call to test ws_wg_init (701/1313), ws_login_interactive
+    # (708/1313), and ws_list_locations (p2p fallback 701).
+    _mock_mode=""
+    ws_http_call() {
+        local ep="$2" out="$4"
+        case "${_mock_mode}:${ep}" in
+        wg701:WgConfigs/init)
+            printf '{"errorCode":701,"errorMessage":"bad session"}\n' >"${out}"
+            ;;
+        wg1313:WgConfigs/init | login1313:WgConfigs/init)
+            printf '{"errorCode":1313,"errorMessage":"key limit"}\n' >"${out}"
+            ;;
+        login708:AuthToken/login | login1313:AuthToken/login)
+            printf '{"data":{"token":"tok123"}}\n' >"${out}"
+            ;;
+        login708:Session)
+            printf '{"errorCode":708,"errorMessage":"expired token"}\n' \
+                >"${out}"
+            ;;
+        login1313:Session)
+            printf '%s\n' \
+                '{"data":{"session_auth_hash":"1:2:3:valid","is_premium":1}}' \
+                >"${out}"
+            ;;
+        list701:*)
+            printf '{"errorCode":701,"errorMessage":"expired"}\n' >"${out}"
+            ;;
+        *)
+            printf '{"data":{}}\n' >"${out}"
+            ;;
+        esac
+        printf '200\n'
+    }
+
+    pub_k="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    _mock_mode="wg701"
+    if (ws_wg_init "sess" "${pub_k}" "dev1" 0 "${slot_dir}/w1.json" \
+        "gcm p2p login") 2>"${err_f}"; then
+        die "Expected ws_wg_init 701 p2p to fail"
+    fi
+    _assert_contains "$(<"${err_f}")" \
+        "run 'gcm p2p login' to re-authenticate." \
+        "ws_wg_init 701 p2p hint"
+
+    _mock_mode="wg1313"
+    if (ws_wg_init "sess" "${pub_k}" "dev1" 0 "${slot_dir}/w2.json" \
+        "gcm app login torrent") 2>"${err_f}"; then
+        die "Expected ws_wg_init 1313 app to fail"
+    fi
+    _assert_contains "$(<"${err_f}")" \
+        "run 'gcm app login torrent --force-init'." \
+        "ws_wg_init 1313 app hint"
+
+    create_directory "${slot_dir}/cfg/p2p" "${slot_dir}/cfg/apps.d/torrent" \
+        "${slot_dir}/st"
+    printf '%s\n' "${pub_k}" >"${slot_dir}/cfg/wg_inet.pub"
+    printf '%s\n' "${pub_k}" >"${slot_dir}/cfg/wg_inet.key"
+    printf '%s\n' "${pub_k}" >"${slot_dir}/cfg/p2p/wg_inet.pub"
+    printf '%s\n' "${pub_k}" >"${slot_dir}/cfg/p2p/wg_inet.key"
+    printf '%s\n' "${pub_k}" >"${slot_dir}/cfg/apps.d/torrent/wg_inet.pub"
+    printf '%s\n' "${pub_k}" >"${slot_dir}/cfg/apps.d/torrent/wg_inet.key"
+
+    _mock_mode="login708"
+    if (ws_login_interactive "${slot_dir}/cfg" "${slot_dir}/st" "user" 0 \
+        <<<'pass') 2>"${err_f}"; then
+        die "Expected ws_login_interactive 708 default to fail"
+    fi
+    _assert_contains "$(<"${err_f}")" "re-run 'gcm login'." \
+        "ws_login_interactive 708 default hint"
+
+    if (ws_login_interactive "${slot_dir}/cfg/p2p" "${slot_dir}/st" "user" 0 \
+        <<<'pass') 2>"${err_f}"; then
+        die "Expected ws_login_interactive 708 p2p to fail"
+    fi
+    _assert_contains "$(<"${err_f}")" "re-run 'gcm p2p login'." \
+        "ws_login_interactive 708 p2p hint"
+
+    if (ws_login_interactive "${slot_dir}/cfg/apps.d/torrent" "${slot_dir}/st" \
+        "user" 0 <<<'pass') 2>"${err_f}"; then
+        die "Expected ws_login_interactive 708 app to fail"
+    fi
+    _assert_contains "$(<"${err_f}")" "re-run 'gcm app login torrent'." \
+        "ws_login_interactive 708 app hint"
+
+    _mock_mode="login1313"
+    if (ws_login_interactive "${slot_dir}/cfg/p2p" "${slot_dir}/st" "user" 0 \
+        <<<'pass') 2>"${err_f}"; then
+        die "Expected ws_login_interactive 1313 p2p to fail"
+    fi
+    _assert_contains "$(<"${err_f}")" "run 'gcm p2p login --force-init'." \
+        "ws_login_interactive 1313 p2p hint"
+
+    if (ws_login_interactive "${slot_dir}/cfg/apps.d/torrent" "${slot_dir}/st" \
+        "user" 0 <<<'pass') 2>"${err_f}"; then
+        die "Expected ws_login_interactive 1313 app to fail"
+    fi
+    _assert_contains "$(<"${err_f}")" \
+        "run 'gcm app login torrent --force-init'." \
+        "ws_login_interactive 1313 app hint"
+
+    _mock_mode="list701"
+    printf 'SESSION_AUTH_HASH=1:2:3:p2p\nWS_IS_PREMIUM=1\n' \
+        >"${slot_dir}/cfg/p2p/auth.env"
+    if (ws_list_locations "${slot_dir}/cfg" 1 "") 2>"${err_f}"; then
+        die "Expected ws_list_locations p2p 701 to fail"
+    fi
+    _assert_contains "$(<"${err_f}")" \
+        "run 'gcm p2p login' to re-authenticate." \
+        "ws_list_locations p2p fallback 701 hint"
 )
 
 printf 'All test_windscribe_api.sh tests passed.\n'
