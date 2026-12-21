@@ -29,6 +29,10 @@ if [[ -z "${_GCM_WG_LINK_LOADED:-}" ]]; then
     # shellcheck source=../lib/wg_link.sh
     source "${GCM_LIB_DIR}/wg_link.sh"
 fi
+if [[ -z "${_GCM_P2P_ENDPOINT_LOADED:-}" ]]; then
+    # shellcheck source=../lib/p2p_endpoint.sh
+    source "${GCM_LIB_DIR}/p2p_endpoint.sh"
+fi
 
 _p2p_is_valid_unicast_ipv4() {
     local ip_str="${1:-}"
@@ -343,14 +347,6 @@ _p2p_sync_apps_root_nft() {
             _app_sync_root_nft "${cfg_dir}"
     else
         _app_sync_root_nft "${cfg_dir}"
-    fi
-}
-
-_p2p_ensure_reconciler() {
-    if [[ -z "${_GCM_RECONCILER_LOADED:-}" ]] &&
-        ! declare -F _p2p_sync_endpoint >/dev/null 2>&1; then
-        # shellcheck source=../lib/reconciler.sh
-        source "${GCM_LIB_DIR}/reconciler.sh"
     fi
 }
 
@@ -862,7 +858,6 @@ _p2p_rotate_port_impl() {
             "(publish deferred until ${GCM_IF_P2P:-wg-p2p} is up)."
         return 0
     fi
-    _p2p_ensure_reconciler
     local peers_f=""
     peers_f="$(find_peers_json || true)"
     if ! _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 1; then
@@ -894,7 +889,6 @@ _p2p_refresh_endpoint_impl() {
     config_load "${cfg_dir}"
     _wg_link_exists "${GCM_IF_P2P:-wg-p2p}" ||
         die "${GCM_IF_P2P:-wg-p2p} is not up; cannot refresh endpoint."
-    _p2p_ensure_reconciler
     local peers_f=""
     peers_f="$(find_peers_json || true)"
     _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 1
