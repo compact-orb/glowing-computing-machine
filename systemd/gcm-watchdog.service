@@ -1,6 +1,7 @@
 [Unit]
 After=gcm-tunnel.service
 Description=GCM Watchdog Tunnel and Handshake Reconciler
+PartOf=gcm-tunnel.service
 
 [Service]
 AmbientCapabilities=
