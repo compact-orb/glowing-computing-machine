@@ -432,7 +432,7 @@ cli_parse() {
     done
 }
 
-# === System & File Helpers ===
+# === System & Utility Helpers ===
 
 require_commands() {
     local missing=()
