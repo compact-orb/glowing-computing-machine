@@ -284,13 +284,13 @@ _p2p_post_json() {
     local _pj_bearer="${4:?missing bearer}"
     local _pj_payload="${5:?missing payload}"
 
-    _pj_res[http_code]="0"
-    _pj_res[req_id]=""
-    _pj_res[body]=""
-    _pj_res[err_code]="unknown"
-    _pj_res[err_msg]=""
-    _pj_res[err_detail]="unknown error"
-    _pj_res[err_json]="error"
+    _pj_res["http_code"]="0"
+    _pj_res["req_id"]=""
+    _pj_res["body"]=""
+    _pj_res["err_code"]="unknown"
+    _pj_res["err_msg"]=""
+    _pj_res["err_detail"]="unknown error"
+    _pj_res["err_json"]="error"
 
     local _pj_tmp="" _pj_trap="" _pj_resp="" _pj_hdr="" _pj_req_id=""
     gcm_mktemp_dir _pj_tmp _pj_trap
@@ -308,13 +308,13 @@ _p2p_post_json() {
             if [[ "${_pj_hc}" == "200" ]]; then
                 _pj_body="$(<"${_pj_resp}")"
             else
-                _pj_res[err_code]="$(_p2p_extract_http_error "${_pj_resp}" \
+                _pj_res["err_code"]="$(_p2p_extract_http_error "${_pj_resp}" \
                     '.error // empty' 'unknown')"
-                _pj_res[err_msg]="$(_p2p_extract_http_error "${_pj_resp}" \
+                _pj_res["err_msg"]="$(_p2p_extract_http_error "${_pj_resp}" \
                     '.message // empty' '')"
-                _pj_res[err_detail]="$(_p2p_extract_http_error "${_pj_resp}" \
+                _pj_res["err_detail"]="$(_p2p_extract_http_error "${_pj_resp}" \
                     '.message // .error // empty' 'unknown error' 1)"
-                _pj_res[err_json]="$(_p2p_extract_http_error "${_pj_resp}" \
+                _pj_res["err_json"]="$(_p2p_extract_http_error "${_pj_resp}" \
                     '.message // .error // empty' 'error')"
             fi
         fi
@@ -322,9 +322,9 @@ _p2p_post_json() {
 
     _p2p_cleanup_tmp "${_pj_tmp}" "${_pj_trap}"
 
-    _pj_res[http_code]="${_pj_hc}"
-    _pj_res[req_id]="${_pj_srid}"
-    _pj_res[body]="${_pj_body}"
+    _pj_res["http_code"]="${_pj_hc}"
+    _pj_res["req_id"]="${_pj_srid}"
+    _pj_res["body"]="${_pj_body}"
     return "${_pj_rc}"
 }
 
