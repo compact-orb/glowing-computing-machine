@@ -86,8 +86,8 @@ int count_open_fds() {
 
 gcm::ServerConfig make_cfg() {
     gcm::ServerConfig cfg;
-    cfg.control_secret = "ctrl-secret-runtime";
-    cfg.bootstrap_secret = "boot-secret-runtime";
+    cfg.control_secret.assign("ctrl-secret-runtime");
+    cfg.bootstrap_secret.assign("boot-secret-runtime");
     CHECK(cfg.prepare_secret_digests());
     cfg.max_sse_clients = 32;
     cfg.max_sse_queue_bytes = 64 * 1024;

@@ -9,7 +9,6 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
-#include <openssl/crypto.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -148,25 +147,10 @@ bool reload_secrets_from_disk(const CliOptions &opts, ServerConfig *cfg,
         return false;
     }
 
-    if (!cfg->control_secret.empty()) {
-        OPENSSL_cleanse(cfg->control_secret.data(), cfg->control_secret.size());
-    }
-    if (!cfg->bootstrap_secret.empty()) {
-        OPENSSL_cleanse(cfg->bootstrap_secret.data(),
-                        cfg->bootstrap_secret.size());
-    }
-    if (cfg->control_secret_digest.has_value()) {
-        OPENSSL_cleanse(cfg->control_secret_digest->data(),
-                        cfg->control_secret_digest->size());
-    }
-    if (cfg->bootstrap_secret_digest.has_value()) {
-        OPENSSL_cleanse(cfg->bootstrap_secret_digest->data(),
-                        cfg->bootstrap_secret_digest->size());
-    }
     cfg->control_secret = std::move(next_cfg.control_secret);
     cfg->bootstrap_secret = std::move(next_cfg.bootstrap_secret);
-    cfg->control_secret_digest = next_cfg.control_secret_digest;
-    cfg->bootstrap_secret_digest = next_cfg.bootstrap_secret_digest;
+    cfg->control_secret_digest = std::move(next_cfg.control_secret_digest);
+    cfg->bootstrap_secret_digest = std::move(next_cfg.bootstrap_secret_digest);
     log_os << "Reloaded secrets on SIGHUP\n";
     return true;
 }

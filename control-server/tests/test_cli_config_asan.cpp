@@ -321,7 +321,7 @@ void test_env_defaults_and_override() {
 
 void test_secret_reading_and_loading() {
     TempDir tmp;
-    std::string out;
+    gcm::SecretString out;
     std::string err;
 
     CHECK(!gcm::read_secret_file("", &out, &err));
@@ -340,7 +340,7 @@ void test_secret_reading_and_loading() {
 
     std::string trimmed = tmp.write_file("trimmed.secret", "s3cr3t-val\r\n\n");
     CHECK(gcm::read_secret_file(trimmed, &out, &err));
-    CHECK(out == "s3cr3t-val");
+    CHECK(out.view() == "s3cr3t-val");
 
     // Exact 4096-byte boundary succeeds; 4097 bytes fails.
     std::string exact_4096 =

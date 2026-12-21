@@ -55,7 +55,7 @@ bool load_env_defaults(CliOptions *opts, std::string *err,
 
 bool parse_args(int argc, char **argv, CliOptions *opts, std::string *err);
 
-bool read_secret_file(const std::string &path, std::string *out,
+bool read_secret_file(const std::string &path, SecretString *out,
                       std::string *err);
 
 bool load_secrets(const CliOptions &opts, ServerConfig *cfg, std::string *err);

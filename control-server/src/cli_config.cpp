@@ -9,7 +9,6 @@
 #include <cstdlib>
 #include <fstream>
 #include <nlohmann/json.hpp>
-#include <openssl/crypto.h>
 #include <ostream>
 #include <utility>
 
@@ -306,7 +305,7 @@ bool parse_args(int argc, char **argv, CliOptions *opts, std::string *err) {
     return true;
 }
 
-bool read_secret_file(const std::string &path, std::string *out,
+bool read_secret_file(const std::string &path, SecretString *out,
                       std::string *err) {
     if (path.empty()) {
         *err = "Secret file path is empty";
@@ -318,20 +317,14 @@ bool read_secret_file(const std::string &path, std::string *out,
         return false;
     }
     std::string content(kMaxSecretFileBytes + 1, '\0');
+    StringCleanseGuard content_guard(&content);
     ifs.read(content.data(), static_cast<std::streamsize>(content.size()));
     std::streamsize nread = ifs.gcount();
-    auto cleanse = [&]() {
-        if (!content.empty()) {
-            OPENSSL_cleanse(content.data(), content.size());
-        }
-    };
     if (ifs.bad()) {
-        cleanse();
         *err = "Failed reading secret file: " + path;
         return false;
     }
     if (static_cast<std::size_t>(nread) > kMaxSecretFileBytes) {
-        cleanse();
         *err = "Secret file exceeds 4096 byte limit: " + path;
         return false;
     }
@@ -341,40 +334,27 @@ bool read_secret_file(const std::string &path, std::string *out,
         content.pop_back();
     }
     if (content.empty()) {
-        cleanse();
         *err = "Secret file is empty: " + path;
         return false;
     }
-    *out = content;
-    cleanse();
+    *out = SecretString(std::move(content));
     return true;
 }
 
 bool load_secrets(const CliOptions &opts, ServerConfig *cfg, std::string *err) {
-    std::string ctrl_sec;
-    std::string bootstrap;
+    SecretString ctrl_sec;
+    SecretString bootstrap;
     if (!read_secret_file(opts.control_secret_file, &ctrl_sec, err)) {
         return false;
     }
     if (!read_secret_file(opts.bootstrap_secret_file, &bootstrap, err)) {
-        OPENSSL_cleanse(ctrl_sec.data(), ctrl_sec.size());
         return false;
     }
-    cfg->control_secret = ctrl_sec;
-    cfg->bootstrap_secret = bootstrap;
-    OPENSSL_cleanse(ctrl_sec.data(), ctrl_sec.size());
-    OPENSSL_cleanse(bootstrap.data(), bootstrap.size());
+    cfg->control_secret = std::move(ctrl_sec);
+    cfg->bootstrap_secret = std::move(bootstrap);
     if (!cfg->prepare_secret_digests()) {
-        if (!cfg->control_secret.empty()) {
-            OPENSSL_cleanse(cfg->control_secret.data(),
-                            cfg->control_secret.size());
-            cfg->control_secret.clear();
-        }
-        if (!cfg->bootstrap_secret.empty()) {
-            OPENSSL_cleanse(cfg->bootstrap_secret.data(),
-                            cfg->bootstrap_secret.size());
-            cfg->bootstrap_secret.clear();
-        }
+        cfg->control_secret.clear();
+        cfg->bootstrap_secret.clear();
         *err = "Failed to hash configured secrets";
         return false;
     }

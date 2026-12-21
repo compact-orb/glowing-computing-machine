@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <optional>
-#include <string>
 #include <string_view>
 
 #include "crypto.hpp"
@@ -10,23 +9,14 @@
 
 namespace gcm {
 
-void cleanse_string(std::string *s);
-
 bool verify_secret(std::string_view candidate, std::string_view plain_secret,
-                   const std::optional<Sha256Digest> &prehashed_digest);
+                   const std::optional<SecretDigest> &prehashed_digest);
 
 struct ServerConfig {
-    ServerConfig() = default;
-    ~ServerConfig();
-    ServerConfig(const ServerConfig &) = default;
-    ServerConfig &operator=(const ServerConfig &) = default;
-    ServerConfig(ServerConfig &&) noexcept = default;
-    ServerConfig &operator=(ServerConfig &&) noexcept = default;
-
-    std::string control_secret;
-    std::string bootstrap_secret;
-    std::optional<Sha256Digest> control_secret_digest;
-    std::optional<Sha256Digest> bootstrap_secret_digest;
+    SecretString control_secret;
+    SecretString bootstrap_secret;
+    std::optional<SecretDigest> control_secret_digest;
+    std::optional<SecretDigest> bootstrap_secret_digest;
 
     bool prepare_secret_digests();
     bool verify_control_secret(std::string_view candidate) const;
