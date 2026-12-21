@@ -650,7 +650,7 @@ gcm_cmd_connect() {
         log_info "Foreground tunnel active; press Ctrl-C or send SIGTERM" \
             "to stop."
         while true; do
-            sleep 45
+            gcm_interruptible_sleep 45
             local rc=0
             (
                 gcm_init_traps
