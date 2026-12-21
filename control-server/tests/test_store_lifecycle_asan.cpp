@@ -284,12 +284,38 @@ void test_reopen_different_dbs_and_closed_store() {
     CHECK(!store.authenticate_token(rb.bearer_token.view()).ok);
 }
 
+void test_store_get_snapshot_optional_tokens() {
+    gcm::test::StoreFixture fx("gcm-store-snap-toks");
+    CHECK(fx.store.get_snapshot_calls() == 0);
+
+    for (unsigned int i = 1; i <= 3; ++i) {
+        auto r = fx.store.register_device("dev-" + std::to_string(i),
+                                          make_wg_pubkey(i), std::nullopt,
+                                          std::nullopt);
+        CHECK(r.ok);
+    }
+
+    auto with_tokens = fx.store.get_snapshot(true);
+    CHECK(with_tokens.has_value());
+    CHECK(fx.store.get_snapshot_calls() == 1);
+    CHECK(with_tokens->peers.size() == 3);
+    CHECK(with_tokens->active_token_hashes.size() == 3);
+
+    auto without_tokens = fx.store.get_snapshot(false);
+    CHECK(without_tokens.has_value());
+    CHECK(fx.store.get_snapshot_calls() == 2);
+    CHECK(without_tokens->revision == with_tokens->revision);
+    CHECK(without_tokens->peers.size() == 3);
+    CHECK(without_tokens->active_token_hashes.empty());
+}
+
 } // namespace
 
 int main() {
     test_open_reopen_wal_and_policy_sync();
     test_legacy_migrations_and_schema_version();
     test_reopen_different_dbs_and_closed_store();
+    test_store_get_snapshot_optional_tokens();
     std::cout << "All test_store_lifecycle_asan checks passed.\n";
     return 0;
 }
