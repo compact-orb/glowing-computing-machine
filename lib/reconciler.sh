@@ -669,12 +669,23 @@ gcm_cmd_connect() {
             "to stop."
         while true; do
             gcm_interruptible_sleep 45
-            local rc=0
+            local rc=0 delta_pid="" delta_trap="" delta_cleanup=""
             (
                 gcm_init_traps
                 gcm_cmd_reconcile --delta
             ) &
-            wait "$!" || rc=$?
+            delta_pid="$!"
+            [[ "${delta_pid}" =~ ^[0-9]+$ ]] ||
+                die "Invalid delta PID '${delta_pid}'."
+            delta_cleanup="kill -TERM ${delta_pid} 2>/dev/null || true; "
+            delta_cleanup+="wait ${delta_pid} 2>/dev/null || true"
+            gcm_push_trap "${delta_cleanup}" delta_trap
+            wait "${delta_pid}" || rc=$?
+            if ((rc != 0)); then
+                kill -TERM "${delta_pid}" 2>/dev/null || true
+                wait "${delta_pid}" 2>/dev/null || true
+            fi
+            gcm_disarm_trap "${delta_trap}"
             ((rc == 0)) || log_warn "Foreground delta failed; will retry."
         done
     else
