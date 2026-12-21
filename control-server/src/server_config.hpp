@@ -37,6 +37,7 @@ struct ServerConfig {
     std::size_t max_sse_queue_bytes = 256 * 1024;
     int ping_interval_sec = 20;
     int sse_max_age_sec = 0;
+    int http_write_timeout_ms = 15000;
     double rate_limit_rps = 10.0;
     double rate_limit_burst = 30.0;
 };
