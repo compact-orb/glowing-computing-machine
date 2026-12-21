@@ -5,6 +5,7 @@
 #include <cctype>
 #include <chrono>
 #include <csignal>
+#include <cstddef>
 #include <cstdlib>
 #include <cerrno>
 #include <cstring>
@@ -14,7 +15,9 @@
 #include <openssl/crypto.h>
 #include <optional>
 #include <string>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <vector>
 
@@ -85,6 +88,54 @@ void print_usage(std::ostream &os, const char *prog) {
        << "  P2P_PORT                         Default value for --p2p-port "
           "(0..65535)\n"
        << "  SUBNET                           Default value for --subnet\n";
+}
+
+void sd_notify_state(const char *state) {
+    if (state == nullptr || state[0] == '\0') {
+        return;
+    }
+    const char *notify_socket = std::getenv("NOTIFY_SOCKET");
+    if (notify_socket == nullptr || notify_socket[0] == '\0') {
+        return;
+    }
+    const char prefix = notify_socket[0];
+    if (prefix != '/' && prefix != '@') {
+        return;
+    }
+    const std::size_t path_len = std::strlen(notify_socket);
+    struct sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (path_len < 2 ||
+        (prefix == '/' && path_len >= sizeof(addr.sun_path)) ||
+        (prefix == '@' && path_len > sizeof(addr.sun_path))) {
+        std::cerr << "Warning: ignoring invalid NOTIFY_SOCKET length\n";
+        return;
+    }
+    std::memcpy(addr.sun_path, notify_socket, path_len);
+    socklen_t addr_len = 0;
+    if (prefix == '@') {
+        addr.sun_path[0] = '\0';
+        addr_len = static_cast<socklen_t>(
+            offsetof(struct sockaddr_un, sun_path) + path_len);
+    } else {
+        addr.sun_path[path_len] = '\0';
+        addr_len = static_cast<socklen_t>(
+            offsetof(struct sockaddr_un, sun_path) + path_len + 1);
+    }
+    int fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        std::cerr << "Warning: NOTIFY_SOCKET socket() failed: "
+                  << std::strerror(errno) << "\n";
+        return;
+    }
+    const ssize_t sent = ::sendto(
+        fd, state, std::strlen(state), MSG_NOSIGNAL,
+        reinterpret_cast<const struct sockaddr *>(&addr), addr_len);
+    if (sent < 0) {
+        std::cerr << "Warning: NOTIFY_SOCKET sendto(" << state
+                  << ") failed: " << std::strerror(errno) << "\n";
+    }
+    ::close(fd);
 }
 
 void resolve_secret_paths(CliOptions *opts) {
@@ -670,10 +721,13 @@ int main(int argc, char **argv) {
         if (ec) {
             return;
         }
+        sd_notify_state("STOPPING=1");
         listener.stop();
         hub.stop_all();
         sighup_sig.cancel();
     });
+
+    sd_notify_state("READY=1");
 
     // After the first run exits, join db_pool so no worker can post more
     // work, then restart and run ioc again to drain final DB callbacks.

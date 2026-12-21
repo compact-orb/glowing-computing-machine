@@ -12,7 +12,7 @@ Read [EGM.md](./EGM.md) and the relevant subsystem blueprint before reading or e
 
 - [EGM.md](./EGM.md) — system overview, architecture diagram, global invariants, boundaries
 - [bin/EGM.md](./bin/EGM.md) — `bin/gcm` CLI entrypoint and lazy module loading
-- [lib/EGM.md](./lib/EGM.md) — 18 Bash runtime modules (`common`, `config`, `ws_http`, `ws_cidr`, `ws_inventory`, `ws_awg`, `ws_auth`, `windscribe_api`, `unbound_dns`, `routing_fw`, `wg_link`, `ws_provision`, `wg_recover`, `reconciler`, `netns_wg`, `apps_pf`, `p2p_control`, `status_doctor`)
+- [lib/EGM.md](./lib/EGM.md) — 20 Bash runtime modules (`common`, `config`, `ws_http`, `ws_cidr`, `ws_inventory`, `ws_awg`, `ws_auth`, `windscribe_api`, `unbound_dns`, `routing_fw`, `wg_link`, `ws_provision`, `wg_recover`, `reconciler`, `netns_wg`, `apps_pf`, `p2p_sync`, `p2p_lifecycle`, `p2p_control`, `status_doctor`)
 - [systemd/EGM.md](./systemd/EGM.md) — 11 systemd units, `sysusers`, `resolved` drop-in, NetworkManager dispatcher, mount-namespace constraints
 - [control-server/EGM.md](./control-server/EGM.md) & [control-server/src/EGM.md](./control-server/src/EGM.md) — C++17 `gcm-control` daemon, SQLite WAL IPAM store, SSE hub, ASan/UBSan build targets
 - [README.md](./README.md) — user installation, configuration reference, and recovery instructions

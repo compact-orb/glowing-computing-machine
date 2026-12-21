@@ -268,6 +268,18 @@ _dns_set_uplinks_default_route() {
     fi
 }
 
+_dns_resolved_invocation_id() {
+    local id=""
+    id="$(
+        systemctl show --property=InvocationID --value \
+            systemd-resolved.service 2>/dev/null || true
+    )"
+    id="${id//[$'\n\r ']/}"
+    if [[ -n "${id}" ]]; then
+        printf '%s\n' "${id}"
+    fi
+}
+
 unbound_dns_apply() {
     local iface="${1:?missing iface}"
     local robert_dns="${2:-10.255.255.1}"
@@ -281,11 +293,13 @@ unbound_dns_apply() {
 
     local cfg_dir="${GCM_CONFIG_DIR:-/etc/gcm}"
     local uplinks_list="" p2p_env_tag="0:" peers_tag="0:" conf_tag="0:"
+    local resolved_id=""
     local input_fp="" was_active=0 stored_in_fp="" stored_out_fp=""
     if ((${GCM_SKIP_RESOLVECTL:-0} == 0)); then
         if [[ "${iface}" != "wg-p2p" ]]; then
             uplinks_list="$(_dns_active_uplinks)"
         fi
+        resolved_id="$(_dns_resolved_invocation_id)"
         local p2p_env_f="${cfg_dir}/p2p.env"
         if [[ -r "${p2p_env_f}" ]]; then
             p2p_env_tag="1:$(<"${p2p_env_f}")"
@@ -298,7 +312,7 @@ unbound_dns_apply() {
         fi
         input_fp="$(_gcm_fp_hash "${iface}" "${robert_dns}" "${has_v6}" \
             "${WS_INET_ENABLED:-1}" "${uplinks_list}" "${p2p_env_tag}" \
-            "${peers_tag}" "${conf_tag}")"
+            "${peers_tag}" "${conf_tag}" "${resolved_id}")"
         if systemctl is-active --quiet gcm-unbound.service 2>/dev/null; then
             was_active=1
         fi
@@ -311,7 +325,8 @@ unbound_dns_apply() {
             [[ "${stored_fp}" == *:* ]] && stored_out_fp="${stored_fp#*:}"
         fi
         if ((${GCM_FORCE_REFRESH:-0} == 0 && was_active == 1)) &&
-            [[ -r "${GCM_UNBOUND_CONF}" && -n "${stored_in_fp}" &&
+            [[ -n "${resolved_id}" && -r "${GCM_UNBOUND_CONF}" &&
+                -n "${stored_in_fp}" &&
                 "${stored_in_fp}" == "${input_fp}" ]]; then
             log_debug "DNS inputs unchanged; skipping unbound and resolvectl."
             return 0
@@ -361,9 +376,9 @@ unbound_dns_apply() {
 
     local render_fp
     render_fp="$(_gcm_fp_hash "${iface}" "${domain}" "${conf_body}" \
-        "${uplinks_list}" "1")"
+        "${uplinks_list}" "${resolved_id}" "1")"
     if ((changed == 0 && was_active == 1 && ${GCM_FORCE_REFRESH:-0} == 0)) &&
-        [[ -n "${stored_out_fp}" &&
+        [[ -n "${resolved_id}" && -n "${stored_out_fp}" &&
             "${stored_out_fp}" == "${render_fp}" ]]; then
         _gcm_fp_write "dns_apply" "${input_fp}:${render_fp}"
         log_debug "DNS/uplink fingerprint unchanged; skipping resolvectl."
@@ -386,9 +401,11 @@ unbound_dns_apply() {
         conf_tag="1:${conf_body}"
         input_fp="$(_gcm_fp_hash "${iface}" "${robert_dns}" "${has_v6}" \
             "${WS_INET_ENABLED:-1}" "${uplinks_list}" "${p2p_env_tag}" \
-            "${peers_tag}" "${conf_tag}")"
+            "${peers_tag}" "${conf_tag}" "${resolved_id}")"
     fi
-    _gcm_fp_write "dns_apply" "${input_fp}:${render_fp}"
+    if [[ -n "${resolved_id}" ]]; then
+        _gcm_fp_write "dns_apply" "${input_fp}:${render_fp}"
+    fi
 }
 
 unbound_dns_revert() {

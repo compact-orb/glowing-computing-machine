@@ -119,6 +119,9 @@ for ws_mod in ws_http.sh ws_cidr.sh ws_inventory.sh ws_awg.sh ws_auth.sh \
     windscribe_api.sh; do
     _assert_mode "${destdir}${libdir}/${ws_mod}" "644" "lib/${ws_mod}"
 done
+_assert_mode "${destdir}${libdir}/p2p_sync.sh" "644" "lib/p2p_sync.sh"
+_assert_mode "${destdir}${libdir}/p2p_lifecycle.sh" "644" \
+    "lib/p2p_lifecycle.sh"
 _assert_mode "${destdir}${sysctl_confdir}/90-gcm.conf" "644" "sysctl conf"
 _assert_mode \
     "${destdir}${nm_confdir}/90-glowing-computing-machine.conf" \
