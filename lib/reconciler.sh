@@ -346,6 +346,8 @@ _setup_wg_p2p_overlay() {
     elif [[ "${rt_mode}" == "ws_p2p_only" || "${WS_P2P_ENABLED}" == "1" ]]; then
         inner_mtu="$(wg_compute_inner_mtu "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
         listen_port="$(_p2p_port_from_peers "${p2p_json}")"
+        # Create wg-p2p inside GCM_P2P_NS and move it to $$ (root netns) so its
+        # outer encrypted UDP socket stays anchored in GCM_P2P_NS.
         _run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
         _ns_ip "${GCM_P2P_NS}" link del "${GCM_IF_P2P}" 2>/dev/null || true
         _ns_ip "${GCM_P2P_NS}" link add "${GCM_IF_P2P}" type wireguard
