@@ -218,7 +218,8 @@ _app_reconcile_active() {
             local wan_mtu=""
             wg_compute_outer_mtu "${ep_ip}" "${app_mark}" "${awg_s4}" wan_mtu
             if [[ -n "${cur_mtu}" && "${cur_mtu}" != "${wan_mtu}" ]]; then
-                _ns_ip "${ns}" link set ws-pf mtu "${wan_mtu}"
+                _ns_ip "${ns}" link set ws-pf mtu "${wan_mtu}" \
+                    2>/dev/null || true
             fi
         fi
         if [[ -n "${p2p_mtu}" ]]; then

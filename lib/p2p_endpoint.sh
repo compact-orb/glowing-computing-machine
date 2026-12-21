@@ -277,8 +277,8 @@ _reconcile_queue_p2p_sync() {
         local -n _rqps_out="${out_var}"
         _rqps_out=("${cfg_dir}" "${state_dir}" "${peers_f}" "${force_ep}")
     else
-        _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" \
-            "${force_ep}" || true
+        _p2p_sync_endpoint_deferred "${cfg_dir}" "${state_dir}" \
+            "${peers_f}" "${force_ep}" || true
     fi
 }
 
