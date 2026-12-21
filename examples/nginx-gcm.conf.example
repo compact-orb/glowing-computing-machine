@@ -3,6 +3,10 @@
 # is 'gcm-control' (run `usermod -aG gcm-control nginx`, or add a
 # gcm-control.service drop-in setting Group=nginx).
 
+# Rate limit anonymous /v1/ bootstrap/auth abuse at reverse proxy
+# (must be placed in the http {} context, not inside server {}):
+# limit_req_zone $binary_remote_addr zone=gcm_ctl:10m rate=10r/s;
+
 server {
     listen 443 ssl;
     listen [::]:443 ssl;
@@ -18,9 +22,6 @@ server {
     # real_ip_recursive on;
     # allow <PROXY_CIDR>;
     # deny all;
-
-    # Rate limit anonymous /v1/ bootstrap/auth abuse at reverse proxy:
-    # limit_req_zone $binary_remote_addr zone=gcm_ctl:10m rate=10r/s;
 
     client_max_body_size 64k;
 
