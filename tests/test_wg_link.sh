@@ -5,7 +5,7 @@ IFS=$'\n\t'
 # shellcheck source=./test_helpers.sh
 source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 
-test_require_tools jq
+test_require_tools jq openssl
 
 tmp_dir=""
 test_init_sandbox
@@ -102,6 +102,416 @@ fi
         "${st_bad_awg}" got_priv got_psk got_awg) 2>/dev/null; then
         die "_awg_load_and_validate_params should reject non-printable I1"
     fi
+)
+
+# wg_apply_peers: single-pass jq validation parity, permissions, transitions,
+# and 200-peer single-jq-invocation regression check.
+(
+    gcm_init_traps
+    # shellcheck source=../lib/wg_link.sh
+    source "${REPO_ROOT}/lib/wg_link.sh"
+
+    real_jq="$(command -v jq)"
+    wg_dir="${stage_dir}/wg_apply_peers"
+    wg_bin="${wg_dir}/bin"
+    create_directory "${wg_dir}" "${wg_bin}"
+
+    wg_priv="${wg_dir}/wg_p2p.key"
+    wg_live="${wg_dir}/live_peers"
+    wg_log="${wg_dir}/wg.log"
+    jq_log="${wg_dir}/jq.log"
+    perm_log="${wg_dir}/perm.log"
+    cap_conf="${wg_dir}/captured.conf"
+    stderr_log="${wg_dir}/stderr.log"
+
+    own_pub="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    priv_val="PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP="
+    k1="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+    k2="CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC="
+    k3="DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD="
+    k4="EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE="
+    k5="FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF="
+    k6="GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG="
+    k7="HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH="
+    k8="IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII="
+
+    printf '%s\n' "${priv_val}" >"${wg_priv}"
+    chmod 0600 "${wg_priv}"
+    : >"${wg_live}"
+
+    export WG_TEST_OWN_PUB="${own_pub}"
+    export WG_TEST_PRIV="${priv_val}"
+    export WG_TEST_LIVE="${wg_live}"
+    export WG_TEST_LOG="${wg_log}"
+    export WG_TEST_JQ_LOG="${jq_log}"
+    export WG_TEST_PERM_LOG="${perm_log}"
+    export WG_TEST_CAP_CONF="${cap_conf}"
+    export WG_TEST_REAL_JQ="${real_jq}"
+
+    cat >"${wg_bin}/wg" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+pubkey)
+    printf '%s\n' "${WG_TEST_OWN_PUB}"
+    ;;
+show)
+    if [[ -s "${WG_TEST_LIVE}" ]]; then
+        cat "${WG_TEST_LIVE}"
+    fi
+    ;;
+setconf | syncconf)
+    printf 'wg %s %s\n' "$1" "$2" >>"${WG_TEST_LOG}"
+    printf '%s %s\n' "$(stat -c '%a' "$3")" "$(stat -c '%a' "${3%/*}")" \
+        >"${WG_TEST_PERM_LOG}"
+    cp "$3" "${WG_TEST_CAP_CONF}"
+    ;;
+*)
+    exit 1
+    ;;
+esac
+EOF
+    chmod 0755 "${wg_bin}/wg"
+
+    cat >"${wg_bin}/jq" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+for arg in "$@"; do
+    if [[ "${arg}" == *"${WG_TEST_PRIV}"* ]]; then
+        printf 'FAIL: priv_key leaked into jq argv\n' >&2
+        exit 99
+    fi
+done
+printf 'jq\n' >>"${WG_TEST_JQ_LOG}"
+exec "${WG_TEST_REAL_JQ}" "$@"
+EOF
+    chmod 0755 "${wg_bin}/jq"
+
+    export PATH="${wg_bin}:${PATH}"
+
+    _count_lines() {
+        if [[ ! -f "$1" ]]; then
+            printf '0\n'
+            return 0
+        fi
+        wc -l <"$1" | tr -d ' '
+    }
+
+    # Test A: Full validation parity, edge cases, 0600 perms, 0->N setconf
+    export P2P_SUBNET="198.19.240.0/24"
+    peers_mix="${wg_dir}/peers_mix.json"
+    cat >"${peers_mix}" <<EOF
+{
+  "revision": 1,
+  "peers": [
+    {
+      "wg_p2p_pubkey": "${k1}",
+      "assigned_ip": "198.19.240.2",
+      "endpoint_ip": "203.0.113.2",
+      "endpoint_port": 51820
+    },
+    {
+      "wg_p2p_pubkey": "${k2}",
+      "assigned_ip": "198.19.240.3/32",
+      "endpoint_ip": "203.0.113.3",
+      "endpoint_port": "51821"
+    },
+    {
+      "wg_p2p_pubkey": "${k3}",
+      "assigned_ip": "198.19.240.4",
+      "endpoint_ip": null,
+      "endpoint_port": null
+    },
+    {
+      "wg_p2p_pubkey": "${k4}",
+      "assigned_ip": "198.19.240.5",
+      "endpoint_ip": "203.0.113.04",
+      "endpoint_port": 51820
+    },
+    {
+      "wg_p2p_pubkey": "${k5}",
+      "assigned_ip": "198.19.240.6",
+      "endpoint_ip": "203.0.113.6",
+      "endpoint_port": 0
+    },
+    {
+      "wg_p2p_pubkey": "${k6}",
+      "assigned_ip": "198.19.240.7",
+      "endpoint_ip": "203.0.113.7",
+      "endpoint_port": 65536
+    },
+    {
+      "wg_p2p_pubkey": "${k7}",
+      "assigned_ip": "198.19.240.8",
+      "endpoint_ip": 12345,
+      "endpoint_port": true
+    },
+    {
+      "wg_p2p_pubkey": "${own_pub}",
+      "assigned_ip": "198.19.240.1",
+      "endpoint_ip": "203.0.113.1",
+      "endpoint_port": 51820
+    },
+    {
+      "wg_p2p_pubkey": "",
+      "assigned_ip": "198.19.240.10"
+    },
+    {
+      "wg_p2p_pubkey": "shortkey=",
+      "assigned_ip": "198.19.240.11"
+    },
+    {
+      "wg_p2p_pubkey": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB==",
+      "assigned_ip": "198.19.240.12"
+    },
+    {
+      "wg_p2p_pubkey": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB!=",
+      "assigned_ip": "198.19.240.13"
+    },
+    {
+      "wg_p2p_pubkey": 999,
+      "assigned_ip": "198.19.240.14"
+    },
+    {
+      "wg_p2p_pubkey": "${k8}",
+      "assigned_ip": "198.19.240.09"
+    },
+    {
+      "wg_p2p_pubkey": "${k8}",
+      "assigned_ip": "198.19.240.256"
+    },
+    {
+      "wg_p2p_pubkey": "${k8}",
+      "assigned_ip": "198.19.240.15/24"
+    },
+    {
+      "wg_p2p_pubkey": "${k8}",
+      "assigned_ip": "198.19.240.16/032"
+    },
+    {
+      "wg_p2p_pubkey": "${k8}",
+      "assigned_ip": "198.19.241.10/32"
+    },
+    {
+      "wg_p2p_pubkey": "${k8}",
+      "assigned_ip": 12345
+    },
+    {
+      "wg_p2p_pubkey": "${k8}",
+      "assigned_ip": "198.19.240.20",
+      "endpoint_ip": "203.0.113.20|bad",
+      "endpoint_port": 51820
+    },
+    {
+      "wg_p2p_pubkey": "${k8}",
+      "assigned_ip": "198.19.240.21",
+      "endpoint_ip": "203.0.113.21\n[Peer]",
+      "endpoint_port": 51820
+    },
+    {
+      "wg_p2p_pubkey": "${k8}",
+      "assigned_ip": "198.19.240.22",
+      "endpoint_ip": "203.0.113.22",
+      "endpoint_port": "51820\r"
+    },
+    null,
+    42,
+    "not-an-object",
+    [],
+    {
+      "wg_p2p_pubkey": "${k8}",
+      "assigned_ip": "198.19.240.99",
+      "endpoint_ip": "203.0.113.99",
+      "endpoint_port": "abc"
+    }
+  ]
+}
+EOF
+
+    : >"${wg_log}"
+    : >"${jq_log}"
+    : >"${stderr_log}"
+    wg_apply_peers "wg-p2p" "${wg_priv}" "51820" "${peers_mix}" \
+        2>"${stderr_log}"
+
+    _assert_eq "wg setconf wg-p2p" "$(<"${wg_log}")" \
+        "0->N transition uses setconf"
+    _assert_eq "1" "$(_count_lines "${jq_log}")" \
+        "wg_apply_peers invokes jq once"
+    _assert_eq "600 700" "$(<"${perm_log}")" \
+        "cfg_file is 0600 inside 0700 temp dir"
+    _assert_eq "" "$(<"${stderr_log}")" \
+        "no stderr leaked on mixed/invalid peer entries"
+
+    expected_mix="${wg_dir}/expected_mix.conf"
+    cat >"${expected_mix}" <<EOF
+[Interface]
+PrivateKey = ${priv_val}
+ListenPort = 51820
+
+[Peer]
+PublicKey = ${k1}
+AllowedIPs = 198.19.240.2/32
+Endpoint = 203.0.113.2:51820
+PersistentKeepalive = 25
+
+[Peer]
+PublicKey = ${k2}
+AllowedIPs = 198.19.240.3/32
+Endpoint = 203.0.113.3:51821
+PersistentKeepalive = 25
+
+[Peer]
+PublicKey = ${k3}
+AllowedIPs = 198.19.240.4/32
+
+[Peer]
+PublicKey = ${k4}
+AllowedIPs = 198.19.240.5/32
+
+[Peer]
+PublicKey = ${k5}
+AllowedIPs = 198.19.240.6/32
+
+[Peer]
+PublicKey = ${k6}
+AllowedIPs = 198.19.240.7/32
+
+[Peer]
+PublicKey = ${k7}
+AllowedIPs = 198.19.240.8/32
+
+[Peer]
+PublicKey = ${k8}
+AllowedIPs = 198.19.240.99/32
+EOF
+    cmp -s "${expected_mix}" "${cap_conf}" ||
+        die "rendered config mismatch for peers_mix.json"
+
+    # Test B: Fingerprint cache hit, N->M syncconf, M->0 setconf
+    printf '%s\n' "${k1}" >"${wg_live}"
+    : >"${wg_log}"
+    : >"${jq_log}"
+    wg_apply_peers "wg-p2p" "${wg_priv}" "51820" "${peers_mix}"
+    _assert_eq "0" "$(_count_lines "${wg_log}")" \
+        "unchanged fingerprint skips wg apply"
+    _assert_eq "0" "$(_count_lines "${jq_log}")" \
+        "unchanged fingerprint skips jq"
+
+    peers_one="${wg_dir}/peers_one.json"
+    printf '{"peers":[{"wg_p2p_pubkey":"%s","assigned_ip":"198.19.240.2"}]}\n' \
+        "${k1}" >"${peers_one}"
+    : >"${wg_log}"
+    : >"${jq_log}"
+    wg_apply_peers "wg-p2p" "${wg_priv}" "51820" "${peers_one}"
+    _assert_eq "wg syncconf wg-p2p" "$(<"${wg_log}")" \
+        "N->M transition uses syncconf"
+    _assert_eq "1" "$(_count_lines "${jq_log}")" \
+        "N->M invokes jq once"
+
+    peers_empty="${wg_dir}/peers_empty.json"
+    printf '{"peers":[]}\n' >"${peers_empty}"
+    : >"${wg_log}"
+    wg_apply_peers "wg-p2p" "${wg_priv}" "51820" "${peers_empty}"
+    _assert_eq "wg setconf wg-p2p" "$(<"${wg_log}")" \
+        "M->0 transition uses setconf"
+    _assert_not_contains "$(<"${cap_conf}")" "[Peer]" \
+        "empty peers renders no [Peer] block"
+
+    # Test C: Malformed JSON and missing peers file trigger setconf cleanly
+    peers_bad="${wg_dir}/peers_bad.json"
+    printf '{not valid json\n' >"${peers_bad}"
+    : >"${wg_log}"
+    : >"${stderr_log}"
+    wg_apply_peers "wg-p2p" "${wg_priv}" "not-a-port" "${peers_bad}" \
+        2>"${stderr_log}"
+    _assert_eq "wg setconf wg-p2p" "$(<"${wg_log}")" \
+        "malformed JSON triggers setconf"
+    _assert_eq "" "$(<"${stderr_log}")" \
+        "malformed JSON produces no stderr"
+    _assert_contains "$(<"${cap_conf}")" "ListenPort = 0" \
+        "invalid listen_port normalizes to 0"
+    _assert_not_contains "$(<"${cap_conf}")" "[Peer]" \
+        "malformed JSON renders no [Peer] block"
+
+    : >"${wg_log}"
+    wg_apply_peers "wg-p2p" "${wg_priv}" "51820" "${wg_dir}/missing.json"
+    _assert_eq "wg setconf wg-p2p" "$(<"${wg_log}")" \
+        "missing peers file triggers setconf"
+
+    # Test D: Unset, empty, invalid, and /0 P2P_SUBNET
+    unset P2P_SUBNET
+    : >"${wg_log}"
+    GCM_FORCE_REFRESH=1 wg_apply_peers "wg-p2p" "${wg_priv}" "51820" \
+        "${peers_one}"
+    _assert_eq "wg setconf wg-p2p" "$(<"${wg_log}")" \
+        "unset P2P_SUBNET renders 0 peers and uses setconf"
+    _assert_not_contains "$(<"${cap_conf}")" "[Peer]" \
+        "unset P2P_SUBNET emits no [Peer]"
+
+    export P2P_SUBNET=""
+    : >"${wg_log}"
+    GCM_FORCE_REFRESH=1 wg_apply_peers "wg-p2p" "${wg_priv}" "51820" \
+        "${peers_one}"
+    _assert_eq "wg setconf wg-p2p" "$(<"${wg_log}")" \
+        "empty P2P_SUBNET renders 0 peers and uses setconf"
+
+    export P2P_SUBNET="198.19.240.0/33"
+    : >"${wg_log}"
+    GCM_FORCE_REFRESH=1 wg_apply_peers "wg-p2p" "${wg_priv}" "51820" \
+        "${peers_one}"
+    _assert_eq "wg setconf wg-p2p" "$(<"${wg_log}")" \
+        "invalid P2P_SUBNET renders 0 peers and uses setconf"
+
+    export P2P_SUBNET="0.0.0.0/0"
+    peers_slash0="${wg_dir}/peers_slash0.json"
+    cat >"${peers_slash0}" <<EOF
+{"peers":[
+  {"wg_p2p_pubkey":"${k1}","assigned_ip":"10.1.2.3"},
+  {"wg_p2p_pubkey":"${k2}","assigned_ip":"203.0.113.5/32"}
+]}
+EOF
+    : >"${wg_log}"
+    GCM_FORCE_REFRESH=1 wg_apply_peers "wg-p2p" "${wg_priv}" "51820" \
+        "${peers_slash0}"
+    _assert_eq "wg syncconf wg-p2p" "$(<"${wg_log}")" \
+        "/0 P2P_SUBNET matches valid /32 IPv4s and uses syncconf"
+    _assert_eq "2" "$(grep -c '^\[Peer\]$' "${cap_conf}")" \
+        "/0 P2P_SUBNET emits both peers"
+
+    # Test E: 200-peer single-jq-invocation regression test
+    export P2P_SUBNET="198.19.0.0/16"
+    peers_200="${wg_dir}/peers_200.json"
+    "${real_jq}" -n '{
+        revision: 200,
+        peers: [
+            range(0; 200) as $i |
+            {
+                wg_p2p_pubkey: (
+                    ("K" * 39) +
+                    (($i + 1000) | tostring) + "="
+                ),
+                assigned_ip: (
+                    "198.19.\(($i / 250 | floor) + 1).\((($i % 250) + 2))"
+                ),
+                endpoint_ip: "203.0.113.\((($i % 250) + 1))",
+                endpoint_port: (51820 + ($i % 100))
+            }
+        ]
+    }' >"${peers_200}"
+
+    : >"${wg_log}"
+    : >"${jq_log}"
+    GCM_FORCE_REFRESH=1 wg_apply_peers "wg-p2p" "${wg_priv}" "51820" \
+        "${peers_200}"
+    _assert_eq "1" "$(_count_lines "${jq_log}")" \
+        "200-peer snapshot uses exactly one jq invocation"
+    _assert_eq "wg syncconf wg-p2p" "$(<"${wg_log}")" \
+        "200-peer snapshot uses syncconf"
+    _assert_eq "200" "$(grep -c '^\[Peer\]$' "${cap_conf}")" \
+        "200-peer snapshot renders all 200 peers"
+    _assert_eq "200" "$(grep -c '^PersistentKeepalive = 25$' "${cap_conf}")" \
+        "200-peer snapshot renders all 200 endpoints"
 )
 
 printf 'All test_wg_link.sh tests passed.\n'
