@@ -151,7 +151,7 @@ _ws_query_inventory() {
         --slurpfile pmap_a "${pmap_f}" \
         --slurpfile srvs_a "${srvs_f}" \
         "$@" \
-        "${_WS_JQ_STRIP_CTRL}${_WS_JQ_INVENTORY_HELPERS}
+        "${_WS_JQ_INVENTORY_HELPERS}
         (\$pmap_a[0].data.portmap[] |
           select(.heading == \"WireGuard\")) as \$wg |
         (\$wg.use // \"\") as \$use |
@@ -297,7 +297,7 @@ ws_list_locations() {
     local list_tail='
         def clean_field:
             if . == null then "-"
-            else (strip_ctrl | if . == "" then "-" else . end) end;
+            else (tostring | if . == "" then "-" else . end) end;
         [
           _ws_eligible_servers($use) |
           {
@@ -319,13 +319,21 @@ ws_list_locations() {
     _ws_query_inventory "-r" "${pmap_f}" "${locs_f}" "${srvs_f}" \
         "${loc_filter}" "${req_p2p}" "${auth[WS_IS_PREMIUM]:-0}" \
         "${list_tail}" |
+        strip_ansi --utf8 |
         awk -F '\t' '
             BEGIN {
                 fmt = "%-4s %-16s %-16s %-28s %-16s %-16s %-5s %s\n"
                 printf fmt, "CC", "CITY", "NICK", "HOST", "PING_IP",
                     "WG_IP", "LOAD", "P2P"
             }
-            { printf fmt, $1, $2, $3, $4, $5, $6, $7, $8 }
+            {
+                for (i = 1; i <= 8; i++) {
+                    if ($i == "") {
+                        $i = "-"
+                    }
+                }
+                printf fmt, $1, $2, $3, $4, $5, $6, $7, $8
+            }
         '
 
     force_remove "${tmp_dir}"

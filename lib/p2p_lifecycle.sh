@@ -211,34 +211,24 @@ p2p_ensure_direct_port() {
     printf '%d\n' "${_ed_new}"
 }
 
-_p2p_sanitize_err_stream() {
-    local max_len="${1:-256}"
-    local cleaned
-    cleaned="$(strip_ansi | tr '\n\t' '  ' | tr -s ' ')"
-    cleaned="${cleaned# }"
-    cleaned="${cleaned% }"
-    if ((${#cleaned} > max_len)); then
-        cleaned="${cleaned:0:max_len}..."
-    fi
-    printf '%s' "${cleaned}"
-}
-
 _p2p_extract_http_error() {
     local resp_file="$1"
     local expr="$2"
     local fallback="${3:-}"
     local raw_fallback="${4:-0}"
-    local out=""
-    if out="$(jq -r "${expr}" "${resp_file}" 2>/dev/null)"; then
-        out="$(printf '%s' "${out:0:2048}" | _p2p_sanitize_err_stream 256)"
-    elif [[ "${raw_fallback}" == "1" && -r "${resp_file}" ]]; then
-        out="$(head -c 512 "${resp_file}" | _p2p_sanitize_err_stream 256)"
+    local raw=""
+    if ! raw="$(jq -r "${expr}" "${resp_file}" 2>/dev/null)"; then
+        if [[ "${raw_fallback}" == "1" && -r "${resp_file}" ]]; then
+            raw="$(head --bytes=512 "${resp_file}" 2>/dev/null || true)"
+        else
+            raw=""
+        fi
     fi
-    if [[ -z "${out}" ]]; then
+    if [[ -z "${raw}" ]]; then
         printf '%s' "${fallback}"
-    else
-        printf '%s' "${out}"
+        return 0
     fi
+    sanitize_log_value "${raw}" 256
 }
 
 _p2p_die_http_error() {
@@ -263,22 +253,19 @@ _p2p_http_post() {
 
     [[ "${url}" =~ ^https?://[^[:space:]\"\\]+$ ]] ||
         die "Invalid URL '${url}'."
-    local ctrl_esc bearer_esc rid_esc
-    curl_config_escape "${control_secret}" ctrl_esc
-    curl_config_escape "${bearer}" bearer_esc
-    curl_config_escape "${req_id}" rid_esc
+    local -a curl_cfg=()
+    curl_append_config_entry curl_cfg url "${url}"
+    curl_append_config_entry curl_cfg header \
+        "X-Control-Secret: ${control_secret}"
+    curl_append_config_entry curl_cfg header "Authorization: Bearer ${bearer}"
+    curl_append_config_entry curl_cfg header "X-Request-Id: ${req_id}"
+    curl_append_config_entry curl_cfg header "Content-Type: application/json"
 
     local -a extra_args=()
-    _p2p_curl_common_args extra_args "${url}"
+    curl_common_args extra_args "${url}"
 
     curl \
-        --config <(
-            printf 'url = "%s"\n' "${url}"
-            printf 'header = "X-Control-Secret: %s"\n' "${ctrl_esc}"
-            printf 'header = "Authorization: Bearer %s"\n' "${bearer_esc}"
-            printf 'header = "X-Request-Id: %s"\n' "${rid_esc}"
-            printf 'header = "Content-Type: application/json"\n'
-        ) \
+        --config <(printf '%s\n' "${curl_cfg[@]}") \
         "${extra_args[@]}" \
         --connect-timeout 10 \
         --data-binary '@-' \
@@ -363,16 +350,7 @@ p2p_register_device() {
     local key_file="${cfg_dir}/wg_p2p.key"
     local pub_file="${cfg_dir}/wg_p2p.pub"
     local wg_pub=""
-    if [[ ! -r "${key_file}" ]]; then
-        ensure_wg_keypair "${stage_dir}/wg_p2p.key" \
-            "${stage_dir}/wg_p2p.pub" "0600"
-        wg_pub="$(<"${stage_dir}/wg_p2p.pub")"
-    elif [[ ! -r "${pub_file}" ]]; then
-        wg_pub="$(wg pubkey <"${key_file}")"
-        write_secret_file "${stage_dir}/wg_p2p.pub" "0600" "${wg_pub}"$'\n'
-    else
-        wg_pub="$(<"${pub_file}")"
-    fi
+    stage_wg_keypair "${key_file}" "${pub_file}" "${stage_dir}" "0600" wg_pub
     wg_pub="${wg_pub//[$'\r\n ']/}"
     is_valid_b64_key "${wg_pub}" ||
         die "Invalid WireGuard public key in '${pub_file}'."
@@ -445,14 +423,7 @@ p2p_register_device() {
     )" || die "Registration peer snapshot failed validation."
 
     _p2p_register_commit() {
-        if [[ -r "${stage_dir}/wg_p2p.key" ]]; then
-            write_file_atomic "${key_file}" "0600" \
-                <"${stage_dir}/wg_p2p.key"
-        fi
-        if [[ -r "${stage_dir}/wg_p2p.pub" ]]; then
-            write_file_atomic "${pub_file}" "0600" \
-                <"${stage_dir}/wg_p2p.pub"
-        fi
+        commit_wg_keypair "${key_file}" "${pub_file}" "${stage_dir}" "0600"
         write_secret_file "${cfg_dir}/p2p.token" "0600" "${bearer_tok}"
 
         CONTROL_URL="${control_url}"
@@ -639,42 +610,16 @@ _p2p_usage() {
 }
 
 _p2p_cmd_login() {
-    local force_init=0 username=""
-    cli_reset
-    cli_set_help "Usage: gcm p2p login [options]"
-    cli_define_flag "force_init" "-f|--force-init" \
-        "Force replacement of existing P2P WireGuard key slot" 0
-    cli_define_option "username" "-u|--username" \
-        "Windscribe account username" 0 ""
-    cli_parse "$@"
-
-    ((${GCM_DRY_RUN:-0} == 1)) || require_root
-    require_commands curl jq openssl base64 wg
-    local p2p_cfg="${GCM_CONFIG_DIR}/p2p"
-    local p2p_st="${GCM_STATE_DIR}/p2p"
-    if ((${GCM_DRY_RUN:-0} == 0)); then
-        create_directory "${p2p_cfg}" "${p2p_st}"
-        set_permissions 0700 "${p2p_cfg}" "${p2p_st}"
-    fi
-    local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
-    ws_login_interactive "${p2p_cfg}" "${p2p_st}" "${username}" \
-        "${force_init}" "${rec_lock}" "${GCM_STATE_DIR}/state.lock"
+    ws_cmd_login "Usage: gcm p2p login [options]" \
+        "Force replacement of existing P2P WireGuard key slot" \
+        "${GCM_CONFIG_DIR}/p2p" "${GCM_STATE_DIR}/p2p" "${GCM_STATE_DIR}" \
+        "private_dirs" "$@"
 }
 
 _p2p_cmd_logout() {
-    local purge_keys=0
-    cli_reset
-    cli_set_help "Usage: gcm p2p logout [options]"
-    cli_define_flag "purge_keys" "-p|--purge-keys" \
-        "Remove P2P WireGuard keys in addition to auth.env" 0
-    cli_parse "$@"
-
-    ((${GCM_DRY_RUN:-0} == 1)) || require_root
-    require_commands curl jq
-    local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
-    with_flock "${rec_lock}" \
-        with_flock "${GCM_STATE_DIR}/state.lock" \
-        ws_logout_session "${GCM_CONFIG_DIR}/p2p" "${purge_keys}"
+    ws_cmd_logout "Usage: gcm p2p logout [options]" \
+        "Remove P2P WireGuard keys in addition to auth.env" \
+        "${GCM_CONFIG_DIR}/p2p" "${GCM_STATE_DIR}" "$@"
 }
 
 _p2p_cmd_register() {

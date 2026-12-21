@@ -77,22 +77,7 @@ _p2p_parse_req_id() {
 _p2p_curl_common_args() {
     local -n _out_args="$1"
     local _p2p_url="${2:-}"
-    _out_args=()
-    if [[ -n "${_p2p_url}" ]]; then
-        curl_tls_args "${_p2p_url}" _out_args
-    fi
-    if ((${GCM_CURL_FORCE_IPV4:-0} == 1)); then
-        _out_args+=(--ipv4)
-    fi
-    if [[ -n "${WS_CURL_CA_FILE:-}" ]]; then
-        _out_args+=(--cacert "${WS_CURL_CA_FILE}")
-    fi
-    if [[ -n "${GCM_CURL_INTERFACE:-}" ]]; then
-        _out_args+=(--interface "${GCM_CURL_INTERFACE}")
-    fi
-    if [[ -n "${GCM_CURL_RESOLVE:-}" ]]; then
-        _out_args+=(--resolve "${GCM_CURL_RESOLVE}")
-    fi
+    curl_common_args _out_args "${_p2p_url}"
 }
 
 _p2p_cleanup_tmp() {
@@ -354,30 +339,29 @@ p2p_sync_loop() {
     local events_url="${CONTROL_URL%/}/v1/events"
     [[ "${events_url}" =~ ^https?://[^[:space:]\"\\]+$ ]] ||
         die "Invalid CONTROL_URL '${CONTROL_URL}'."
-    local ctrl_esc bearer_esc
-    curl_config_escape "${control_secret}" ctrl_esc
-    curl_config_escape "${bearer_tok}" bearer_esc
+    local -a base_cfg=()
+    curl_append_config_entry base_cfg url "${events_url}"
+    curl_append_config_entry base_cfg header \
+        "X-Control-Secret: ${control_secret}"
+    curl_append_config_entry base_cfg header \
+        "Authorization: Bearer ${bearer_tok}"
+    curl_append_config_entry base_cfg header "Accept: text/event-stream"
     local -a extra_args=()
-    _p2p_curl_common_args extra_args "${events_url}"
+    curl_common_args extra_args "${events_url}"
 
     while true; do
-        local tmp_dir tmp_trap="" curl_trap="" fifo hdr_file req_id rid_esc
+        local tmp_dir tmp_trap="" curl_trap="" fifo hdr_file req_id
         gcm_mktemp_dir tmp_dir tmp_trap
         fifo="${tmp_dir}/sse.fifo"
         hdr_file="${tmp_dir}/sse.hdr"
         generate_uuid req_id
-        curl_config_escape "${req_id}" rid_esc
         mkfifo --mode=0600 "${fifo}"
 
-        local -a curl_cfg=(
-            "url = \"${events_url}\""
-            "header = \"X-Control-Secret: ${ctrl_esc}\""
-            "header = \"Authorization: Bearer ${bearer_esc}\""
-            "header = \"X-Request-Id: ${rid_esc}\""
-            "header = \"Accept: text/event-stream\""
-        )
+        local -a curl_cfg=("${base_cfg[@]}")
+        curl_append_config_entry curl_cfg header "X-Request-Id: ${req_id}"
         if [[ "${last_rev}" =~ ^[0-9]+$ ]] && ((last_rev > 0)); then
-            curl_cfg+=("header = \"Last-Event-ID: ${last_rev}\"")
+            curl_append_config_entry curl_cfg header \
+                "Last-Event-ID: ${last_rev}"
         fi
 
         local curl_pid=""

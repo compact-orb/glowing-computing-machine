@@ -6,24 +6,21 @@ readonly _GCM_WS_HTTP_LOADED=1
 
 readonly WS_APP_VER="2.26.4"
 readonly WS_PLATFORM="linux_deb_x64_cli"
-readonly _WS_JQ_STRIP_CTRL='
-    def strip_ctrl:
-        tostring
-        | gsub("(\u001b\\]|\u009d)[^\u0007\u001b\u009c]*" +
-            "(\u0007|\u001b\\\\|\u009c)"; "")
-        | gsub("(\u001b\\[|\u009b)[0-?]*[ -/]*[@-~]"; "")
-        | gsub("(\u001b[PX^_]|[\u0090\u0098\u009e\u009f])" +
-            "[^\u001b\u009c]*(\u001b\\\\|\u009c)"; "")
-        | gsub("\u001b[@-Z\\\\-_]"; "")
-        | gsub("[\u0000-\u001f\u007f-\u009f]"; "");
-'
 
 _ws_extract_err_field() {
     local file="$1"
     local expr="$2"
     local fallback="$3"
-    jq -r "${_WS_JQ_STRIP_CTRL} (${expr}) | strip_ctrl" \
-        "${file}" 2>/dev/null || printf '%s' "${fallback}"
+    local raw=""
+    if ! raw="$(jq -r "(${expr}) | tostring" "${file}" 2>/dev/null)"; then
+        printf '%s' "${fallback}"
+        return 0
+    fi
+    if [[ -z "${raw}" ]]; then
+        printf '%s' "${fallback}"
+        return 0
+    fi
+    sanitize_log_value "${raw}" 256
 }
 
 _ws_api_base() {
@@ -61,18 +58,9 @@ ws_http_call() {
         --user-agent "${ua}"
         --write-out '%{http_code}'
     )
-    curl_tls_args "${base_url}" curl_args
+    curl_common_args curl_args "${base_url}"
     if [[ "${method}" == "GET" || "${method}" == "DELETE" ]]; then
         curl_args+=(--get)
-    fi
-    if [[ -n "${WS_CURL_CA_FILE:-}" ]]; then
-        curl_args+=(--cacert "${WS_CURL_CA_FILE}")
-    fi
-    if [[ -n "${WS_CURL_INTERFACE:-}" ]]; then
-        curl_args+=(--interface "${WS_CURL_INTERFACE}")
-    fi
-    if [[ -n "${WS_CURL_RESOLVE:-}" ]]; then
-        curl_args+=(--resolve "${WS_CURL_RESOLVE}")
     fi
 
     local -a secret_kv=()
@@ -86,24 +74,19 @@ ws_http_call() {
         fi
     done
 
-    local auth_esc kv kv_esc
-    curl_config_escape "${auth_token}" auth_esc
-    local -a escaped_kv=()
+    local -a curl_cfg=()
+    curl_append_config_entry curl_cfg header \
+        "Authorization: Bearer ${auth_token}"
+    local kv
     for kv in "${secret_kv[@]}"; do
-        curl_config_escape "${kv}" kv_esc
-        escaped_kv+=("${kv_esc}")
+        curl_append_config_entry curl_cfg data-urlencode "${kv}"
     done
     local -a ns_prefix=()
     if [[ -n "${WS_NETNS:-}" ]]; then
         ns_prefix=(nsenter --net="/run/netns/${WS_NETNS}" --)
     fi
     "${ns_prefix[@]}" curl \
-        --config <(
-            printf 'header = "Authorization: Bearer %s"\n' "${auth_esc}"
-            for kv_esc in "${escaped_kv[@]}"; do
-                printf 'data-urlencode = "%s"\n' "${kv_esc}"
-            done
-        ) \
+        --config <(printf '%s\n' "${curl_cfg[@]}") \
         "${curl_args[@]}" \
         --data-urlencode "platform=${WS_PLATFORM}" \
         --data-urlencode "app_version=${WS_APP_VER}"

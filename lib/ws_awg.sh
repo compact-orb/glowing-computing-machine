@@ -600,23 +600,23 @@ ws_list_awg_presets() {
         write_file_atomic "${state_dir}/awg_presets.json" "0600" \
         <"${presets_f}"
 
-    jq -r "${_WS_JQ_STRIP_CTRL}"'
+    jq -r '
         .params[] |
         [
-            (.id // "" | strip_ctrl),
-            (.title // "" | strip_ctrl),
+            (.id // "" | tostring),
+            (.title // "" | tostring),
             (if (.countries | type == "array") and ((.countries | length) > 0)
              then (
-                 [.countries[] | strip_ctrl | select(. != "")] |
+                 [.countries[] | tostring | select(. != "")] |
                  if length > 0 then join(",") else "-" end
              )
              else "-" end),
-            (.jc | tostring | strip_ctrl),
-            ("\(.s1)/\(.s2)/\(.s3)/\(.s4)" | strip_ctrl),
+            (.jc | tostring),
+            "\(.s1)/\(.s2)/\(.s3)/\(.s4)",
             ([.i1, .i2, .i3, .i4, .i5] | map(select(. != "")) | length |
              tostring)
         ] | @tsv
-    ' "${presets_f}" | awk -F '\t' '
+    ' "${presets_f}" | strip_ansi | awk -F '\t' '
         BEGIN {
             fmt = "%-10s %-26s %-14s %-4s %-15s %s\n"
             printf fmt, "ID", "TITLE", "COUNTRIES", "JC", "S1/S2/S3/S4", "I_CNT"
@@ -628,17 +628,17 @@ ws_list_awg_presets() {
         local eff_f="${tmp_dir}/effective.json"
         ws_resolve_awg_preset "${auth[SESSION_AUTH_HASH]}" "${state_dir}" \
             "${WS_AWG_PRESET:-}" "" "${eff_f}" 1
-        jq -r "${_WS_JQ_STRIP_CTRL}"'
-            "Effective: title=\(.title // "" | strip_ctrl)" +
-            " id=\(.id // "" | strip_ctrl)" +
-            " source=\(.source // "" | strip_ctrl)" +
+        jq -r '
+            "Effective: title=\(.title // "")" +
+            " id=\(.id // "")" +
+            " source=\(.source // "")" +
             " jc=\(.jc) jmin=\(.jmin) jmax=\(.jmax)" +
             " s=\(.s1)/\(.s2)/\(.s3)/\(.s4)" +
             " overrides=\(if (.overrides | type == "array") and
                 ((.overrides | length) > 0)
-                then ([.overrides[] | strip_ctrl] | join(","))
+                then ([.overrides[] | tostring] | join(","))
                 else "none" end)"
-        ' "${eff_f}"
+        ' "${eff_f}" | strip_ansi
     fi
     force_remove "${tmp_dir}"
     gcm_disarm_trap "${tmp_trap}"

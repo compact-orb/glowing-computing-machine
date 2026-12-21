@@ -63,14 +63,8 @@ _ws_login_commit() {
     local config_dir="${1:?missing config dir}"
     local state_dir="${2:?missing state dir}"
     local stage_dir="${3:?missing stage dir}"
-    if [[ -r "${stage_dir}/wg_inet.key" ]]; then
-        write_file_atomic "${config_dir}/wg_inet.key" "0600" \
-            <"${stage_dir}/wg_inet.key"
-    fi
-    if [[ -r "${stage_dir}/wg_inet.pub" ]]; then
-        write_file_atomic "${config_dir}/wg_inet.pub" "0644" \
-            <"${stage_dir}/wg_inet.pub"
-    fi
+    commit_wg_keypair "${config_dir}/wg_inet.key" \
+        "${config_dir}/wg_inet.pub" "${stage_dir}" "0644"
     write_file_atomic "${config_dir}/wg_inet.psk" "0600" \
         <"${stage_dir}/wg_inet.psk"
     write_file_atomic "${config_dir}/auth.env" "0600" \
@@ -215,18 +209,9 @@ ws_login_interactive() {
     config_ensure_device_ids
 
     local stage_dir="${tmp_dir}/stage"
-    create_directory "${stage_dir}"
     local pub="" psk=""
-    if [[ ! -r "${config_dir}/wg_inet.key" ]]; then
-        ensure_wg_keypair "${stage_dir}/wg_inet.key" \
-            "${stage_dir}/wg_inet.pub"
-        pub="$(<"${stage_dir}/wg_inet.pub")"
-    elif [[ ! -r "${config_dir}/wg_inet.pub" ]]; then
-        pub="$(wg pubkey <"${config_dir}/wg_inet.key")"
-        write_secret_file "${stage_dir}/wg_inet.pub" "0644" "${pub}"$'\n'
-    else
-        pub="$(<"${config_dir}/wg_inet.pub")"
-    fi
+    stage_wg_keypair "${config_dir}/wg_inet.key" \
+        "${config_dir}/wg_inet.pub" "${stage_dir}" "0644" pub
 
     ws_wg_init "${SESSION_AUTH_HASH}" "${pub}" "${DEVICE_ID_INET}" \
         "${force_init}" "${tmp_dir}/wg_init.json" "${login_cmd}"
@@ -299,4 +284,56 @@ ws_logout_session() {
             "${config_dir}/wg_inet.pub"
     fi
     log_info "Windscribe session cleared from ${config_dir}."
+}
+
+ws_cmd_login() {
+    local usage="${1:?missing usage}"
+    local force_desc="${2:?missing force-init description}"
+    local cfg_dir="${3:?missing config dir}"
+    local state_dir="${4:?missing state dir}"
+    local lock_state_dir="${5:?missing lock state dir}"
+    local prep_mode="${6:-config}"
+    shift 6
+
+    local force_init=0 username=""
+    cli_reset
+    cli_set_help "${usage}"
+    cli_define_flag "force_init" "-f|--force-init" "${force_desc}" 0
+    cli_define_option "username" "-u|--username" \
+        "Windscribe account username" 0 ""
+    cli_parse "$@"
+
+    ((${GCM_DRY_RUN:-0} == 1)) || require_root
+    require_commands curl jq openssl base64 wg
+    if [[ "${prep_mode}" == "config" ]]; then
+        config_load "${cfg_dir}"
+    elif [[ "${prep_mode}" == "private_dirs" ]] &&
+        ((${GCM_DRY_RUN:-0} == 0)); then
+        create_directory "${cfg_dir}" "${state_dir}"
+        set_permissions 0700 "${cfg_dir}" "${state_dir}"
+    fi
+    local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
+    ws_login_interactive "${cfg_dir}" "${state_dir}" "${username}" \
+        "${force_init}" "${rec_lock}" "${lock_state_dir}/state.lock"
+}
+
+ws_cmd_logout() {
+    local usage="${1:?missing usage}"
+    local purge_desc="${2:?missing purge-keys description}"
+    local cfg_dir="${3:?missing config dir}"
+    local lock_state_dir="${4:?missing lock state dir}"
+    shift 4
+
+    local purge_keys=0
+    cli_reset
+    cli_set_help "${usage}"
+    cli_define_flag "purge_keys" "-p|--purge-keys" "${purge_desc}" 0
+    cli_parse "$@"
+
+    ((${GCM_DRY_RUN:-0} == 1)) || require_root
+    require_commands curl jq
+    local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
+    with_flock "${rec_lock}" \
+        with_flock "${lock_state_dir}/state.lock" \
+        ws_logout_session "${cfg_dir}" "${purge_keys}"
 }
