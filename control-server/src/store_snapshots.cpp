@@ -1,5 +1,6 @@
 #include "store_internal.hpp"
 
+#include <type_traits>
 #include <utility>
 
 namespace gcm {
@@ -9,14 +10,15 @@ std::optional<std::int64_t> Store::read_revision_locked() {
         log_db_error("read_revision_locked", db_errmsg());
         return std::nullopt;
     }
-    auto st = stmts_->use(PreparedStmtTable::Id::kReadRevision);
+    using Stmt = PreparedStmtTable::ReadRevision;
+    auto st = stmts_->read_revision.use();
     if (!st) {
         log_db_error("read_revision_locked", db_errmsg());
         return std::nullopt;
     }
     int rc = st.step();
     if (rc == SQLITE_ROW) {
-        return st.col_int64(0);
+        return st.col_int64(Stmt::Col::kRevision);
     }
     if (rc == SQLITE_DONE) {
         log_db_error("read_revision_locked", "Missing meta.revision");
@@ -33,15 +35,33 @@ bool Store::bump_revision_locked(std::int64_t *new_rev, std::string *err_msg) {
             err_msg)) {
         return false;
     }
-    auto rev = read_revision_locked();
-    if (!rev.has_value()) {
-        if (err_msg != nullptr) {
-            *err_msg = "Failed to read meta.revision";
+    if (stmts_) {
+        auto rev = read_revision_locked();
+        if (!rev.has_value()) {
+            if (err_msg != nullptr) {
+                *err_msg = "Failed to read meta.revision";
+            }
+            return false;
         }
+        *new_rev = *rev;
+        return true;
+    }
+    using Stmt = PreparedStmtTable::ReadRevision;
+    SqliteStmt stmt;
+    if (!stmt.prepare(db_, Stmt::kSql, 0, err_msg)) {
         return false;
     }
-    *new_rev = *rev;
-    return true;
+    TypedStmtUse<Stmt> st(stmt.use());
+    int step_rc = st.step();
+    if (step_rc == SQLITE_ROW) {
+        *new_rev = st.col_int64(Stmt::Col::kRevision);
+        return true;
+    }
+    if (err_msg != nullptr) {
+        *err_msg = (step_rc == SQLITE_DONE) ? "Missing meta.revision"
+                                            : db_errmsg();
+    }
+    return false;
 }
 
 std::optional<std::vector<PeerRecord>> Store::fetch_active_peers_locked(
@@ -54,32 +74,38 @@ std::optional<std::vector<PeerRecord>> Store::fetch_active_peers_locked(
         log_db_error("fetch_active_peers_locked", db_errmsg());
         return std::nullopt;
     }
-    auto st = stmts_->use(
-        token_hashes != nullptr
-            ? PreparedStmtTable::Id::kFetchActivePeersWithTokens
-            : PreparedStmtTable::Id::kFetchActivePeers);
-    if (!st) {
-        log_db_error("fetch_active_peers_locked", db_errmsg());
-        return std::nullopt;
-    }
-    int rc = SQLITE_OK;
-    while ((rc = st.step()) == SQLITE_ROW) {
-        PeerRecord p;
-        p.device_id = st.col_text(0);
-        p.wg_p2p_pubkey = st.col_text(1);
-        p.assigned_ip = st.col_text(2);
-        p.endpoint_ip = st.col_opt_text(3);
-        p.endpoint_port = st.col_opt_int(4);
-        if (token_hashes != nullptr) {
-            token_hashes->emplace(p.device_id, st.col_text(5));
+    auto run_query = [&](auto st) -> std::optional<std::vector<PeerRecord>> {
+        using Desc = typename decltype(st)::Descriptor;
+        if (!st) {
+            log_db_error("fetch_active_peers_locked", db_errmsg());
+            return std::nullopt;
         }
-        peers.push_back(std::move(p));
+        int rc = SQLITE_OK;
+        while ((rc = st.step()) == SQLITE_ROW) {
+            PeerRecord p;
+            p.device_id = st.col_text(Desc::Col::kDeviceId);
+            p.wg_p2p_pubkey = st.col_text(Desc::Col::kWgP2pPubkey);
+            p.assigned_ip = st.col_text(Desc::Col::kAssignedIp);
+            p.endpoint_ip = st.col_opt_text(Desc::Col::kEndpointIp);
+            p.endpoint_port = st.col_opt_int(Desc::Col::kEndpointPort);
+            if constexpr (std::is_same_v<
+                              Desc,
+                              PreparedStmtTable::FetchActivePeersWithTokens>) {
+                token_hashes->emplace(p.device_id,
+                                      st.col_text(Desc::Col::kTokenHash));
+            }
+            peers.push_back(std::move(p));
+        }
+        if (rc != SQLITE_DONE) {
+            log_db_error("fetch_active_peers_locked", db_errmsg());
+            return std::nullopt;
+        }
+        return peers;
+    };
+    if (token_hashes != nullptr) {
+        return run_query(stmts_->fetch_active_peers_with_tokens.use());
     }
-    if (rc != SQLITE_DONE) {
-        log_db_error("fetch_active_peers_locked", db_errmsg());
-        return std::nullopt;
-    }
-    return peers;
+    return run_query(stmts_->fetch_active_peers.use());
 }
 
 std::optional<std::int64_t> Store::current_revision() {

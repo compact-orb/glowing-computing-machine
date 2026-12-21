@@ -16,17 +16,31 @@ struct sqlite3;
 
 namespace gcm {
 
+class TxGuard;
+
 inline constexpr const char *kInternalDbErrorMessage =
     "Internal database error";
 
-class TxGuard;
+enum class StoreErrorKind {
+    kNone,
+    kInvalidInput,
+    kUnauthorized,
+    kForbidden,
+    kNotFound,
+    kConflict,
+    kInternal,
+};
+
+struct StoreError {
+    StoreErrorKind kind = StoreErrorKind::kNone;
+    std::string code;
+    std::string message;
+};
 
 struct RegisterResult {
     bool ok = false;
     bool is_new = false;
-    int http_status = 500;
-    std::string error_code;
-    std::string error_message;
+    StoreError error;
     std::string device_id;
     std::string assigned_ip;
     std::string token_hash;
@@ -38,9 +52,7 @@ struct RegisterResult {
 struct EndpointResult {
     bool ok = false;
     bool changed = false;
-    int http_status = 500;
-    std::string error_code;
-    std::string error_message;
+    StoreError error;
     std::optional<std::string> resolved_ip;
     std::optional<int> resolved_port;
     std::int64_t revision = 0;
@@ -68,12 +80,10 @@ struct EndpointAuthResult {
 struct RemoveResult {
     bool ok = false;
     bool found = false;
-    int http_status = 500;
-    std::string error_code;
+    StoreError error;
     std::string assigned_ip;
     std::string pubkey_prefix;
     std::int64_t revision = 0;
-    std::string error_message;
 };
 
 bool evaluate_unchanged_endpoint(
@@ -144,16 +154,13 @@ private:
     };
 
     std::string db_errmsg() const;
-    template <typename ResultT>
-    ResultT make_db_error(std::string_view op, std::string_view detail) const;
-    template <typename ResultT>
-    ResultT make_db_error(std::string_view op) const;
-    template <typename ResultT>
+    StoreError make_db_error(std::string_view op,
+                             std::string_view detail) const;
+    StoreError make_db_error(std::string_view op) const;
     bool begin_write_tx(TxGuard *tx, std::string_view op,
-                        ResultT *err_out) const;
-    template <typename ResultT>
+                        StoreError *err_out) const;
     bool commit_revision_bump(TxGuard *tx, std::string_view op,
-                              std::int64_t *rev_out, ResultT *err_out);
+                              std::int64_t *rev_out, StoreError *err_out);
     bool exec_sql(const char *sql, std::string *err_msg);
     bool check_schema_version(std::string *err_msg);
     bool run_migrations(int *purged_out, std::int64_t *new_rev_out,

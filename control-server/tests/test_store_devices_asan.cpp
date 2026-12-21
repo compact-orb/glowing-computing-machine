@@ -35,7 +35,7 @@ void test_device_registration_ipam_and_removal() {
                 make_wg_pubkey(static_cast<unsigned int>(i)),
                 std::nullopt, std::nullopt);
             CHECK(res.ok);
-            CHECK(res.http_status == 200);
+            CHECK(res.error.kind == gcm::StoreErrorKind::kNone);
             CHECK(res.assigned_ip == "198.19.241." + std::to_string(i + 1));
             if (i == 1) {
                 tok1 = std::string(res.bearer_token.view());
@@ -46,8 +46,9 @@ void test_device_registration_ipam_and_removal() {
         auto full = store.register_device("dev-6", make_wg_pubkey(6),
                                           std::nullopt, std::nullopt);
         CHECK(!full.ok);
-        CHECK(full.http_status == 409);
-        CHECK(full.error_code == "ip_pool_exhausted");
+        CHECK(full.error.kind == gcm::StoreErrorKind::kConflict);
+        CHECK(full.error.code == "ip_pool_exhausted");
+        CHECK(full.error.message == "No free IPv4 addresses remain in subnet");
 
         // Same device_id + same pubkey rotates token and keeps assigned IP.
         auto rot = store.register_device("dev-1", make_wg_pubkey(1),
@@ -60,10 +61,13 @@ void test_device_registration_ipam_and_removal() {
         CHECK(auth1.ok && auth1.device_id == "dev-1");
         tok1 = std::string(rot.bearer_token.view());
 
-        // Same device_id + different pubkey -> 409.
+        // Same device_id + different pubkey -> kConflict.
         auto bad_key = store.register_device("dev-1", make_wg_pubkey(99),
                                              std::nullopt, std::nullopt);
-        CHECK(!bad_key.ok && bad_key.http_status == 409);
+        CHECK(!bad_key.ok &&
+              bad_key.error.kind == gcm::StoreErrorKind::kConflict &&
+              bad_key.error.code == "pubkey_mismatch" &&
+              bad_key.error.message == "device_id bound to a different pubkey");
 
         // Endpoint updates & validation.
         std::string hash1 = gcm::sha256_hex(tok1);
@@ -71,36 +75,56 @@ void test_device_registration_ipam_and_removal() {
         auto mismatch = store.update_endpoint(
             "dev-1", hash1, std::string("dev-2"), std::string("198.51.100.20"),
             443);
-        CHECK(!mismatch.ok && mismatch.http_status == 403);
+        CHECK(!mismatch.ok &&
+              mismatch.error.kind == gcm::StoreErrorKind::kForbidden &&
+              mismatch.error.code == "device_mismatch" &&
+              mismatch.error.message ==
+                  "device_id does not match bearer token");
 
         auto bad_tok = store.update_endpoint(
             "dev-1", wrong_hash, std::nullopt, std::string("198.51.100.20"),
             443);
-        CHECK(!bad_tok.ok && bad_tok.http_status == 401 &&
-              bad_tok.error_code == "invalid_token");
+        CHECK(!bad_tok.ok &&
+              bad_tok.error.kind == gcm::StoreErrorKind::kUnauthorized &&
+              bad_tok.error.code == "invalid_token" &&
+              bad_tok.error.message == "Invalid or removed bearer token");
 
         auto unpaired = store.update_endpoint(
             "dev-1", hash1, std::nullopt, std::string("198.51.100.20"),
             std::nullopt);
-        CHECK(!unpaired.ok && unpaired.http_status == 422);
+        CHECK(!unpaired.ok &&
+              unpaired.error.kind == gcm::StoreErrorKind::kInvalidInput &&
+              unpaired.error.code == "invalid_endpoint" &&
+              !unpaired.error.message.empty());
 
         auto bad_ip = store.update_endpoint(
             "dev-1", hash1, std::nullopt, std::string("127.0.0.1"), 443);
-        CHECK(!bad_ip.ok && bad_ip.http_status == 422);
+        CHECK(!bad_ip.ok &&
+              bad_ip.error.kind == gcm::StoreErrorKind::kInvalidInput &&
+              bad_ip.error.code == "invalid_endpoint" &&
+              !bad_ip.error.message.empty());
 
         auto bad_direct_ip = store.update_endpoint(
             "dev-1", hash1, std::nullopt, std::string("10.0.0.5"), 443,
             gcm::EndpointMode::kDirect);
-        CHECK(!bad_direct_ip.ok && bad_direct_ip.http_status == 422);
+        CHECK(!bad_direct_ip.ok &&
+              bad_direct_ip.error.kind == gcm::StoreErrorKind::kInvalidInput &&
+              bad_direct_ip.error.code == "invalid_endpoint" &&
+              bad_direct_ip.error.message ==
+                  "Invalid direct-WAN endpoint IP or port");
 
         auto bad_port = store.update_endpoint(
             "dev-1", hash1, std::nullopt, std::string("198.51.100.20"), 70000);
-        CHECK(!bad_port.ok && bad_port.http_status == 422);
+        CHECK(!bad_port.ok &&
+              bad_port.error.kind == gcm::StoreErrorKind::kInvalidInput &&
+              bad_port.error.code == "invalid_endpoint" &&
+              !bad_port.error.message.empty());
 
         auto ep_ok = store.update_endpoint(
             "dev-1", hash1, std::string("dev-1"), std::string("198.51.100.20"),
             51820);
-        CHECK(ep_ok.ok && ep_ok.http_status == 200 && ep_ok.changed);
+        CHECK(ep_ok.ok && ep_ok.error.kind == gcm::StoreErrorKind::kNone &&
+              ep_ok.changed);
         CHECK(ep_ok.resolved_ip == std::optional<std::string>("198.51.100.20"));
         CHECK(ep_ok.resolved_port == std::optional<int>(51820));
 
@@ -125,10 +149,15 @@ void test_device_registration_ipam_and_removal() {
         // Hard removal & immediate device_id/IP reuse.
         auto missing_rm = store.remove_device("no-such-dev");
         CHECK(!missing_rm.ok && !missing_rm.found &&
-              missing_rm.http_status == 404);
+              missing_rm.error.kind == gcm::StoreErrorKind::kNotFound &&
+              missing_rm.error.code == "not_found" &&
+              missing_rm.error.message == "Device not found: no-such-dev");
 
         auto wrong_rm = store.remove_device("dev-1", wrong_hash);
-        CHECK(!wrong_rm.ok && !wrong_rm.found && wrong_rm.http_status == 401);
+        CHECK(!wrong_rm.ok && !wrong_rm.found &&
+              wrong_rm.error.kind == gcm::StoreErrorKind::kUnauthorized &&
+              wrong_rm.error.code == "invalid_token" &&
+              wrong_rm.error.message == "Invalid or removed bearer token");
 
         CHECK(store.is_token_active("dev-1", hash1).value_or(false));
         CHECK(!store.is_token_active("dev-1", wrong_hash).value_or(true));
@@ -228,18 +257,22 @@ void test_endpoint_readonly_fast_path() {
             "dev-1", tok_hash, std::string("dev-1"),
             std::string("203.0.113.10"), 51820, gcm::EndpointMode::kDirect);
         CHECK(noop_while_locked.ok && !noop_while_locked.changed &&
-              noop_while_locked.http_status == 200 &&
+              noop_while_locked.error.kind == gcm::StoreErrorKind::kNone &&
               noop_while_locked.revision == reg.revision &&
               noop_while_locked.resolved_ip ==
                   std::optional<std::string>("203.0.113.10") &&
               noop_while_locked.resolved_port == std::optional<int>(51820));
 
-        // Invalid token also fails fast with 401 without waiting for write lock.
+        // Invalid token also fails fast with kUnauthorized without waiting for
+        // write lock.
         auto bad_tok_locked = store.update_endpoint(
             "dev-1", wrong_hash, std::nullopt, std::string("203.0.113.10"),
             51820, gcm::EndpointMode::kDirect);
-        CHECK(!bad_tok_locked.ok && bad_tok_locked.http_status == 401 &&
-              bad_tok_locked.error_code == "invalid_token");
+        CHECK(!bad_tok_locked.ok &&
+              bad_tok_locked.error.kind == gcm::StoreErrorKind::kUnauthorized &&
+              bad_tok_locked.error.code == "invalid_token" &&
+              bad_tok_locked.error.message ==
+                  "Invalid or removed bearer token");
 
         // Changing endpoint must acquire the write lock and therefore fails
         // with db_error (SQLITE_BUSY) while locker holds BEGIN IMMEDIATE.
@@ -247,9 +280,11 @@ void test_endpoint_readonly_fast_path() {
             "dev-1", tok_hash, std::nullopt, std::string("203.0.113.20"), 51820,
             gcm::EndpointMode::kDirect);
         CHECK(!change_while_locked.ok &&
-              change_while_locked.http_status == 500 &&
-              change_while_locked.error_code == "db_error" &&
-              change_while_locked.error_message == "Internal database error");
+              change_while_locked.error.kind ==
+                  gcm::StoreErrorKind::kInternal &&
+              change_while_locked.error.code == "db_error" &&
+              change_while_locked.error.message ==
+                  gcm::kInternalDbErrorMessage);
 
         CHECK(sqlite3_exec(locker, "ROLLBACK;", nullptr, nullptr, nullptr) ==
               SQLITE_OK);
@@ -278,15 +313,17 @@ void test_endpoint_readonly_fast_path() {
         auto rev_ep = store.update_endpoint(
             "dev-1", tok_hash, std::nullopt, std::string("203.0.113.20"), 51820,
             gcm::EndpointMode::kEpf);
-        CHECK(!rev_ep.ok && rev_ep.http_status == 401 &&
-              rev_ep.error_code == "invalid_token");
+        CHECK(!rev_ep.ok &&
+              rev_ep.error.kind == gcm::StoreErrorKind::kUnauthorized &&
+              rev_ep.error.code == "invalid_token" &&
+              rev_ep.error.message == "Invalid or removed bearer token");
         CHECK(sqlite3_exec(locker,
                            "UPDATE devices SET revoked = 0 "
                            "WHERE device_id = 'dev-1';",
                            nullptr, nullptr, nullptr) == SQLITE_OK);
 
-        // Missing meta.revision returns std::nullopt on auth and 500 db_error
-        // on no-op update_endpoint.
+        // Missing meta.revision returns std::nullopt on auth and kInternal
+        // db_error on no-op update_endpoint.
         CHECK(sqlite3_exec(locker, "DELETE FROM meta WHERE key = 'revision';",
                            nullptr, nullptr, nullptr) == SQLITE_OK);
         auto no_rev_auth = store.authenticate_token_for_endpoint(tok);
@@ -294,9 +331,10 @@ void test_endpoint_readonly_fast_path() {
         auto no_rev_ep = store.update_endpoint(
             "dev-1", tok_hash, std::nullopt, std::string("203.0.113.20"), 51820,
             gcm::EndpointMode::kEpf);
-        CHECK(!no_rev_ep.ok && no_rev_ep.http_status == 500 &&
-              no_rev_ep.error_code == "db_error" &&
-              no_rev_ep.error_message == "Internal database error");
+        CHECK(!no_rev_ep.ok &&
+              no_rev_ep.error.kind == gcm::StoreErrorKind::kInternal &&
+              no_rev_ep.error.code == "db_error" &&
+              no_rev_ep.error.message == gcm::kInternalDbErrorMessage);
         CHECK(sqlite3_exec(locker,
                            "INSERT INTO meta (key, value) VALUES "
                            "('revision', '10');",
@@ -343,12 +381,13 @@ void test_endpoint_readonly_fast_path() {
             wt.join();
             sqlite3_close(writer);
 
-            CHECK(res.ok && !res.changed && res.http_status == 200 &&
+            CHECK(res.ok && !res.changed &&
+                  res.error.kind == gcm::StoreErrorKind::kNone &&
                   res.revision == reg2.revision + 1);
         }
 
         // Race B: concurrent writer revokes the device before update_endpoint
-        // acquires BEGIN IMMEDIATE -> 401 invalid_token.
+        // acquires BEGIN IMMEDIATE -> kUnauthorized invalid_token.
         {
             sqlite3 *writer = nullptr;
             CHECK(sqlite3_open(db_path.c_str(), &writer) == SQLITE_OK);
@@ -372,8 +411,10 @@ void test_endpoint_readonly_fast_path() {
             wt.join();
             sqlite3_close(writer);
 
-            CHECK(!res.ok && res.http_status == 401 &&
-                  res.error_code == "invalid_token");
+            CHECK(!res.ok &&
+                  res.error.kind == gcm::StoreErrorKind::kUnauthorized &&
+                  res.error.code == "invalid_token" &&
+                  res.error.message == "Invalid or removed bearer token");
         }
     }
 }
@@ -414,7 +455,9 @@ void test_device_prepared_statement_reuse() {
         auto u_bad = store.update_endpoint(
             "dev-b", bad_h, std::nullopt, std::string("198.51.100.78"), 44321,
             gcm::EndpointMode::kEpf);
-        CHECK(!u_bad.ok && u_bad.http_status == 401);
+        CHECK(!u_bad.ok &&
+              u_bad.error.kind == gcm::StoreErrorKind::kUnauthorized &&
+              u_bad.error.code == "invalid_token");
         auto u_null = store.update_endpoint(
             "dev-b", h2, std::nullopt, std::nullopt, std::nullopt,
             gcm::EndpointMode::kEpf);
@@ -428,9 +471,13 @@ void test_device_prepared_statement_reuse() {
     }
 
     auto rm_missing = store.remove_device("no-such-dev");
-    CHECK(!rm_missing.ok && !rm_missing.found && rm_missing.http_status == 404);
+    CHECK(!rm_missing.ok && !rm_missing.found &&
+          rm_missing.error.kind == gcm::StoreErrorKind::kNotFound &&
+          rm_missing.error.code == "not_found");
     auto rm_bad = store.remove_device("dev-b", bad_h);
-    CHECK(!rm_bad.ok && !rm_bad.found && rm_bad.http_status == 401);
+    CHECK(!rm_bad.ok && !rm_bad.found &&
+          rm_bad.error.kind == gcm::StoreErrorKind::kUnauthorized &&
+          rm_bad.error.code == "invalid_token");
     auto rm_ok = store.remove_device("dev-b", h2);
     CHECK(rm_ok.ok && rm_ok.found);
     CHECK(!store.is_token_active("dev-b", h2).value_or(true));
@@ -474,15 +521,18 @@ void test_db_error_sanitization_and_stderr_logging() {
               SQLITE_OK);
         sqlite3_close(locker);
 
-        CHECK(!reg_err.ok && reg_err.http_status == 500 &&
-              reg_err.error_code == "db_error" &&
-              reg_err.error_message == "Internal database error");
-        CHECK(!ep_err.ok && ep_err.http_status == 500 &&
-              ep_err.error_code == "db_error" &&
-              ep_err.error_message == "Internal database error");
-        CHECK(!rem_err.ok && rem_err.http_status == 500 &&
-              rem_err.error_code == "db_error" &&
-              rem_err.error_message == "Internal database error");
+        CHECK(!reg_err.ok &&
+              reg_err.error.kind == gcm::StoreErrorKind::kInternal &&
+              reg_err.error.code == "db_error" &&
+              reg_err.error.message == gcm::kInternalDbErrorMessage);
+        CHECK(!ep_err.ok &&
+              ep_err.error.kind == gcm::StoreErrorKind::kInternal &&
+              ep_err.error.code == "db_error" &&
+              ep_err.error.message == gcm::kInternalDbErrorMessage);
+        CHECK(!rem_err.ok &&
+              rem_err.error.kind == gcm::StoreErrorKind::kInternal &&
+              rem_err.error.code == "db_error" &&
+              rem_err.error.message == gcm::kInternalDbErrorMessage);
 
         const std::string logs = captured_err.str();
         CHECK(logs.find("db_error op=register_device") != std::string::npos);

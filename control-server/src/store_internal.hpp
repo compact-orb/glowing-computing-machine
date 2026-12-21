@@ -5,12 +5,12 @@
 
 #include <sqlite3.h>
 
-#include <array>
-#include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace gcm {
 
@@ -18,22 +18,95 @@ inline void log_db_error(std::string_view op, std::string_view detail) {
     std::cerr << "db_error op=" << op << " detail=" << detail << "\n";
 }
 
-template <typename ResultT>
-ResultT build_db_error(std::string_view op, std::string_view detail) {
+inline StoreError make_db_store_error(std::string_view op,
+                                      std::string_view detail) {
     log_db_error(op, detail);
-    ResultT out;
-    out.http_status = 500;
-    out.error_code = "db_error";
-    out.error_message = kInternalDbErrorMessage;
-    return out;
+    return StoreError{StoreErrorKind::kInternal, "db_error",
+                      kInternalDbErrorMessage};
 }
 
-template <typename ResultT>
-void set_invalid_token_error(ResultT *out) {
-    out->http_status = 401;
-    out->error_code = "invalid_token";
-    out->error_message = "Invalid or removed bearer token";
+inline StoreError make_invalid_token_store_error() {
+    return StoreError{StoreErrorKind::kUnauthorized, "invalid_token",
+                      "Invalid or removed bearer token"};
 }
+
+template <typename Desc>
+class TypedStmtUse {
+public:
+    using Descriptor = Desc;
+    using Param = typename Desc::Param;
+    using Col = typename Desc::Col;
+
+    explicit TypedStmtUse(ScopedStmtUse st) : st_(std::move(st)) {}
+
+    explicit operator bool() const { return static_cast<bool>(st_); }
+
+    [[nodiscard]] bool bind_text(Param idx, std::string_view val) {
+        return st_.bind_text(static_cast<int>(idx), val);
+    }
+
+    [[nodiscard]] bool bind_int(Param idx, int val) {
+        return st_.bind_int(static_cast<int>(idx), val);
+    }
+
+    [[nodiscard]] bool bind_int64(Param idx, std::int64_t val) {
+        return st_.bind_int64(static_cast<int>(idx), val);
+    }
+
+    [[nodiscard]] bool bind_null(Param idx) {
+        return st_.bind_null(static_cast<int>(idx));
+    }
+
+    [[nodiscard]] bool bind_optional_endpoint(
+        Param ip_col, Param port_col,
+        const std::optional<std::string> &endpoint_ip,
+        const std::optional<int> &endpoint_port) {
+        return st_.bind_optional_endpoint(static_cast<int>(ip_col),
+                                          static_cast<int>(port_col),
+                                          endpoint_ip, endpoint_port);
+    }
+
+    int step() { return st_.step(); }
+
+    std::optional<std::string> col_opt_text(Col col) const {
+        return st_.col_opt_text(static_cast<int>(col));
+    }
+
+    std::string col_text(Col col, std::string_view fallback = "") const {
+        return st_.col_text(static_cast<int>(col), fallback);
+    }
+
+    int col_int(Col col) const { return st_.col_int(static_cast<int>(col)); }
+
+    std::optional<int> col_opt_int(Col col) const {
+        return st_.col_opt_int(static_cast<int>(col));
+    }
+
+    std::int64_t col_int64(Col col) const {
+        return st_.col_int64(static_cast<int>(col));
+    }
+
+    std::optional<std::int64_t> col_opt_int64(Col col) const {
+        return st_.col_opt_int64(static_cast<int>(col));
+    }
+
+private:
+    ScopedStmtUse st_;
+};
+
+template <typename Derived>
+struct PersistentStmt {
+    SqliteStmt stmt;
+
+    bool prepare(sqlite3 *db, std::string *err_msg) {
+        return stmt.prepare(db, Derived::kSql, SQLITE_PREPARE_PERSISTENT,
+                            err_msg);
+    }
+
+    TypedStmtUse<Derived> use() const {
+        return TypedStmtUse<Derived>(stmt.use());
+    }
+};
 
 struct Store::DeviceEndpointState {
     std::string token_hash;
@@ -45,113 +118,235 @@ struct Store::DeviceEndpointState {
 };
 
 struct Store::PreparedStmtTable {
-    enum class Id : std::size_t {
-        kReadRevision = 0,
-        kFetchActivePeers,
-        kFetchActivePeersWithTokens,
-        kIsTokenActive,
-        kAuthenticateToken,
-        kSelectDeviceEndpointState,
-        kUpdateEndpoint,
-        kRemoveDeviceSelect,
-        kRemoveDeviceDelete,
-        kRegisterSelectDevice,
-        kRegisterUpdateDevice,
-        kRegisterSelectPubkey,
-        kRegisterSelectActiveIps,
-        kRegisterInsertDevice,
-        kCount,
+    struct ReadRevision : PersistentStmt<ReadRevision> {
+        static constexpr const char *kSql =
+            "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'revision';";
+        enum class Param : int {};
+        enum class Col : int {
+            kRevision = 0,
+        };
     };
 
-    static constexpr std::size_t kStmtCount =
-        static_cast<std::size_t>(Id::kCount);
-
-    static constexpr std::array<const char *, kStmtCount> kSql = {
-        "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'revision';",
-        "SELECT device_id, wg_p2p_pubkey, assigned_ip, endpoint_ip, "
-        "endpoint_port FROM devices WHERE revoked = 0 "
-        "ORDER BY assigned_ip ASC;",
-        "SELECT device_id, wg_p2p_pubkey, assigned_ip, endpoint_ip, "
-        "endpoint_port, token_hash FROM devices WHERE revoked = 0 "
-        "ORDER BY assigned_ip ASC;",
-        "SELECT token_hash, revoked FROM devices WHERE device_id = ?1;",
-        "SELECT device_id, token_hash, endpoint_ip, endpoint_port, "
-        "endpoint_mode, revoked, "
-        "(SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'revision') "
-        "FROM devices WHERE token_hash = ?1;",
-        "SELECT token_hash, endpoint_ip, endpoint_port, endpoint_mode, "
-        "revoked, "
-        "(SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'revision') "
-        "FROM devices WHERE device_id = ?1;",
-        "UPDATE devices SET endpoint_ip = ?1, endpoint_port = ?2, "
-        "endpoint_mode = ?3, updated_at = ?4 WHERE device_id = ?5;",
-        "SELECT assigned_ip, wg_p2p_pubkey, token_hash, revoked "
-        "FROM devices WHERE device_id = ?1;",
-        "DELETE FROM devices WHERE device_id = ?1;",
-        "SELECT wg_p2p_pubkey, assigned_ip FROM devices "
-        "WHERE device_id = ?1;",
-        "UPDATE devices SET token_hash = ?1, endpoint_ip = ?2, "
-        "endpoint_port = ?3, endpoint_mode = ?4, updated_at = ?5 "
-        "WHERE device_id = ?6;",
-        "SELECT device_id FROM devices WHERE wg_p2p_pubkey = ?1;",
-        "SELECT assigned_ip FROM devices WHERE revoked = 0;",
-        "INSERT INTO devices (device_id, wg_p2p_pubkey, assigned_ip, "
-        "endpoint_ip, endpoint_port, endpoint_mode, token_hash, revoked, "
-        "updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8);",
+    struct FetchActivePeers : PersistentStmt<FetchActivePeers> {
+        static constexpr const char *kSql =
+            "SELECT device_id, wg_p2p_pubkey, assigned_ip, endpoint_ip, "
+            "endpoint_port FROM devices WHERE revoked = 0 "
+            "ORDER BY assigned_ip ASC;";
+        enum class Param : int {};
+        enum class Col : int {
+            kDeviceId = 0,
+            kWgP2pPubkey = 1,
+            kAssignedIp = 2,
+            kEndpointIp = 3,
+            kEndpointPort = 4,
+        };
     };
 
-    std::array<SqliteStmt, kStmtCount> slots;
+    struct FetchActivePeersWithTokens
+        : PersistentStmt<FetchActivePeersWithTokens> {
+        static constexpr const char *kSql =
+            "SELECT device_id, wg_p2p_pubkey, assigned_ip, endpoint_ip, "
+            "endpoint_port, token_hash FROM devices WHERE revoked = 0 "
+            "ORDER BY assigned_ip ASC;";
+        enum class Param : int {};
+        enum class Col : int {
+            kDeviceId = 0,
+            kWgP2pPubkey = 1,
+            kAssignedIp = 2,
+            kEndpointIp = 3,
+            kEndpointPort = 4,
+            kTokenHash = 5,
+        };
+    };
+
+    struct IsTokenActive : PersistentStmt<IsTokenActive> {
+        static constexpr const char *kSql =
+            "SELECT token_hash, revoked FROM devices WHERE device_id = ?1;";
+        enum class Param : int {
+            kDeviceId = 1,
+        };
+        enum class Col : int {
+            kTokenHash = 0,
+            kRevoked = 1,
+        };
+    };
+
+    struct AuthenticateToken : PersistentStmt<AuthenticateToken> {
+        static constexpr const char *kSql =
+            "SELECT device_id, token_hash, endpoint_ip, endpoint_port, "
+            "endpoint_mode, revoked, "
+            "(SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'revision') "
+            "FROM devices WHERE token_hash = ?1;";
+        enum class Param : int {
+            kTokenHash = 1,
+        };
+        enum class Col : int {
+            kDeviceId = 0,
+            kTokenHash = 1,
+            kEndpointIp = 2,
+            kEndpointPort = 3,
+            kEndpointMode = 4,
+            kRevoked = 5,
+            kRevision = 6,
+        };
+    };
+
+    struct SelectDeviceEndpointState
+        : PersistentStmt<SelectDeviceEndpointState> {
+        static constexpr const char *kSql =
+            "SELECT token_hash, endpoint_ip, endpoint_port, endpoint_mode, "
+            "revoked, "
+            "(SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'revision') "
+            "FROM devices WHERE device_id = ?1;";
+        enum class Param : int {
+            kDeviceId = 1,
+        };
+        enum class Col : int {
+            kTokenHash = 0,
+            kEndpointIp = 1,
+            kEndpointPort = 2,
+            kEndpointMode = 3,
+            kRevoked = 4,
+            kRevision = 5,
+        };
+    };
+
+    struct UpdateEndpoint : PersistentStmt<UpdateEndpoint> {
+        static constexpr const char *kSql =
+            "UPDATE devices SET endpoint_ip = ?1, endpoint_port = ?2, "
+            "endpoint_mode = ?3, updated_at = ?4 WHERE device_id = ?5;";
+        enum class Param : int {
+            kEndpointIp = 1,
+            kEndpointPort = 2,
+            kEndpointMode = 3,
+            kUpdatedAt = 4,
+            kDeviceId = 5,
+        };
+        enum class Col : int {};
+    };
+
+    struct RemoveDeviceSelect : PersistentStmt<RemoveDeviceSelect> {
+        static constexpr const char *kSql =
+            "SELECT assigned_ip, wg_p2p_pubkey, token_hash, revoked "
+            "FROM devices WHERE device_id = ?1;";
+        enum class Param : int {
+            kDeviceId = 1,
+        };
+        enum class Col : int {
+            kAssignedIp = 0,
+            kWgP2pPubkey = 1,
+            kTokenHash = 2,
+            kRevoked = 3,
+        };
+    };
+
+    struct RemoveDeviceDelete : PersistentStmt<RemoveDeviceDelete> {
+        static constexpr const char *kSql =
+            "DELETE FROM devices WHERE device_id = ?1;";
+        enum class Param : int {
+            kDeviceId = 1,
+        };
+        enum class Col : int {};
+    };
+
+    struct RegisterSelectDevice : PersistentStmt<RegisterSelectDevice> {
+        static constexpr const char *kSql =
+            "SELECT wg_p2p_pubkey, assigned_ip FROM devices "
+            "WHERE device_id = ?1;";
+        enum class Param : int {
+            kDeviceId = 1,
+        };
+        enum class Col : int {
+            kWgP2pPubkey = 0,
+            kAssignedIp = 1,
+        };
+    };
+
+    struct RegisterUpdateDevice : PersistentStmt<RegisterUpdateDevice> {
+        static constexpr const char *kSql =
+            "UPDATE devices SET token_hash = ?1, endpoint_ip = ?2, "
+            "endpoint_port = ?3, endpoint_mode = ?4, updated_at = ?5 "
+            "WHERE device_id = ?6;";
+        enum class Param : int {
+            kTokenHash = 1,
+            kEndpointIp = 2,
+            kEndpointPort = 3,
+            kEndpointMode = 4,
+            kUpdatedAt = 5,
+            kDeviceId = 6,
+        };
+        enum class Col : int {};
+    };
+
+    struct RegisterSelectPubkey : PersistentStmt<RegisterSelectPubkey> {
+        static constexpr const char *kSql =
+            "SELECT device_id FROM devices WHERE wg_p2p_pubkey = ?1;";
+        enum class Param : int {
+            kWgP2pPubkey = 1,
+        };
+        enum class Col : int {
+            kDeviceId = 0,
+        };
+    };
+
+    struct RegisterSelectActiveIps : PersistentStmt<RegisterSelectActiveIps> {
+        static constexpr const char *kSql =
+            "SELECT assigned_ip FROM devices WHERE revoked = 0;";
+        enum class Param : int {};
+        enum class Col : int {
+            kAssignedIp = 0,
+        };
+    };
+
+    struct RegisterInsertDevice : PersistentStmt<RegisterInsertDevice> {
+        static constexpr const char *kSql =
+            "INSERT INTO devices (device_id, wg_p2p_pubkey, assigned_ip, "
+            "endpoint_ip, endpoint_port, endpoint_mode, token_hash, revoked, "
+            "updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8);";
+        enum class Param : int {
+            kDeviceId = 1,
+            kWgP2pPubkey = 2,
+            kAssignedIp = 3,
+            kEndpointIp = 4,
+            kEndpointPort = 5,
+            kEndpointMode = 6,
+            kTokenHash = 7,
+            kUpdatedAt = 8,
+        };
+        enum class Col : int {};
+    };
+
+    ReadRevision read_revision;
+    FetchActivePeers fetch_active_peers;
+    FetchActivePeersWithTokens fetch_active_peers_with_tokens;
+    IsTokenActive is_token_active;
+    AuthenticateToken authenticate_token;
+    SelectDeviceEndpointState select_device_endpoint_state;
+    UpdateEndpoint update_endpoint;
+    RemoveDeviceSelect remove_device_select;
+    RemoveDeviceDelete remove_device_delete;
+    RegisterSelectDevice register_select_device;
+    RegisterUpdateDevice register_update_device;
+    RegisterSelectPubkey register_select_pubkey;
+    RegisterSelectActiveIps register_select_active_ips;
+    RegisterInsertDevice register_insert_device;
 
     bool prepare_all(sqlite3 *db, std::string *err_msg) {
-        for (std::size_t i = 0; i < kStmtCount; ++i) {
-            if (!slots[i].prepare(db, kSql[i], SQLITE_PREPARE_PERSISTENT,
-                                  err_msg)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    ScopedStmtUse use(Id id) const {
-        return slots[static_cast<std::size_t>(id)].use();
+        return read_revision.prepare(db, err_msg) &&
+               fetch_active_peers.prepare(db, err_msg) &&
+               fetch_active_peers_with_tokens.prepare(db, err_msg) &&
+               is_token_active.prepare(db, err_msg) &&
+               authenticate_token.prepare(db, err_msg) &&
+               select_device_endpoint_state.prepare(db, err_msg) &&
+               update_endpoint.prepare(db, err_msg) &&
+               remove_device_select.prepare(db, err_msg) &&
+               remove_device_delete.prepare(db, err_msg) &&
+               register_select_device.prepare(db, err_msg) &&
+               register_update_device.prepare(db, err_msg) &&
+               register_select_pubkey.prepare(db, err_msg) &&
+               register_select_active_ips.prepare(db, err_msg) &&
+               register_insert_device.prepare(db, err_msg);
     }
 };
-
-template <typename ResultT>
-ResultT Store::make_db_error(std::string_view op,
-                             std::string_view detail) const {
-    return build_db_error<ResultT>(op, detail);
-}
-
-template <typename ResultT>
-ResultT Store::make_db_error(std::string_view op) const {
-    return make_db_error<ResultT>(op, db_errmsg());
-}
-
-template <typename ResultT>
-bool Store::begin_write_tx(TxGuard *tx, std::string_view op,
-                           ResultT *err_out) const {
-    std::string err_msg;
-    if (!tx->begin(&err_msg)) {
-        *err_out = make_db_error<ResultT>(op, err_msg);
-        return false;
-    }
-    if (!stmts_) {
-        *err_out = make_db_error<ResultT>(op);
-        return false;
-    }
-    return true;
-}
-
-template <typename ResultT>
-bool Store::commit_revision_bump(TxGuard *tx, std::string_view op,
-                                 std::int64_t *rev_out, ResultT *err_out) {
-    std::string err_msg;
-    if (!bump_revision_locked(rev_out, &err_msg) || !tx->commit(&err_msg)) {
-        *err_out = make_db_error<ResultT>(op, err_msg);
-        return false;
-    }
-    return true;
-}
 
 } // namespace gcm

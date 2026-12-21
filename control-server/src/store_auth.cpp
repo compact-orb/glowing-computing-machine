@@ -31,15 +31,16 @@ std::optional<bool> Store::is_token_active(const std::string &device_id,
         log_db_error("is_token_active", db_errmsg());
         return std::nullopt;
     }
-    auto st = stmts_->use(PreparedStmtTable::Id::kIsTokenActive);
-    if (!st || !st.bind_text(1, device_id)) {
+    using Stmt = PreparedStmtTable::IsTokenActive;
+    auto st = stmts_->is_token_active.use();
+    if (!st || !st.bind_text(Stmt::Param::kDeviceId, device_id)) {
         log_db_error("is_token_active", db_errmsg());
         return std::nullopt;
     }
     int rc = st.step();
     if (rc == SQLITE_ROW) {
-        auto db_hash = st.col_text(0);
-        int revoked = st.col_int(1);
+        auto db_hash = st.col_text(Stmt::Col::kTokenHash);
+        int revoked = st.col_int(Stmt::Col::kRevoked);
         return revoked == 0 && constant_time_equal_fixed(token_hash, db_hash);
     }
     if (rc == SQLITE_DONE) {
@@ -66,8 +67,9 @@ EndpointAuthResult Store::authenticate_token_row(
         res.db_error = true;
         return res;
     }
-    auto st = stmts_->use(PreparedStmtTable::Id::kAuthenticateToken);
-    if (!st || !st.bind_text(1, hash)) {
+    using Stmt = PreparedStmtTable::AuthenticateToken;
+    auto st = stmts_->authenticate_token.use();
+    if (!st || !st.bind_text(Stmt::Param::kTokenHash, hash)) {
         log_db_error("authenticate_token_row", db_errmsg());
         res.db_error = true;
         return res;
@@ -81,18 +83,18 @@ EndpointAuthResult Store::authenticate_token_row(
         res.db_error = true;
         return res;
     }
-    auto db_hash = st.col_text(1);
-    int revoked = st.col_int(5);
+    auto db_hash = st.col_text(Stmt::Col::kTokenHash);
+    int revoked = st.col_int(Stmt::Col::kRevoked);
     if (revoked != 0 || !constant_time_equal_fixed(hash, db_hash)) {
         return res;
     }
     res.ok = true;
-    res.device_id = st.col_text(0);
+    res.device_id = st.col_text(Stmt::Col::kDeviceId);
     res.token_hash = std::move(hash);
-    res.endpoint_ip = st.col_opt_text(2);
-    res.endpoint_port = st.col_opt_int(3);
-    res.endpoint_mode = st.col_text(4, "epf");
-    res.revision = st.col_opt_int64(6);
+    res.endpoint_ip = st.col_opt_text(Stmt::Col::kEndpointIp);
+    res.endpoint_port = st.col_opt_int(Stmt::Col::kEndpointPort);
+    res.endpoint_mode = st.col_text(Stmt::Col::kEndpointMode, "epf");
+    res.revision = st.col_opt_int64(Stmt::Col::kRevision);
     return res;
 }
 

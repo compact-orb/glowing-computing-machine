@@ -154,7 +154,7 @@ void HttpRouter::handle_register(const http::request<http::string_body> &req,
         [this, ep_mode, req_id, keep_alive,
          respond = std::move(respond)](RegisterResult res) mutable {
             if (!res.ok) {
-                emit_http_error(respond, store_result_to_http_error(res),
+                emit_http_error(respond, store_error_to_http_error(res.error),
                                 req_id, keep_alive);
                 return;
             }
@@ -243,14 +243,14 @@ void HttpRouter::handle_endpoint(const http::request<http::string_body> &req,
                                auth.endpoint_mode, auth.revision, ep.ip,
                                ep.port, ep.mode, &out.res)) {
                     if (!out.res.ok) {
-                        err = store_result_to_http_error(out.res);
+                        err = store_error_to_http_error(out.res.error);
                     }
                 } else {
                     out.res = store_.update_endpoint(
                         auth.device_id, auth.token_hash, req_device_id, ep.ip,
                         ep.port, ep.mode);
                     if (!out.res.ok) {
-                        err = store_result_to_http_error(out.res);
+                        err = store_error_to_http_error(out.res.error);
                     } else if (out.res.changed && had_clients) {
                         out.snap = store_.get_snapshot(false);
                     }
@@ -320,7 +320,7 @@ void HttpRouter::handle_unregister(const http::request<http::string_body> &req,
                 out.res =
                     store_.remove_device(auth.device_id, auth.token_hash);
                 if (!out.res.ok) {
-                    err = store_result_to_http_error(out.res);
+                    err = store_error_to_http_error(out.res.error);
                 } else if (had_clients) {
                     out.snap = store_.get_snapshot(false);
                 }
