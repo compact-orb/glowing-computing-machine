@@ -194,6 +194,9 @@ void SseHub::sync_from_db() {
         if (rev.has_value() && has_sessions && *rev != expected_rev) {
             snap = self->store_.get_snapshot(true);
         }
+        // Copy io_exec_ and drop strong ownership on db_exec_ before posting
+        // with weak_self so SseHub cannot outlive teardown or destroy on the
+        // wrong thread.
         auto io_exec = self->io_exec_;
         self.reset();
         asio::post(

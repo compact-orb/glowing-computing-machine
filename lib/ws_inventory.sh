@@ -87,6 +87,73 @@ readonly _WS_JQ_INVENTORY_OK_EXPR='
     (($srvs_a[0].errorCode // 0) | tostring) == "0"
 '
 
+declare -a _GCM_WS_INV_PIDS=()
+
+_ws_collect_descendants() {
+    local -n _wcd_out="${1:?missing out array}"
+    shift
+    local -a _wcd_queue=("$@")
+    local -A _wcd_seen=()
+    local _wcd_cur _wcd_f _wcd_line _wcd_child
+    local -a _wcd_kids=()
+    while ((${#_wcd_queue[@]} > 0)); do
+        _wcd_cur="${_wcd_queue[0]}"
+        _wcd_queue=("${_wcd_queue[@]:1}")
+        [[ "${_wcd_cur}" =~ ^[0-9]+$ ]] || continue
+        for _wcd_f in /proc/"${_wcd_cur}"/task/*/children; do
+            [[ -r "${_wcd_f}" ]] || continue
+            _wcd_line=""
+            IFS= read -r _wcd_line <"${_wcd_f}" 2>/dev/null || true
+            [[ -n "${_wcd_line}" ]] || continue
+            _wcd_kids=()
+            IFS=' ' read -r -a _wcd_kids <<<"${_wcd_line}" || true
+            for _wcd_child in "${_wcd_kids[@]}"; do
+                [[ "${_wcd_child}" =~ ^[0-9]+$ ]] || continue
+                [[ -z "${_wcd_seen["${_wcd_child}"]:-}" ]] || continue
+                _wcd_seen["${_wcd_child}"]=1
+                _wcd_out+=("${_wcd_child}")
+                _wcd_queue+=("${_wcd_child}")
+            done
+        done
+    done
+}
+
+_ws_terminate_pids() {
+    (($# > 0)) || return 0
+    local -a _wtp_desc=()
+    _ws_collect_descendants _wtp_desc "$@"
+    local _wtp_p
+    for _wtp_p in "$@"; do
+        [[ -n "${_wtp_p}" ]] || continue
+        kill -TERM "${_wtp_p}" 2>/dev/null || true
+    done
+    for _wtp_p in "${_wtp_desc[@]}"; do
+        kill -TERM "${_wtp_p}" 2>/dev/null || true
+    done
+    for _wtp_p in "$@"; do
+        [[ -n "${_wtp_p}" ]] || continue
+        wait "${_wtp_p}" 2>/dev/null || true
+    done
+}
+
+_ws_pid_list_remove() {
+    local -n _wpr_list="${1:?missing list var}"
+    local _wpr_done="${2:?missing pid}"
+    local -a _wpr_next=()
+    local _wpr_p
+    for _wpr_p in "${_wpr_list[@]}"; do
+        [[ "${_wpr_p}" == "${_wpr_done}" ]] || _wpr_next+=("${_wpr_p}")
+    done
+    _wpr_list=("${_wpr_next[@]}")
+}
+
+_ws_fetch_inventory_cleanup() {
+    ((${#_GCM_WS_INV_PIDS[@]} > 0)) || return 0
+    local -a _wfic_pids=("${_GCM_WS_INV_PIDS[@]}")
+    _GCM_WS_INV_PIDS=()
+    _ws_terminate_pids "${_wfic_pids[@]}"
+}
+
 _ws_fetch_inventory_raw() {
     local session_hash="$1"
     local pmap_f="$2"
@@ -96,23 +163,35 @@ _ws_fetch_inventory_raw() {
     local pmap_hc_f="${pmap_f}.hc"
     local locs_hc_f="${locs_f}.hc"
     local srvs_hc_f="${srvs_f}.hc"
-    local pmap_pid="" locs_pid="" srvs_pid=""
+    local pmap_pid="" locs_pid="" srvs_pid="" inv_trap=""
     local pmap_rc=0 locs_rc=0 srvs_rc=0
     local pmap_hc="" locs_hc="" srvs_hc=""
+
+    _GCM_WS_INV_PIDS=()
+    gcm_push_trap "_ws_fetch_inventory_cleanup" inv_trap
 
     ws_http_call GET "PortMap" "${session_hash}" "${pmap_f}" \
         --data-urlencode "version=6" >"${pmap_hc_f}" &
     pmap_pid=$!
+    _GCM_WS_INV_PIDS+=("${pmap_pid}")
     ws_http_call GET "Inventory/locations" "${session_hash}" \
         "${locs_f}" >"${locs_hc_f}" &
     locs_pid=$!
+    _GCM_WS_INV_PIDS+=("${locs_pid}")
     ws_http_call GET "Inventory/servers" "${session_hash}" \
         "${srvs_f}" >"${srvs_hc_f}" &
     srvs_pid=$!
+    _GCM_WS_INV_PIDS+=("${srvs_pid}")
 
     wait "${pmap_pid}" || pmap_rc=$?
+    _ws_pid_list_remove _GCM_WS_INV_PIDS "${pmap_pid}"
     wait "${locs_pid}" || locs_rc=$?
+    _ws_pid_list_remove _GCM_WS_INV_PIDS "${locs_pid}"
     wait "${srvs_pid}" || srvs_rc=$?
+    _ws_pid_list_remove _GCM_WS_INV_PIDS "${srvs_pid}"
+
+    _GCM_WS_INV_PIDS=()
+    gcm_disarm_trap "${inv_trap}"
 
     if [[ -r "${pmap_hc_f}" ]]; then
         pmap_hc="$(<"${pmap_hc_f}")"
