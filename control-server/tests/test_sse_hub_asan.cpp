@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <iostream>
 #include <memory>
 #include <openssl/evp.h>
@@ -761,6 +762,219 @@ void test_secret_rotation_updates_prehashed_digests() {
     hub.stop_all();
 }
 
+void test_http_auth_db_error_returns_500() {
+    TempDb tmp;
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
+
+    gcm::Store store;
+    CHECK(store.open(tmp.db_path, subnet, &err, 20));
+    auto r1 = store.register_device("dev-db-err", make_wg_pubkey(210),
+                                    std::string("198.51.100.10"), 51820);
+    CHECK(r1.ok);
+
+    gcm::asio::io_context ioc(1);
+    gcm::ServerConfig cfg = make_cfg();
+    gcm::KeyedRateLimiter limiter(0.0, 100.0);
+    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+
+    // Hold exclusive OFD locks on SQLite WAL_READ_LOCK(0..4) bytes in the -shm
+    // file to force lock contention errors during token auth.
+    int shm_fd = ::open((tmp.db_path + "-shm").c_str(), O_RDWR);
+    CHECK(shm_fd >= 0);
+    struct flock fl{};
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 123;
+    fl.l_len = 5;
+    fl.l_pid = 0;
+    CHECK(::fcntl(shm_fd, F_OFD_SETLK, &fl) == 0);
+
+    // POST /v1/endpoint -> 500 db_error.
+    std::string ep_body =
+        R"({"endpoint_ip":"198.51.100.11","endpoint_port":51821})";
+    std::string ep_req =
+        "POST /v1/endpoint HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Connection: close\r\n"
+        "X-Control-Secret: " + cfg.control_secret + "\r\n"
+        "Authorization: Bearer " + r1.bearer_token + "\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: " + std::to_string(ep_body.size()) + "\r\n\r\n" +
+        ep_body;
+    std::string ep_resp = run_http_request(ioc, store, hub, cfg, limiter, ep_req);
+    CHECK(ep_resp.find("HTTP/1.1 500 Internal Server Error\r\n") == 0);
+    CHECK(ep_resp.find("\"db_error\"") != std::string::npos);
+
+    // GET /v1/events -> 500 db_error.
+    auto [sse_sock, sse_resp] =
+        open_sse_client(ioc, store, hub, cfg, limiter, r1.bearer_token);
+    CHECK(sse_resp.find("HTTP/1.1 500 Internal Server Error\r\n") == 0);
+    CHECK(sse_resp.find("\"db_error\"") != std::string::npos);
+    CHECK(hub.client_count() == 0);
+    sse_sock.close();
+
+    // POST /v1/unregister -> 500 db_error.
+    std::string unreg_req =
+        "POST /v1/unregister HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Connection: close\r\n"
+        "X-Control-Secret: " + cfg.control_secret + "\r\n"
+        "Authorization: Bearer " + r1.bearer_token + "\r\n"
+        "Content-Length: 0\r\n\r\n";
+    std::string unreg_resp =
+        run_http_request(ioc, store, hub, cfg, limiter, unreg_req);
+    CHECK(unreg_resp.find("HTTP/1.1 500 Internal Server Error\r\n") == 0);
+    CHECK(unreg_resp.find("\"db_error\"") != std::string::npos);
+
+    // Empty bearer token still returns 401 invalid_token even while DB is locked.
+    std::string empty_tok_req =
+        "POST /v1/endpoint HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Connection: close\r\n"
+        "X-Control-Secret: " + cfg.control_secret + "\r\n"
+        "Authorization: Bearer \r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: " + std::to_string(ep_body.size()) + "\r\n\r\n" +
+        ep_body;
+    std::string empty_tok_resp =
+        run_http_request(ioc, store, hub, cfg, limiter, empty_tok_req);
+    CHECK(empty_tok_resp.find("HTTP/1.1 401 Unauthorized\r\n") == 0);
+    CHECK(empty_tok_resp.find("\"invalid_token\"") != std::string::npos);
+
+    ::close(shm_fd);
+
+    // After lock release, valid token succeeds and unknown token returns 401.
+    std::string ep_ok_resp =
+        run_http_request(ioc, store, hub, cfg, limiter, ep_req);
+    CHECK(ep_ok_resp.find("HTTP/1.1 200 OK\r\n") == 0);
+
+    std::string bad_tok_req =
+        "POST /v1/endpoint HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Connection: close\r\n"
+        "X-Control-Secret: " + cfg.control_secret + "\r\n"
+        "Authorization: Bearer bogus-token\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: " + std::to_string(ep_body.size()) + "\r\n\r\n" +
+        ep_body;
+    std::string bad_tok_resp =
+        run_http_request(ioc, store, hub, cfg, limiter, bad_tok_req);
+    CHECK(bad_tok_resp.find("HTTP/1.1 401 Unauthorized\r\n") == 0);
+    CHECK(bad_tok_resp.find("\"invalid_token\"") != std::string::npos);
+
+    hub.stop_all();
+}
+
+void test_http_session_closed_state() {
+    TempDb tmp;
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
+
+    gcm::Store store;
+    CHECK(store.open(tmp.db_path, subnet, &err));
+    auto r1 = store.register_device("dev-close", make_wg_pubkey(211),
+                                    std::string("198.51.100.20"), 51820);
+    CHECK(r1.ok);
+
+    gcm::asio::io_context ioc(1);
+    gcm::ServerConfig cfg = make_cfg();
+    gcm::KeyedRateLimiter limiter(0.0, 100.0);
+    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+
+    // 1. Non-keep-alive response sets HttpSession::is_closed().
+    {
+        gcm::stream_protocol::socket server_sock(ioc);
+        gcm::stream_protocol::socket client_sock(ioc);
+        gcm::asio::local::connect_pair(server_sock, client_sock);
+        auto sess = std::make_shared<gcm::HttpSession>(
+            std::move(server_sock), ioc.get_executor(), store, hub, cfg,
+            limiter);
+        CHECK(!sess->is_closed());
+        sess->start();
+
+        std::string body =
+            R"({"endpoint_ip":"198.51.100.20","endpoint_port":51820})";
+        std::string req =
+            "POST /v1/endpoint HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Connection: close\r\n"
+            "X-Control-Secret: " + cfg.control_secret + "\r\n"
+            "Authorization: Bearer " + r1.bearer_token + "\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" +
+            body;
+        gcm::asio::write(client_sock, gcm::asio::buffer(req));
+        ioc.restart();
+        ioc.run();
+        std::string resp = read_available(client_sock);
+        CHECK(resp.find("HTTP/1.1 200 OK\r\n") == 0);
+        CHECK(sess->is_closed());
+    }
+
+    // 2. Client EOF (end_of_stream) sets HttpSession::is_closed().
+    {
+        gcm::stream_protocol::socket server_sock(ioc);
+        gcm::stream_protocol::socket client_sock(ioc);
+        gcm::asio::local::connect_pair(server_sock, client_sock);
+        auto sess = std::make_shared<gcm::HttpSession>(
+            std::move(server_sock), ioc.get_executor(), store, hub, cfg,
+            limiter);
+        sess->start();
+        client_sock.close();
+        ioc.restart();
+        ioc.run();
+        CHECK(sess->is_closed());
+    }
+
+    // 3. SSE handoff sets HttpSession::is_closed() without closing moved socket.
+    {
+        gcm::stream_protocol::socket server_sock(ioc);
+        gcm::stream_protocol::socket client_sock(ioc);
+        gcm::asio::local::connect_pair(server_sock, client_sock);
+        auto sess = std::make_shared<gcm::HttpSession>(
+            std::move(server_sock), ioc.get_executor(), store, hub, cfg,
+            limiter);
+        sess->start();
+
+        std::string req =
+            "GET /v1/events HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "X-Control-Secret: " + cfg.control_secret + "\r\n"
+            "Authorization: Bearer " + r1.bearer_token + "\r\n\r\n";
+        gcm::asio::write(client_sock, gcm::asio::buffer(req));
+        ioc.restart();
+        for (int i = 0; i < 64 && ioc.poll_one() > 0; ++i) {
+        }
+        std::string initial = read_available(client_sock);
+        CHECK(initial.find("HTTP/1.1 200 OK\r\n") == 0);
+        CHECK(initial.find("event: snapshot\n") != std::string::npos);
+        CHECK(sess->is_closed());
+        CHECK(hub.client_count() == 1);
+
+        // Calling sess->close() after handoff is a no-op and keeps SSE open.
+        sess->close();
+        auto ep = store.update_endpoint("dev-close",
+                                        gcm::sha256_hex(r1.bearer_token),
+                                        std::nullopt,
+                                        std::string("198.51.100.21"), 51821);
+        CHECK(ep.ok && ep.changed);
+        auto snap = store.get_snapshot(false);
+        CHECK(snap.has_value());
+        hub.broadcast_snapshot(*snap);
+        ioc.restart();
+        for (int i = 0; i < 64 && ioc.poll_one() > 0; ++i) {
+        }
+        std::string pushed = read_available(client_sock);
+        CHECK(pushed.find("198.51.100.21") != std::string::npos);
+
+        hub.stop_all();
+        client_sock.close();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -773,6 +987,8 @@ int main() {
     test_per_client_rate_limit_isolation();
     test_sse_ping_skips_db_and_hub_evicts_tokens();
     test_secret_rotation_updates_prehashed_digests();
+    test_http_auth_db_error_returns_500();
+    test_http_session_closed_state();
     std::cout << "All test_sse_hub_asan checks passed.\n";
     return 0;
 }

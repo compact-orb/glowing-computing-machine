@@ -207,7 +207,8 @@ bool parse_args(int argc, char **argv, CliOptions *opts, std::string *err) {
         } else if (key == "--db") {
             if (!need_val(&opts->db_path)) return false;
         } else if (key == "--dns-domain") {
-            if (!need_val(&v) || !gcm::is_valid_dns_domain(v)) {
+            if (!need_val(&v)) return false;
+            if (!gcm::is_valid_dns_domain(v)) {
                 *err = "Invalid --dns-domain (expected non-.local domain)";
                 return false;
             }
@@ -222,7 +223,8 @@ bool parse_args(int argc, char **argv, CliOptions *opts, std::string *err) {
                 return false;
             }
         } else if (key == "--p2p-port") {
-            if (!need_val(&v) || !parse_int(v, &opts->p2p_port) ||
+            if (!need_val(&v)) return false;
+            if (!parse_int(v, &opts->p2p_port) ||
                 opts->p2p_port < 0 || opts->p2p_port > 65535) {
                 *err = "Invalid --p2p-port (expected 0..65535)";
                 return false;
@@ -233,37 +235,43 @@ bool parse_args(int argc, char **argv, CliOptions *opts, std::string *err) {
             if (!need_val(&v)) return false;
             opts->remove_device_id = v;
         } else if (key == "--max-sse-clients") {
-            if (!need_val(&v) || !parse_size(v, &opts->max_sse_clients) ||
+            if (!need_val(&v)) return false;
+            if (!parse_size(v, &opts->max_sse_clients) ||
                 opts->max_sse_clients == 0) {
                 *err = "Invalid --max-sse-clients";
                 return false;
             }
         } else if (key == "--max-sse-queue-bytes") {
-            if (!need_val(&v) || !parse_size(v, &opts->max_sse_queue_bytes) ||
+            if (!need_val(&v)) return false;
+            if (!parse_size(v, &opts->max_sse_queue_bytes) ||
                 opts->max_sse_queue_bytes < 1024) {
                 *err = "Invalid --max-sse-queue-bytes (min 1024)";
                 return false;
             }
         } else if (key == "--ping-interval-sec") {
-            if (!need_val(&v) || !parse_int(v, &opts->ping_interval_sec) ||
+            if (!need_val(&v)) return false;
+            if (!parse_int(v, &opts->ping_interval_sec) ||
                 opts->ping_interval_sec < 0) {
                 *err = "Invalid --ping-interval-sec";
                 return false;
             }
         } else if (key == "--sse-max-age-sec") {
-            if (!need_val(&v) || !parse_int(v, &opts->sse_max_age_sec) ||
+            if (!need_val(&v)) return false;
+            if (!parse_int(v, &opts->sse_max_age_sec) ||
                 opts->sse_max_age_sec < 0) {
                 *err = "Invalid --sse-max-age-sec";
                 return false;
             }
         } else if (key == "--rate-limit-rps") {
-            if (!need_val(&v) || !parse_double(v, &opts->rate_limit_rps) ||
+            if (!need_val(&v)) return false;
+            if (!parse_double(v, &opts->rate_limit_rps) ||
                 opts->rate_limit_rps < 0.0) {
                 *err = "Invalid --rate-limit-rps";
                 return false;
             }
         } else if (key == "--rate-limit-burst") {
-            if (!need_val(&v) || !parse_double(v, &opts->rate_limit_burst) ||
+            if (!need_val(&v)) return false;
+            if (!parse_double(v, &opts->rate_limit_burst) ||
                 opts->rate_limit_burst < 1.0) {
                 *err = "Invalid --rate-limit-burst";
                 return false;
@@ -524,7 +532,12 @@ int main(int argc, char **argv) {
         std::cerr << "Secret error: " << err << "\n";
         return 1;
     }
-    if (!store.sync_policy_revision(compute_policy_hash(cfg), &err,
+    std::string policy_hash = compute_policy_hash(cfg);
+    if (policy_hash.empty()) {
+        std::cerr << "Crypto error: failed to hash policy\n";
+        return 1;
+    }
+    if (!store.sync_policy_revision(policy_hash, &err,
                                     cfg.p2p_port == 0)) {
         std::cerr << "Database error: " << err << "\n";
         return 1;
