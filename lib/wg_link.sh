@@ -314,6 +314,8 @@ _awg_write_conf_file() {
     local -n _awc_awg="${9:?missing awg map}"
 
     local _awc_rc=0
+    # Isolate umask 077 for secret files in a subshell; use `&` and
+    # `wait "$!" || _awc_rc=$?` so Bash preserves set -e (errexit) inside it.
     (
         gcm_init_traps
         umask 077

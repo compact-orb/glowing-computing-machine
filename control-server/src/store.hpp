@@ -16,6 +16,8 @@ struct sqlite3;
 
 namespace gcm {
 
+class TxGuard;
+
 struct RegisterResult {
     bool ok = false;
     bool is_new = false;
@@ -143,6 +145,12 @@ private:
     ResultT make_db_error(std::string_view op, std::string_view detail) const;
     template <typename ResultT>
     ResultT make_db_error(std::string_view op) const;
+    template <typename ResultT>
+    bool begin_write_tx(TxGuard *tx, std::string_view op,
+                        ResultT *err_out) const;
+    template <typename ResultT>
+    bool commit_revision_bump(TxGuard *tx, std::string_view op,
+                              std::int64_t *rev_out, ResultT *err_out);
     bool exec_sql(const char *sql, std::string *err_msg);
     bool check_schema_version(std::string *err_msg);
     bool run_migrations(int *purged_out, std::int64_t *new_rev_out,
