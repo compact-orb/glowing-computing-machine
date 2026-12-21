@@ -16,6 +16,36 @@ constexpr const char *kInternalDbErrorMessage = "Internal database error";
 // Allow one active SSE stream plus one overlapping reconnect per device.
 constexpr std::size_t kMaxSseStreamsPerDevice = 2;
 
+HttpError make_db_error(std::string_view message) {
+    return HttpError{http::status::internal_server_error, "db_error",
+                     std::string(message)};
+}
+
+HttpError make_invalid_token_error() {
+    return HttpError{http::status::unauthorized, "invalid_token",
+                     "Invalid or removed bearer token"};
+}
+
+std::optional<HttpError> check_pre_device_or_mismatch(
+    std::optional<HttpError> &pre_device_err,
+    const std::optional<std::string> &req_device_id,
+    std::string_view auth_device_id) {
+    if (pre_device_err.has_value()) {
+        return std::move(pre_device_err);
+    }
+    if (has_device_id_mismatch(req_device_id, auth_device_id)) {
+        return HttpError{http::status::forbidden, kDeviceMismatchCode,
+                         kDeviceMismatchMessage};
+    }
+    return std::nullopt;
+}
+
+template <typename StoreResultT>
+HttpError store_result_to_http_error(const StoreResultT &res) {
+    return HttpError{static_cast<http::status>(res.http_status),
+                     res.error_code, res.error_message};
+}
+
 } // namespace
 
 HttpSession::HttpSession(stream_protocol::socket socket,
@@ -115,12 +145,7 @@ void HttpSession::do_read() {
                 return;
             }
             if (ec == http::error::end_of_stream) {
-                self->closed_ = true;
-                self->cancel_io_timer();
-                beast::error_code sec;
-                self->socket_.shutdown(stream_protocol::socket::shutdown_send,
-                                       sec);
-                self->socket_.close(sec);
+                self->close();
                 return;
             }
             if (ec) {
@@ -148,10 +173,7 @@ void HttpSession::do_read() {
             auto cl = self->parser_->content_length();
             if (cl.has_value() && *cl > kMaxRequestBodyBytes) {
                 self->cancel_io_timer();
-                self->send_error(http::status::payload_too_large,
-                                 "payload_too_large",
-                                 "Request body exceeds 64 KiB limit", req_id,
-                                 false);
+                self->send_payload_too_large(req_id);
                 return;
             }
             self->parser_->body_limit(kMaxRequestBodyBytes);
@@ -166,17 +188,14 @@ void HttpSession::do_read() {
                         return;
                     }
                     if (bec == http::error::body_limit) {
-                        self->send_error(http::status::payload_too_large,
-                                         "payload_too_large",
-                                         "Request body exceeds 64 KiB limit",
-                                         req_id, false);
+                        self->send_payload_too_large(req_id);
                         return;
                     }
                     if (bec) {
                         self->handle_read_error(bec, req_id, true);
                         return;
                     }
-                    self->handle_request(self->parser_->release());
+                    self->handle_request(self->parser_->release(), req_id);
                 });
         });
 }
@@ -194,8 +213,8 @@ bool HttpSession::parse_json_object(std::string_view body, nlohmann::json *out,
     return true;
 }
 
-void HttpSession::handle_request(http::request<http::string_body> req) {
-    const std::string req_id = sanitize_request_id(to_sv(req["X-Request-Id"]));
+void HttpSession::handle_request(http::request<http::string_body> req,
+                                 const std::string &req_id) {
     const bool keep_alive = req.keep_alive();
 
     if (!limiter_.consume_ip(extract_rate_limit_ip(req))) {
@@ -219,11 +238,20 @@ void HttpSession::handle_request(http::request<http::string_body> req) {
     }
 }
 
-void HttpSession::handle_register(const http::request<http::string_body> &req,
-                                  const std::string &req_id, bool keep_alive) {
-    if (req.method() != http::verb::post) {
+bool HttpSession::require_method(const http::request<http::string_body> &req,
+                                 http::verb expected, const std::string &req_id,
+                                 bool keep_alive) {
+    if (req.method() != expected) {
         send_error(http::status::method_not_allowed, "method_not_allowed",
                    "Method not allowed", req_id, keep_alive);
+        return false;
+    }
+    return true;
+}
+
+void HttpSession::handle_register(const http::request<http::string_body> &req,
+                                  const std::string &req_id, bool keep_alive) {
+    if (!require_method(req, http::verb::post, req_id, keep_alive)) {
         return;
     }
     auto tok = extract_bearer_token(req);
@@ -249,8 +277,7 @@ void HttpSession::handle_register(const http::request<http::string_body> &req,
     ParsedEndpointPayload ep;
     if (auto ep_err = parse_endpoint_payload(j, req, false, &ep);
         ep_err.has_value()) {
-        send_error(ep_err->status, ep_err->code, ep_err->message, req_id,
-                   keep_alive);
+        send_error(*ep_err, req_id, keep_alive);
         return;
     }
 
@@ -273,10 +300,8 @@ void HttpSession::handle_register(const http::request<http::string_body> &req,
                         return;
                     }
                     if (!res.ok) {
-                        self->send_error(
-                            static_cast<http::status>(res.http_status),
-                            res.error_code, res.error_message, req_id,
-                            keep_alive);
+                        self->send_error(store_result_to_http_error(res),
+                                         req_id, keep_alive);
                         return;
                     }
 
@@ -322,9 +347,7 @@ void HttpSession::dispatch_authenticated_db(
     DbFn &&db_fn, IoFn &&io_fn) {
     auto tok = extract_bearer_token(req);
     if (!tok.has_value()) {
-        send_error(http::status::unauthorized, "invalid_token",
-                   "Invalid or removed bearer token", req_id,
-                   unauth_keep_alive);
+        send_error(make_invalid_token_error(), req_id, unauth_keep_alive);
         return;
     }
 
@@ -350,12 +373,9 @@ void HttpSession::dispatch_authenticated_db(
 
             if (!auth.ok) {
                 if (auth.db_error) {
-                    err = HttpError{http::status::internal_server_error,
-                                    "db_error",
-                                    "Failed to verify bearer token"};
+                    err = make_db_error("Failed to verify bearer token");
                 } else {
-                    err = HttpError{http::status::unauthorized, "invalid_token",
-                                    "Invalid or removed bearer token"};
+                    err = make_invalid_token_error();
                 }
             } else if (!self->limiter_.consume_device(auth.device_id)) {
                 err = HttpError{http::status::too_many_requests, "rate_limited",
@@ -374,8 +394,7 @@ void HttpSession::dispatch_authenticated_db(
                         return;
                     }
                     if (err.has_value()) {
-                        self->send_error(err->status, err->code, err->message,
-                                         req_id, err_keep_alive);
+                        self->send_error(*err, req_id, err_keep_alive);
                         return;
                     }
                     io_fn(std::move(auth), std::move(outcome));
@@ -385,35 +404,18 @@ void HttpSession::dispatch_authenticated_db(
 
 void HttpSession::handle_endpoint(const http::request<http::string_body> &req,
                                   const std::string &req_id, bool keep_alive) {
-    if (req.method() != http::verb::post) {
-        send_error(http::status::method_not_allowed, "method_not_allowed",
-                   "Method not allowed", req_id, keep_alive);
+    if (!require_method(req, http::verb::post, req_id, keep_alive)) {
         return;
     }
 
-    std::optional<HttpError> pre_device_err;
+    ParsedOptionalDeviceBody body_parsed;
+    std::optional<HttpError> pre_device_err =
+        parse_optional_device_id_body(req.body(), false, &body_parsed);
     std::optional<HttpError> post_device_err;
-    std::optional<std::string> req_device_id;
     ParsedEndpointPayload ep;
-
-    auto parsed = parse_json_bounded(req.body());
-    if (!parsed.has_value()) {
-        pre_device_err = HttpError{http::status::bad_request, "bad_request",
-                                   "Body must be a bounded JSON object"};
-    } else {
-        const nlohmann::json &j = *parsed;
-        if (j.contains("device_id") && !j["device_id"].is_null()) {
-            if (!j["device_id"].is_string()) {
-                pre_device_err =
-                    HttpError{http::status::bad_request, "bad_request",
-                              "device_id must be a string"};
-            } else {
-                req_device_id = j["device_id"].get<std::string>();
-            }
-        }
-        if (!pre_device_err.has_value()) {
-            post_device_err = parse_endpoint_payload(j, req, true, &ep);
-        }
+    if (!pre_device_err.has_value()) {
+        post_device_err =
+            parse_endpoint_payload(*body_parsed.json, req, true, &ep);
     }
 
     struct EndpointDbOutcome {
@@ -431,17 +433,15 @@ void HttpSession::handle_endpoint(const http::request<http::string_body> &req,
         },
         [self, pre_device_err = std::move(pre_device_err),
          post_device_err = std::move(post_device_err),
-         req_device_id = std::move(req_device_id), ep = std::move(ep),
+         req_device_id = std::move(body_parsed.device_id), ep = std::move(ep),
          had_clients](EndpointAuthResult &auth, std::optional<HttpError> &err,
                       bool &err_keep_alive) mutable -> EndpointDbOutcome {
             (void)err_keep_alive;
             EndpointDbOutcome out;
-            if (pre_device_err.has_value()) {
-                err = std::move(pre_device_err);
-            } else if (req_device_id.has_value() &&
-                       *req_device_id != auth.device_id) {
-                err = HttpError{http::status::forbidden, "device_mismatch",
-                                "device_id does not match bearer token"};
+            if (auto dev_err = check_pre_device_or_mismatch(
+                    pre_device_err, req_device_id, auth.device_id);
+                dev_err.has_value()) {
+                err = std::move(dev_err);
             } else if (post_device_err.has_value()) {
                 err = std::move(post_device_err);
             } else {
@@ -455,18 +455,14 @@ void HttpSession::handle_endpoint(const http::request<http::string_body> &req,
                                auth.endpoint_mode, auth.revision, ep.ip,
                                ep.port, ep.mode, &out.res)) {
                     if (!out.res.ok) {
-                        err = HttpError{
-                            static_cast<http::status>(out.res.http_status),
-                            out.res.error_code, out.res.error_message};
+                        err = store_result_to_http_error(out.res);
                     }
                 } else {
                     out.res = self->store_.update_endpoint(
                         auth.device_id, auth.token_hash, req_device_id, ep.ip,
                         ep.port, ep.mode);
                     if (!out.res.ok) {
-                        err = HttpError{
-                            static_cast<http::status>(out.res.http_status),
-                            out.res.error_code, out.res.error_message};
+                        err = store_result_to_http_error(out.res);
                     } else if (out.res.changed && had_clients) {
                         out.snap = self->store_.get_snapshot(false);
                     }
@@ -537,11 +533,52 @@ HttpSession::SseUpgradeStatus HttpSession::upgrade_to_sse(
     return SseUpgradeStatus::kUpgraded;
 }
 
+void HttpSession::retry_sse_snapshot(AuthResult auth,
+                                     std::optional<std::int64_t> last_event_id,
+                                     const std::string &req_id) {
+    // Cache-miss fallback: re-read the snapshot on db_exec_ and re-check
+    // is_token_active because the device may have been removed or rotated
+    // across the io_exec/db_exec_ hop before SseHub tracks this session.
+    auto self = shared_from_this();
+    auto io_exec = socket_.get_executor();
+    asio::post(
+        db_exec_,
+        [self, io_exec, auth = std::move(auth), last_event_id,
+         req_id]() mutable {
+            auto retry_snap = self->store_.get_snapshot(false);
+            std::optional<HttpError> err;
+            if (!retry_snap.has_value()) {
+                err = make_db_error("Failed to read snapshot");
+            } else {
+                auto active = self->store_.is_token_active(auth.device_id,
+                                                           auth.token_hash);
+                if (!active.has_value()) {
+                    err = make_db_error("Failed to verify bearer token");
+                } else if (!*active) {
+                    err = make_invalid_token_error();
+                }
+            }
+            asio::post(
+                io_exec,
+                [self, auth = std::move(auth),
+                 retry_snap = std::move(retry_snap), err = std::move(err),
+                 last_event_id, req_id]() mutable {
+                    if (self->closed_ || self->hub_.is_stopped()) {
+                        return;
+                    }
+                    if (err.has_value()) {
+                        self->send_error(*err, req_id, false);
+                        return;
+                    }
+                    self->upgrade_to_sse(auth, retry_snap->revision, retry_snap,
+                                         last_event_id, req_id);
+                });
+        });
+}
+
 void HttpSession::handle_events(const http::request<http::string_body> &req,
                                 const std::string &req_id, bool keep_alive) {
-    if (req.method() != http::verb::get) {
-        send_error(http::status::method_not_allowed, "method_not_allowed",
-                   "Method not allowed", req_id, keep_alive);
+    if (!require_method(req, http::verb::get, req_id, keep_alive)) {
         return;
     }
 
@@ -563,58 +600,7 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
     };
 
     auto self = shared_from_this();
-    auto io_exec = socket_.get_executor();
     const std::optional<std::int64_t> cached_rev = hub_.cached_revision();
-
-    // Cache-miss fallback: re-read the snapshot on db_exec_ and re-check
-    // is_token_active because the device may have been removed or rotated
-    // across the io_exec/db_exec_ hop before SseHub tracks this session.
-    auto retry_snapshot = [self, io_exec, last_event_id,
-                           req_id](AuthResult retry_auth) mutable {
-        asio::post(
-            self->db_exec_,
-            [self, io_exec, auth = std::move(retry_auth), last_event_id,
-             req_id]() mutable {
-                auto retry_snap = self->store_.get_snapshot(false);
-                std::optional<bool> active;
-                if (retry_snap.has_value()) {
-                    active = self->store_.is_token_active(auth.device_id,
-                                                          auth.token_hash);
-                }
-                asio::post(
-                    io_exec,
-                    [self, auth = std::move(auth),
-                     retry_snap = std::move(retry_snap), active, last_event_id,
-                     req_id]() mutable {
-                        if (self->closed_ || self->hub_.is_stopped()) {
-                            return;
-                        }
-                        if (!retry_snap.has_value()) {
-                            self->send_error(
-                                http::status::internal_server_error,
-                                "db_error", "Failed to read snapshot", req_id,
-                                false);
-                            return;
-                        }
-                        if (!active.has_value()) {
-                            self->send_error(
-                                http::status::internal_server_error,
-                                "db_error", "Failed to verify bearer token",
-                                req_id, false);
-                            return;
-                        }
-                        if (!*active) {
-                            self->send_error(http::status::unauthorized,
-                                             "invalid_token",
-                                             "Invalid or removed bearer token",
-                                             req_id, false);
-                            return;
-                        }
-                        self->upgrade_to_sse(auth, retry_snap->revision,
-                                             retry_snap, last_event_id, req_id);
-                    });
-            });
-    };
 
     dispatch_authenticated_db(
         req, req_id, false, true,
@@ -630,8 +616,7 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
                                 "Invalid Last-Event-ID header"};
                 err_keep_alive = keep_alive;
             } else if (!auth.revision.has_value()) {
-                err = HttpError{http::status::internal_server_error, "db_error",
-                                "Failed to read snapshot"};
+                err = make_db_error("Failed to read snapshot");
             } else {
                 out.initial_revision = *auth.revision;
                 const bool need_frame =
@@ -643,8 +628,7 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
                 if (need_frame && !cache_hit_expected) {
                     out.snap = self->store_.get_snapshot(false);
                     if (!out.snap.has_value()) {
-                        err = HttpError{http::status::internal_server_error,
-                                        "db_error", "Failed to read snapshot"};
+                        err = make_db_error("Failed to read snapshot");
                     } else {
                         out.initial_revision = out.snap->revision;
                     }
@@ -652,14 +636,15 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
             }
             return out;
         },
-        [self, retry_snapshot = std::move(retry_snapshot), last_event_id,
-         req_id](AuthResult auth, EventsDbOutcome outcome) mutable {
+        [self, last_event_id, req_id](AuthResult auth,
+                                      EventsDbOutcome outcome) mutable {
             // A concurrent update can advance or evict the cached frame
             // between db_exec_ and io_exec; retry with a fresh snapshot.
             if (self->upgrade_to_sse(auth, outcome.initial_revision,
                                      outcome.snap, last_event_id,
                                      req_id) == SseUpgradeStatus::kCacheMiss) {
-                retry_snapshot(std::move(auth));
+                self->retry_sse_snapshot(std::move(auth), last_event_id,
+                                         req_id);
             }
         });
 }
@@ -667,32 +652,13 @@ void HttpSession::handle_events(const http::request<http::string_body> &req,
 void HttpSession::handle_unregister(
     const http::request<http::string_body> &req, const std::string &req_id,
     bool keep_alive) {
-    if (req.method() != http::verb::post) {
-        send_error(http::status::method_not_allowed, "method_not_allowed",
-                   "Method not allowed", req_id, keep_alive);
+    if (!require_method(req, http::verb::post, req_id, keep_alive)) {
         return;
     }
 
-    std::optional<HttpError> pre_device_err;
-    std::optional<std::string> req_device_id;
-    if (!req.body().empty()) {
-        auto parsed = parse_json_bounded(req.body());
-        if (!parsed.has_value()) {
-            pre_device_err = HttpError{http::status::bad_request, "bad_request",
-                                       "Body must be a bounded JSON object"};
-        } else {
-            const nlohmann::json &j = *parsed;
-            if (j.contains("device_id") && !j["device_id"].is_null()) {
-                if (!j["device_id"].is_string()) {
-                    pre_device_err =
-                        HttpError{http::status::bad_request, "bad_request",
-                                  "device_id must be a string"};
-                } else {
-                    req_device_id = j["device_id"].get<std::string>();
-                }
-            }
-        }
-    }
+    ParsedOptionalDeviceBody body_parsed;
+    std::optional<HttpError> pre_device_err =
+        parse_optional_device_id_body(req.body(), true, &body_parsed);
 
     struct UnregisterDbOutcome {
         RemoveResult res;
@@ -708,24 +674,20 @@ void HttpSession::handle_unregister(
             return store.authenticate_token(token);
         },
         [self, pre_device_err = std::move(pre_device_err),
-         req_device_id = std::move(req_device_id),
+         req_device_id = std::move(body_parsed.device_id),
          had_clients](AuthResult &auth, std::optional<HttpError> &err,
                       bool &err_keep_alive) mutable -> UnregisterDbOutcome {
             (void)err_keep_alive;
             UnregisterDbOutcome out;
-            if (pre_device_err.has_value()) {
-                err = std::move(pre_device_err);
-            } else if (req_device_id.has_value() &&
-                       *req_device_id != auth.device_id) {
-                err = HttpError{http::status::forbidden, "device_mismatch",
-                                "device_id does not match bearer token"};
+            if (auto dev_err = check_pre_device_or_mismatch(
+                    pre_device_err, req_device_id, auth.device_id);
+                dev_err.has_value()) {
+                err = std::move(dev_err);
             } else {
                 out.res =
                     self->store_.remove_device(auth.device_id, auth.token_hash);
                 if (!out.res.ok) {
-                    err = HttpError{
-                        static_cast<http::status>(out.res.http_status),
-                        out.res.error_code, out.res.error_message};
+                    err = store_result_to_http_error(out.res);
                 } else if (had_clients) {
                     out.snap = self->store_.get_snapshot(false);
                 }
@@ -797,6 +759,16 @@ void HttpSession::send_json(http::status status, const nlohmann::json &body,
                 self->close();
             }
         });
+}
+
+void HttpSession::send_payload_too_large(const std::string &req_id) {
+    send_error(http::status::payload_too_large, "payload_too_large",
+               "Request body exceeds 64 KiB limit", req_id, false);
+}
+
+void HttpSession::send_error(const HttpError &err, const std::string &req_id,
+                             bool keep_alive) {
+    send_error(err.status, err.code, err.message, req_id, keep_alive);
 }
 
 void HttpSession::send_error(http::status status, const std::string &code,
