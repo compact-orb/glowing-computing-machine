@@ -16,6 +16,9 @@ struct sqlite3;
 
 namespace gcm {
 
+inline constexpr const char *kInternalDbErrorMessage =
+    "Internal database error";
+
 class TxGuard;
 
 struct RegisterResult {

@@ -43,6 +43,7 @@ if [[ -z "${_GCM_RECONCILE_STATE_LOADED:-}" ]]; then
 fi
 
 readonly GCM_RECONCILE_LOCK="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
+readonly -a _GCM_RECONCILE_FP_DOMAINS=(wg_peers dns_guard dns_apply apps_nft)
 
 # Fetch and configure ws-inet device using shared ws_provision helpers.
 _reconcile_provision_ws_inet() {
@@ -113,7 +114,7 @@ _reconcile_p2p_only_cleanup() { _teardown_system_impl || true; }
 
 _reconcile_init_p2p_only() {
     local cfg_dir="$1" state_dir="$2"
-    _gcm_fp_clear
+    _gcm_fp_clear "${_GCM_RECONCILE_FP_DOMAINS[@]}"
     local rt_mode cfg_hash
     rt_mode="$(gcm_runtime_mode)"
     cfg_hash="$(config_awg_fingerprint)"
@@ -189,7 +190,7 @@ _reconcile_init_impl() {
         _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}"
         return 0
     fi
-    _gcm_fp_clear
+    _gcm_fp_clear "${_GCM_RECONCILE_FP_DOMAINS[@]}"
 
     dns_require_resolved
     local -A inet_auth=()
@@ -581,7 +582,7 @@ _teardown_system_impl() {
     fi
     force_remove "${GCM_UNBOUND_CONF}" "${GCM_STATE_DIR}/p2p_endpoint" \
         "${GCM_STATE_DIR}/p2p_endpoint.refresh"
-    _gcm_fp_clear
+    _gcm_fp_clear "${_GCM_RECONCILE_FP_DOMAINS[@]}"
     rules_teardown
     fw_teardown
     _run_ip link del "${GCM_IF_INET}" 2>/dev/null || true
