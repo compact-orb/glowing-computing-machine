@@ -141,6 +141,7 @@ public:
 
     void start();
     void close();
+    bool is_closed() const { return closed_; }
 
 private:
     void arm_read_timer();

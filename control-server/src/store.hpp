@@ -43,6 +43,7 @@ struct EndpointResult {
 
 struct AuthResult {
     bool ok = false;
+    bool db_error = false;
     std::string device_id;
     std::string token_hash;
     std::optional<std::int64_t> revision;
@@ -50,6 +51,7 @@ struct AuthResult {
 
 struct EndpointAuthResult {
     bool ok = false;
+    bool db_error = false;
     std::string device_id;
     std::string token_hash;
     std::optional<std::string> endpoint_ip;

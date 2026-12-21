@@ -89,29 +89,33 @@ public:
 
     explicit operator bool() const { return stmt_ != nullptr; }
 
-    void bind_text(int idx, std::string_view val) {
-        sqlite3_bind_text(stmt_, idx, val.data() ? val.data() : "",
-                          static_cast<int>(val.size()), SQLITE_TRANSIENT);
+    [[nodiscard]] bool bind_text(int idx, std::string_view val) {
+        return sqlite3_bind_text(stmt_, idx, val.data() ? val.data() : "",
+                                 static_cast<int>(val.size()),
+                                 SQLITE_TRANSIENT) == SQLITE_OK;
     }
 
-    void bind_int(int idx, int val) { sqlite3_bind_int(stmt_, idx, val); }
-
-    void bind_int64(int idx, std::int64_t val) {
-        sqlite3_bind_int64(stmt_, idx, val);
+    [[nodiscard]] bool bind_int(int idx, int val) {
+        return sqlite3_bind_int(stmt_, idx, val) == SQLITE_OK;
     }
 
-    void bind_null(int idx) { sqlite3_bind_null(stmt_, idx); }
+    [[nodiscard]] bool bind_int64(int idx, std::int64_t val) {
+        return sqlite3_bind_int64(stmt_, idx, val) == SQLITE_OK;
+    }
 
-    void bind_optional_endpoint(int ip_col, int port_col,
-                                const std::optional<std::string> &endpoint_ip,
-                                const std::optional<int> &endpoint_port) {
+    [[nodiscard]] bool bind_null(int idx) {
+        return sqlite3_bind_null(stmt_, idx) == SQLITE_OK;
+    }
+
+    [[nodiscard]] bool bind_optional_endpoint(
+        int ip_col, int port_col,
+        const std::optional<std::string> &endpoint_ip,
+        const std::optional<int> &endpoint_port) {
         if (endpoint_ip.has_value()) {
-            bind_text(ip_col, *endpoint_ip);
-            bind_int(port_col, *endpoint_port);
-        } else {
-            bind_null(ip_col);
-            bind_null(port_col);
+            return bind_text(ip_col, *endpoint_ip) &&
+                   bind_int(port_col, *endpoint_port);
         }
+        return bind_null(ip_col) && bind_null(port_col);
     }
 
     int step() { return sqlite3_step(stmt_); }
@@ -641,10 +645,9 @@ std::optional<bool> Store::is_token_active(const std::string &device_id,
         return std::nullopt;
     }
     auto st = stmts_->use(PreparedStmtTable::Id::kIsTokenActive);
-    if (!st) {
+    if (!st || !st.bind_text(1, device_id)) {
         return std::nullopt;
     }
-    st.bind_text(1, device_id);
     int rc = st.step();
     if (rc == SQLITE_ROW) {
         auto db_hash = st.col_text(0);
@@ -660,19 +663,29 @@ std::optional<bool> Store::is_token_active(const std::string &device_id,
 EndpointAuthResult Store::authenticate_token_row(
     std::string_view bearer_token) {
     EndpointAuthResult res;
-    if (bearer_token.empty() || !stmts_) {
+    if (bearer_token.empty()) {
+        return res;
+    }
+    if (!stmts_) {
+        res.db_error = true;
         return res;
     }
     std::string hash = sha256_hex(bearer_token);
     if (hash.empty()) {
+        res.db_error = true;
         return res;
     }
     auto st = stmts_->use(PreparedStmtTable::Id::kAuthenticateToken);
-    if (!st) {
+    if (!st || !st.bind_text(1, hash)) {
+        res.db_error = true;
         return res;
     }
-    st.bind_text(1, hash);
-    if (st.step() != SQLITE_ROW) {
+    int rc = st.step();
+    if (rc == SQLITE_DONE) {
+        return res;
+    }
+    if (rc != SQLITE_ROW) {
+        res.db_error = true;
         return res;
     }
     auto db_hash = st.col_text(1);
@@ -693,6 +706,7 @@ EndpointAuthResult Store::authenticate_token_row(
 AuthResult Store::authenticate_token(std::string_view bearer_token) {
     EndpointAuthResult row = authenticate_token_row(bearer_token);
     AuthResult res;
+    res.db_error = row.db_error;
     if (!row.ok) {
         return res;
     }
@@ -706,6 +720,7 @@ AuthResult Store::authenticate_token_with_revision(
     std::string_view bearer_token) {
     EndpointAuthResult row = authenticate_token_row(bearer_token);
     AuthResult res;
+    res.db_error = row.db_error;
     if (!row.ok) {
         return res;
     }
@@ -760,6 +775,12 @@ RegisterResult Store::register_device(
         return out;
     }
     std::string tok_hash = sha256_hex(raw_tok);
+    if (tok_hash.empty()) {
+        out.http_status = 500;
+        out.error_code = "crypto_error";
+        out.error_message = "Failed to hash token";
+        return out;
+    }
     std::string_view mode_sv = endpoint_mode_to_string(endpoint_mode);
     std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
 
@@ -801,10 +822,9 @@ RegisterResult Store::register_device(
     // Check existing device_id row first.
     {
         auto st = stmts_->use(PreparedStmtTable::Id::kRegisterSelectDevice);
-        if (!st) {
+        if (!st || !st.bind_text(1, device_id)) {
             return make_db_error<RegisterResult>(db_errmsg());
         }
-        st.bind_text(1, device_id);
         int step = st.step();
         if (step != SQLITE_ROW && step != SQLITE_DONE) {
             return make_db_error<RegisterResult>(db_errmsg());
@@ -821,15 +841,10 @@ RegisterResult Store::register_device(
 
             auto upd =
                 stmts_->use(PreparedStmtTable::Id::kRegisterUpdateDevice);
-            if (!upd) {
-                return make_db_error<RegisterResult>(db_errmsg());
-            }
-            upd.bind_text(1, tok_hash);
-            upd.bind_optional_endpoint(2, 3, endpoint_ip, endpoint_port);
-            upd.bind_text(4, mode_sv);
-            upd.bind_int64(5, now);
-            upd.bind_text(6, device_id);
-            if (upd.step() != SQLITE_DONE) {
+            if (!upd || !upd.bind_text(1, tok_hash) ||
+                !upd.bind_optional_endpoint(2, 3, endpoint_ip, endpoint_port) ||
+                !upd.bind_text(4, mode_sv) || !upd.bind_int64(5, now) ||
+                !upd.bind_text(6, device_id) || upd.step() != SQLITE_DONE) {
                 return make_db_error<RegisterResult>(db_errmsg());
             }
             return commit_register(false, std::move(cur_ip));
@@ -839,10 +854,9 @@ RegisterResult Store::register_device(
     // Check whether pubkey is already owned by another device_id.
     {
         auto st = stmts_->use(PreparedStmtTable::Id::kRegisterSelectPubkey);
-        if (!st) {
+        if (!st || !st.bind_text(1, wg_pubkey)) {
             return make_db_error<RegisterResult>(db_errmsg());
         }
-        st.bind_text(1, wg_pubkey);
         int step = st.step();
         if (step == SQLITE_ROW) {
             out.http_status = 409;
@@ -891,17 +905,11 @@ RegisterResult Store::register_device(
 
     {
         auto ins = stmts_->use(PreparedStmtTable::Id::kRegisterInsertDevice);
-        if (!ins) {
-            return make_db_error<RegisterResult>(db_errmsg());
-        }
-        ins.bind_text(1, device_id);
-        ins.bind_text(2, wg_pubkey);
-        ins.bind_text(3, chosen_ip);
-        ins.bind_optional_endpoint(4, 5, endpoint_ip, endpoint_port);
-        ins.bind_text(6, mode_sv);
-        ins.bind_text(7, tok_hash);
-        ins.bind_int64(8, now);
-        if (ins.step() != SQLITE_DONE) {
+        if (!ins || !ins.bind_text(1, device_id) ||
+            !ins.bind_text(2, wg_pubkey) || !ins.bind_text(3, chosen_ip) ||
+            !ins.bind_optional_endpoint(4, 5, endpoint_ip, endpoint_port) ||
+            !ins.bind_text(6, mode_sv) || !ins.bind_text(7, tok_hash) ||
+            !ins.bind_int64(8, now) || ins.step() != SQLITE_DONE) {
             return make_db_error<RegisterResult>(db_errmsg());
         }
     }
@@ -918,11 +926,10 @@ bool Store::load_verified_endpoint_state(const std::string &device_id,
         return false;
     }
     auto st = stmts_->use(PreparedStmtTable::Id::kSelectDeviceEndpointState);
-    if (!st) {
+    if (!st || !st.bind_text(1, device_id)) {
         *err_out = make_db_error<EndpointResult>(db_errmsg());
         return false;
     }
-    st.bind_text(1, device_id);
     int step = st.step();
     if (step != SQLITE_ROW && step != SQLITE_DONE) {
         *err_out = make_db_error<EndpointResult>(db_errmsg());
@@ -1016,14 +1023,10 @@ EndpointResult Store::update_endpoint(
     std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
     {
         auto upd = stmts_->use(PreparedStmtTable::Id::kUpdateEndpoint);
-        if (!upd) {
-            return make_db_error<EndpointResult>(db_errmsg());
-        }
-        upd.bind_optional_endpoint(1, 2, endpoint_ip, endpoint_port);
-        upd.bind_text(3, mode_sv);
-        upd.bind_int64(4, now);
-        upd.bind_text(5, auth_device_id);
-        if (upd.step() != SQLITE_DONE) {
+        if (!upd ||
+            !upd.bind_optional_endpoint(1, 2, endpoint_ip, endpoint_port) ||
+            !upd.bind_text(3, mode_sv) || !upd.bind_int64(4, now) ||
+            !upd.bind_text(5, auth_device_id) || upd.step() != SQLITE_DONE) {
             return make_db_error<EndpointResult>(db_errmsg());
         }
     }
@@ -1061,10 +1064,9 @@ RemoveResult Store::remove_device(
     int revoked = 0;
     {
         auto st = stmts_->use(PreparedStmtTable::Id::kRemoveDeviceSelect);
-        if (!st) {
+        if (!st || !st.bind_text(1, device_id)) {
             return make_db_error<RemoveResult>(db_errmsg());
         }
-        st.bind_text(1, device_id);
         int step = st.step();
         if (step != SQLITE_ROW && step != SQLITE_DONE) {
             return make_db_error<RemoveResult>(db_errmsg());
@@ -1099,11 +1101,7 @@ RemoveResult Store::remove_device(
 
     {
         auto del = stmts_->use(PreparedStmtTable::Id::kRemoveDeviceDelete);
-        if (!del) {
-            return make_db_error<RemoveResult>(db_errmsg());
-        }
-        del.bind_text(1, device_id);
-        if (del.step() != SQLITE_DONE) {
+        if (!del || !del.bind_text(1, device_id) || del.step() != SQLITE_DONE) {
             return make_db_error<RemoveResult>(db_errmsg());
         }
     }
@@ -1198,8 +1196,7 @@ bool Store::sync_policy_revision(std::string_view policy_hash,
             return false;
         }
         auto st = upsert_stmt.use();
-        st.bind_text(1, policy_hash);
-        if (st.step() != SQLITE_DONE) {
+        if (!st.bind_text(1, policy_hash) || st.step() != SQLITE_DONE) {
             if (err_msg) *err_msg = db_errmsg();
             return false;
         }

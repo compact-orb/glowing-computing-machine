@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <iostream>
 #include <openssl/evp.h>
 #include <sqlite3.h>
@@ -1057,6 +1058,131 @@ void test_authenticate_token_with_revision() {
     ::rmdir(tmp_dir.c_str());
 }
 
+void test_authenticate_token_db_error_vs_invalid() {
+    // 1. Unopened store (null prepared statements): non-empty token -> db_error,
+    //    empty token -> invalid_token (db_error == false).
+    {
+        gcm::Store unopened;
+        auto a_nonempty = unopened.authenticate_token("some-token");
+        CHECK(!a_nonempty.ok && a_nonempty.db_error);
+        auto a_empty = unopened.authenticate_token("");
+        CHECK(!a_empty.ok && !a_empty.db_error);
+
+        auto ar_nonempty =
+            unopened.authenticate_token_with_revision("some-token");
+        CHECK(!ar_nonempty.ok && ar_nonempty.db_error);
+        auto ar_empty = unopened.authenticate_token_with_revision("");
+        CHECK(!ar_empty.ok && !ar_empty.db_error);
+
+        auto ae_nonempty =
+            unopened.authenticate_token_for_endpoint("some-token");
+        CHECK(!ae_nonempty.ok && ae_nonempty.db_error);
+        auto ae_empty = unopened.authenticate_token_for_endpoint("");
+        CHECK(!ae_empty.ok && !ae_empty.db_error);
+    }
+
+    // 2. Live store under SQLite lock contention vs invalid/revoked/empty tokens.
+    char dir_tmpl[] = "/tmp/gcm-store-auth-err-XXXXXX";
+    char *dir_ptr = ::mkdtemp(dir_tmpl);
+    CHECK(dir_ptr != nullptr);
+    std::string tmp_dir(dir_ptr);
+    std::string db_path = tmp_dir + "/control.db";
+    cleanup_db(db_path);
+
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.245.0/29", &subnet, &err));
+
+    {
+        gcm::Store store;
+        CHECK(store.open(db_path, subnet, &err, 20));
+
+        auto reg = store.register_device(
+            "dev-lock", make_wg_pubkey(31), std::string("203.0.113.50"), 51820,
+            gcm::EndpointMode::kDirect);
+        CHECK(reg.ok);
+        const std::string tok = reg.bearer_token;
+
+        // Valid token succeeds with db_error == false.
+        auto ok1 = store.authenticate_token(tok);
+        CHECK(ok1.ok && !ok1.db_error);
+        auto ok2 = store.authenticate_token_with_revision(tok);
+        CHECK(ok2.ok && !ok2.db_error);
+        auto ok3 = store.authenticate_token_for_endpoint(tok);
+        CHECK(ok3.ok && !ok3.db_error);
+
+        // Unknown and empty tokens leave db_error == false.
+        auto bad1 = store.authenticate_token("unknown-token");
+        CHECK(!bad1.ok && !bad1.db_error);
+        auto bad2 = store.authenticate_token_with_revision("unknown-token");
+        CHECK(!bad2.ok && !bad2.db_error);
+        auto bad3 = store.authenticate_token_for_endpoint("unknown-token");
+        CHECK(!bad3.ok && !bad3.db_error);
+
+        auto emp1 = store.authenticate_token("");
+        CHECK(!emp1.ok && !emp1.db_error);
+        auto emp2 = store.authenticate_token_with_revision("");
+        CHECK(!emp2.ok && !emp2.db_error);
+        auto emp3 = store.authenticate_token_for_endpoint("");
+        CHECK(!emp3.ok && !emp3.db_error);
+
+        // Revoked token leaves db_error == false.
+        sqlite3 *locker = nullptr;
+        CHECK(sqlite3_open(db_path.c_str(), &locker) == SQLITE_OK);
+        CHECK(sqlite3_exec(locker,
+                           "UPDATE devices SET revoked = 1 "
+                           "WHERE device_id = 'dev-lock';",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        auto rev1 = store.authenticate_token(tok);
+        CHECK(!rev1.ok && !rev1.db_error);
+        auto rev2 = store.authenticate_token_with_revision(tok);
+        CHECK(!rev2.ok && !rev2.db_error);
+        auto rev3 = store.authenticate_token_for_endpoint(tok);
+        CHECK(!rev3.ok && !rev3.db_error);
+        CHECK(sqlite3_exec(locker,
+                           "UPDATE devices SET revoked = 0 "
+                           "WHERE device_id = 'dev-lock';",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+
+        // Acquire exclusive OFD locks on SQLite WAL_READ_LOCK(0..4) bytes in
+        // the -shm file to trigger lock contention on read queries.
+        int shm_fd = ::open((db_path + "-shm").c_str(), O_RDWR);
+        CHECK(shm_fd >= 0);
+        struct flock fl{};
+        fl.l_type = F_WRLCK;
+        fl.l_whence = SEEK_SET;
+        fl.l_start = 123;
+        fl.l_len = 5;
+        fl.l_pid = 0;
+        CHECK(::fcntl(shm_fd, F_OFD_SETLK, &fl) == 0);
+
+        auto busy1 = store.authenticate_token(tok);
+        CHECK(!busy1.ok && busy1.db_error);
+        auto busy2 = store.authenticate_token_with_revision(tok);
+        CHECK(!busy2.ok && busy2.db_error);
+        auto busy3 = store.authenticate_token_for_endpoint(tok);
+        CHECK(!busy3.ok && busy3.db_error);
+
+        // Empty token still returns db_error == false without touching SQLite.
+        auto busy_emp = store.authenticate_token("");
+        CHECK(!busy_emp.ok && !busy_emp.db_error);
+
+        ::close(shm_fd);
+        sqlite3_close(locker);
+
+        // After lock release, auth succeeds again.
+        auto rec1 = store.authenticate_token(tok);
+        CHECK(rec1.ok && !rec1.db_error);
+        auto rec2 = store.authenticate_token_with_revision(tok);
+        CHECK(rec2.ok && !rec2.db_error);
+        auto rec3 = store.authenticate_token_for_endpoint(tok);
+        CHECK(rec3.ok && !rec3.db_error);
+    }
+
+    cleanup_db(db_path);
+    ::rmdir(tmp_dir.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -1065,6 +1191,7 @@ int main() {
     test_endpoint_readonly_fast_path();
     test_prepared_statement_reuse_and_lifecycle();
     test_authenticate_token_with_revision();
+    test_authenticate_token_db_error_vs_invalid();
     std::cout << "All test_store_asan checks passed.\n";
     return 0;
 }
