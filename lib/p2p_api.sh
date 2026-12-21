@@ -319,7 +319,7 @@ _p2p_post_json() {
         fi
     fi
 
-    _p2p_cleanup_tmp "${_pj_tmp}" "${_pj_trap}"
+    gcm_cleanup_tmp "${_pj_tmp}" "${_pj_trap}"
 
     _pj_res["http_code"]="${_pj_hc}"
     _pj_res["req_id"]="${_pj_srid}"

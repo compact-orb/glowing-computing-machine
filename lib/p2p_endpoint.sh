@@ -251,25 +251,15 @@ _p2p_sync_endpoint_deferred() {
     ((GCM_DRY_RUN == 1)) && return 0
 
     local sync_lock="${GCM_P2P_SYNC_LOCK:-/run/gcm/p2p_sync.lock}"
-    create_directory "${sync_lock%/*}"
-    local sync_fd
-    exec {sync_fd}>"${sync_lock}"
     if ((force_refresh == 0)); then
-        if ! flock --nonblock "${sync_fd}"; then
-            exec {sync_fd}>&-
-            log_info "P2P endpoint sync already in progress; skipping."
-            return 0
-        fi
+        with_flock --busy-msg \
+            "P2P endpoint sync already in progress; skipping." \
+            --nonblock "${sync_lock}" _p2p_sync_endpoint \
+            "${cfg_dir}" "${state_dir}" "${peers_f}" "${force_refresh}"
     else
-        flock "${sync_fd}"
+        with_flock "${sync_lock}" _p2p_sync_endpoint \
+            "${cfg_dir}" "${state_dir}" "${peers_f}" "${force_refresh}"
     fi
-
-    local rc=0
-    _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" \
-        "${force_refresh}" || rc=$?
-    flock -u "${sync_fd}" || true
-    exec {sync_fd}>&-
-    return "${rc}"
 }
 
 _reconcile_queue_p2p_sync() {

@@ -47,6 +47,17 @@ _app_restart_check_state() {
     fi
 }
 
+_app_restart_one_locked() {
+    local name="$1" st_file="$2" pending_file="$3" apps_lock="$4"
+    local should_restart=1
+    with_flock "${apps_lock}" _app_restart_check_state \
+        "${name}" "${st_file}" "${pending_file}" should_restart
+    if ((should_restart == 0)); then
+        return 0
+    fi
+    _app_up "${name}" 1
+}
+
 _app_restart_one() {
     local name="$1"
     local st_file="${GCM_APPS_RUN_DIR}/${name}.json"
@@ -59,28 +70,11 @@ _app_restart_one() {
         return 0
     fi
 
-    create_directory "${GCM_APPS_RUN_DIR}"
     local restart_lock="${GCM_APPS_RUN_DIR}/${name}.restart.lock"
-    local restart_fd
-    exec {restart_fd}>"${restart_lock}"
-    if ! flock --nonblock "${restart_fd}"; then
-        exec {restart_fd}>&-
-        log_info "App '${name}' restart already in progress; skipping."
-        return 0
-    fi
-
-    local should_restart=1
-    with_flock "${apps_lock}" _app_restart_check_state \
-        "${name}" "${st_file}" "${pending_file}" should_restart
-    if ((should_restart == 0)); then
-        flock -u "${restart_fd}" || true
-        exec {restart_fd}>&-
-        return 0
-    fi
-
-    _app_up "${name}" 1
-    flock -u "${restart_fd}" || true
-    exec {restart_fd}>&-
+    with_flock --busy-msg \
+        "App '${name}' restart already in progress; skipping." \
+        --nonblock "${restart_lock}" _app_restart_one_locked \
+        "${name}" "${st_file}" "${pending_file}" "${apps_lock}"
 }
 
 _app_restart_reap_pid() {

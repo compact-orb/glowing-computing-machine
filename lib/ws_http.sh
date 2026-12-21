@@ -212,7 +212,6 @@ ws_myip() {
     ip="$(jq -r '.data.user_ip // empty' "${body}")"
     is_valid_ipv4 "${ip}" ||
         die "Failed to obtain valid public IP from Windscribe MyIp."
-    force_remove "${tmp_dir}"
-    gcm_disarm_trap "${tmp_trap}"
+    gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
     printf '%s\n' "${ip}"
 }

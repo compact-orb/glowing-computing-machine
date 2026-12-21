@@ -211,7 +211,7 @@ p2p_register_device() {
         "${reg_data["bearer_token"]}" "${reg_data["filtered_snap"]}" \
         "${reg_data["revision"]}"
 
-    _p2p_cleanup_tmp "${stage_dir}" "${stage_trap}"
+    gcm_cleanup_tmp "${stage_dir}" "${stage_trap}"
     _p2p_register_post_sync "${cfg_dir}"
 
     log_info "Registered ${device_id} (${reg_data["assigned_ip"]}," \

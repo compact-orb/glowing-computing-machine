@@ -82,17 +82,6 @@ _p2p_parse_req_id() {
     printf -v "${_pq_out}" '%s' "${_pq_rid:-${_pq_fb}}"
 }
 
-_p2p_cleanup_tmp() {
-    local dir="${1:-}"
-    local trap_handle="${2:-}"
-    if [[ -n "${dir}" ]]; then
-        force_remove "${dir}"
-    fi
-    if [[ -n "${trap_handle}" ]]; then
-        gcm_disarm_trap "${trap_handle}"
-    fi
-}
-
 readonly _P2P_JQ_VALIDATE_SNAPSHOT='
     def parse_ipv4:
         if (type == "string") and test(
@@ -608,7 +597,7 @@ p2p_sync_loop() {
         local disc_rc=0
         _p2p_sync_handle_disconnect "${hdr_file}" "${req_id}" "${run_dir}" \
             "${last_rev}" "${delay_sec}" "${err_body}" || disc_rc=$?
-        _p2p_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
+        gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
         if ((disc_rc != 0)); then
             return "${disc_rc}"
         fi

@@ -202,6 +202,17 @@ gcm_mktemp_dir() {
     fi
 }
 
+gcm_cleanup_tmp() {
+    local _ct_path="${1:-}"
+    local _ct_trap="${2:-}"
+    if [[ -n "${_ct_path}" ]]; then
+        force_remove "${_ct_path}"
+    fi
+    if [[ -n "${_ct_trap}" ]]; then
+        gcm_disarm_trap "${_ct_trap}"
+    fi
+}
+
 # === File & Directory Helpers ===
 
 create_directory() {
@@ -261,18 +272,15 @@ write_file_atomic() {
     gcm_push_trap "force_remove ${_wf_q}" _wf_trap
     if ((has_content == 1)); then
         if ! printf '%s' "${content}" >"${tmp}"; then
-            gcm_disarm_trap "${_wf_trap}"
-            force_remove "${tmp}"
+            gcm_cleanup_tmp "${tmp}" "${_wf_trap}"
             return 1
         fi
     elif ! cat >"${tmp}"; then
-        gcm_disarm_trap "${_wf_trap}"
-        force_remove "${tmp}"
+        gcm_cleanup_tmp "${tmp}" "${_wf_trap}"
         return 1
     fi
     if ! set_permissions "${mode}" "${tmp}"; then
-        gcm_disarm_trap "${_wf_trap}"
-        force_remove "${tmp}"
+        gcm_cleanup_tmp "${tmp}" "${_wf_trap}"
         return 1
     fi
     local resolved_parent
@@ -439,29 +447,73 @@ jq_read_kv_map() {
     ((_jqkv_rc == 0 && _jqkv_wait_rc == 0 && _jqkv_count > 0))
 }
 
+_gcm_flock_release() {
+    local _gfr_lock="${1:?missing lock path}"
+    local _gfr_fd="${2:?missing lock fd}"
+    [[ -n "${_GCM_HELD_LOCKS[${_gfr_lock}]:-}" ]] || return 0
+    unset "_GCM_HELD_LOCKS[${_gfr_lock}]"
+    flock -u "${_gfr_fd}" 2>/dev/null || true
+    exec {_gfr_fd}>&-
+}
+
 with_flock() {
-    local lock_file="${1:?missing lock path}"
+    local _wf_nonblock=0 _wf_busy_msg=""
+    while (($# > 0)); do
+        case "$1" in
+        --busy-msg)
+            _wf_busy_msg="${2:?missing busy message}"
+            shift 2
+            ;;
+        --nonblock)
+            _wf_nonblock=1
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            break
+            ;;
+        esac
+    done
+    local _wf_lock_file="${1:?missing lock path}"
     shift
     if ((${GCM_DRY_RUN:-0} == 1)); then
         "$@"
         return $?
     fi
-    if [[ -n "${_GCM_HELD_LOCKS[${lock_file}]:-}" ]]; then
+    if [[ -n "${_GCM_HELD_LOCKS[${_wf_lock_file}]:-}" ]]; then
         "$@"
         return $?
     fi
-    if [[ "${lock_file}" == */* ]]; then
-        local lock_dir="${lock_file%/*}"
-        [[ -d "${lock_dir:-/}" ]] || install_directory 0755 "${lock_dir:-/}"
+    if [[ "${_wf_lock_file}" == */* ]]; then
+        local _wf_lock_dir="${_wf_lock_file%/*}"
+        [[ -d "${_wf_lock_dir:-/}" ]] ||
+            install_directory 0755 "${_wf_lock_dir:-/}"
     fi
-    local lock_fd
-    exec {lock_fd}>"${lock_file}"
-    flock "${lock_fd}"
-    _GCM_HELD_LOCKS["${lock_file}"]=1
+    local _wf_fd
+    exec {_wf_fd}>"${_wf_lock_file}"
+    if ((_wf_nonblock == 1)); then
+        if ! flock --nonblock "${_wf_fd}"; then
+            exec {_wf_fd}>&-
+            if [[ -n "${_wf_busy_msg}" ]]; then
+                log_info "${_wf_busy_msg}"
+            fi
+            return 0
+        fi
+    elif ! flock "${_wf_fd}"; then
+        local _wf_frc=$?
+        exec {_wf_fd}>&-
+        return "${_wf_frc}"
+    fi
+    local _wf_lock_q _wf_trap=""
+    printf -v _wf_lock_q '%q' "${_wf_lock_file}"
+    _GCM_HELD_LOCKS["${_wf_lock_file}"]=1
+    gcm_push_trap "_gcm_flock_release ${_wf_lock_q} ${_wf_fd}" _wf_trap
     "$@"
-    local rc=$?
-    unset "_GCM_HELD_LOCKS[${lock_file}]"
-    flock -u "${lock_fd}" || true
-    exec {lock_fd}>&-
-    return "${rc}"
+    local _wf_rc=$?
+    _gcm_flock_release "${_wf_lock_file}" "${_wf_fd}"
+    gcm_disarm_trap "${_wf_trap}"
+    return "${_wf_rc}"
 }

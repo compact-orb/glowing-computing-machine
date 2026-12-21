@@ -273,8 +273,7 @@ ws_fetch_awg_params() {
     fi
     _ws_fetch_awg_params_work "${_fa_tok}" "${_fa_out}" "${_fa_errvar}" \
         "${_fa_tmp}" || _fa_rc=$?
-    force_remove "${_fa_tmp}"
-    gcm_disarm_trap "${_fa_trap}"
+    gcm_cleanup_tmp "${_fa_tmp}" "${_fa_trap}"
     return "${_fa_rc}"
 }
 
@@ -619,8 +618,7 @@ ws_resolve_awg_preset() {
     _ws_awg_write_resolved_json preset ovr_keys \
         "${source}" "${fetch_err}" "${out_json}"
 
-    force_remove "${tmp_dir}"
-    gcm_disarm_trap "${tmp_trap}"
+    gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
 }
 
 ws_list_awg_presets() {
@@ -640,8 +638,7 @@ ws_list_awg_presets() {
     presets_f="${tmp_dir}/presets.json"
     if ! ws_fetch_awg_params "${auth[SESSION_AUTH_HASH]}" "${presets_f}" \
         fetch_err; then
-        force_remove "${tmp_dir}"
-        gcm_disarm_trap "${tmp_trap}"
+        gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
         die "Failed to fetch AmneziaWG presets (${fetch_err})."
     fi
     with_flock "${state_dir}/awg_presets.lock" \
@@ -688,6 +685,5 @@ ws_list_awg_presets() {
                 else "none" end)"
         ' "${eff_f}" | strip_ansi
     fi
-    force_remove "${tmp_dir}"
-    gcm_disarm_trap "${tmp_trap}"
+    gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
 }

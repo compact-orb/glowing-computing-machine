@@ -272,8 +272,7 @@ ws_login_interactive() {
     _ws_run_with_locks "${commit_locks[@]}" -- \
         _ws_login_commit "${config_dir}" "${state_dir}" "${stage_dir}"
 
-    force_remove "${tmp_dir}"
-    gcm_disarm_trap "${tmp_trap}"
+    gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
     log_info "Login succeeded (is_premium=${WS_IS_PREMIUM}, dir=${config_dir})."
 }
 
@@ -316,8 +315,7 @@ ws_logout_session() {
                         "clearing local auth anyway."
                 fi
             fi
-            force_remove "${tmp_dir}"
-            gcm_disarm_trap "${tmp_trap}"
+            gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
         fi
     fi
 
