@@ -12,7 +12,7 @@ Houses the C++17 P2P mesh control-plane server (`gcm-control`) and its hardened 
   - `asan-bin`: compiles `gcm-control-asan` with `-std=c++17 -O1 -g -Wall -Wextra -Werror -pthread -fno-omit-frame-pointer` plus `-fsanitize=address,undefined -fno-sanitize-recover=all`.
   - `test`: builds `test_store_asan`, `test_sse_hub_asan`, `test_rate_limiter_asan`, `test_http_parsing_asan`, `test_cli_config_asan`, `test_daemon_runtime_asan`, and `gcm-control-asan`, then runs all six test binaries under ASan/UBSan.
   - `test-unit`: builds non-sanitized `test_store`, `test_sse_hub`, `test_rate_limiter`, `test_http_parsing`, `test_cli_config`, and `test_daemon_runtime` and runs all six without sanitizer runtime instrumentation (used by Gentoo ebuild `src_test` where Portage sandboxes/LDFLAGS disallow ASan).
-  - `clean`: removes `.o`, `.asan.o`, daemon, and test binaries.
+  - `clean`: removes `.o`, `.asan.o`, `.d`, daemon, and test binaries.
 
 ## Invariants
 - WAL state stays bounded (`PRAGMA journal_size_limit=1048576`) and truncates on clean `Store` teardown; `SseHub::sync_from_db()` reads a single snapshot per poll/notify pass.

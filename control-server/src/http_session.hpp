@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -34,8 +35,8 @@ public:
 private:
     enum class SseUpgradeStatus { kUpgraded, kRejected, kCacheMiss };
 
-    void arm_read_timer();
-    void cancel_read_timer();
+    void arm_io_timer(std::chrono::milliseconds timeout);
+    void cancel_io_timer();
     void do_read();
     void handle_read_error(const beast::error_code &ec,
                            const std::string &req_id,
@@ -77,8 +78,8 @@ private:
     SseHub &hub_;
     const ServerConfig &cfg_;
     KeyedRateLimiter &limiter_;
-    asio::steady_timer read_timer_;
-    std::uint64_t read_gen_ = 0;
+    asio::steady_timer io_timer_;
+    std::uint64_t io_gen_ = 0;
     std::shared_ptr<std::size_t> active_sessions_;
     beast::flat_buffer buffer_;
     std::optional<http::request_parser<http::string_body>> parser_;

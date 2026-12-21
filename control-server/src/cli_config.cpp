@@ -1,9 +1,14 @@
 #include "cli_config.hpp"
 
+#include "crypto.hpp"
+#include "json_codec.hpp"
+#include "validators.hpp"
+
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <nlohmann/json.hpp>
 #include <openssl/crypto.h>
 #include <ostream>
 #include <utility>
