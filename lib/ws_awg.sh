@@ -5,16 +5,30 @@
 readonly _GCM_WS_AWG_LOADED=1
 
 if [[ -z "${GCM_LIB_DIR:-}" ]]; then
-    _gcm_wsa_self="$(realpath "${BASH_SOURCE[0]}")"
-    GCM_LIB_DIR="${_gcm_wsa_self%/*}"
-    unset _gcm_wsa_self
+    _gcm_self="${BASH_SOURCE[0]}"
+    if [[ "${_gcm_self}" == /*/* && ! -L "${_gcm_self}" &&
+        "${_gcm_self}" != */../* && "${_gcm_self}" != */.. &&
+        "${_gcm_self}" != */./* && "${_gcm_self}" != */. &&
+        ! -L "${_gcm_self%/*}" ]]; then
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    else
+        _gcm_self="$(realpath "${_gcm_self}")"
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    fi
+    unset _gcm_self
 fi
-# shellcheck source=../lib/config.sh
-source "${GCM_LIB_DIR}/config.sh"
-# shellcheck source=../lib/ws_http.sh
-source "${GCM_LIB_DIR}/ws_http.sh"
-# shellcheck source=../lib/ws_inventory.sh
-source "${GCM_LIB_DIR}/ws_inventory.sh"
+if [[ -z "${_GCM_CONFIG_LOADED:-}" ]]; then
+    # shellcheck source=../lib/config.sh
+    source "${GCM_LIB_DIR}/config.sh"
+fi
+if [[ -z "${_GCM_WS_HTTP_LOADED:-}" ]]; then
+    # shellcheck source=../lib/ws_http.sh
+    source "${GCM_LIB_DIR}/ws_http.sh"
+fi
+if [[ -z "${_GCM_WS_INVENTORY_LOADED:-}" ]]; then
+    # shellcheck source=../lib/ws_inventory.sh
+    source "${GCM_LIB_DIR}/ws_inventory.sh"
+fi
 
 readonly WS_AWG_VER="2.0.0"
 

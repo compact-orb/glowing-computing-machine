@@ -5,14 +5,26 @@
 readonly _GCM_APPS_LIFECYCLE_LOADED=1
 
 if [[ -z "${GCM_LIB_DIR:-}" ]]; then
-    _gcm_al_self="$(realpath "${BASH_SOURCE[0]}")"
-    GCM_LIB_DIR="${_gcm_al_self%/*}"
-    unset _gcm_al_self
+    _gcm_self="${BASH_SOURCE[0]}"
+    if [[ "${_gcm_self}" == /*/* && ! -L "${_gcm_self}" &&
+        "${_gcm_self}" != */../* && "${_gcm_self}" != */.. &&
+        "${_gcm_self}" != */./* && "${_gcm_self}" != */. &&
+        ! -L "${_gcm_self%/*}" ]]; then
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    else
+        _gcm_self="$(realpath "${_gcm_self}")"
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    fi
+    unset _gcm_self
 fi
-# shellcheck source=../lib/ws_provision.sh
-source "${GCM_LIB_DIR}/ws_provision.sh"
-# shellcheck source=../lib/apps_nft.sh
-source "${GCM_LIB_DIR}/apps_nft.sh"
+if [[ -z "${_GCM_WS_PROVISION_LOADED:-}" ]]; then
+    # shellcheck source=../lib/ws_provision.sh
+    source "${GCM_LIB_DIR}/ws_provision.sh"
+fi
+if [[ -z "${_GCM_APPS_NFT_LOADED:-}" ]]; then
+    # shellcheck source=../lib/apps_nft.sh
+    source "${GCM_LIB_DIR}/apps_nft.sh"
+fi
 
 _app_login() {
     local name="${1:-}" force_init=0 username=""

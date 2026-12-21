@@ -29,7 +29,8 @@ SHELL_TESTS := \
 	./tests/test_apps_pf.sh \
 	./tests/test_makefile_install.sh \
 	./tests/test_ws_provision_and_reconcile.sh \
-	./tests/test_interruptible_sleep.sh
+	./tests/test_interruptible_sleep.sh \
+	./tests/test_module_loading.sh
 SYSTEMD_UNITS := \
 	systemd/gcm-app@.service \
 	systemd/gcm-boot-killswitch.service \
