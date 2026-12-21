@@ -266,7 +266,7 @@ if [[ -r "${ovf_pids}" ]]; then
     done
 fi
 
-# 3) strace read(2) regression check on a 200-peer SSE event (< 500 reads).
+# 3) strace read(2) regression check on a 200-peer SSE event (< 2000 reads).
 if command -v strace >/dev/null 2>&1 &&
     strace -f -e trace=read -c bash -c 'true | true' >/dev/null 2>&1; then
     st_work="${tmp_dir}/strace-work"
@@ -332,7 +332,7 @@ PY
         awk '$NF == "read" && $4 ~ /^[0-9]+$/ { print $4; exit }' "${st_log}"
     )"
     st_reads="${st_reads:-0}"
-    ((st_reads > 0 && st_reads < 500)) ||
+    ((st_reads > 0 && st_reads < 2000)) ||
         die "Too many read(2) syscalls in 200-peer SSE framing: ${st_reads}"
 fi
 

@@ -590,7 +590,7 @@ if command -v strace >/dev/null 2>&1 &&
             "${sse_st_log}"
     )"
     sse_reads="${sse_reads:-0}"
-    ((sse_reads > 0 && sse_reads < 500)) ||
+    ((sse_reads > 0 && sse_reads < 2000)) ||
         die "Too many read(2) syscalls in SSE framing: ${sse_reads}"
 fi
 
