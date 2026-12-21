@@ -1226,7 +1226,7 @@ void test_read_and_auth_db_error_stderr_logging() {
             "dev-read-err", make_wg_pubkey(41), std::string("203.0.113.60"),
             51820, gcm::EndpointMode::kDirect);
         CHECK(reg.ok);
-        const std::string tok = reg.bearer_token;
+        const std::string tok(reg.bearer_token.view());
         const std::string tok_hash = gcm::sha256_hex(tok);
 
         int shm_fd = ::open((db_path + "-shm").c_str(), O_RDWR);
