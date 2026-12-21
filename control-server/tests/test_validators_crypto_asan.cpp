@@ -2,12 +2,18 @@
 #include "test_common.hpp"
 #include "validators.hpp"
 
+#include <cstring>
 #include <iostream>
+#include <new>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 
 namespace {
 
+using gcm::test::all_zero;
+using gcm::test::contains_bytes;
 using gcm::test::make_wg_pubkey;
 
 void test_validators_and_crypto() {
@@ -138,10 +144,151 @@ void test_validators_and_crypto() {
     CHECK(!gcm::parse_rfc2544_subnet("198.18.0.0/14", &r, &err));
 }
 
+void test_secret_digest_raii() {
+    static_assert(!std::is_convertible_v<gcm::SecretDigest, std::string>);
+    static_assert(std::is_nothrow_move_constructible_v<gcm::SecretDigest>);
+    static_assert(std::is_nothrow_move_assignable_v<gcm::SecretDigest>);
+
+    // Destruction wipes all 32 digest bytes in underlying storage.
+    alignas(gcm::SecretDigest) unsigned char storage[sizeof(gcm::SecretDigest)];
+    std::memset(storage, 0xAA, sizeof(storage));
+    auto *d = new (storage) gcm::SecretDigest();
+    CHECK(gcm::sha256_raw("digest-secret-1", d));
+    CHECK(d->view().size == gcm::SecretDigest::kSize);
+    CHECK(!all_zero(storage, sizeof(storage)));
+    d->~SecretDigest();
+    CHECK(all_zero(storage, sizeof(storage)));
+
+    // Copy construction, copy assignment, and self-assignment.
+    gcm::SecretDigest d1;
+    gcm::SecretDigest d2;
+    CHECK(gcm::sha256_raw("alpha-secret", &d1));
+    CHECK(gcm::sha256_raw("beta-secret", &d2));
+
+    gcm::SecretDigest copy(d1);
+    CHECK(gcm::constant_time_equal_prehashed("alpha-secret", copy));
+    gcm::SecretDigest &copy_ref = copy;
+    copy = copy_ref;
+    CHECK(gcm::constant_time_equal_prehashed("alpha-secret", copy));
+
+    copy = d2;
+    CHECK(gcm::constant_time_equal_prehashed("beta-secret", copy));
+    CHECK(!gcm::constant_time_equal_prehashed("alpha-secret", copy));
+
+    // Move construction wipes source digest.
+    gcm::SecretDigest moved(std::move(d1));
+    CHECK(gcm::constant_time_equal_prehashed("alpha-secret", moved));
+    CHECK(all_zero(d1.data(), d1.size()));
+
+    // Move assignment wipes overwritten target and moved-from source.
+    gcm::SecretDigest &moved_ref = moved;
+    moved = std::move(moved_ref);
+    CHECK(gcm::constant_time_equal_prehashed("alpha-secret", moved));
+
+    moved = std::move(d2);
+    CHECK(gcm::constant_time_equal_prehashed("beta-secret", moved));
+    CHECK(all_zero(d2.data(), d2.size()));
+}
+
+void test_secret_string_and_guard_raii() {
+    static_assert(!std::is_convertible_v<gcm::SecretString, std::string>);
+    static_assert(std::is_nothrow_move_constructible_v<gcm::SecretString>);
+    static_assert(std::is_nothrow_move_assignable_v<gcm::SecretString>);
+
+    // SSO destruction wipes secret bytes in raw object storage.
+    constexpr std::string_view kSso1 = "sso-secret-1";
+    constexpr std::string_view kSso2 = "sso-secret-2";
+    alignas(gcm::SecretString) unsigned char storage[sizeof(gcm::SecretString)];
+    std::memset(storage, 0, sizeof(storage));
+    auto *s = new (storage) gcm::SecretString(kSso1);
+    CHECK(s->view() == kSso1);
+    CHECK(contains_bytes(storage, sizeof(storage), kSso1));
+    s->~SecretString();
+    CHECK(!contains_bytes(storage, sizeof(storage), kSso1));
+
+    // Moving from an SSO std::string wipes the moved-from inline buffer.
+    alignas(std::string) unsigned char raw_buf[sizeof(std::string)];
+    auto *raw = new (raw_buf) std::string(kSso1);
+    CHECK(contains_bytes(raw_buf, sizeof(raw_buf), kSso1));
+    gcm::SecretString from_raw(std::move(*raw));
+    CHECK(from_raw.view() == kSso1);
+    CHECK(raw->empty());
+    CHECK(!contains_bytes(raw_buf, sizeof(raw_buf), kSso1));
+    raw->~basic_string();
+
+    // SSO move construction wipes moved-from SecretString storage.
+    alignas(gcm::SecretString) unsigned char src_buf[sizeof(gcm::SecretString)];
+    auto *src = new (src_buf) gcm::SecretString(kSso1);
+    CHECK(contains_bytes(src_buf, sizeof(src_buf), kSso1));
+    gcm::SecretString dst(std::move(*src));
+    CHECK(dst.view() == kSso1);
+    CHECK(src->empty());
+    CHECK(!contains_bytes(src_buf, sizeof(src_buf), kSso1));
+    src->~SecretString();
+
+    // SSO copy assignment wipes previous bytes before overwriting.
+    alignas(gcm::SecretString) unsigned char ovw_buf[sizeof(gcm::SecretString)];
+    auto *ovw = new (ovw_buf) gcm::SecretString(kSso1);
+    gcm::SecretString short_sec("ok");
+    *ovw = short_sec;
+    CHECK(ovw->view() == "ok");
+    CHECK(!contains_bytes(ovw_buf, sizeof(ovw_buf), kSso1));
+    CHECK(!contains_bytes(ovw_buf, sizeof(ovw_buf), "secret-1"));
+
+    // SSO move assignment wipes previous target and moved-from source.
+    alignas(gcm::SecretString) unsigned char mv_buf[sizeof(gcm::SecretString)];
+    auto *mv = new (mv_buf) gcm::SecretString(kSso2);
+    *ovw = std::move(*mv);
+    CHECK(ovw->view() == kSso2);
+    CHECK(mv->empty());
+    CHECK(!contains_bytes(mv_buf, sizeof(mv_buf), kSso2));
+    mv->~SecretString();
+    ovw->~SecretString();
+
+    // Heap-allocated SecretString copy, move, self-assign, and aliasing assign.
+    const std::string long1(64, 'A');
+    const std::string long2(80, 'B');
+    gcm::SecretString h1(long1);
+    gcm::SecretString h2(long2);
+    gcm::SecretString &h1_ref = h1;
+    h1 = h1_ref;
+    CHECK(h1.view() == long1);
+    h1 = std::move(h1_ref);
+    CHECK(h1.view() == long1);
+    h1 = h2;
+    CHECK(h1.view() == long2);
+    h1.assign(h1.view().substr(4, 16));
+    CHECK(h1.view() == std::string(16, 'B'));
+    gcm::SecretString h3(std::move(h2));
+    CHECK(h3.view() == long2);
+    CHECK(h2.empty());
+    h3.clear();
+    CHECK(h3.empty());
+
+    // StringCleanseGuard cleanses on scope exit, supports move and release.
+    std::string guarded = "guarded-secret";
+    {
+        gcm::StringCleanseGuard g1(&guarded);
+        gcm::StringCleanseGuard g2(std::move(g1));
+    }
+    CHECK(guarded.empty());
+
+    std::string released = "keep-me";
+    {
+        gcm::StringCleanseGuard g(&released);
+        g.release();
+    }
+    CHECK(released == "keep-me");
+    gcm::cleanse_string(&released);
+    CHECK(released.empty());
+}
+
 } // namespace
 
 int main() {
     test_validators_and_crypto();
+    test_secret_digest_raii();
+    test_secret_string_and_guard_raii();
     std::cout << "All test_validators_crypto_asan checks passed.\n";
     return 0;
 }

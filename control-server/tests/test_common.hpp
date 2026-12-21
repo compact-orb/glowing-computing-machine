@@ -9,10 +9,29 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unistd.h>
 #include <vector>
 
 namespace gcm::test {
+
+inline bool all_zero(const unsigned char *buf, std::size_t len) {
+    for (std::size_t i = 0; i < len; ++i) {
+        if (buf[i] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool contains_bytes(const unsigned char *buf, std::size_t len,
+                           std::string_view needle) {
+    if (needle.empty() || needle.size() > len) {
+        return false;
+    }
+    const auto *n = reinterpret_cast<const unsigned char *>(needle.data());
+    return std::search(buf, buf + len, n, n + needle.size()) != buf + len;
+}
 
 inline void cleanup_db(const std::string &path) {
     std::remove(path.c_str());

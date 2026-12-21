@@ -5,14 +5,26 @@
 readonly _GCM_WS_INVENTORY_LOADED=1
 
 if [[ -z "${GCM_LIB_DIR:-}" ]]; then
-    _gcm_wsi_self="$(realpath "${BASH_SOURCE[0]}")"
-    GCM_LIB_DIR="${_gcm_wsi_self%/*}"
-    unset _gcm_wsi_self
+    _gcm_self="${BASH_SOURCE[0]}"
+    if [[ "${_gcm_self}" == /*/* && ! -L "${_gcm_self}" &&
+        "${_gcm_self}" != */../* && "${_gcm_self}" != */.. &&
+        "${_gcm_self}" != */./* && "${_gcm_self}" != */. &&
+        ! -L "${_gcm_self%/*}" ]]; then
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    else
+        _gcm_self="$(realpath "${_gcm_self}")"
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    fi
+    unset _gcm_self
 fi
-# shellcheck source=../lib/config.sh
-source "${GCM_LIB_DIR}/config.sh"
-# shellcheck source=../lib/ws_http.sh
-source "${GCM_LIB_DIR}/ws_http.sh"
+if [[ -z "${_GCM_CONFIG_LOADED:-}" ]]; then
+    # shellcheck source=../lib/config.sh
+    source "${GCM_LIB_DIR}/config.sh"
+fi
+if [[ -z "${_GCM_WS_HTTP_LOADED:-}" ]]; then
+    # shellcheck source=../lib/ws_http.sh
+    source "${GCM_LIB_DIR}/ws_http.sh"
+fi
 
 readonly _WS_JQ_INVENTORY_HELPERS='
     def _ws_eq_ci($lf; $lflen):
@@ -298,6 +310,31 @@ ws_select_node() {
     fi
 }
 
+_ws_load_any_auth() {
+    local _la_cfg_dir="${1:?missing config dir}"
+    local _la_out_name="${2:?missing auth map var}"
+    local _la_cmd_var="${3:-}"
+    local -n _la_auth="${_la_out_name}"
+    local _la_login_cmd=""
+
+    if [[ -r "${_la_cfg_dir}/auth.env" ]]; then
+        config_load_auth "${_la_cfg_dir}" "${_la_out_name}"
+        if [[ -n "${_la_cmd_var}" ]]; then
+            _la_login_cmd="$(_ws_login_cmd_for_dir "${_la_cfg_dir}")"
+        fi
+    elif [[ -r "${_la_cfg_dir}/p2p/auth.env" ]]; then
+        config_load_auth "${_la_cfg_dir}/p2p" "${_la_out_name}"
+        _la_login_cmd="gcm p2p login"
+    else
+        die "Not logged in; run 'gcm login' or 'gcm p2p login'."
+    fi
+    [[ -n "${_la_auth["SESSION_AUTH_HASH"]:-}" ]] ||
+        die "Not logged in; run 'gcm login' or 'gcm p2p login'."
+    if [[ -n "${_la_cmd_var}" ]]; then
+        printf -v "${_la_cmd_var}" '%s' "${_la_login_cmd}"
+    fi
+}
+
 ws_list_locations() {
     local cfg_dir="${1:?missing config dir}"
     local req_p2p="${2:-0}"
@@ -305,17 +342,7 @@ ws_list_locations() {
 
     local login_cmd=""
     local -A auth=()
-    if [[ -r "${cfg_dir}/auth.env" ]]; then
-        config_load_auth "${cfg_dir}" auth
-        login_cmd="$(_ws_login_cmd_for_dir "${cfg_dir}")"
-    elif [[ -r "${cfg_dir}/p2p/auth.env" ]]; then
-        config_load_auth "${cfg_dir}/p2p" auth
-        login_cmd="gcm p2p login"
-    else
-        die "Not logged in; run 'gcm login' or 'gcm p2p login'."
-    fi
-    [[ -n "${auth[SESSION_AUTH_HASH]}" ]] ||
-        die "Not logged in; run 'gcm login' or 'gcm p2p login'."
+    _ws_load_any_auth "${cfg_dir}" auth login_cmd
 
     if ((${GCM_DRY_RUN:-0} == 1)); then
         log_info "Dry-run: would query Windscribe Inventory/locations"

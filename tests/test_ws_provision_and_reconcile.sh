@@ -225,6 +225,87 @@ EOF
         printf 'FAIL [ws-pf rejects ipv6 dns]: expected failure\n' >&2
         exit 1
     fi
+
+    # 2e) jq spawn-count regression: <=2 for WireGuard, <=3 for AmneziaWG.
+    real_jq="$(command -v jq)"
+    jq_wrap_dir="${tmp_dir}/jq_wrap"
+    jq_count_f="${tmp_dir}/jq_count"
+    create_directory "${jq_wrap_dir}"
+    cat >"${jq_wrap_dir}/jq" <<EOF
+#!/usr/bin/env bash
+printf '1\n' >>"${jq_count_f}"
+exec "${real_jq}" "\$@"
+EOF
+    chmod 0755 "${jq_wrap_dir}/jq"
+
+    WS_PROTOCOL="wireguard"
+    prov=()
+    : >"${jq_count_f}"
+    PATH="${jq_wrap_dir}:${PATH}" \
+        ws_provision_parse_tunnel prov "${node_f}" "${init_f}" "${pub}" \
+        "0x51801" "" 1 "any" "inet"
+    wg_jq_cnt="$(wc -l <"${jq_count_f}")"
+    if ((wg_jq_cnt > 2)); then
+        printf 'FAIL [wg parse jq count]: expected <=2, got %s\n' \
+            "${wg_jq_cnt}" >&2
+        exit 1
+    fi
+
+    WS_PROTOCOL="amneziawg"
+    prov=()
+    : >"${jq_count_f}"
+    PATH="${jq_wrap_dir}:${PATH}" \
+        ws_provision_parse_tunnel prov "${node_f}" "${init_f}" "${pub}" \
+        "0x51801" "${awg_f}" 1 "any" "inet" 2>/dev/null
+    awg_jq_cnt="$(wc -l <"${jq_count_f}")"
+    if ((awg_jq_cnt > 3)); then
+        printf 'FAIL [awg parse jq count]: expected <=3, got %s\n' \
+            "${awg_jq_cnt}" >&2
+        exit 1
+    fi
+
+    # 2f) Default DNS (10.255.255.1), empty HashedCIDRv6, and NUL rejection.
+    init_defaults="${tmp_dir}/init_defaults.json"
+    cat >"${init_defaults}" <<EOF
+{
+  "data": {
+    "config": {
+      "PresharedKey": "${psk}",
+      "HashedCIDR": ["100.64.0.0/16"],
+      "HashedCIDRv6": []
+    }
+  }
+}
+EOF
+    WS_PROTOCOL="wireguard"
+    prov=()
+    ws_provision_parse_tunnel prov "${node_f}" "${init_defaults}" "${pub}" \
+        "0x51801" "" 1 "any" "inet"
+    _assert_eq "10.255.255.1" "${prov[dns]}" "default DNS when omitted"
+    _assert_eq "0" "${prov[effective_v6]}" "empty HashedCIDRv6 disables v6"
+    _assert_eq "" "${prov[ip_v6]}" "empty HashedCIDRv6 leaves ip_v6 empty"
+    _assert_eq "0.0.0.0/0" "${prov[allowed_ips]}" \
+        "empty HashedCIDRv6 uses v4 allowed_ips"
+
+    init_nul="${tmp_dir}/init_nul.json"
+    cat >"${init_nul}" <<EOF
+{
+  "data": {
+    "config": {
+      "PresharedKey": "${psk}",
+      "DNS": "10.255.255.2\\u0000bad",
+      "HashedCIDR": ["100.64.0.0/16"]
+    }
+  }
+}
+EOF
+    if (
+        ws_provision_parse_tunnel prov "${node_f}" "${init_nul}" "${pub}" \
+            "0x51801" "" 0 "ipv4" "inet"
+    ) >/dev/null 2>&1; then
+        printf 'FAIL [parse rejects NUL byte]: expected failure\n' >&2
+        exit 1
+    fi
 )
 
 # === Test 3: Shared ws_provision_fetch_tunnel (fresh + reuse_inv + AWG) ===
