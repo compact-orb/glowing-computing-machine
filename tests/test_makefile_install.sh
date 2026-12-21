@@ -38,7 +38,7 @@ ln -s "${REPO_ROOT}/bin" "${stage_repo}/bin"
 ln -s "${REPO_ROOT}/lib" "${stage_repo}/lib"
 ln -s "${REPO_ROOT}/systemd" "${stage_repo}/systemd"
 ln -s "${REPO_ROOT}/examples" "${stage_repo}/examples"
-printf 'all:\n\t@:\n' >"${stage_repo}/control-server/Makefile"
+printf 'all:\n\t@:\ntest:\n\t@:\n' >"${stage_repo}/control-server/Makefile"
 cat >"${stage_repo}/control-server/gcm-control" <<'EOF'
 #!/bin/sh
 exit 0
@@ -342,4 +342,72 @@ for failing_tool in systemd-sysusers sysctl nmcli systemctl; do
         "reload ${failing_tool} stderr surfaced"
 done
 
-printf 'PASS: Makefile install, reload, and uninstall tests verified.\n'
+# === Test 9: make test handles exit 77 according to REQUIRE_ALL_TESTS ===
+test_bin="${tmp_dir}/test_bin"
+create_directory "${test_bin}"
+cat >"${test_bin}/python3" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod 0755 "${test_bin}/python3"
+
+cat >"${stage_repo}/skip_test.sh" <<'EOF'
+#!/bin/sh
+exit 77
+EOF
+chmod 0755 "${stage_repo}/skip_test.sh"
+
+cat >"${stage_repo}/fail_test.sh" <<'EOF'
+#!/bin/sh
+exit 2
+EOF
+chmod 0755 "${stage_repo}/fail_test.sh"
+
+_make_staged_test() {
+    env -u MAKEFLAGS -u REQUIRE_ALL_TESTS "PATH=${test_bin}:${PATH}" \
+        "${MAKE_BIN}" -C "${stage_repo}" "$@" test
+}
+
+# Default (unset), 0, and empty REQUIRE_ALL_TESTS allow skip (exit 77).
+skip_out="${tmp_dir}/skip_default.out"
+_make_staged_test "SHELL_TESTS=./skip_test.sh" >"${skip_out}"
+_assert_contains "$(<"${skip_out}")" "SKIP (exit 77): ./skip_test.sh" \
+    "make test allows exit 77 by default"
+
+skip_zero_out="${tmp_dir}/skip_zero.out"
+_make_staged_test "SHELL_TESTS=./skip_test.sh" "REQUIRE_ALL_TESTS=0" \
+    >"${skip_zero_out}"
+_assert_contains "$(<"${skip_zero_out}")" "SKIP (exit 77): ./skip_test.sh" \
+    "make test allows exit 77 when REQUIRE_ALL_TESTS=0"
+
+skip_empty_out="${tmp_dir}/skip_empty.out"
+_make_staged_test "SHELL_TESTS=./skip_test.sh" "REQUIRE_ALL_TESTS=" \
+    >"${skip_empty_out}"
+_assert_contains "$(<"${skip_empty_out}")" "SKIP (exit 77): ./skip_test.sh" \
+    "make test allows exit 77 when REQUIRE_ALL_TESTS is empty"
+
+# REQUIRE_ALL_TESTS=1 fails on exit 77 with an error on stderr.
+strict_out="${tmp_dir}/skip_strict.out"
+strict_err="${tmp_dir}/skip_strict.err"
+strict_rc=0
+_make_staged_test "SHELL_TESTS=./skip_test.sh" "REQUIRE_ALL_TESTS=1" \
+    >"${strict_out}" 2>"${strict_err}" || strict_rc=$?
+if ((strict_rc == 0)); then
+    printf 'FAIL [REQUIRE_ALL_TESTS=1]: expected non-zero exit\n' >&2
+    exit 1
+fi
+_assert_contains "$(<"${strict_err}")" \
+    "ERROR: test skipped (exit 77): ./skip_test.sh" \
+    "make test strict skip stderr"
+_assert_not_contains "$(<"${strict_out}")" "SKIP (exit 77)" \
+    "make test strict skip suppresses SKIP message"
+
+# Non-77 test failures still propagate as failures.
+fail_rc=0
+_make_staged_test "SHELL_TESTS=./fail_test.sh" >/dev/null 2>&1 || fail_rc=$?
+if ((fail_rc == 0)); then
+    printf 'FAIL [non-77 failure]: expected non-zero exit\n' >&2
+    exit 1
+fi
+
+printf 'PASS: Makefile install, reload, uninstall, and test gates verified.\n'
