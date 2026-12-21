@@ -140,7 +140,9 @@ _p2p_register_post_sync() {
         systemctl restart gcm-sync.service ||
             log_warn "Failed to restart gcm-sync.service;" \
                 "check 'systemctl status gcm-sync.service'."
-        systemctl start --no-block gcm-reconcile.service 2>/dev/null || true
+        systemctl start --no-block gcm-reconcile.service ||
+            log_warn "Failed to queue gcm-reconcile.service;" \
+                "check 'systemctl status gcm-reconcile.service'."
     fi
     _p2p_sync_apps_root_nft "${cfg_dir}" 1
 }
