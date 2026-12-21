@@ -9,6 +9,7 @@
 #include <iostream>
 #include <openssl/evp.h>
 #include <sqlite3.h>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -613,7 +614,8 @@ void test_endpoint_readonly_fast_path() {
             gcm::EndpointMode::kDirect);
         CHECK(!change_while_locked.ok &&
               change_while_locked.http_status == 500 &&
-              change_while_locked.error_code == "db_error");
+              change_while_locked.error_code == "db_error" &&
+              change_while_locked.error_message == "Internal database error");
 
         CHECK(sqlite3_exec(locker, "ROLLBACK;", nullptr, nullptr, nullptr) ==
               SQLITE_OK);
@@ -659,7 +661,8 @@ void test_endpoint_readonly_fast_path() {
             "dev-1", tok_hash, std::nullopt, std::string("203.0.113.20"), 51820,
             gcm::EndpointMode::kEpf);
         CHECK(!no_rev_ep.ok && no_rev_ep.http_status == 500 &&
-              no_rev_ep.error_code == "db_error");
+              no_rev_ep.error_code == "db_error" &&
+              no_rev_ep.error_message == "Internal database error");
         CHECK(sqlite3_exec(locker,
                            "INSERT INTO meta (key, value) VALUES "
                            "('revision', '10');",
@@ -1183,6 +1186,67 @@ void test_authenticate_token_db_error_vs_invalid() {
     ::rmdir(tmp_dir.c_str());
 }
 
+void test_db_error_sanitization_and_stderr_logging() {
+    char dir_tmpl[] = "/tmp/gcm-store-dberr-XXXXXX";
+    char *dir_ptr = ::mkdtemp(dir_tmpl);
+    CHECK(dir_ptr != nullptr);
+    std::string tmp_dir(dir_ptr);
+    std::string db_path = tmp_dir + "/control.db";
+
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
+
+    {
+        gcm::Store store;
+        CHECK(store.open(db_path, subnet, &err, 20));
+        auto reg = store.register_device(
+            "dev-err", make_wg_pubkey(31), std::string("203.0.113.10"), 51820,
+            gcm::EndpointMode::kDirect);
+        CHECK(reg.ok);
+        const std::string tok_hash = gcm::sha256_hex(reg.bearer_token);
+
+        sqlite3 *locker = nullptr;
+        CHECK(sqlite3_open(db_path.c_str(), &locker) == SQLITE_OK);
+        CHECK(sqlite3_exec(locker, "BEGIN IMMEDIATE;", nullptr, nullptr,
+                           nullptr) == SQLITE_OK);
+
+        std::ostringstream captured_err;
+        std::streambuf *orig_cerr = std::cerr.rdbuf(captured_err.rdbuf());
+
+        auto reg_err = store.register_device("dev-err-2", make_wg_pubkey(32),
+                                             std::nullopt, std::nullopt);
+        auto ep_err = store.update_endpoint(
+            "dev-err", tok_hash, std::nullopt, std::string("203.0.113.99"),
+            51821, gcm::EndpointMode::kDirect);
+        auto rem_err = store.remove_device("dev-err", tok_hash);
+
+        std::cerr.rdbuf(orig_cerr);
+        CHECK(sqlite3_exec(locker, "ROLLBACK;", nullptr, nullptr, nullptr) ==
+              SQLITE_OK);
+        sqlite3_close(locker);
+
+        CHECK(!reg_err.ok && reg_err.http_status == 500 &&
+              reg_err.error_code == "db_error" &&
+              reg_err.error_message == "Internal database error");
+        CHECK(!ep_err.ok && ep_err.http_status == 500 &&
+              ep_err.error_code == "db_error" &&
+              ep_err.error_message == "Internal database error");
+        CHECK(!rem_err.ok && rem_err.http_status == 500 &&
+              rem_err.error_code == "db_error" &&
+              rem_err.error_message == "Internal database error");
+
+        const std::string logs = captured_err.str();
+        CHECK(logs.find("db_error op=register_device") != std::string::npos);
+        CHECK(logs.find("db_error op=update_endpoint") != std::string::npos);
+        CHECK(logs.find("db_error op=remove_device") != std::string::npos);
+        CHECK(logs.find("database is locked") != std::string::npos);
+    }
+
+    cleanup_db(db_path);
+    ::rmdir(tmp_dir.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -1192,6 +1256,7 @@ int main() {
     test_prepared_statement_reuse_and_lifecycle();
     test_authenticate_token_with_revision();
     test_authenticate_token_db_error_vs_invalid();
+    test_db_error_sanitization_and_stderr_logging();
     std::cout << "All test_store_asan checks passed.\n";
     return 0;
 }

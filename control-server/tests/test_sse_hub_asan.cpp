@@ -806,12 +806,16 @@ void test_http_auth_db_error_returns_500() {
     std::string ep_resp = run_http_request(ioc, store, hub, cfg, limiter, ep_req);
     CHECK(ep_resp.find("HTTP/1.1 500 Internal Server Error\r\n") == 0);
     CHECK(ep_resp.find("\"db_error\"") != std::string::npos);
+    CHECK(ep_resp.find("\"Internal database error\"") != std::string::npos);
+    CHECK(ep_resp.find("Failed to verify bearer token") == std::string::npos);
 
     // GET /v1/events -> 500 db_error.
     auto [sse_sock, sse_resp] =
         open_sse_client(ioc, store, hub, cfg, limiter, r1.bearer_token);
     CHECK(sse_resp.find("HTTP/1.1 500 Internal Server Error\r\n") == 0);
     CHECK(sse_resp.find("\"db_error\"") != std::string::npos);
+    CHECK(sse_resp.find("\"Internal database error\"") != std::string::npos);
+    CHECK(sse_resp.find("Failed to verify bearer token") == std::string::npos);
     CHECK(hub.client_count() == 0);
     sse_sock.close();
 
@@ -827,6 +831,8 @@ void test_http_auth_db_error_returns_500() {
         run_http_request(ioc, store, hub, cfg, limiter, unreg_req);
     CHECK(unreg_resp.find("HTTP/1.1 500 Internal Server Error\r\n") == 0);
     CHECK(unreg_resp.find("\"db_error\"") != std::string::npos);
+    CHECK(unreg_resp.find("\"Internal database error\"") != std::string::npos);
+    CHECK(unreg_resp.find("Failed to verify bearer token") == std::string::npos);
 
     // Empty bearer token still returns 401 invalid_token even while DB is locked.
     std::string empty_tok_req =
@@ -975,6 +981,77 @@ void test_http_session_closed_state() {
     }
 }
 
+void test_sse_capacity_global_vs_per_device() {
+    TempDb tmp;
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
+
+    gcm::Store store;
+    CHECK(store.open(tmp.db_path, subnet, &err));
+    auto r1 = store.register_device("dev-cap-1", make_wg_pubkey(220),
+                                    std::string("198.51.100.30"), 51820);
+    auto r2 = store.register_device("dev-cap-2", make_wg_pubkey(221),
+                                    std::string("198.51.100.31"), 51820);
+    CHECK(r1.ok && r2.ok);
+
+    // Per-device cap below global cap.
+    {
+        gcm::asio::io_context ioc(1);
+        gcm::ServerConfig cfg = make_cfg();
+        cfg.max_sse_clients = 4;
+        gcm::KeyedRateLimiter limiter(0.0, 100.0);
+        gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+
+        auto [s1, resp1] =
+            open_sse_client(ioc, store, hub, cfg, limiter, r1.bearer_token);
+        auto [s2, resp2] =
+            open_sse_client(ioc, store, hub, cfg, limiter, r1.bearer_token);
+        CHECK(resp1.find("HTTP/1.1 200 OK\r\n") == 0);
+        CHECK(resp2.find("HTTP/1.1 200 OK\r\n") == 0);
+
+        auto [s3, resp3] =
+            open_sse_client(ioc, store, hub, cfg, limiter, r1.bearer_token);
+        CHECK(resp3.find("HTTP/1.1 503 Service Unavailable\r\n") == 0);
+        CHECK(resp3.find("\"too_many_clients\"") != std::string::npos);
+        CHECK(resp3.find("Maximum SSE streams per device reached") !=
+              std::string::npos);
+
+        hub.stop_all();
+        s1.close();
+        s2.close();
+        s3.close();
+    }
+
+    // Global cap reached.
+    {
+        gcm::asio::io_context ioc(1);
+        gcm::ServerConfig cfg = make_cfg();
+        cfg.max_sse_clients = 2;
+        gcm::KeyedRateLimiter limiter(0.0, 100.0);
+        gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+
+        auto [s1, resp1] =
+            open_sse_client(ioc, store, hub, cfg, limiter, r1.bearer_token);
+        auto [s2, resp2] =
+            open_sse_client(ioc, store, hub, cfg, limiter, r2.bearer_token);
+        CHECK(resp1.find("HTTP/1.1 200 OK\r\n") == 0);
+        CHECK(resp2.find("HTTP/1.1 200 OK\r\n") == 0);
+
+        auto [s3, resp3] =
+            open_sse_client(ioc, store, hub, cfg, limiter, r1.bearer_token);
+        CHECK(resp3.find("HTTP/1.1 503 Service Unavailable\r\n") == 0);
+        CHECK(resp3.find("\"too_many_clients\"") != std::string::npos);
+        CHECK(resp3.find("Maximum SSE client limit reached") !=
+              std::string::npos);
+
+        hub.stop_all();
+        s1.close();
+        s2.close();
+        s3.close();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -989,6 +1066,7 @@ int main() {
     test_secret_rotation_updates_prehashed_digests();
     test_http_auth_db_error_returns_500();
     test_http_session_closed_state();
+    test_sse_capacity_global_vs_per_device();
     std::cout << "All test_sse_hub_asan checks passed.\n";
     return 0;
 }
