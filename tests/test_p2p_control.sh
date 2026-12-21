@@ -2,28 +2,14 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
-REPO_ROOT="${_gcm_self%/*/*}"
-unset _gcm_self
-# shellcheck source=../lib/common.sh
-source "${REPO_ROOT}/lib/common.sh"
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 
-gcm_init_traps
+test_require_tools curl jq openssl python3 wg
 
-missing_tools=()
-for cmd in curl jq openssl python3 wg; do
-    if ! command -v "${cmd}" >/dev/null 2>&1; then
-        missing_tools+=("${cmd}")
-    fi
-done
-if ((${#missing_tools[@]} > 0)); then
-    printf 'SKIP: test_p2p_control.sh requires: %s\n' \
-        "${missing_tools[*]}" >&2
-    exit 77
-fi
+tmp_dir="" cfg_dir="" state_dir=""
+test_init_sandbox
 
-tmp_dir=""
-gcm_mktemp_dir tmp_dir
 export GCM_APPS_RUN_DIR="${tmp_dir}/run-apps"
 export GCM_APPS_LOCK="${tmp_dir}/apps.lock"
 export GCM_RECONCILE_LOCK="${tmp_dir}/reconcile.lock"
@@ -34,35 +20,14 @@ source "${REPO_ROOT}/lib/config.sh"
 source "${REPO_ROOT}/lib/p2p_control.sh"
 # shellcheck source=../lib/netns_wg.sh
 source "${REPO_ROOT}/lib/netns_wg.sh"
+# shellcheck disable=SC2034
 mock_pid=""
 sync_pid=""
-
-_cleanup_procs() {
-    if [[ -n "${sync_pid}" ]]; then
-        kill "${sync_pid}" 2>/dev/null || true
-        wait "${sync_pid}" 2>/dev/null || true
-    fi
-    if [[ -n "${mock_pid}" ]]; then
-        kill "${mock_pid}" 2>/dev/null || true
-        wait "${mock_pid}" 2>/dev/null || true
-    fi
-}
 gcm_push_trap "_cleanup_procs"
 
-_assert_eq() {
-    local expected="$1" actual="$2" label="$3"
-    if [[ "${expected}" != "${actual}" ]]; then
-        printf 'FAIL [%s]: expected=%s actual=%s\n' \
-            "${label}" "${expected}" "${actual}" >&2
-        exit 1
-    fi
-}
-
-cfg_dir="${tmp_dir}/etc-gcm"
-state_dir="${tmp_dir}/var-gcm"
 sync_state="${tmp_dir}/var-sync"
 sync_run="${tmp_dir}/run-sync"
-create_directory "${cfg_dir}" "${state_dir}" "${sync_state}" "${sync_run}"
+create_directory "${sync_state}" "${sync_run}"
 set_permissions 0750 "${cfg_dir}" "${state_dir}" "${sync_state}" "${sync_run}"
 
 cat >"${cfg_dir}/config.env" <<'EOF'
@@ -320,6 +285,7 @@ PY
 
 python3 "${tmp_dir}/mock_ctrl.py" "${peer_b_pub}" "${port_file}" \
     "${log_file}" "${ctrl_sec}" "${boot_sec}" &
+# shellcheck disable=SC2034
 mock_pid="$!"
 
 for ((_i = 0; _i < 50; _i++)); do

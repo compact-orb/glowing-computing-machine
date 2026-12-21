@@ -2,9 +2,8 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
-REPO_ROOT="${_gcm_self%/*/*}"
-unset _gcm_self
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 # shellcheck source=../lib/common.sh
 source "${REPO_ROOT}/lib/common.sh"
 # shellcheck source=../lib/config.sh
@@ -16,17 +15,7 @@ source "${REPO_ROOT}/lib/netns_wg.sh"
 
 gcm_init_traps
 
-missing=()
-for cmd in curl jq openssl wg ip nft nsenter flock python3; do
-    if ! command -v "${cmd}" >/dev/null 2>&1; then
-        missing+=("${cmd}")
-    fi
-done
-if ((${#missing[@]} > 0)); then
-    printf 'SKIP: test_client_e2e_netns.sh requires: %s\n' \
-        "${missing[*]}" >&2
-    exit 77
-fi
+test_require_tools curl jq openssl wg ip nft nsenter flock python3
 if ((EUID != 0)); then
     printf 'SKIP: test_client_e2e_netns.sh requires root (EUID 0)\n' >&2
     exit 77

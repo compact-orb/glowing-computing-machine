@@ -2,32 +2,21 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
-REPO_ROOT="${_gcm_self%/*/*}"
-unset _gcm_self
-# shellcheck source=../lib/common.sh
-source "${REPO_ROOT}/lib/common.sh"
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
+# shellcheck source=./test_stubs.sh
+source "${REPO_ROOT}/tests/test_stubs.sh"
+
+test_require_tools curl jq openssl
+
+tmp_dir=""
+test_init_sandbox
+
 # shellcheck source=../lib/config.sh
 source "${REPO_ROOT}/lib/config.sh"
 # shellcheck source=../lib/windscribe_api.sh
 source "${REPO_ROOT}/lib/windscribe_api.sh"
 
-gcm_init_traps
-
-missing_tools=()
-for cmd in curl jq openssl; do
-    if ! command -v "${cmd}" >/dev/null 2>&1; then
-        missing_tools+=("${cmd}")
-    fi
-done
-if ((${#missing_tools[@]} > 0)); then
-    printf 'SKIP: test_windscribe_api.sh requires: %s\n' \
-        "${missing_tools[*]}" >&2
-    exit 77
-fi
-
-tmp_dir=""
-gcm_mktemp_dir tmp_dir
 port_file="${tmp_dir}/mock.port"
 mock_pid=""
 
@@ -57,15 +46,6 @@ export WS_API_BASE="http://127.0.0.1:${MOCK_PORT}"
 export WS_RETRY_SLEEP_SEC=0
 export GCM_FORCE_STDIN=1
 
-_assert_eq() {
-    local expected="$1" actual="$2" label="$3"
-    if [[ "${expected}" != "${actual}" ]]; then
-        printf 'FAIL [%s]: expected=%s actual=%s\n' \
-            "${label}" "${expected}" "${actual}" >&2
-        exit 1
-    fi
-}
-
 # 1. Test MyIp with Bearer 0 -> user_ip extraction.
 ip_res="$(ws_myip)"
 _assert_eq "203.0.113.55" "${ip_res}" "MyIp user_ip"
@@ -77,21 +57,7 @@ create_directory "${cfg_a}" "${st_a}"
 export WS_P2P_ENABLED=0
 config_set_defaults
 
-if ! command -v wg >/dev/null 2>&1; then
-    # Provide deterministic valid 32-byte keypair stub for keygen tests only.
-    fake_bin="${tmp_dir}/fake_wg"
-    create_directory "${fake_bin}"
-    cat >"${fake_bin}/wg" <<'SH'
-#!/usr/bin/env bash
-if [[ "$1" == "genkey" ]]; then
-    openssl rand -base64 32
-elif [[ "$1" == "pubkey" ]]; then
-    openssl rand -base64 32
-fi
-SH
-    set_permissions 0755 "${fake_bin}/wg"
-    PATH="${fake_bin}:${PATH}"
-fi
+stub_wg_keygen_fallback
 
 # shellcheck disable=SC2034
 GCM_DRY_RUN=0
@@ -790,17 +756,6 @@ _mock_count() {
     local path="$2"
     curl --silent "${base_url}/_mock/stats" |
         jq -r --arg p "${path}" '.counts[$p] // 0'
-}
-
-_now_ms() {
-    local now="${EPOCHREALTIME:-}"
-    if [[ "${now}" == *.* || "${now}" == *,* ]]; then
-        local sec="${now%%[.,]*}"
-        local frac="${now#*[.,]}000"
-        printf '%d\n' $((10#${sec} * 1000 + 10#${frac:0:3}))
-        return 0
-    fi
-    date +%s%3N
 }
 
 _start_extra_mock() {
