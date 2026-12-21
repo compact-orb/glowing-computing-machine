@@ -1,13 +1,18 @@
 #include "http_parsing.hpp"
 #include "server_config.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <limits>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 
 #define CHECK(cond)                                                          \
     do {                                                                     \
@@ -330,15 +335,177 @@ void test_parse_endpoint_payload() {
     CHECK(out.port == 51821);
 }
 
+bool all_zero(const unsigned char *buf, std::size_t len) {
+    for (std::size_t i = 0; i < len; ++i) {
+        if (buf[i] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool contains_bytes(const unsigned char *buf, std::size_t len,
+                    std::string_view needle) {
+    if (needle.empty() || needle.size() > len) {
+        return false;
+    }
+    const auto *n = reinterpret_cast<const unsigned char *>(needle.data());
+    return std::search(buf, buf + len, n, n + needle.size()) != buf + len;
+}
+
+void test_secret_digest_raii() {
+    static_assert(!std::is_convertible_v<gcm::SecretDigest, std::string>);
+    static_assert(std::is_nothrow_move_constructible_v<gcm::SecretDigest>);
+    static_assert(std::is_nothrow_move_assignable_v<gcm::SecretDigest>);
+
+    // Destruction wipes all 32 digest bytes in underlying storage.
+    alignas(gcm::SecretDigest) unsigned char storage[sizeof(gcm::SecretDigest)];
+    std::memset(storage, 0xAA, sizeof(storage));
+    auto *d = new (storage) gcm::SecretDigest();
+    CHECK(gcm::sha256_raw("digest-secret-1", d));
+    CHECK(d->view().size == gcm::SecretDigest::kSize);
+    CHECK(!all_zero(storage, sizeof(storage)));
+    d->~SecretDigest();
+    CHECK(all_zero(storage, sizeof(storage)));
+
+    // Copy construction, copy assignment, and self-assignment.
+    gcm::SecretDigest d1;
+    gcm::SecretDigest d2;
+    CHECK(gcm::sha256_raw("alpha-secret", &d1));
+    CHECK(gcm::sha256_raw("beta-secret", &d2));
+
+    gcm::SecretDigest copy(d1);
+    CHECK(gcm::constant_time_equal_prehashed("alpha-secret", copy));
+    gcm::SecretDigest &copy_ref = copy;
+    copy = copy_ref;
+    CHECK(gcm::constant_time_equal_prehashed("alpha-secret", copy));
+
+    copy = d2;
+    CHECK(gcm::constant_time_equal_prehashed("beta-secret", copy));
+    CHECK(!gcm::constant_time_equal_prehashed("alpha-secret", copy));
+
+    // Move construction wipes source digest.
+    gcm::SecretDigest moved(std::move(d1));
+    CHECK(gcm::constant_time_equal_prehashed("alpha-secret", moved));
+    CHECK(all_zero(d1.data(), d1.size()));
+
+    // Move assignment wipes overwritten target and moved-from source.
+    gcm::SecretDigest &moved_ref = moved;
+    moved = std::move(moved_ref);
+    CHECK(gcm::constant_time_equal_prehashed("alpha-secret", moved));
+
+    moved = std::move(d2);
+    CHECK(gcm::constant_time_equal_prehashed("beta-secret", moved));
+    CHECK(all_zero(d2.data(), d2.size()));
+}
+
+void test_secret_string_and_guard_raii() {
+    static_assert(!std::is_convertible_v<gcm::SecretString, std::string>);
+    static_assert(std::is_nothrow_move_constructible_v<gcm::SecretString>);
+    static_assert(std::is_nothrow_move_assignable_v<gcm::SecretString>);
+
+    // SSO destruction wipes secret bytes in raw object storage.
+    constexpr std::string_view kSso1 = "sso-secret-1";
+    constexpr std::string_view kSso2 = "sso-secret-2";
+    alignas(gcm::SecretString) unsigned char storage[sizeof(gcm::SecretString)];
+    std::memset(storage, 0, sizeof(storage));
+    auto *s = new (storage) gcm::SecretString(kSso1);
+    CHECK(s->view() == kSso1);
+    CHECK(contains_bytes(storage, sizeof(storage), kSso1));
+    s->~SecretString();
+    CHECK(!contains_bytes(storage, sizeof(storage), kSso1));
+
+    // Moving from an SSO std::string wipes the moved-from inline buffer.
+    alignas(std::string) unsigned char raw_buf[sizeof(std::string)];
+    auto *raw = new (raw_buf) std::string(kSso1);
+    CHECK(contains_bytes(raw_buf, sizeof(raw_buf), kSso1));
+    gcm::SecretString from_raw(std::move(*raw));
+    CHECK(from_raw.view() == kSso1);
+    CHECK(raw->empty());
+    CHECK(!contains_bytes(raw_buf, sizeof(raw_buf), kSso1));
+    raw->~basic_string();
+
+    // SSO move construction wipes moved-from SecretString storage.
+    alignas(gcm::SecretString) unsigned char src_buf[sizeof(gcm::SecretString)];
+    auto *src = new (src_buf) gcm::SecretString(kSso1);
+    CHECK(contains_bytes(src_buf, sizeof(src_buf), kSso1));
+    gcm::SecretString dst(std::move(*src));
+    CHECK(dst.view() == kSso1);
+    CHECK(src->empty());
+    CHECK(!contains_bytes(src_buf, sizeof(src_buf), kSso1));
+    src->~SecretString();
+
+    // SSO copy assignment wipes previous bytes before overwriting.
+    alignas(gcm::SecretString) unsigned char ovw_buf[sizeof(gcm::SecretString)];
+    auto *ovw = new (ovw_buf) gcm::SecretString(kSso1);
+    gcm::SecretString short_sec("ok");
+    *ovw = short_sec;
+    CHECK(ovw->view() == "ok");
+    CHECK(!contains_bytes(ovw_buf, sizeof(ovw_buf), kSso1));
+    CHECK(!contains_bytes(ovw_buf, sizeof(ovw_buf), "secret-1"));
+
+    // SSO move assignment wipes previous target and moved-from source.
+    alignas(gcm::SecretString) unsigned char mv_buf[sizeof(gcm::SecretString)];
+    auto *mv = new (mv_buf) gcm::SecretString(kSso2);
+    *ovw = std::move(*mv);
+    CHECK(ovw->view() == kSso2);
+    CHECK(mv->empty());
+    CHECK(!contains_bytes(mv_buf, sizeof(mv_buf), kSso2));
+    mv->~SecretString();
+    ovw->~SecretString();
+
+    // Heap-allocated SecretString copy, move, self-assign, and aliasing assign.
+    const std::string long1(64, 'A');
+    const std::string long2(80, 'B');
+    gcm::SecretString h1(long1);
+    gcm::SecretString h2(long2);
+    gcm::SecretString &h1_ref = h1;
+    h1 = h1_ref;
+    CHECK(h1.view() == long1);
+    h1 = std::move(h1_ref);
+    CHECK(h1.view() == long1);
+    h1 = h2;
+    CHECK(h1.view() == long2);
+    h1.assign(h1.view().substr(4, 16));
+    CHECK(h1.view() == std::string(16, 'B'));
+    gcm::SecretString h3(std::move(h2));
+    CHECK(h3.view() == long2);
+    CHECK(h2.empty());
+    h3.clear();
+    CHECK(h3.empty());
+
+    // StringCleanseGuard cleanses on scope exit, supports move and release.
+    std::string guarded = "guarded-secret";
+    {
+        gcm::StringCleanseGuard g1(&guarded);
+        gcm::StringCleanseGuard g2(std::move(g1));
+    }
+    CHECK(guarded.empty());
+
+    std::string released = "keep-me";
+    {
+        gcm::StringCleanseGuard g(&released);
+        g.release();
+    }
+    CHECK(released == "keep-me");
+    gcm::cleanse_string(&released);
+    CHECK(released.empty());
+}
+
 void test_server_config_secret_helpers() {
+    static_assert(std::is_copy_constructible_v<gcm::ServerConfig>);
+    static_assert(std::is_copy_assignable_v<gcm::ServerConfig>);
+    static_assert(std::is_nothrow_move_constructible_v<gcm::ServerConfig>);
+    static_assert(std::is_nothrow_move_assignable_v<gcm::ServerConfig>);
+
     std::string secret = "super-secret-value";
     gcm::cleanse_string(&secret);
     CHECK(secret.empty());
     gcm::cleanse_string(nullptr);
 
     gcm::ServerConfig cfg;
-    cfg.control_secret = "ctrl-123";
-    cfg.bootstrap_secret = "boot-456";
+    cfg.control_secret.assign("ctrl-123");
+    cfg.bootstrap_secret.assign("boot-456");
     // Unprepared fallback path.
     CHECK(cfg.verify_control_secret("ctrl-123"));
     CHECK(!cfg.verify_control_secret("wrong"));
@@ -353,6 +520,58 @@ void test_server_config_secret_helpers() {
     CHECK(!cfg.verify_control_secret("wrong"));
     CHECK(cfg.verify_bootstrap_secret("boot-456"));
     CHECK(!cfg.verify_bootstrap_secret("wrong"));
+
+    // Copy assignment overwrites secrets and digests safely.
+    gcm::ServerConfig cfg2;
+    cfg2.control_secret.assign("ctrl-new");
+    cfg2.bootstrap_secret.assign("boot-new");
+    CHECK(cfg2.prepare_secret_digests());
+    cfg = cfg2;
+    CHECK(cfg.verify_control_secret("ctrl-new"));
+    CHECK(!cfg.verify_control_secret("ctrl-123"));
+    CHECK(cfg.verify_bootstrap_secret("boot-new"));
+    CHECK(!cfg.verify_bootstrap_secret("boot-456"));
+
+    // Move construction wipes moved-from secrets and digests.
+    gcm::ServerConfig moved_cfg(std::move(cfg2));
+    CHECK(moved_cfg.verify_control_secret("ctrl-new"));
+    CHECK(moved_cfg.verify_bootstrap_secret("boot-new"));
+    CHECK(cfg2.control_secret.empty());
+    CHECK(cfg2.bootstrap_secret.empty());
+    if (cfg2.control_secret_digest.has_value()) {
+        CHECK(all_zero(cfg2.control_secret_digest->data(),
+                       cfg2.control_secret_digest->size()));
+    }
+    if (cfg2.bootstrap_secret_digest.has_value()) {
+        CHECK(all_zero(cfg2.bootstrap_secret_digest->data(),
+                       cfg2.bootstrap_secret_digest->size()));
+    }
+
+    // Move assignment (SIGHUP reload pattern) wipes prior and moved-from state.
+    gcm::ServerConfig next_cfg;
+    next_cfg.control_secret.assign("ctrl-rot");
+    next_cfg.bootstrap_secret.assign("boot-rot");
+    CHECK(next_cfg.prepare_secret_digests());
+    moved_cfg = std::move(next_cfg);
+    CHECK(moved_cfg.verify_control_secret("ctrl-rot"));
+    CHECK(!moved_cfg.verify_control_secret("ctrl-new"));
+    CHECK(moved_cfg.verify_bootstrap_secret("boot-rot"));
+    CHECK(!moved_cfg.verify_bootstrap_secret("boot-new"));
+    CHECK(next_cfg.control_secret.empty());
+    CHECK(next_cfg.bootstrap_secret.empty());
+
+    // Destruction wipes SSO secrets inside ServerConfig storage.
+    alignas(gcm::ServerConfig) unsigned char cfg_buf[sizeof(gcm::ServerConfig)];
+    std::memset(cfg_buf, 0, sizeof(cfg_buf));
+    auto *p = new (cfg_buf) gcm::ServerConfig();
+    p->control_secret.assign("cfg-ctrl-sso");
+    p->bootstrap_secret.assign("cfg-boot-sso");
+    CHECK(p->prepare_secret_digests());
+    CHECK(contains_bytes(cfg_buf, sizeof(cfg_buf), "cfg-ctrl-sso"));
+    CHECK(contains_bytes(cfg_buf, sizeof(cfg_buf), "cfg-boot-sso"));
+    p->~ServerConfig();
+    CHECK(!contains_bytes(cfg_buf, sizeof(cfg_buf), "cfg-ctrl-sso"));
+    CHECK(!contains_bytes(cfg_buf, sizeof(cfg_buf), "cfg-boot-sso"));
 }
 
 } // namespace
@@ -366,6 +585,8 @@ int main() {
     test_parse_optional_endpoint_mode();
     test_x_real_ip_normalization_and_validation();
     test_parse_endpoint_payload();
+    test_secret_digest_raii();
+    test_secret_string_and_guard_raii();
     test_server_config_secret_helpers();
     std::cout << "All test_http_parsing_asan checks passed.\n";
     return 0;

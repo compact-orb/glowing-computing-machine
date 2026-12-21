@@ -779,17 +779,13 @@ RegisterResult Store::register_device(
         return out;
     }
 
-    std::string raw_tok = random_hex_token(32);
-    struct CleanseGuard {
-        std::string &s;
-        ~CleanseGuard() { secure_cleanse(&s); }
-    } tok_guard{raw_tok};
+    SecretString raw_tok(random_hex_token(32));
     if (raw_tok.empty()) {
         out.error_code = "crypto_error";
         out.error_message = "Failed to generate token";
         return out;
     }
-    std::string tok_hash = sha256_hex(raw_tok);
+    std::string tok_hash = sha256_hex(raw_tok.view());
     if (tok_hash.empty()) {
         out.http_status = 500;
         out.error_code = "crypto_error";

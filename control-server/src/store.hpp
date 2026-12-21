@@ -26,7 +26,7 @@ struct RegisterResult {
     std::string assigned_ip;
     std::string token_hash;
     std::int64_t revision = 0;
-    std::string bearer_token;
+    SecretString bearer_token;
     std::vector<PeerRecord> peers;
 };
 

@@ -3,7 +3,6 @@
 #include <chrono>
 #include <iostream>
 #include <limits>
-#include <openssl/crypto.h>
 #include <type_traits>
 #include <utility>
 
@@ -270,11 +269,9 @@ void HttpSession::handle_register(const http::request<http::string_body> &req,
                 io_exec, [self, res = std::move(res), ep_mode, req_id,
                           keep_alive]() mutable {
                     if (self->closed_) {
-                        cleanse_string(&res.bearer_token);
                         return;
                     }
                     if (!res.ok) {
-                        cleanse_string(&res.bearer_token);
                         self->send_error(
                             static_cast<http::status>(res.http_status),
                             res.error_code, res.error_message, req_id,
@@ -301,7 +298,7 @@ void HttpSession::handle_register(const http::request<http::string_body> &req,
                         {"schema_version", 1},
                         {"device_id", res.device_id},
                         {"assigned_ip", res.assigned_ip},
-                        {"bearer_token", std::move(res.bearer_token)},
+                        {"bearer_token", res.bearer_token.view()},
                         {"revision", res.revision},
                         {"dns", dns_policy_to_json(self->cfg_.dns)},
                         {"p2p_port", self->cfg_.p2p_port > 0
@@ -309,12 +306,10 @@ void HttpSession::handle_register(const http::request<http::string_body> &req,
                                          : nlohmann::json(nullptr)},
                         {"peers", std::move(peers_arr)},
                     };
-                    cleanse_string(&res.bearer_token);
+                    StringCleanseGuard tok_guard(
+                        &resp["bearer_token"].get_ref<std::string &>());
                     self->send_json(http::status::ok, resp, req_id, keep_alive,
                                     true);
-                    auto &tok_ref =
-                        resp["bearer_token"].get_ref<std::string &>();
-                    cleanse_string(&tok_ref);
                 });
         });
 }
@@ -332,7 +327,7 @@ void HttpSession::dispatch_authenticated_db(
         return;
     }
 
-    std::string bearer_token(*tok);
+    SecretString bearer_token(*tok);
     auto self = shared_from_this();
     auto io_exec = socket_.get_executor();
 
@@ -343,8 +338,8 @@ void HttpSession::dispatch_authenticated_db(
          auth_fn = std::forward<AuthFn>(auth_fn),
          db_fn = std::forward<DbFn>(db_fn),
          io_fn = std::forward<IoFn>(io_fn)]() mutable {
-            auto auth = auth_fn(self->store_, bearer_token);
-            cleanse_string(&bearer_token);
+            auto auth = auth_fn(self->store_, bearer_token.view());
+            bearer_token.clear();
 
             std::optional<HttpError> err;
             bool err_keep_alive = unauth_keep_alive;
@@ -768,16 +763,18 @@ void HttpSession::send_json(http::status status, const nlohmann::json &body,
     res->body() = body.dump();
     res->prepare_payload();
 
+    std::shared_ptr<StringCleanseGuard> body_guard;
+    if (cleanse_body) {
+        body_guard = std::make_shared<StringCleanseGuard>(&res->body());
+    }
+
     auto self = shared_from_this();
     http::async_write(
         socket_, *res,
-        [self, res, keep_alive, cleanse_body](const beast::error_code &ec,
-                                              std::size_t bytes_written) {
+        [self, res, body_guard, keep_alive](const beast::error_code &ec,
+                                            std::size_t bytes_written) mutable {
             (void)bytes_written;
-            if (cleanse_body && !res->body().empty()) {
-                OPENSSL_cleanse(res->body().data(), res->body().size());
-                res->body().clear();
-            }
+            body_guard.reset();
             if (ec || self->closed_) {
                 return;
             }

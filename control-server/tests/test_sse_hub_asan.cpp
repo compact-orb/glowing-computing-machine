@@ -64,8 +64,8 @@ struct TempDb {
 
 gcm::ServerConfig make_cfg() {
     gcm::ServerConfig cfg;
-    cfg.control_secret = "ctrl-secret-test";
-    cfg.bootstrap_secret = "boot-secret-test";
+    cfg.control_secret.assign("ctrl-secret-test");
+    cfg.bootstrap_secret.assign("boot-secret-test");
     CHECK(cfg.prepare_secret_digests());
     cfg.max_sse_clients = 128;
     cfg.max_sse_queue_bytes = 2 * 1024 * 1024;
@@ -119,7 +119,7 @@ std::string run_http_request(gcm::asio::io_context &ioc, gcm::Store &store,
 std::pair<gcm::stream_protocol::socket, std::string> open_sse_client(
     gcm::asio::io_context &ioc, gcm::Store &store, gcm::SseHub &hub,
     const gcm::ServerConfig &cfg, gcm::KeyedRateLimiter &limiter,
-    const std::string &bearer, const std::string &last_event_id = "",
+    std::string_view bearer, const std::string &last_event_id = "",
     const std::string &real_ip = "") {
     gcm::stream_protocol::socket server_sock(ioc);
     gcm::stream_protocol::socket client_sock(ioc);
@@ -132,8 +132,8 @@ std::pair<gcm::stream_protocol::socket, std::string> open_sse_client(
     std::string req =
         "GET /v1/events HTTP/1.1\r\n"
         "Host: localhost\r\n"
-        "X-Control-Secret: " + cfg.control_secret + "\r\n"
-        "Authorization: Bearer " + bearer + "\r\n";
+        "X-Control-Secret: " + std::string(cfg.control_secret.view()) + "\r\n"
+        "Authorization: Bearer " + std::string(bearer) + "\r\n";
     if (!real_ip.empty()) {
         req += "X-Real-IP: " + real_ip + "\r\n";
     }
@@ -261,7 +261,7 @@ void test_http_events_cache_last_event_id_and_revoked_token() {
                                        std::string("198.51.100." + std::to_string(i)),
                                        51820 + static_cast<int>(i));
         CHECK(r.ok);
-        tokens.push_back(r.bearer_token);
+        tokens.emplace_back(r.bearer_token.view());
     }
 
     gcm::asio::io_context ioc(1);
@@ -355,8 +355,8 @@ void test_zero_client_mutation_skip() {
         "POST /v1/endpoint HTTP/1.1\r\n"
         "Host: localhost\r\n"
         "Connection: close\r\n"
-        "X-Control-Secret: " + cfg.control_secret + "\r\n"
-        "Authorization: Bearer " + r1.bearer_token + "\r\n"
+        "X-Control-Secret: " + std::string(cfg.control_secret.view()) + "\r\n"
+        "Authorization: Bearer " + std::string(r1.bearer_token.view()) + "\r\n"
         "Content-Type: application/json\r\n"
         "Content-Length: " + std::to_string(ep_body.size()) + "\r\n\r\n" +
         ep_body;
@@ -371,8 +371,8 @@ void test_zero_client_mutation_skip() {
         "POST /v1/unregister HTTP/1.1\r\n"
         "Host: localhost\r\n"
         "Connection: close\r\n"
-        "X-Control-Secret: " + cfg.control_secret + "\r\n"
-        "Authorization: Bearer " + r2.bearer_token + "\r\n"
+        "X-Control-Secret: " + std::string(cfg.control_secret.view()) + "\r\n"
+        "Authorization: Bearer " + std::string(r2.bearer_token.view()) + "\r\n"
         "Content-Length: 0\r\n\r\n";
     std::string unreg_resp =
         run_http_request(ioc, store, hub, cfg, limiter, unreg_req);
@@ -380,8 +380,8 @@ void test_zero_client_mutation_skip() {
     CHECK(store.get_snapshot_calls() == calls_before);
 
     // Now connect 1 SSE client and send POST /v1/endpoint -> 1 get_snapshot call + broadcast delivered.
-    auto [sse_sock, initial] =
-        open_sse_client(ioc, store, hub, cfg, limiter, r1.bearer_token);
+    auto [sse_sock, initial] = open_sse_client(
+        ioc, store, hub, cfg, limiter, r1.bearer_token.view());
     CHECK(initial.find("event: snapshot\n") != std::string::npos);
     std::uint64_t calls_after_connect = store.get_snapshot_calls();
 
@@ -391,8 +391,8 @@ void test_zero_client_mutation_skip() {
         "POST /v1/endpoint HTTP/1.1\r\n"
         "Host: localhost\r\n"
         "Connection: close\r\n"
-        "X-Control-Secret: " + cfg.control_secret + "\r\n"
-        "Authorization: Bearer " + r1.bearer_token + "\r\n"
+        "X-Control-Secret: " + std::string(cfg.control_secret.view()) + "\r\n"
+        "Authorization: Bearer " + std::string(r1.bearer_token.view()) + "\r\n"
         "Content-Type: application/json\r\n"
         "Content-Length: " + std::to_string(ep_body2.size()) + "\r\n\r\n" +
         ep_body2;
@@ -438,7 +438,7 @@ void test_broadcast_shares_single_frame_across_many_sessions() {
             std::string("198.51.100." + std::to_string((i % 200) + 1)),
             10000 + static_cast<int>(i));
         CHECK(r.ok);
-        tokens.push_back(r.bearer_token);
+        tokens.emplace_back(r.bearer_token.view());
     }
 
     gcm::asio::io_context ioc(1);
@@ -503,48 +503,52 @@ void test_per_client_rate_limit_isolation() {
     gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
     gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
 
-    auto make_ep_req = [&](const std::string &bearer,
+    auto make_ep_req = [&](std::string_view bearer,
                            const std::string &real_ip, int port) {
         std::string body = R"({"endpoint_ip":"198.51.100.50","endpoint_port":)" +
                            std::to_string(port) + "}";
         return "POST /v1/endpoint HTTP/1.1\r\n"
                "Host: localhost\r\n"
                "Connection: close\r\n"
-               "X-Control-Secret: " + cfg.control_secret + "\r\n"
+               "X-Control-Secret: " + std::string(cfg.control_secret.view()) +
+               "\r\n"
                "X-Real-IP: " + real_ip + "\r\n"
-               "Authorization: Bearer " + bearer + "\r\n"
+               "Authorization: Bearer " + std::string(bearer) + "\r\n"
                "Content-Type: application/json\r\n"
                "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" +
                body;
     };
 
     // Exhaust Client A's per-IP and per-device burst (2).
-    CHECK(run_http_request(ioc, store, hub, cfg, limiter,
-                           make_ep_req(r1.bearer_token, "198.51.100.1", 51830))
+    CHECK(run_http_request(
+              ioc, store, hub, cfg, limiter,
+              make_ep_req(r1.bearer_token.view(), "198.51.100.1", 51830))
               .find("HTTP/1.1 200 OK\r\n") == 0);
-    CHECK(run_http_request(ioc, store, hub, cfg, limiter,
-                           make_ep_req(r1.bearer_token, "198.51.100.1", 51831))
+    CHECK(run_http_request(
+              ioc, store, hub, cfg, limiter,
+              make_ep_req(r1.bearer_token.view(), "198.51.100.1", 51831))
               .find("HTTP/1.1 200 OK\r\n") == 0);
     // Third request from Client A's IP -> 429.
     std::string a_429 = run_http_request(
         ioc, store, hub, cfg, limiter,
-        make_ep_req(r1.bearer_token, "198.51.100.1", 51832));
+        make_ep_req(r1.bearer_token.view(), "198.51.100.1", 51832));
     CHECK(a_429.find("HTTP/1.1 429 Too Many Requests\r\n") == 0);
 
     // Client A rotating to a fresh IP still hits per-device 429.
     std::string a_rot_429 = run_http_request(
         ioc, store, hub, cfg, limiter,
-        make_ep_req(r1.bearer_token, "198.51.100.99", 51833));
+        make_ep_req(r1.bearer_token.view(), "198.51.100.99", 51833));
     CHECK(a_rot_429.find("HTTP/1.1 429 Too Many Requests\r\n") == 0);
 
     // Client B succeeds on both /v1/endpoint and /v1/events.
     std::string b_ep = run_http_request(
         ioc, store, hub, cfg, limiter,
-        make_ep_req(r2.bearer_token, "198.51.100.2", 51840));
+        make_ep_req(r2.bearer_token.view(), "198.51.100.2", 51840));
     CHECK(b_ep.find("HTTP/1.1 200 OK\r\n") == 0);
 
     auto [b_sse_sock, b_sse_resp] = open_sse_client(
-        ioc, store, hub, cfg, limiter, r2.bearer_token, "", "198.51.100.2");
+        ioc, store, hub, cfg, limiter, r2.bearer_token.view(), "",
+        "198.51.100.2");
     CHECK(b_sse_resp.find("HTTP/1.1 200 OK\r\n") == 0);
     CHECK(b_sse_resp.find("event: snapshot\n") != std::string::npos);
 
@@ -581,11 +585,11 @@ void test_sse_ping_skips_db_and_hub_evicts_tokens() {
     CHECK(store.is_token_active_calls() == 0);
 
     auto [sock1, init1] =
-        open_sse_client(ioc, store, hub, cfg, limiter, r1.bearer_token);
+        open_sse_client(ioc, store, hub, cfg, limiter, r1.bearer_token.view());
     auto [sock2, init2] =
-        open_sse_client(ioc, store, hub, cfg, limiter, r2.bearer_token);
+        open_sse_client(ioc, store, hub, cfg, limiter, r2.bearer_token.view());
     auto [sock3, init3] =
-        open_sse_client(ioc, store, hub, cfg, limiter, r3.bearer_token);
+        open_sse_client(ioc, store, hub, cfg, limiter, r3.bearer_token.view());
     CHECK(init1.find("HTTP/1.1 200 OK\r\n") == 0);
     CHECK(init2.find("HTTP/1.1 200 OK\r\n") == 0);
     CHECK(init3.find("HTTP/1.1 200 OK\r\n") == 0);
@@ -640,8 +644,9 @@ void test_sse_ping_skips_db_and_hub_evicts_tokens() {
         "POST /v1/register HTTP/1.1\r\n"
         "Host: localhost\r\n"
         "Connection: close\r\n"
-        "X-Control-Secret: " + cfg.control_secret + "\r\n"
-        "Authorization: Bearer " + cfg.bootstrap_secret + "\r\n"
+        "X-Control-Secret: " + std::string(cfg.control_secret.view()) + "\r\n"
+        "Authorization: Bearer " + std::string(cfg.bootstrap_secret.view()) +
+        "\r\n"
         "Content-Type: application/json\r\n"
         "Content-Length: " + std::to_string(rot_body.size()) + "\r\n\r\n" +
         rot_body;
@@ -687,7 +692,7 @@ void test_secret_rotation_updates_prehashed_digests() {
     gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
     gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
 
-    auto make_reg_req = [](const std::string &ctrl, const std::string &boot,
+    auto make_reg_req = [](std::string_view ctrl, std::string_view boot,
                            const std::string &dev_id, const std::string &pk) {
         std::string body =
             std::string(R"({"device_id":")") + dev_id +
@@ -695,8 +700,8 @@ void test_secret_rotation_updates_prehashed_digests() {
         return "POST /v1/register HTTP/1.1\r\n"
                "Host: localhost\r\n"
                "Connection: close\r\n"
-               "X-Control-Secret: " + ctrl + "\r\n"
-               "Authorization: Bearer " + boot + "\r\n"
+               "X-Control-Secret: " + std::string(ctrl) + "\r\n"
+               "Authorization: Bearer " + std::string(boot) + "\r\n"
                "Content-Type: application/json\r\n"
                "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" +
                body;
@@ -706,45 +711,48 @@ void test_secret_rotation_updates_prehashed_digests() {
     // Initial pre-hashed secrets succeed; mismatched secrets return 403.
     std::string resp = run_http_request(
         ioc, store, hub, cfg, limiter,
-        make_reg_req(cfg.control_secret, cfg.bootstrap_secret, "rot-dev", pk1));
+        make_reg_req(cfg.control_secret.view(), cfg.bootstrap_secret.view(),
+                     "rot-dev", pk1));
     CHECK(resp.find("HTTP/1.1 200 OK\r\n") == 0);
 
     resp = run_http_request(
         ioc, store, hub, cfg, limiter,
-        make_reg_req("wrong-ctrl", cfg.bootstrap_secret, "rot-dev", pk1));
+        make_reg_req("wrong-ctrl", cfg.bootstrap_secret.view(), "rot-dev",
+                     pk1));
     CHECK(resp.find("HTTP/1.1 403 Forbidden\r\n") == 0);
 
     resp = run_http_request(
         ioc, store, hub, cfg, limiter,
-        make_reg_req(cfg.control_secret, "wrong-boot", "rot-dev", pk1));
+        make_reg_req(cfg.control_secret.view(), "wrong-boot", "rot-dev", pk1));
     CHECK(resp.find("HTTP/1.1 403 Forbidden\r\n") == 0);
 
     // Rotate secrets and refresh pre-hashed digests.
-    const std::string old_ctrl = cfg.control_secret;
-    const std::string old_boot = cfg.bootstrap_secret;
-    cfg.control_secret = "ctrl-secret-rotated";
-    cfg.bootstrap_secret = "boot-secret-rotated";
+    const std::string old_ctrl(cfg.control_secret.view());
+    const std::string old_boot(cfg.bootstrap_secret.view());
+    cfg.control_secret.assign("ctrl-secret-rotated");
+    cfg.bootstrap_secret.assign("boot-secret-rotated");
     CHECK(cfg.prepare_secret_digests());
 
     resp = run_http_request(
         ioc, store, hub, cfg, limiter,
-        make_reg_req(old_ctrl, cfg.bootstrap_secret, "rot-dev", pk1));
+        make_reg_req(old_ctrl, cfg.bootstrap_secret.view(), "rot-dev", pk1));
     CHECK(resp.find("HTTP/1.1 403 Forbidden\r\n") == 0);
 
     resp = run_http_request(
         ioc, store, hub, cfg, limiter,
-        make_reg_req(cfg.control_secret, old_boot, "rot-dev", pk1));
+        make_reg_req(cfg.control_secret.view(), old_boot, "rot-dev", pk1));
     CHECK(resp.find("HTTP/1.1 403 Forbidden\r\n") == 0);
 
     resp = run_http_request(
         ioc, store, hub, cfg, limiter,
-        make_reg_req(cfg.control_secret, cfg.bootstrap_secret, "rot-dev", pk1));
+        make_reg_req(cfg.control_secret.view(), cfg.bootstrap_secret.view(),
+                     "rot-dev", pk1));
     CHECK(resp.find("HTTP/1.1 200 OK\r\n") == 0);
 
     // Unprepared ServerConfig (no pre-hashed digests) falls back cleanly.
     gcm::ServerConfig fallback_cfg;
-    fallback_cfg.control_secret = "fallback-ctrl";
-    fallback_cfg.bootstrap_secret = "fallback-boot";
+    fallback_cfg.control_secret.assign("fallback-ctrl");
+    fallback_cfg.bootstrap_secret.assign("fallback-boot");
     fallback_cfg.rate_limit_rps = 0.0;
     CHECK(!fallback_cfg.control_secret_digest.has_value());
     CHECK(!fallback_cfg.bootstrap_secret_digest.has_value());
@@ -798,8 +806,8 @@ void test_http_auth_db_error_returns_500() {
         "POST /v1/endpoint HTTP/1.1\r\n"
         "Host: localhost\r\n"
         "Connection: close\r\n"
-        "X-Control-Secret: " + cfg.control_secret + "\r\n"
-        "Authorization: Bearer " + r1.bearer_token + "\r\n"
+        "X-Control-Secret: " + std::string(cfg.control_secret.view()) + "\r\n"
+        "Authorization: Bearer " + std::string(r1.bearer_token.view()) + "\r\n"
         "Content-Type: application/json\r\n"
         "Content-Length: " + std::to_string(ep_body.size()) + "\r\n\r\n" +
         ep_body;
@@ -811,7 +819,7 @@ void test_http_auth_db_error_returns_500() {
 
     // GET /v1/events -> 500 db_error.
     auto [sse_sock, sse_resp] =
-        open_sse_client(ioc, store, hub, cfg, limiter, r1.bearer_token);
+        open_sse_client(ioc, store, hub, cfg, limiter, r1.bearer_token.view());
     CHECK(sse_resp.find("HTTP/1.1 500 Internal Server Error\r\n") == 0);
     CHECK(sse_resp.find("\"db_error\"") != std::string::npos);
     CHECK(sse_resp.find("\"Internal database error\"") != std::string::npos);
@@ -824,8 +832,8 @@ void test_http_auth_db_error_returns_500() {
         "POST /v1/unregister HTTP/1.1\r\n"
         "Host: localhost\r\n"
         "Connection: close\r\n"
-        "X-Control-Secret: " + cfg.control_secret + "\r\n"
-        "Authorization: Bearer " + r1.bearer_token + "\r\n"
+        "X-Control-Secret: " + std::string(cfg.control_secret.view()) + "\r\n"
+        "Authorization: Bearer " + std::string(r1.bearer_token.view()) + "\r\n"
         "Content-Length: 0\r\n\r\n";
     std::string unreg_resp =
         run_http_request(ioc, store, hub, cfg, limiter, unreg_req);
@@ -839,7 +847,7 @@ void test_http_auth_db_error_returns_500() {
         "POST /v1/endpoint HTTP/1.1\r\n"
         "Host: localhost\r\n"
         "Connection: close\r\n"
-        "X-Control-Secret: " + cfg.control_secret + "\r\n"
+        "X-Control-Secret: " + std::string(cfg.control_secret.view()) + "\r\n"
         "Authorization: Bearer \r\n"
         "Content-Type: application/json\r\n"
         "Content-Length: " + std::to_string(ep_body.size()) + "\r\n\r\n" +
@@ -860,7 +868,7 @@ void test_http_auth_db_error_returns_500() {
         "POST /v1/endpoint HTTP/1.1\r\n"
         "Host: localhost\r\n"
         "Connection: close\r\n"
-        "X-Control-Secret: " + cfg.control_secret + "\r\n"
+        "X-Control-Secret: " + std::string(cfg.control_secret.view()) + "\r\n"
         "Authorization: Bearer bogus-token\r\n"
         "Content-Type: application/json\r\n"
         "Content-Length: " + std::to_string(ep_body.size()) + "\r\n\r\n" +
@@ -907,8 +915,10 @@ void test_http_session_closed_state() {
             "POST /v1/endpoint HTTP/1.1\r\n"
             "Host: localhost\r\n"
             "Connection: close\r\n"
-            "X-Control-Secret: " + cfg.control_secret + "\r\n"
-            "Authorization: Bearer " + r1.bearer_token + "\r\n"
+            "X-Control-Secret: " + std::string(cfg.control_secret.view()) +
+            "\r\n"
+            "Authorization: Bearer " + std::string(r1.bearer_token.view()) +
+            "\r\n"
             "Content-Type: application/json\r\n"
             "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" +
             body;
@@ -948,8 +958,10 @@ void test_http_session_closed_state() {
         std::string req =
             "GET /v1/events HTTP/1.1\r\n"
             "Host: localhost\r\n"
-            "X-Control-Secret: " + cfg.control_secret + "\r\n"
-            "Authorization: Bearer " + r1.bearer_token + "\r\n\r\n";
+            "X-Control-Secret: " + std::string(cfg.control_secret.view()) +
+            "\r\n"
+            "Authorization: Bearer " + std::string(r1.bearer_token.view()) +
+            "\r\n\r\n";
         gcm::asio::write(client_sock, gcm::asio::buffer(req));
         ioc.restart();
         for (int i = 0; i < 64 && ioc.poll_one() > 0; ++i) {
@@ -963,7 +975,7 @@ void test_http_session_closed_state() {
         // Calling sess->close() after handoff is a no-op and keeps SSE open.
         sess->close();
         auto ep = store.update_endpoint("dev-close",
-                                        gcm::sha256_hex(r1.bearer_token),
+                                        gcm::sha256_hex(r1.bearer_token.view()),
                                         std::nullopt,
                                         std::string("198.51.100.21"), 51821);
         CHECK(ep.ok && ep.changed);
@@ -1003,15 +1015,15 @@ void test_sse_capacity_global_vs_per_device() {
         gcm::KeyedRateLimiter limiter(0.0, 100.0);
         gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
 
-        auto [s1, resp1] =
-            open_sse_client(ioc, store, hub, cfg, limiter, r1.bearer_token);
-        auto [s2, resp2] =
-            open_sse_client(ioc, store, hub, cfg, limiter, r1.bearer_token);
+        auto [s1, resp1] = open_sse_client(
+            ioc, store, hub, cfg, limiter, r1.bearer_token.view());
+        auto [s2, resp2] = open_sse_client(
+            ioc, store, hub, cfg, limiter, r1.bearer_token.view());
         CHECK(resp1.find("HTTP/1.1 200 OK\r\n") == 0);
         CHECK(resp2.find("HTTP/1.1 200 OK\r\n") == 0);
 
-        auto [s3, resp3] =
-            open_sse_client(ioc, store, hub, cfg, limiter, r1.bearer_token);
+        auto [s3, resp3] = open_sse_client(
+            ioc, store, hub, cfg, limiter, r1.bearer_token.view());
         CHECK(resp3.find("HTTP/1.1 503 Service Unavailable\r\n") == 0);
         CHECK(resp3.find("\"too_many_clients\"") != std::string::npos);
         CHECK(resp3.find("Maximum SSE streams per device reached") !=
@@ -1031,15 +1043,15 @@ void test_sse_capacity_global_vs_per_device() {
         gcm::KeyedRateLimiter limiter(0.0, 100.0);
         gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
 
-        auto [s1, resp1] =
-            open_sse_client(ioc, store, hub, cfg, limiter, r1.bearer_token);
-        auto [s2, resp2] =
-            open_sse_client(ioc, store, hub, cfg, limiter, r2.bearer_token);
+        auto [s1, resp1] = open_sse_client(
+            ioc, store, hub, cfg, limiter, r1.bearer_token.view());
+        auto [s2, resp2] = open_sse_client(
+            ioc, store, hub, cfg, limiter, r2.bearer_token.view());
         CHECK(resp1.find("HTTP/1.1 200 OK\r\n") == 0);
         CHECK(resp2.find("HTTP/1.1 200 OK\r\n") == 0);
 
-        auto [s3, resp3] =
-            open_sse_client(ioc, store, hub, cfg, limiter, r1.bearer_token);
+        auto [s3, resp3] = open_sse_client(
+            ioc, store, hub, cfg, limiter, r1.bearer_token.view());
         CHECK(resp3.find("HTTP/1.1 503 Service Unavailable\r\n") == 0);
         CHECK(resp3.find("\"too_many_clients\"") != std::string::npos);
         CHECK(resp3.find("Maximum SSE client limit reached") !=
