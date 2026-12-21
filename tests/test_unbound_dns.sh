@@ -410,22 +410,129 @@ _assert_contains "${log_body}" "resolvectl dns ws-inet 127.0.53.1" \
     "empty InvocationID bypasses cache on second call"
 rm -f "${mock_state}/resolved_invocation_id"
 
-# Config change while active reloads gcm-unbound and warns if listen times out
+# Config change while active reloads gcm-unbound, falls back to restart, and
+# fails without touching resolvectl or fingerprint if listen still times out
+_gcm_fp_clear dns_apply
+fp_file="$(_gcm_fp_path "dns_apply")"
 _reset_log
+rm -f "${mock_state}/restarted_gcm-unbound.service"
 printf 'never\n' >"${mock_state}/ss_mode"
-warn_err="$(
-    unbound_dns_apply "wg-p2p" "10.255.255.1" 0 "" 2>&1 >/dev/null
-)"
+err_file="${tmp_dir}/unbound_err.txt"
+rc=0
+unbound_dns_apply "wg-p2p" "10.255.255.1" 0 "" 2>"${err_file}" >/dev/null ||
+    rc=$?
+err_out="$(<"${err_file}")"
 log_body="$(<"${call_log}")"
+_assert_eq 1 "${rc}" "apply returns 1 when listen times out after restart"
 _assert_contains "${log_body}" \
     "systemctl reload-or-restart gcm-unbound.service" \
     "apply reloads active gcm-unbound on change"
-_assert_contains "${warn_err}" "gcm-unbound.service did not bind" \
-    "apply logs warning on listen timeout"
+_assert_contains "${log_body}" "systemctl restart gcm-unbound.service" \
+    "apply falls back to restart on reload listen timeout"
+_assert_contains "${err_out}" "gcm-unbound.service failed to bind" \
+    "apply logs error on final listen timeout"
+_assert_not_contains "${log_body}" "resolvectl" \
+    "apply skips resolvectl on listen timeout"
+if [[ -e "${fp_file}" ]]; then
+    printf 'FAIL: apply wrote dns_apply fingerprint on listen timeout\n' >&2
+    exit 1
+fi
+
+# Retry with active service and unchanged config (no cached fingerprint)
+# verifies listen readiness, falls back to restart, and fails if still unbound
+_reset_log
+rm -f "${mock_state}/restarted_gcm-unbound.service"
+printf 'never\n' >"${mock_state}/ss_mode"
+rc=0
+unbound_dns_apply "wg-p2p" "10.255.255.1" 0 "" 2>"${err_file}" >/dev/null ||
+    rc=$?
+log_body="$(<"${call_log}")"
+_assert_eq 1 "${rc}" "retry with unchanged config fails when still unbound"
+_assert_not_contains "${log_body}" \
+    "systemctl reload-or-restart gcm-unbound.service" \
+    "retry with unchanged config skips reload"
+_assert_contains "${log_body}" "systemctl restart gcm-unbound.service" \
+    "retry with unchanged config falls back to restart"
+_assert_not_contains "${log_body}" "resolvectl" \
+    "retry with unchanged config skips resolvectl when unbound"
+if [[ -e "${fp_file}" ]]; then
+    printf 'FAIL: unchanged-config retry wrote fingerprint when unbound\n' >&2
+    exit 1
+fi
+
+# Retry with active service and unchanged config succeeds after restart binds
+_reset_log
+rm -f "${mock_state}/restarted_gcm-unbound.service"
+printf 'after_restart\n' >"${mock_state}/ss_mode"
+unbound_dns_apply "wg-p2p" "10.255.255.1" 0 "" 2>"${err_file}" >/dev/null
+log_body="$(<"${call_log}")"
+_assert_contains "${log_body}" "systemctl restart gcm-unbound.service" \
+    "unchanged-config retry restarts unbound when not listening"
+_assert_contains "${log_body}" "resolvectl domain wg-p2p ~gcm.internal" \
+    "unchanged-config retry applies resolvectl after restart binds"
+if [[ ! -r "${fp_file}" ]]; then
+    printf 'FAIL: unchanged-config retry did not write fingerprint\n' >&2
+    exit 1
+fi
+
+# Config change while active recovers when reload times out but restart binds
+_gcm_fp_clear dns_apply
+_reset_log
+rm -f "${mock_state}/restarted_gcm-unbound.service"
+printf 'after_restart\n' >"${mock_state}/ss_mode"
+unbound_dns_apply "ws-inet" "10.255.255.1" 0 "${peers_dot}" \
+    2>"${err_file}" >/dev/null
+log_body="$(<"${call_log}")"
+_assert_contains "${log_body}" \
+    "systemctl reload-or-restart gcm-unbound.service" \
+    "reload fallback test attempts reload-or-restart first"
+_assert_contains "${log_body}" "systemctl restart gcm-unbound.service" \
+    "reload fallback test restarts gcm-unbound after reload timeout"
+_assert_contains "${log_body}" "resolvectl dns ws-inet 127.0.53.1" \
+    "reload fallback test applies resolvectl after restart binds"
+if [[ ! -r "${fp_file}" ]]; then
+    printf 'FAIL: reload fallback did not write dns_apply fingerprint\n' >&2
+    exit 1
+fi
+
+# Inactive service start bind timeout fails without restart or resolvectl
+_gcm_fp_clear dns_apply
+rm -f "${mock_state}/active_gcm-unbound.service" \
+    "${mock_state}/restarted_gcm-unbound.service"
+_reset_log
+printf 'never\n' >"${mock_state}/ss_mode"
+rc=0
+unbound_dns_apply "ws-inet" "10.255.255.1" 0 "${peers_dot}" \
+    2>"${err_file}" >/dev/null || rc=$?
+log_body="$(<"${call_log}")"
+_assert_eq 1 "${rc}" "inactive start bind timeout returns 1"
+_assert_contains "${log_body}" "systemctl start gcm-unbound.service" \
+    "inactive start runs systemctl start"
+_assert_not_contains "${log_body}" "systemctl restart gcm-unbound.service" \
+    "inactive start timeout does not redundantly restart"
+_assert_not_contains "${log_body}" "resolvectl" \
+    "inactive start timeout skips resolvectl"
+if [[ -e "${fp_file}" ]]; then
+    printf 'FAIL: inactive start timeout wrote dns_apply fingerprint\n' >&2
+    exit 1
+fi
+
+# Healthy bind on wg-p2p configures split-DNS domain and disables default-route
+_gcm_fp_clear dns_apply
+_reset_log
+printf 'match\n' >"${mock_state}/ss_mode"
+unbound_dns_apply "wg-p2p" "10.255.255.1" 0 ""
+log_body="$(<"${call_log}")"
+_assert_contains "${log_body}" "resolvectl dns wg-p2p 127.0.53.1" \
+    "healthy wg-p2p apply sets resolvectl dns"
 _assert_contains "${log_body}" "resolvectl domain wg-p2p ~gcm.internal" \
     "apply sets split-DNS domain on wg-p2p"
 _assert_contains "${log_body}" "resolvectl default-route wg-p2p no" \
     "apply disables default-route on wg-p2p"
+if [[ ! -r "${fp_file}" ]]; then
+    printf 'FAIL: healthy wg-p2p apply did not write fingerprint\n' >&2
+    exit 1
+fi
 
 # === Test 10: unbound_dns_revert ===
 # Dry-run and skip do nothing

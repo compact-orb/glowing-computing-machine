@@ -237,6 +237,23 @@ _unbound_wait_listen() {
     return 1
 }
 
+_unbound_ensure_listening() {
+    local allow_restart="${1:-0}"
+    if _unbound_wait_listen; then
+        return 0
+    fi
+    if ((allow_restart == 1)); then
+        log_warn "gcm-unbound.service did not bind ${GCM_UNBOUND_ADDR}:53;" \
+            "restarting."
+        systemctl restart gcm-unbound.service || return 1
+        if _unbound_wait_listen; then
+            return 0
+        fi
+    fi
+    log_error "gcm-unbound.service failed to bind ${GCM_UNBOUND_ADDR}:53."
+    return 1
+}
+
 _dns_active_uplinks() {
     local LC_ALL=C
     local raw="" line ifname
@@ -428,12 +445,12 @@ unbound_dns_apply() {
 
     if ((changed == 1 || was_active == 0)); then
         if ((was_active == 1)); then
-            systemctl reload-or-restart gcm-unbound.service
+            systemctl reload-or-restart gcm-unbound.service || return 1
+            _unbound_ensure_listening 1 || return 1
         else
-            systemctl start gcm-unbound.service
+            systemctl start gcm-unbound.service || return 1
+            _unbound_ensure_listening 0 || return 1
         fi
-        _unbound_wait_listen ||
-            log_warn "gcm-unbound.service did not bind ${GCM_UNBOUND_ADDR}:53."
     fi
 
     local render_fp
@@ -445,6 +462,10 @@ unbound_dns_apply() {
         _gcm_fp_write "dns_apply" "${input_fp}:${render_fp}"
         log_debug "DNS/uplink fingerprint unchanged; skipping resolvectl."
         return 0
+    fi
+
+    if ((changed == 0 && was_active == 1)); then
+        _unbound_ensure_listening 1 || return 1
     fi
 
     _unbound_apply_resolvectl "${iface}" "${domain}"

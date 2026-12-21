@@ -77,10 +77,15 @@ if [[ "${1:-}" == "show" && "${2:-}" == "--property=InvocationID" &&
     exit 0
 fi
 printf 'systemctl %s\n' "$*" >>"${MOCK_CALL_LOG}"
-if [[ "${1:-}" == "start" || "${1:-}" == "reload-or-restart" ]]; then
+if [[ "${1:-}" == "start" || "${1:-}" == "reload-or-restart" ||
+    "${1:-}" == "restart" ]]; then
     : >"${MOCK_STATE_DIR}/unbound_active"
+    if [[ "${1}" == "restart" ]]; then
+        : >"${MOCK_STATE_DIR}/restarted_gcm-unbound.service"
+    fi
 elif [[ "${1:-}" == "stop" ]]; then
-    rm -f "${MOCK_STATE_DIR}/unbound_active"
+    rm -f "${MOCK_STATE_DIR}/unbound_active" \
+        "${MOCK_STATE_DIR}/restarted_gcm-unbound.service"
 fi
 EOF
         return 0
@@ -109,14 +114,18 @@ show)
         exit 0
     fi
     ;;
-start | reload-or-restart)
+start | reload-or-restart | restart)
     unit="${2:-}"
     : >"${MOCK_STATE_DIR}/active_${unit}"
+    if [[ "${1}" == "restart" ]]; then
+        : >"${MOCK_STATE_DIR}/restarted_${unit}"
+    fi
     exit 0
     ;;
 stop)
     unit="${2:-}"
-    rm -f "${MOCK_STATE_DIR}/active_${unit}"
+    rm -f "${MOCK_STATE_DIR}/active_${unit}" \
+        "${MOCK_STATE_DIR}/restarted_${unit}"
     exit 0
     ;;
 esac
@@ -184,6 +193,13 @@ match)
 retry2)
     if ((count >= 2)); then
         printf 'UNCONN 0 0 127.0.53.1:53 0.0.0.0:*\n'
+    fi
+    ;;
+after_restart)
+    if [[ -f "${MOCK_STATE_DIR}/restarted_gcm-unbound.service" ]]; then
+        printf 'UNCONN 0 0 127.0.53.1:53 0.0.0.0:*\n'
+    else
+        printf 'UNCONN 0 0 127.0.0.53:53 0.0.0.0:*\n'
     fi
     ;;
 never)
