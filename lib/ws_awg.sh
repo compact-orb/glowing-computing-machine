@@ -5,16 +5,30 @@
 readonly _GCM_WS_AWG_LOADED=1
 
 if [[ -z "${GCM_LIB_DIR:-}" ]]; then
-    _gcm_wsa_self="$(realpath "${BASH_SOURCE[0]}")"
-    GCM_LIB_DIR="${_gcm_wsa_self%/*}"
-    unset _gcm_wsa_self
+    _gcm_self="${BASH_SOURCE[0]}"
+    if [[ "${_gcm_self}" == /*/* && ! -L "${_gcm_self}" &&
+        "${_gcm_self}" != */../* && "${_gcm_self}" != */.. &&
+        "${_gcm_self}" != */./* && "${_gcm_self}" != */. &&
+        ! -L "${_gcm_self%/*}" ]]; then
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    else
+        _gcm_self="$(realpath "${_gcm_self}")"
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    fi
+    unset _gcm_self
 fi
-# shellcheck source=../lib/config.sh
-source "${GCM_LIB_DIR}/config.sh"
-# shellcheck source=../lib/ws_http.sh
-source "${GCM_LIB_DIR}/ws_http.sh"
-# shellcheck source=../lib/ws_inventory.sh
-source "${GCM_LIB_DIR}/ws_inventory.sh"
+if [[ -z "${_GCM_CONFIG_LOADED:-}" ]]; then
+    # shellcheck source=../lib/config.sh
+    source "${GCM_LIB_DIR}/config.sh"
+fi
+if [[ -z "${_GCM_WS_HTTP_LOADED:-}" ]]; then
+    # shellcheck source=../lib/ws_http.sh
+    source "${GCM_LIB_DIR}/ws_http.sh"
+fi
+if [[ -z "${_GCM_WS_INVENTORY_LOADED:-}" ]]; then
+    # shellcheck source=../lib/ws_inventory.sh
+    source "${GCM_LIB_DIR}/ws_inventory.sh"
+fi
 
 readonly WS_AWG_VER="2.0.0"
 
@@ -100,112 +114,108 @@ _ws_awg_normalize_params_json() {
     local _np_raw="${1:?missing raw json}"
     local _np_out="${2:?missing output file}"
     local _np_errvar="${3:-}"
-    local _np_tmp="${4:-}"
-    local _np_parsed="" _np_own_parsed=0
-    if [[ -n "${_np_tmp}" ]]; then
-        _np_parsed="${_np_tmp}/parsed.json"
-    else
-        _np_parsed="${_np_out}.parsed.tmp"
-        _np_own_parsed=1
-    fi
+    # Optional 4th arg (_np_tmp) retained for caller compatibility.
+    : "${4:-}"
 
     local _np_now
     printf -v _np_now '%(%s)T' -1
-    if ! jq '
-        def valid_ascii:
-            . == "" or (
-                (utf8bytelength <= 4096) and
-                test("\\A[\u0020-\u007e]+\\z")
-            );
-        def check_fields:
-            [
-                "id", "title", "h1", "h2", "h3", "h4",
-                "i1", "i2", "i3", "i4", "i5"
-            ];
-        reduce (
-            (if (.data? | type == "object") and
-                (.data.params? | type == "array")
-             then .data.params else [] end)[] |
-            select(
-                (type == "object") and
-                (.id | type == "string") and
-                (.title | type == "string")
-            ) |
-            {
-                id: .id,
-                title: .title,
-                countries: (if (.countries | type == "array")
-                            then [.countries[] | tostring] else [] end),
-                jc: ((.Jc // 0) | tonumber? // 0),
-                jmin: ((.Jmin // 0) | tonumber? // 0),
-                jmax: ((.Jmax // 0) | tonumber? // 0),
-                s1: ((.S1 // 0) | tonumber? // 0),
-                s2: ((.S2 // 0) | tonumber? // 0),
-                s3: ((.S3 // 0) | tonumber? // 0),
-                s4: ((.S4 // 0) | tonumber? // 0),
-                h1: (.H1 // "" | tostring),
-                h2: (.H2 // "" | tostring),
-                h3: (.H3 // "" | tostring),
-                h4: (.H4 // "" | tostring),
-                i1: (.I1 // "" | tostring),
-                i2: (.I2 // "" | tostring),
-                i3: (.I3 // "" | tostring),
-                i4: (.I4 // "" | tostring),
-                i5: (.I5 // "" | tostring)
-            }
-        ) as $p (
-            {params: [], warnings: []};
-            ((check_fields |
-                map(select(($p[.] | valid_ascii) | not)) | .[0]) //
-                (if ($p.countries | all(valid_ascii)) then null
-                 else "countries" end)) as $bad |
-            if $bad == null then
-                .params += [$p]
-            elif ($bad == "id" or $bad == "title") then
-                .warnings += [
-                    "Dropping AWG preset" +
-                    " (non-printable \($bad | ascii_upcase))."
-                ]
-            else
-                .warnings += [
-                    "Dropping AWG preset \u0027\($p.title)\u0027" +
-                    " (non-printable \($bad | ascii_upcase))."
-                ]
-            end
-        )
-    ' "${_np_raw}" >"${_np_parsed}" 2>/dev/null; then
-        ((_np_own_parsed == 1)) && force_remove "${_np_parsed}"
-        _ws_fa_fail "${_np_errvar}" "no valid AmneziaWG presets returned"
-        return 1
-    fi
 
-    local _np_count=0 _np_warn
-    {
-        IFS= read -r _np_count || _np_count=0
-        while IFS= read -r _np_warn; do
+    local _np_fd="" _np_pid="" _np_rc=0
+    local _np_count=0 _np_json="" _np_warn=""
+    exec {_np_fd}< <(
+        jq -r \
+            --arg ver "${WS_AWG_VER}" \
+            --argjson ts "${_np_now}" '
+            def valid_ascii:
+                . == "" or (
+                    (utf8bytelength <= 4096) and
+                    test("\\A[\u0020-\u007e]+\\z")
+                );
+            def check_fields:
+                [
+                    "id", "title", "h1", "h2", "h3", "h4",
+                    "i1", "i2", "i3", "i4", "i5"
+                ];
+            reduce (
+                (if (.data? | type == "object") and
+                    (.data.params? | type == "array")
+                 then .data.params else [] end)[] |
+                select(
+                    (type == "object") and
+                    (.id | type == "string") and
+                    (.title | type == "string")
+                ) |
+                {
+                    id: .id,
+                    title: .title,
+                    countries: (if (.countries | type == "array")
+                                then [.countries[] | tostring] else [] end),
+                    jc: ((.Jc // 0) | tonumber? // 0),
+                    jmin: ((.Jmin // 0) | tonumber? // 0),
+                    jmax: ((.Jmax // 0) | tonumber? // 0),
+                    s1: ((.S1 // 0) | tonumber? // 0),
+                    s2: ((.S2 // 0) | tonumber? // 0),
+                    s3: ((.S3 // 0) | tonumber? // 0),
+                    s4: ((.S4 // 0) | tonumber? // 0),
+                    h1: (.H1 // "" | tostring),
+                    h2: (.H2 // "" | tostring),
+                    h3: (.H3 // "" | tostring),
+                    h4: (.H4 // "" | tostring),
+                    i1: (.I1 // "" | tostring),
+                    i2: (.I2 // "" | tostring),
+                    i3: (.I3 // "" | tostring),
+                    i4: (.I4 // "" | tostring),
+                    i5: (.I5 // "" | tostring)
+                }
+            ) as $p (
+                {params: [], warnings: []};
+                ((check_fields |
+                    map(select(($p[.] | valid_ascii) | not)) | .[0]) //
+                    (if ($p.countries | all(valid_ascii)) then null
+                     else "countries" end)) as $bad |
+                if $bad == null then
+                    .params += [$p]
+                elif ($bad == "id" or $bad == "title") then
+                    .warnings += [
+                        "Dropping AWG preset" +
+                        " (non-printable \($bad | ascii_upcase))."
+                    ]
+                else
+                    .warnings += [
+                        "Dropping AWG preset \u0027\($p.title)\u0027" +
+                        " (non-printable \($bad | ascii_upcase))."
+                    ]
+                end
+            ) |
+            (.params | length),
+            ({awg_version: $ver, fetched_at: $ts, params: .params} | tojson),
+            .warnings[]
+        ' "${_np_raw}" 2>/dev/null
+    )
+    _np_pid=$!
+    if IFS= read -r _np_count <&"${_np_fd}"; then
+        IFS= read -r _np_json <&"${_np_fd}" || _np_json=""
+        while IFS= read -r _np_warn <&"${_np_fd}"; do
             if [[ -n "${_np_warn}" ]]; then
                 log_warn "${_np_warn}"
             fi
         done
-    } < <(jq -r '(.params | length), .warnings[]' "${_np_parsed}" \
-        2>/dev/null || true)
+    else
+        _np_count=0
+    fi
+    exec {_np_fd}<&-
+    wait "${_np_pid}" || _np_rc=$?
 
-    if ! [[ "${_np_count}" =~ ^[0-9]+$ ]] || ((_np_count < 1)); then
-        ((_np_own_parsed == 1)) && force_remove "${_np_parsed}"
+    if ((_np_rc != 0)) || ! [[ "${_np_count}" =~ ^[0-9]+$ ]] ||
+        ((_np_count < 1)) || [[ -z "${_np_json}" ]]; then
         _ws_fa_fail "${_np_errvar}" "no valid AmneziaWG presets returned"
         return 1
     fi
 
-    if ! jq \
-        --arg ver "${WS_AWG_VER}" \
-        --argjson ts "${_np_now}" \
-        '{awg_version: $ver, fetched_at: $ts, params: .params}' \
-        "${_np_parsed}" >"${_np_out}"; then
-        ((_np_own_parsed == 1)) && force_remove "${_np_parsed}"
+    if ! printf '%s\n' "${_np_json}" >"${_np_out}"; then
         _ws_fa_fail "${_np_errvar}" "failed to write normalized presets"
         return 1
     fi
-    ((_np_own_parsed == 1)) && force_remove "${_np_parsed}"
 
     if [[ -n "${_np_errvar}" ]]; then
         printf -v "${_np_errvar}" '%s' ""
@@ -439,12 +449,7 @@ _ws_awg_select_preset_map() {
                 i3: ($chosen.i3 // ""),
                 i4: ($chosen.i4 // ""),
                 i5: ($chosen.i5 // "")
-            } | map_values(
-                tostring |
-                if contains("\u0000") then
-                    error("NUL byte in AWG field")
-                else . end
-            )
+            }
         end
     '
     if ! jq_read_kv_map _sp_out "${_sp_filter}" \
@@ -626,15 +631,7 @@ ws_list_awg_presets() {
     fi
 
     local -A auth=()
-    if [[ -r "${cfg_dir}/auth.env" ]]; then
-        config_load_auth "${cfg_dir}" auth
-    elif [[ -r "${cfg_dir}/p2p/auth.env" ]]; then
-        config_load_auth "${cfg_dir}/p2p" auth
-    else
-        die "Not logged in; run 'gcm login' or 'gcm p2p login'."
-    fi
-    [[ -n "${auth[SESSION_AUTH_HASH]}" ]] ||
-        die "Not logged in; run 'gcm login' or 'gcm p2p login'."
+    _ws_load_any_auth "${cfg_dir}" auth
 
     local tmp_dir tmp_trap="" presets_f fetch_err=""
     gcm_mktemp_dir tmp_dir tmp_trap

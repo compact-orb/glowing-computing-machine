@@ -675,7 +675,7 @@ if (ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${awg_reg_dir}" \
     2>"${reg_err_log}"; then
     die "ws_resolve_awg_preset should reject embedded NUL byte"
 fi
-[[ "$(<"${reg_err_log}")" == *"NUL byte in AWG field"* ]] ||
+[[ "$(<"${reg_err_log}")" == *"NUL byte in field"* ]] ||
     die "Unexpected error for NUL byte: $(<"${reg_err_log}")"
 
 # _apply_outer_wg_link rejects embedded/trailing newlines & NUL before mktemp.
@@ -1844,6 +1844,89 @@ if _ws_awg_normalize_params_json "${norm_empty}" "${norm_out}" norm_err \
 fi
 _assert_eq "no valid AmneziaWG presets returned" "${norm_err}" \
     "_ws_awg_normalize_params_json sets error on empty params"
+
+# _ws_awg_normalize_params_json without _np_tmp: 1 jq call, no leftover tmp
+norm_notmp_out="${stage_dir}/norm_notmp.json"
+norm_err=""
+: >"${jq_count_file}"
+norm_notmp_warn="$(
+    PATH="${jq_wrap_dir}:${PATH}" \
+        _ws_awg_normalize_params_json "${norm_raw}" "${norm_notmp_out}" \
+        norm_err 2>&1
+)"
+_assert_eq "1" "$(wc -l <"${jq_count_file}")" \
+    "_ws_awg_normalize_params_json spawns exactly 1 jq without _np_tmp"
+[[ "${norm_notmp_warn}" == *"Dropping AWG preset 'BadI2'"* ]] ||
+    die "_ws_awg_normalize_params_json (no tmp) missing warning"
+if [[ -e "${norm_notmp_out}.parsed.tmp" ]]; then
+    die "_ws_awg_normalize_params_json left behind .parsed.tmp"
+fi
+_assert_eq "ok1" "$("${real_jq}" -r '.params[0].id' "${norm_notmp_out}")" \
+    "_ws_awg_normalize_params_json (no tmp) writes valid preset"
+
+# _ws_awg_normalize_params_json rejects malformed JSON without writing output
+norm_bad="${stage_dir}/norm_bad.json"
+norm_bad_out="${stage_dir}/norm_bad_out.json"
+printf '{invalid\n' >"${norm_bad}"
+norm_err=""
+if _ws_awg_normalize_params_json "${norm_bad}" "${norm_bad_out}" norm_err \
+    2>/dev/null; then
+    die "_ws_awg_normalize_params_json should reject malformed JSON"
+fi
+_assert_eq "no valid AmneziaWG presets returned" "${norm_err}" \
+    "_ws_awg_normalize_params_json sets error on malformed JSON"
+if [[ -e "${norm_bad_out}" || -e "${norm_bad_out}.parsed.tmp" ]]; then
+    die "_ws_awg_normalize_params_json wrote output or tmp on malformed JSON"
+fi
+
+# _ws_load_any_auth: primary auth.env, p2p fallback, missing/empty errors
+la_dir="${stage_dir}/load_any_auth"
+create_directory "${la_dir}/primary" "${la_dir}/p2p_only/p2p" \
+    "${la_dir}/empty_tok" "${la_dir}/none"
+printf 'SESSION_AUTH_HASH=%s\nWS_IS_PREMIUM=1\n' \
+    "${SESSION_AUTH_HASH}" >"${la_dir}/primary/auth.env"
+printf 'SESSION_AUTH_HASH=%s\nWS_IS_PREMIUM=0\n' \
+    "${SESSION_AUTH_HASH}" >"${la_dir}/p2p_only/p2p/auth.env"
+printf 'SESSION_AUTH_HASH=\nWS_IS_PREMIUM=0\n' \
+    >"${la_dir}/empty_tok/auth.env"
+
+declare -A la_auth=()
+la_cmd=""
+_ws_load_any_auth "${la_dir}/primary" la_auth la_cmd
+_assert_eq "${SESSION_AUTH_HASH}" "${la_auth[SESSION_AUTH_HASH]}" \
+    "_ws_load_any_auth loads primary auth.env"
+_assert_eq "1" "${la_auth[WS_IS_PREMIUM]}" \
+    "_ws_load_any_auth loads primary WS_IS_PREMIUM"
+_assert_eq "gcm login" "${la_cmd}" \
+    "_ws_load_any_auth sets login_cmd for primary auth.env"
+
+la_auth=()
+_ws_load_any_auth "${la_dir}/primary" la_auth
+_assert_eq "${SESSION_AUTH_HASH}" "${la_auth[SESSION_AUTH_HASH]}" \
+    "_ws_load_any_auth works without optional login_cmd outvar"
+
+la_auth=()
+la_cmd=""
+_ws_load_any_auth "${la_dir}/p2p_only" la_auth la_cmd
+_assert_eq "${SESSION_AUTH_HASH}" "${la_auth[SESSION_AUTH_HASH]}" \
+    "_ws_load_any_auth falls back to p2p/auth.env"
+_assert_eq "gcm p2p login" "${la_cmd}" \
+    "_ws_load_any_auth sets login_cmd for p2p fallback"
+
+la_err_f="${la_dir}/err.txt"
+la_exp="Not logged in; run 'gcm login' or 'gcm p2p login'."
+if (_ws_load_any_auth "${la_dir}/none" la_auth la_cmd) 2>"${la_err_f}"; then
+    die "_ws_load_any_auth should fail when no auth.env exists"
+fi
+[[ "$(<"${la_err_f}")" == *"${la_exp}"* ]] ||
+    die "_ws_load_any_auth unexpected missing-auth error"
+
+if (_ws_load_any_auth "${la_dir}/empty_tok" la_auth la_cmd) \
+    2>"${la_err_f}"; then
+    die "_ws_load_any_auth should fail on empty SESSION_AUTH_HASH"
+fi
+[[ "$(<"${la_err_f}")" == *"${la_exp}"* ]] ||
+    die "_ws_load_any_auth unexpected empty-token error"
 
 # _ws_awg_apply_env_overrides and _ws_awg_validate_merged_preset
 declare -A st_preset=(

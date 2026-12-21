@@ -5,12 +5,22 @@
 readonly _GCM_WG_RECOVER_LOADED=1
 
 if [[ -z "${GCM_LIB_DIR:-}" ]]; then
-    _gcm_wgr_self="$(realpath "${BASH_SOURCE[0]}")"
-    GCM_LIB_DIR="${_gcm_wgr_self%/*}"
-    unset _gcm_wgr_self
+    _gcm_self="${BASH_SOURCE[0]}"
+    if [[ "${_gcm_self}" == /*/* && ! -L "${_gcm_self}" &&
+        "${_gcm_self}" != */../* && "${_gcm_self}" != */.. &&
+        "${_gcm_self}" != */./* && "${_gcm_self}" != */. &&
+        ! -L "${_gcm_self%/*}" ]]; then
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    else
+        _gcm_self="$(realpath "${_gcm_self}")"
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    fi
+    unset _gcm_self
 fi
-# shellcheck source=../lib/wg_link.sh
-source "${GCM_LIB_DIR}/wg_link.sh"
+if [[ -z "${_GCM_WG_LINK_LOADED:-}" ]]; then
+    # shellcheck source=../lib/wg_link.sh
+    source "${GCM_LIB_DIR}/wg_link.sh"
+fi
 
 declare -gA _GCM_RECOVER_CTX=()
 

@@ -470,6 +470,8 @@ MOCK_HS_FAIL=0
 MOCK_REMOVE_JSON_ON_HS=0
 
 # === Test 8: gcm app up/down/login/status help flags ===
+expected_login_usage='Usage: gcm app login <name>'
+expected_login_usage+=' [-f|--force-init] [-u|--username <user>]'
 for help_flag in --help -h help; do
     up_help="$(
         "${REPO_ROOT}/bin/gcm" app up "${help_flag}"
@@ -484,7 +486,7 @@ for help_flag in --help -h help; do
     login_help="$(
         "${REPO_ROOT}/bin/gcm" app login "${help_flag}"
     )"
-    _assert_eq "Usage: gcm app login <name> [options]" "${login_help}" \
+    _assert_eq "${expected_login_usage}" "${login_help}" \
         "gcm app login ${help_flag} prints usage"
     status_help="$(
         "${REPO_ROOT}/bin/gcm" app status "${help_flag}"
@@ -500,8 +502,10 @@ _assert_contains "${status_extra_err}" "Usage: gcm app status" \
     "gcm app status extra arg prints usage"
 
 rc=0
-("${REPO_ROOT}/bin/gcm" app login) >/dev/null 2>&1 || rc=$?
+login_missing_err="$("${REPO_ROOT}/bin/gcm" app login 2>&1)" || rc=$?
 _assert_eq 1 "${rc}" "gcm app login rejects missing name"
+_assert_contains "${login_missing_err}" "${expected_login_usage}" \
+    "gcm app login missing name prints usage"
 
 rc=0
 ("${REPO_ROOT}/bin/gcm" app login "bad name") >/dev/null 2>&1 || rc=$?

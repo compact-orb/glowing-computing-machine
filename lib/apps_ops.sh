@@ -5,9 +5,17 @@
 readonly _GCM_APPS_OPS_LOADED=1
 
 if [[ -z "${GCM_LIB_DIR:-}" ]]; then
-    _gcm_ao_self="$(realpath "${BASH_SOURCE[0]}")"
-    GCM_LIB_DIR="${_gcm_ao_self%/*}"
-    unset _gcm_ao_self
+    _gcm_self="${BASH_SOURCE[0]}"
+    if [[ "${_gcm_self}" == /*/* && ! -L "${_gcm_self}" &&
+        "${_gcm_self}" != */../* && "${_gcm_self}" != */.. &&
+        "${_gcm_self}" != */./* && "${_gcm_self}" != */. &&
+        ! -L "${_gcm_self%/*}" ]]; then
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    else
+        _gcm_self="$(realpath "${_gcm_self}")"
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    fi
+    unset _gcm_self
 fi
 if [[ -z "${_GCM_APPS_LIFECYCLE_LOADED:-}" ]]; then
     # shellcheck source=../lib/apps_lifecycle.sh
@@ -69,28 +77,59 @@ _app_restart_one() {
         "${name}" "${st_file}" "${pending_file}" "${apps_lock}"
 }
 
-_app_restart_reap_one() {
-    local -n _arr_pids="${1:?missing pids array}"
-    local -n _arr_map="${2:?missing pid map}"
-    local done_pid="" rc=0
-    wait -n -p done_pid "${_arr_pids[@]}" || rc=$?
-    if [[ -z "${done_pid}" ]]; then
-        _arr_pids=()
-        _GCM_APP_RESTART_PIDS=()
-        return 0
-    fi
-    local app_n="${_arr_map[${done_pid}]:-}"
-    unset "_arr_map[${done_pid}]"
+_app_restart_reap_pid() {
+    local -n _arp_pids="${1:?missing pids array}"
+    local -n _arp_map="${2:?missing pid map}"
+    local done_pid="${3:?missing pid}"
+    local rc=0
+    wait "${done_pid}" || rc=$?
+    local app_n="${_arp_map[${done_pid}]:-}"
+    unset "_arp_map[${done_pid}]"
     local -a next_pids=()
     local p
-    for p in "${_arr_pids[@]}"; do
+    for p in "${_arp_pids[@]}"; do
         [[ "${p}" == "${done_pid}" ]] || next_pids+=("${p}")
     done
-    _arr_pids=("${next_pids[@]}")
-    _GCM_APP_RESTART_PIDS=("${_arr_pids[@]}")
+    _arp_pids=("${next_pids[@]}")
+    _GCM_APP_RESTART_PIDS=("${_arp_pids[@]}")
     if ((rc != 0)) && [[ -n "${app_n}" ]]; then
         log_warn "Failed to restart app '${app_n}' (rc=${rc})."
     fi
+}
+
+_app_restart_reap_one() {
+    local -n _arr_pids="${1:?missing pids array}"
+    local _arr_map_name="${2:?missing pid map}"
+    local done_pid=""
+    if ((${#_arr_pids[@]} == 0)); then
+        _GCM_APP_RESTART_PIDS=()
+        return 0
+    fi
+    if ((${#_arr_pids[@]} == 1)) || [[ ! -r /proc/self/stat ]]; then
+        done_pid="${_arr_pids[0]}"
+    else
+        local p st rest p_state p_ppid
+        while [[ -z "${done_pid}" ]]; do
+            for p in "${_arr_pids[@]}"; do
+                st=""
+                if ! IFS= read -r st 2>/dev/null <"/proc/${p}/stat"; then
+                    done_pid="${p}"
+                    break
+                fi
+                rest="${st##*) }"
+                p_state=""
+                p_ppid=""
+                IFS=' ' read -r p_state p_ppid _ <<<"${rest}" || true
+                if [[ "${p_state}" == [ZXx] ||
+                    "${p_ppid}" != "${BASHPID}" ]]; then
+                    done_pid="${p}"
+                    break
+                fi
+            done
+            [[ -n "${done_pid}" ]] || sleep 0.05
+        done
+    fi
+    _app_restart_reap_pid "$1" "${_arr_map_name}" "${done_pid}"
 }
 
 _app_restart_batch() {
@@ -125,7 +164,7 @@ _app_restart_batch() {
     done
 
     while ((${#active_pids[@]} > 0)); do
-        _app_restart_reap_one active_pids pid_to_app
+        _app_restart_reap_pid active_pids pid_to_app "${active_pids[0]}"
     done
 
     _GCM_APP_RESTART_PIDS=()
@@ -306,7 +345,9 @@ gcm_cmd_app() {
         with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" _app_down "$1"
         ;;
     login)
-        (($# >= 1)) || die "Usage: gcm app login <name> [options]"
+        (($# >= 1)) || die \
+            "Usage: gcm app login <name>" \
+            "[-f|--force-init] [-u|--username <user>]"
         _app_login "$@"
         ;;
     logout)
