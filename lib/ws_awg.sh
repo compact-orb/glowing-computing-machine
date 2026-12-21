@@ -312,6 +312,15 @@ ws_prefetch_awg_presets() {
         "${allow_reuse}"
 }
 
+declare -a _GCM_WS_PREFETCH_PIDS=()
+
+_ws_prefetch_tunnel_cleanup() {
+    ((${#_GCM_WS_PREFETCH_PIDS[@]} > 0)) || return 0
+    local -a _wpt_pids=("${_GCM_WS_PREFETCH_PIDS[@]}")
+    _GCM_WS_PREFETCH_PIDS=()
+    _ws_terminate_pids "${_wpt_pids[@]}"
+}
+
 ws_prefetch_tunnel_api() {
     local session_hash="${1:?missing session hash}"
     local inv_dir="${2:?missing inventory dir}"
@@ -324,14 +333,21 @@ ws_prefetch_tunnel_api() {
     local extra_pid="${9:-}"
     local login_cmd="${10:-gcm login}"
 
-    local inv_pid="" init_pid="" awg_pid=""
+    local inv_pid="" init_pid="" awg_pid="" prefetch_trap=""
     local inv_rc=0 init_rc=0 awg_rc=0 extra_rc=0
+
+    _GCM_WS_PREFETCH_PIDS=()
+    if [[ -n "${extra_pid}" ]]; then
+        _GCM_WS_PREFETCH_PIDS+=("${extra_pid}")
+    fi
+    gcm_push_trap "_ws_prefetch_tunnel_cleanup" prefetch_trap
 
     (
         gcm_init_traps
         ws_fetch_inventory_dir "${session_hash}" "${inv_dir}" "${login_cmd}"
     ) &
     inv_pid=$!
+    _GCM_WS_PREFETCH_PIDS+=("${inv_pid}")
 
     (
         gcm_init_traps
@@ -339,6 +355,7 @@ ws_prefetch_tunnel_api() {
             "${init_out}" "${login_cmd}"
     ) &
     init_pid=$!
+    _GCM_WS_PREFETCH_PIDS+=("${init_pid}")
 
     if [[ -n "${state_dir}" && -n "${awg_presets_out}" &&
         -n "${awg_meta_out}" ]] &&
@@ -349,16 +366,24 @@ ws_prefetch_tunnel_api() {
                 "${awg_presets_out}" "${awg_meta_out}" 1
         ) &
         awg_pid=$!
+        _GCM_WS_PREFETCH_PIDS+=("${awg_pid}")
     fi
 
     wait "${inv_pid}" || inv_rc=$?
+    _ws_pid_list_remove _GCM_WS_PREFETCH_PIDS "${inv_pid}"
     wait "${init_pid}" || init_rc=$?
+    _ws_pid_list_remove _GCM_WS_PREFETCH_PIDS "${init_pid}"
     if [[ -n "${awg_pid}" ]]; then
         wait "${awg_pid}" || awg_rc=$?
+        _ws_pid_list_remove _GCM_WS_PREFETCH_PIDS "${awg_pid}"
     fi
     if [[ -n "${extra_pid}" ]]; then
         wait "${extra_pid}" || extra_rc=$?
+        _ws_pid_list_remove _GCM_WS_PREFETCH_PIDS "${extra_pid}"
     fi
+
+    _GCM_WS_PREFETCH_PIDS=()
+    gcm_disarm_trap "${prefetch_trap}"
 
     ((inv_rc == 0)) || return "${inv_rc}"
     ((init_rc == 0)) || return "${init_rc}"
