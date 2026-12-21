@@ -91,9 +91,10 @@ for app_mod in apps_state.sh apps_nft.sh apps_lifecycle.sh apps_ops.sh \
     apps_pf.sh; do
     _assert_mode "${destdir}${libdir}/${app_mod}" "644" "lib/${app_mod}"
 done
-_assert_mode "${destdir}${libdir}/p2p_sync.sh" "644" "lib/p2p_sync.sh"
-_assert_mode "${destdir}${libdir}/p2p_lifecycle.sh" "644" \
-    "lib/p2p_lifecycle.sh"
+for p2p_mod in p2p_sync.sh p2p_api.sh p2p_endpoint.sh p2p_lifecycle.sh \
+    p2p_control.sh; do
+    _assert_mode "${destdir}${libdir}/${p2p_mod}" "644" "lib/${p2p_mod}"
+done
 _assert_missing "${destdir}${libdir}/test_helpers.sh" \
     "test_helpers.sh not installed into LIBDIR"
 _assert_missing "${destdir}${libdir}/test_stubs.sh" \

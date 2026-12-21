@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Compatibility facade loading P2P SSE sync and P2P CLI lifecycle modules.
+# Compatibility facade loading P2P sync, API, and CLI lifecycle modules.
 
 [[ -n "${_GCM_P2P_CONTROL_LOADED:-}" ]] && return 0
 readonly _GCM_P2P_CONTROL_LOADED=1
@@ -11,5 +11,7 @@ if [[ -z "${GCM_LIB_DIR:-}" ]]; then
 fi
 # shellcheck source=../lib/p2p_sync.sh
 source "${GCM_LIB_DIR}/p2p_sync.sh"
+# shellcheck source=../lib/p2p_api.sh
+source "${GCM_LIB_DIR}/p2p_api.sh"
 # shellcheck source=../lib/p2p_lifecycle.sh
 source "${GCM_LIB_DIR}/p2p_lifecycle.sh"

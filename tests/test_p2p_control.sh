@@ -790,20 +790,40 @@ if max_bytes > 0:
 PY
     }
 
-    # 8a) _p2p_die_http_error with JSON OSC payload.
-    json_f="${san_dir}/err.json"
-    printf '%s%s\n' \
-        '{"error":"err_code","message":' \
-        '"err\u001b]0;INERT_TITLE_MARKER\u0007tail"}' >"${json_f}"
-    if (_p2p_die_http_error "Register" "500" "req-1" "${json_f}") \
-        2>"${err_f}"; then
-        die "Expected _p2p_die_http_error (JSON) to exit non-zero"
-    fi
+    # 8a) _p2p_post_json with JSON OSC payload.
+    (
+        _p2p_http_post() {
+            local out_body="$5" out_hdrs="$6"
+            printf 'HTTP/1.1 500 Internal Server Error\r\n' >"${out_hdrs}"
+            printf 'X-Request-Id: req-1\r\n\r\n' >>"${out_hdrs}"
+            printf '%s%s\n' \
+                '{"error":"err\u001b]0;INERT_TITLE_MARKER\u0007code",' \
+                '"message":"err\u001b]0;INERT_TITLE_MARKER\u0007tail"}' \
+                >"${out_body}"
+            return 0
+        }
+        declare -A san_res=()
+        _p2p_post_json san_res "http://127.0.0.1:1/v1/register" \
+            "ctrl" "tok" '{}'
+        _assert_eq "500" "${san_res["http_code"]}" \
+            "_p2p_post_json JSON OSC http_code"
+        _assert_eq "req-1" "${san_res["req_id"]}" \
+            "_p2p_post_json JSON OSC req_id"
+        _assert_eq "errcode" "${san_res["err_code"]}" \
+            "_p2p_post_json JSON OSC err_code"
+        _assert_eq "errtail" "${san_res["err_msg"]}" \
+            "_p2p_post_json JSON OSC err_msg"
+        _assert_eq "errtail" "${san_res["err_json"]}" \
+            "_p2p_post_json JSON OSC err_json"
+        printf 'Register failed (HTTP %s, id=%s): %s\n' \
+            "${san_res["http_code"]}" "${san_res["req_id"]}" \
+            "${san_res["err_detail"]}" >"${err_f}"
+    )
     _assert_p2p_clean "${err_f}" \
         "Register failed (HTTP 500, id=req-1): errtail" \
-        "_p2p_die_http_error JSON OSC"
+        "_p2p_post_json JSON OSC"
 
-    # 8b) _p2p_die_http_error with oversized non-JSON HTML + OSC/CSI/newlines.
+    # 8b) _p2p_post_json with oversized non-JSON HTML + OSC/CSI/newlines.
     html_f="${san_dir}/err.html"
     python3 - "${html_f}" <<'PY'
 import sys
@@ -817,13 +837,32 @@ body = (
 with open(sys.argv[1], "wb") as fh:
     fh.write(body.encode("utf-8"))
 PY
-    if (_p2p_die_http_error "Register" "502" "req-2" "${html_f}") \
-        2>"${err_f}"; then
-        die "Expected _p2p_die_http_error (HTML) to exit non-zero"
-    fi
+    (
+        _p2p_http_post() {
+            local out_body="$5" out_hdrs="$6"
+            printf 'HTTP/1.1 502 Bad Gateway\r\n' >"${out_hdrs}"
+            printf 'X-Request-Id: req-2\r\n\r\n' >>"${out_hdrs}"
+            cat "${html_f}" >"${out_body}"
+            return 0
+        }
+        declare -A san_res=()
+        _p2p_post_json san_res "http://127.0.0.1:1/v1/register" \
+            "ctrl" "tok" '{}'
+        _assert_eq "502" "${san_res["http_code"]}" \
+            "_p2p_post_json HTML OSC http_code"
+        _assert_eq "unknown" "${san_res["err_code"]}" \
+            "_p2p_post_json HTML OSC err_code"
+        _assert_eq "" "${san_res["err_msg"]}" \
+            "_p2p_post_json HTML OSC err_msg"
+        _assert_eq "error" "${san_res["err_json"]}" \
+            "_p2p_post_json HTML OSC err_json"
+        printf 'Register failed (HTTP %s, id=%s): %s\n' \
+            "${san_res["http_code"]}" "${san_res["req_id"]}" \
+            "${san_res["err_detail"]}" >"${err_f}"
+    )
     _assert_p2p_clean "${err_f}" \
         "Register failed (HTTP 502, id=req-2): <html> <body>502 Bad Gateway" \
-        "_p2p_die_http_error HTML OSC" 380
+        "_p2p_post_json HTML OSC" 380
 
     # 8c) p2p_publish_endpoint & _p2p_unregister_impl with HTTP 500 OSC JSON.
     san_port_f="${san_dir}/port"
@@ -1207,8 +1246,36 @@ EOF
         declare -F p2p_sync_loop >/dev/null
         declare -F _p2p_cmd_sync >/dev/null
         [[ -z "${_GCM_WS_API_LOADED:-}" ]]
+        [[ -z "${_GCM_P2P_API_LOADED:-}" ]]
         [[ -z "${_GCM_P2P_LIFECYCLE_LOADED:-}" ]]
         [[ -z "${_GCM_NETNS_WG_LOADED:-}" ]]
+    ' _ "${REPO_ROOT}"
+
+    # Isolated sourcing of lib/p2p_api.sh loads only common, config, p2p_sync.
+    bash -euo pipefail -c '
+        source "$1/lib/p2p_api.sh"
+        for fn in _p2p_is_valid_unicast_ipv4 p2p_ensure_direct_port \
+            _p2p_post_json p2p_publish_endpoint; do
+            declare -F "${fn}" >/dev/null
+        done
+        [[ "${_GCM_P2P_API_LOADED:-}" == "1" ]]
+        [[ "${_GCM_P2P_SYNC_LOADED:-}" == "1" ]]
+        [[ -z "${_GCM_P2P_ENDPOINT_LOADED:-}" ]]
+        [[ -z "${_GCM_WG_LINK_LOADED:-}" ]]
+        [[ -z "${_GCM_WS_API_LOADED:-}" ]]
+        [[ -z "${_GCM_P2P_LIFECYCLE_LOADED:-}" ]]
+    ' _ "${REPO_ROOT}"
+
+    # Isolated sourcing of lib/p2p_endpoint.sh loads p2p_api without lifecycle.
+    bash -euo pipefail -c '
+        source "$1/lib/p2p_endpoint.sh"
+        for fn in _p2p_sync_endpoint p2p_ensure_direct_port \
+            _p2p_is_valid_unicast_ipv4 p2p_publish_endpoint; do
+            declare -F "${fn}" >/dev/null
+        done
+        [[ "${_GCM_P2P_ENDPOINT_LOADED:-}" == "1" ]]
+        [[ "${_GCM_P2P_API_LOADED:-}" == "1" ]]
+        [[ -z "${_GCM_P2P_LIFECYCLE_LOADED:-}" ]]
     ' _ "${REPO_ROOT}"
 
     # Isolated sourcing of lib/p2p_lifecycle.sh loads host dependencies
