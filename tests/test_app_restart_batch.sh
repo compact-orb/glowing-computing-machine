@@ -5,7 +5,7 @@ IFS=$'\n\t'
 # shellcheck source=./test_helpers.sh
 source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 
-tmp_dir=""
+tmp_dir="" stub_bin=""
 test_init_sandbox
 
 # 16. _app_restart_batch reaps immediate-exit, mixed-failure, and SIGKILLed
@@ -90,5 +90,89 @@ while IFS= read -r rt_wpid; do
     fi
 done <"${rt_pids_f}"
 printf 'PASS: SIGTERM during _app_restart_batch terminates all workers.\n'
+
+# 18. SIGTERM during _app_restart_batch terminates workers running a
+#     synchronous foreground external sleep (no exec, no interruptible sleep)
+#     and runs outer teardown promptly with zero surviving child processes.
+fg_real_sleep="$(command -v sleep)"
+cat >"${stub_bin}/sleep" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=\$'\n\t'
+if [[ -n "\${CHILD_PIDS_FILE:-}" && "\${1:-}" == "30" ]]; then
+    printf '%s\n' "\$\$" >>"\${CHILD_PIDS_FILE}"
+fi
+exec "${fg_real_sleep}" "\$@"
+EOF
+chmod 0755 "${stub_bin}/sleep"
+
+fg_worker_pids="${tmp_dir}/fg_workers.pids"
+fg_child_pids="${tmp_dir}/fg_children.pids"
+fg_teardown_f="${tmp_dir}/fg_teardown.log"
+: >"${fg_worker_pids}"
+: >"${fg_child_pids}"
+: >"${fg_teardown_f}"
+
+PATH="${stub_bin}:${PATH}" \
+    CHILD_PIDS_FILE="${fg_child_pids}" \
+    bash -c '
+    set -euo pipefail
+    IFS=$'\''\n\t'\''
+    repo="$1"
+    wpids_f="$2"
+    td_f="$3"
+    source "${repo}/lib/common.sh"
+    source "${repo}/lib/apps_ops.sh"
+    gcm_init_traps
+    gcm_push_trap "printf '\''outer_teardown\n'\'' >>\"${td_f}\""
+    _app_restart_one() {
+        printf "%s\n" "${BASHPID}" >>"${wpids_f}"
+        sleep 30
+    }
+    GCM_APP_RESTART_CONCURRENCY=3 \
+        _app_restart_batch fg1 fg2 fg3 fg4
+' _ "${REPO_ROOT}" "${fg_worker_pids}" "${fg_teardown_f}" >/dev/null 2>&1 &
+p_fg="$!"
+
+for ((_i = 0; _i < 100; _i++)); do
+    if (($(wc -l <"${fg_worker_pids}") >= 3)) &&
+        (($(wc -l <"${fg_child_pids}") >= 3)); then
+        break
+    fi
+    "${fg_real_sleep}" 0.05
+done
+_assert_eq "3" "$(wc -l <"${fg_worker_pids}")" \
+    "3 foreground-sleep workers started before SIGTERM"
+_assert_eq "3" "$(wc -l <"${fg_child_pids}")" \
+    "3 foreground sleep child processes started before SIGTERM"
+
+fg_start_ms="$(_now_ms)"
+kill -TERM "${p_fg}"
+fg_rc=0
+wait "${p_fg}" || fg_rc=$?
+fg_end_ms="$(_now_ms)"
+fg_elapsed_ms=$((fg_end_ms - fg_start_ms))
+
+_assert_eq "143" "${fg_rc}" "foreground-sleep batch SIGTERM exit code"
+if ((fg_elapsed_ms >= 2000)); then
+    die "foreground-sleep batch SIGTERM stalled ${fg_elapsed_ms}ms (<2000ms)"
+fi
+_assert_eq "outer_teardown" "$(<"${fg_teardown_f}")" \
+    "outer teardown ran after foreground-sleep batch SIGTERM"
+
+for fg_pid_list in "${fg_worker_pids}" "${fg_child_pids}"; do
+    while IFS= read -r fg_pid; do
+        [[ -n "${fg_pid}" ]] || continue
+        for ((_i = 0; _i < 40; _i++)); do
+            kill -0 "${fg_pid}" 2>/dev/null || break
+            "${fg_real_sleep}" 0.05
+        done
+        if kill -0 "${fg_pid}" 2>/dev/null; then
+            kill -KILL "${fg_pid}" 2>/dev/null || true
+            die "PID ${fg_pid} from ${fg_pid_list} survived SIGTERM"
+        fi
+    done <"${fg_pid_list}"
+done
+printf 'PASS: SIGTERM terminates foreground-sleep workers and children.\n'
 
 printf 'All test_app_restart_batch.sh tests passed.\n'

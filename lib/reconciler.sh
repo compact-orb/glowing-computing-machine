@@ -50,7 +50,7 @@ _reconcile_p2p_init_cleanup() {
     [[ -n "${_GCM_RECONCILE_P2P_INIT_PID}" ]] || return 0
     local _rpic_pid="${_GCM_RECONCILE_P2P_INIT_PID}"
     _GCM_RECONCILE_P2P_INIT_PID=""
-    _ws_terminate_pids "${_rpic_pid}"
+    gcm_terminate_pids "${_rpic_pid}"
 }
 
 # Fetch and configure ws-inet device using shared ws_provision helpers.
@@ -687,7 +687,7 @@ gcm_cmd_connect() {
             "to stop."
         while true; do
             gcm_interruptible_sleep 45
-            local rc=0 delta_pid="" delta_trap="" delta_cleanup=""
+            local rc=0 delta_pid="" delta_trap=""
             # Run delta in a backgrounded subshell and wait on delta_pid so
             # Bash preserves set -e inside it; gcm_init_traps resets inherited
             # parent traps while the parent LIFO trap reaps delta_pid on exit.
@@ -698,13 +698,10 @@ gcm_cmd_connect() {
             delta_pid="$!"
             [[ "${delta_pid}" =~ ^[0-9]+$ ]] ||
                 die "Invalid delta PID '${delta_pid}'."
-            delta_cleanup="kill -TERM ${delta_pid} 2>/dev/null || true; "
-            delta_cleanup+="wait ${delta_pid} 2>/dev/null || true"
-            gcm_push_trap "${delta_cleanup}" delta_trap
+            gcm_push_trap "gcm_terminate_pids ${delta_pid}" delta_trap
             wait "${delta_pid}" || rc=$?
             if ((rc != 0)); then
-                kill -TERM "${delta_pid}" 2>/dev/null || true
-                wait "${delta_pid}" 2>/dev/null || true
+                gcm_terminate_pids "${delta_pid}"
             fi
             gcm_disarm_trap "${delta_trap}"
             ((rc == 0)) || log_warn "Foreground delta failed; will retry."
