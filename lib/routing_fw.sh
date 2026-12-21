@@ -13,6 +13,10 @@ fi
 source "${GCM_LIB_DIR}/unbound_dns.sh"
 
 readonly GCM_NFT_TABLE="inet gcm"
+readonly GCM_APP_IF_PREFIX="vp_"
+readonly GCM_APP_SUBNET="169.254.240.0/22"
+# shellcheck disable=SC2034
+readonly GCM_APP_SUBNET_PREFIX="169.254.240"
 # Rule priorities: 50=DNS/10.255.255/24, 100-101=P2P, 200=main non-default,
 # 300-301=excludes, 500-501=fwmark bypass, 600=catchall.
 readonly -a GCM_RULE_PREFS=(50 100 101 200 300 301 500 501 600)
@@ -116,51 +120,55 @@ _join_nft_elements() {
 }
 
 _nft_add_chain() {
-    local name="$1"
-    local spec="${2:-}"
+    local table="$1"
+    local name="$2"
+    local spec="${3:-}"
     if [[ -n "${spec}" ]]; then
-        printf 'add chain %s %s { %s }\n' "${GCM_NFT_TABLE}" "${name}" "${spec}"
+        printf 'add chain %s %s { %s }\n' "${table}" "${name}" "${spec}"
     else
-        printf 'add chain %s %s\n' "${GCM_NFT_TABLE}" "${name}"
+        printf 'add chain %s %s\n' "${table}" "${name}"
     fi
-    printf 'flush chain %s %s\n' "${GCM_NFT_TABLE}" "${name}"
+    printf 'flush chain %s %s\n' "${table}" "${name}"
 }
 
 _nft_rule() {
-    local chain="$1"
-    shift
+    local table="$1"
+    local chain="$2"
+    shift 2
     local IFS=' '
-    printf 'add rule %s %s %s\n' "${GCM_NFT_TABLE}" "${chain}" "$*"
+    printf 'add rule %s %s %s\n' "${table}" "${chain}" "$*"
 }
 
 _fw_emit_dns_guard_rules() {
-    local dns_mode="$1"
-    local has_v6="$2"
-    local has_d4="$3"
-    local has_d6="$4"
+    local table="$1"
+    local dns_mode="$2"
+    local has_v6="$3"
+    local has_d4="$4"
+    local has_d6="$5"
     # Block non-loopback :53/:853 before conntrack established/related so
     # pre-existing flows or direct plaintext queries cannot leak.
-    _nft_rule dns_guard 'oifname "lo" counter accept'
-    _nft_rule dns_guard \
-        'oifname "vp_*" ip daddr 169.254.240.0/22 counter accept'
+    _nft_rule "${table}" dns_guard 'oifname "lo" counter accept'
+    _nft_rule "${table}" dns_guard \
+        "oifname \"${GCM_APP_IF_PREFIX}*\" ip daddr ${GCM_APP_SUBNET}" \
+        'counter accept'
     if [[ "${dns_mode}" == "dot" ]] &&
         ((has_d4 > 0 || (has_v6 == 1 && has_d6 > 0))); then
         if ((has_d4 > 0)); then
-            _nft_rule dns_guard \
+            _nft_rule "${table}" dns_guard \
                 'oifname "ws-inet" ip daddr @dns_upstreams_v4' \
                 'tcp dport 853 counter accept'
         fi
         if ((has_v6 == 1 && has_d6 > 0)); then
-            _nft_rule dns_guard \
+            _nft_rule "${table}" dns_guard \
                 'oifname "ws-inet" ip6 daddr @dns_upstreams_v6' \
                 'tcp dport 853 counter accept'
         fi
     else
-        _nft_rule dns_guard \
+        _nft_rule "${table}" dns_guard \
             'oifname "ws-inet" ip daddr 10.255.255.0/24' \
             'meta l4proto { tcp, udp } th dport 53 counter accept'
     fi
-    _nft_rule dns_guard \
+    _nft_rule "${table}" dns_guard \
         'meta l4proto { tcp, udp } th dport { 53, 853 } counter drop'
 }
 
@@ -197,10 +205,228 @@ fw_sync_dns_guard() {
         [[ -n "${d6_str}" ]] &&
             printf 'add element %s dns_upstreams_v6 %s\n' \
                 "${GCM_NFT_TABLE}" "${d6_str}"
-        _fw_emit_dns_guard_rules "${dns_mode}" "${has_v6}" \
+        _fw_emit_dns_guard_rules "${GCM_NFT_TABLE}" "${dns_mode}" "${has_v6}" \
             "${#dns4[@]}" "${#dns6[@]}"
     } | _run_nft -f -
     _gcm_fp_write "dns_guard" "${fp}"
+}
+
+_fw_emit_sets() {
+    local table="$1"
+    local ex4_str="$2" ex6_str="$3" d4_str="$4" d6_str="$5" api_str="$6"
+    local s_ex4="add set ${table} excludes_v4"
+    local s_ex6="add set ${table} excludes_v6"
+    printf '%s\n' \
+        "add table ${table}" \
+        "${s_ex4} { type ipv4_addr; flags interval; auto-merge; }" \
+        "flush set ${table} excludes_v4" \
+        "${s_ex6} { type ipv6_addr; flags interval; auto-merge; }" \
+        "flush set ${table} excludes_v6" \
+        "add set ${table} dns_upstreams_v4 { type ipv4_addr; }" \
+        "flush set ${table} dns_upstreams_v4" \
+        "add set ${table} dns_upstreams_v6 { type ipv6_addr; }" \
+        "flush set ${table} dns_upstreams_v6" \
+        "add set ${table} api_ips { type ipv4_addr; }" \
+        "flush set ${table} api_ips"
+    if [[ -n "${ex4_str}" ]]; then
+        printf 'add element %s excludes_v4 %s\n' "${table}" "${ex4_str}"
+    fi
+    if [[ -n "${ex6_str}" ]]; then
+        printf 'add element %s excludes_v6 %s\n' "${table}" "${ex6_str}"
+    fi
+    if [[ -n "${d4_str}" ]]; then
+        printf 'add element %s dns_upstreams_v4 %s\n' "${table}" "${d4_str}"
+    fi
+    if [[ -n "${d6_str}" ]]; then
+        printf 'add element %s dns_upstreams_v6 %s\n' "${table}" "${d6_str}"
+    fi
+    if [[ -n "${api_str}" ]]; then
+        printf 'add element %s api_ips %s\n' "${table}" "${api_str}"
+    fi
+}
+
+_fw_emit_chains() {
+    local table="$1"
+    _nft_add_chain "${table}" wg_raw_pre \
+        "type filter hook prerouting priority -300;"
+    _nft_add_chain "${table}" wg_mangle_post \
+        "type filter hook postrouting priority -150;"
+    _nft_add_chain "${table}" wg_mangle_pre \
+        "type filter hook prerouting priority -150;"
+    _nft_add_chain "${table}" dns_guard \
+        "type filter hook output priority -25; policy accept;"
+    _nft_add_chain "${table}" input \
+        "type filter hook input priority -10; policy drop;"
+    _nft_add_chain "${table}" output \
+        "type filter hook output priority -10; policy drop;"
+    _nft_add_chain "${table}" forward \
+        "type filter hook forward priority -10; policy accept;"
+}
+
+_fw_emit_forward_rules() {
+    local table="$1"
+    _nft_rule "${table}" forward 'ct state established,related counter accept'
+    _nft_rule "${table}" forward \
+        'tcp flags syn tcp option maxseg size set rt mtu'
+    _nft_rule "${table}" forward \
+        "iifname \"wg-p2p\" oifname \"${GCM_APP_IF_PREFIX}*\"" \
+        "ip saddr ${P2P_SUBNET} counter accept"
+    _nft_rule "${table}" forward \
+        "iifname \"${GCM_APP_IF_PREFIX}*\" oifname \"wg-p2p\"" \
+        "ip daddr ${P2P_SUBNET} counter accept"
+    _nft_rule "${table}" forward 'iifname { "ws-inet", "wg-p2p" } counter drop'
+    _nft_rule "${table}" forward 'oifname { "ws-inet", "wg-p2p" } counter drop'
+}
+
+_fw_emit_raw_mangle_rules() {
+    local table="$1"
+    local ws_inet_v4="$2" ws_inet_v6="$3" wg_p2p_v4="$4"
+    if [[ -n "${ws_inet_v4}" ]]; then
+        _nft_rule "${table}" wg_raw_pre \
+            "iifname != \"ws-inet\" ip daddr ${ws_inet_v4}" \
+            "fib saddr type != local counter drop"
+    fi
+    if [[ -n "${ws_inet_v6}" ]]; then
+        _nft_rule "${table}" wg_raw_pre \
+            "iifname != \"ws-inet\" ip6 daddr ${ws_inet_v6}" \
+            "fib saddr type != local counter drop"
+    fi
+    if [[ -n "${wg_p2p_v4}" ]]; then
+        _nft_rule "${table}" wg_raw_pre \
+            "iifname != \"wg-p2p\" ip daddr ${wg_p2p_v4}" \
+            "fib saddr type != local counter drop"
+    fi
+
+    _nft_rule "${table}" wg_mangle_post \
+        "meta l4proto udp meta mark & 0xfff00 == 0x51800" \
+        "ct mark set meta mark"
+    _nft_rule "${table}" wg_mangle_pre \
+        "meta l4proto udp ct mark & 0xfff00 == 0x51800" \
+        "meta mark set ct mark"
+}
+
+_fw_emit_lan_bypass_rules() {
+    local table="$1" chain="$2" if_dir="$3" addr_dir="$4" rfc1918_v4="$5"
+    ((ALLOW_LAN_BYPASS == 1)) || return 0
+    _nft_rule "${table}" "${chain}" \
+        "${if_dir} != \"ws-inet\" ip ${addr_dir} 10.255.255.0/24 counter drop"
+    _nft_rule "${table}" "${chain}" \
+        "${if_dir} != \"ws-inet\" ip daddr 224.0.0.251 udp dport 5353" \
+        'counter accept'
+    _nft_rule "${table}" "${chain}" \
+        "${if_dir} != \"ws-inet\" ip6 daddr ff02::fb udp dport 5353" \
+        'counter accept'
+    _nft_rule "${table}" "${chain}" \
+        "${if_dir} != \"ws-inet\" ip ${addr_dir} ${rfc1918_v4} counter accept"
+    _nft_rule "${table}" "${chain}" \
+        "${if_dir} != \"ws-inet\" ip6 ${addr_dir}" \
+        '{ fc00::/7, fe80::/10, ff00::/8 } counter accept'
+}
+
+_fw_emit_input_rules() {
+    local table="$1" ws_inet_v6="$2" rfc1918_v4="$3"
+    local nd_in="nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert"
+    local mld_types="mld-listener-query, mld-listener-report"
+    local icmp_in="{ ${nd_in}, ${mld_types}, mld2-listener-report }"
+
+    _nft_rule "${table}" input 'iifname "lo" counter accept'
+    _nft_rule "${table}" input \
+        'icmp type destination-unreachable icmp code frag-needed' \
+        'counter accept'
+    _nft_rule "${table}" input \
+        'meta nfproto ipv6 icmpv6 type packet-too-big counter accept'
+    _nft_rule "${table}" input \
+        "iifname \"${GCM_APP_IF_PREFIX}*\" ip saddr ${GCM_APP_SUBNET}" \
+        'ct state established,related counter accept'
+    _nft_rule "${table}" input \
+        "iifname \"${GCM_APP_IF_PREFIX}*\" ip saddr ${GCM_APP_SUBNET}" \
+        "ip daddr ${P2P_SUBNET} counter accept"
+    _nft_rule "${table}" input \
+        'iifname "ws-inet" ip saddr 10.255.255.0/24 counter accept'
+    _nft_rule "${table}" input \
+        "iifname \"ws-inet\" ip saddr ${rfc1918_v4} counter drop"
+    _nft_rule "${table}" input \
+        'iifname "ws-inet" ip6 saddr { fc00::/7, ff00::/8 } counter drop'
+    _nft_rule "${table}" input 'ct state established,related counter accept'
+    _nft_rule "${table}" input \
+        'iifname "ws-inet" meta nfproto ipv4 counter accept'
+    if [[ -n "${ws_inet_v6}" ]]; then
+        _nft_rule "${table}" input \
+            'iifname "ws-inet" meta nfproto ipv6 counter accept'
+        _nft_rule "${table}" input \
+            'iifname "ws-inet" icmpv6 type { 1, 2, 3, 4 } counter accept'
+    fi
+    _nft_rule "${table}" input 'iifname "wg-p2p" counter accept'
+    _nft_rule "${table}" input \
+        'meta nfproto ipv4 udp sport 67 udp dport 68 counter accept'
+    _nft_rule "${table}" input \
+        'meta nfproto ipv6 udp sport 547 udp dport 546 counter accept'
+    _nft_rule "${table}" input \
+        "ip6 saddr fe80::/10 meta l4proto ipv6-icmp" \
+        "icmpv6 type ${icmp_in} counter accept"
+    _nft_rule "${table}" input \
+        'iifname != "ws-inet" ip saddr @excludes_v4 counter accept'
+    _nft_rule "${table}" input \
+        'iifname != "ws-inet" ip6 saddr @excludes_v6 counter accept'
+    _fw_emit_lan_bypass_rules "${table}" input iifname saddr "${rfc1918_v4}"
+}
+
+_fw_emit_output_rules() {
+    local table="$1" ws_inet_v6="$2" api_port="$3" rfc1918_v4="$4"
+    local mld_types="mld-listener-query, mld-listener-report"
+    local nd_out="nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert"
+    local icmp_out="{ ${nd_out}, ${mld_types}, mld2-listener-report }"
+
+    _nft_rule "${table}" output \
+        'tcp flags syn tcp option maxseg size set rt mtu'
+    _nft_rule "${table}" output 'oifname "lo" counter accept'
+    _nft_rule "${table}" output \
+        "oifname \"${GCM_APP_IF_PREFIX}*\" ip daddr ${GCM_APP_SUBNET}" \
+        'counter accept'
+    _nft_rule "${table}" output \
+        'oifname "ws-inet" ip daddr 10.255.255.0/24 counter accept'
+    _nft_rule "${table}" output \
+        "oifname \"ws-inet\" ip daddr ${rfc1918_v4} counter drop"
+    _nft_rule "${table}" output \
+        'oifname "ws-inet" ip6 daddr { fc00::/7, ff00::/8 } counter drop'
+    if [[ -n "${ws_inet_v6}" ]]; then
+        _nft_rule "${table}" output \
+            'oifname { "ws-inet", "wg-p2p" } ct state' \
+            'established,related counter accept'
+    else
+        _nft_rule "${table}" output \
+            'oifname { "ws-inet", "wg-p2p" } meta nfproto ipv4' \
+            'ct state established,related counter accept'
+    fi
+    _nft_rule "${table}" output \
+        "ip daddr ${P2P_SUBNET} oifname != \"wg-p2p\" counter drop"
+    _nft_rule "${table}" output \
+        "oifname \"wg-p2p\" ip daddr ${P2P_SUBNET} counter accept"
+    _nft_rule "${table}" output \
+        'oifname "ws-inet" meta nfproto ipv4 counter accept'
+    if [[ -n "${ws_inet_v6}" ]]; then
+        _nft_rule "${table}" output \
+            'oifname "ws-inet" meta nfproto ipv6 counter accept'
+    fi
+    _nft_rule "${table}" output \
+        'oifname != "ws-inet" meta l4proto { tcp, udp }' \
+        'th dport { 137, 138, 5355 } counter drop'
+    _nft_rule "${table}" output \
+        'meta nfproto ipv4 udp sport 68 udp dport 67 counter accept'
+    _nft_rule "${table}" output \
+        'meta nfproto ipv6 udp sport 546 udp dport 547 counter accept'
+    _nft_rule "${table}" output \
+        "ip6 daddr { fe80::/10, ff02::/16 } meta l4proto ipv6-icmp" \
+        "icmpv6 type ${icmp_out} counter accept"
+    _nft_rule "${table}" output \
+        'meta l4proto udp meta mark & 0xfff00 == 0x51800 counter accept'
+    _nft_rule "${table}" output \
+        "meta skuid 0 ip daddr @api_ips tcp dport ${api_port} counter accept"
+    _nft_rule "${table}" output \
+        'oifname != "ws-inet" ip daddr @excludes_v4 counter accept'
+    _nft_rule "${table}" output \
+        'oifname != "ws-inet" ip6 daddr @excludes_v6 counter accept'
+    _fw_emit_lan_bypass_rules "${table}" output oifname daddr "${rfc1918_v4}"
 }
 
 fw_render_ruleset() {
@@ -241,203 +467,22 @@ fw_render_ruleset() {
     _join_nft_elements d4_str "${dns4[@]}"
     _join_nft_elements d6_str "${dns6[@]}"
 
-    local s_ex4="add set ${GCM_NFT_TABLE} excludes_v4"
-    local s_ex6="add set ${GCM_NFT_TABLE} excludes_v6"
-    printf '%s\n' \
-        "add table ${GCM_NFT_TABLE}" \
-        "${s_ex4} { type ipv4_addr; flags interval; auto-merge; }" \
-        "flush set ${GCM_NFT_TABLE} excludes_v4" \
-        "${s_ex6} { type ipv6_addr; flags interval; auto-merge; }" \
-        "flush set ${GCM_NFT_TABLE} excludes_v6" \
-        "add set ${GCM_NFT_TABLE} dns_upstreams_v4 { type ipv4_addr; }" \
-        "flush set ${GCM_NFT_TABLE} dns_upstreams_v4" \
-        "add set ${GCM_NFT_TABLE} dns_upstreams_v6 { type ipv6_addr; }" \
-        "flush set ${GCM_NFT_TABLE} dns_upstreams_v6" \
-        "add set ${GCM_NFT_TABLE} api_ips { type ipv4_addr; }" \
-        "flush set ${GCM_NFT_TABLE} api_ips"
-    [[ -n "${ex4_str}" ]] &&
-        printf 'add element %s excludes_v4 %s\n' "${GCM_NFT_TABLE}" "${ex4_str}"
-    [[ -n "${ex6_str}" ]] &&
-        printf 'add element %s excludes_v6 %s\n' "${GCM_NFT_TABLE}" "${ex6_str}"
-    [[ -n "${d4_str}" ]] &&
-        printf 'add element %s dns_upstreams_v4 %s\n' \
-            "${GCM_NFT_TABLE}" "${d4_str}"
-    [[ -n "${d6_str}" ]] &&
-        printf 'add element %s dns_upstreams_v6 %s\n' \
-            "${GCM_NFT_TABLE}" "${d6_str}"
-    [[ -n "${api_str}" ]] &&
-        printf 'add element %s api_ips %s\n' "${GCM_NFT_TABLE}" "${api_str}"
-
-    _nft_add_chain wg_raw_pre "type filter hook prerouting priority -300;"
-    _nft_add_chain wg_mangle_post "type filter hook postrouting priority -150;"
-    _nft_add_chain wg_mangle_pre "type filter hook prerouting priority -150;"
-    _nft_add_chain dns_guard \
-        "type filter hook output priority -25; policy accept;"
-    _nft_add_chain input "type filter hook input priority -10; policy drop;"
-    _nft_add_chain output "type filter hook output priority -10; policy drop;"
-    _nft_add_chain forward \
-        "type filter hook forward priority -10; policy accept;"
-
-    _nft_rule forward 'ct state established,related counter accept'
-    _nft_rule forward 'tcp flags syn tcp option maxseg size set rt mtu'
-    _nft_rule forward \
-        "iifname \"wg-p2p\" oifname \"vp_*\" ip saddr ${P2P_SUBNET}" \
-        "counter accept"
-    _nft_rule forward \
-        "iifname \"vp_*\" oifname \"wg-p2p\" ip daddr ${P2P_SUBNET}" \
-        "counter accept"
-    _nft_rule forward 'iifname { "ws-inet", "wg-p2p" } counter drop'
-    _nft_rule forward 'oifname { "ws-inet", "wg-p2p" } counter drop'
-
-    if [[ -n "${ws_inet_v4}" ]]; then
-        _nft_rule wg_raw_pre \
-            "iifname != \"ws-inet\" ip daddr ${ws_inet_v4}" \
-            "fib saddr type != local counter drop"
-    fi
-    if [[ -n "${ws_inet_v6}" ]]; then
-        _nft_rule wg_raw_pre \
-            "iifname != \"ws-inet\" ip6 daddr ${ws_inet_v6}" \
-            "fib saddr type != local counter drop"
-    fi
-    if [[ -n "${wg_p2p_v4}" ]]; then
-        _nft_rule wg_raw_pre \
-            "iifname != \"wg-p2p\" ip daddr ${wg_p2p_v4}" \
-            "fib saddr type != local counter drop"
-    fi
-
-    _nft_rule wg_mangle_post \
-        "meta l4proto udp meta mark & 0xfff00 == 0x51800" \
-        "ct mark set meta mark"
-    _nft_rule wg_mangle_pre \
-        "meta l4proto udp ct mark & 0xfff00 == 0x51800" \
-        "meta mark set ct mark"
-
     local has_v6=0
     [[ -n "${ws_inet_v6}" ]] && has_v6=1
-    _fw_emit_dns_guard_rules "${dns_mode}" "${has_v6}" \
-        "${#dns4[@]}" "${#dns6[@]}"
-
-    local nd_in="nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert"
-    local mld_types="mld-listener-query, mld-listener-report"
-    local nd_out="nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert"
-    local icmp_in="{ ${nd_in}, ${mld_types}, mld2-listener-report }"
-    local icmp_out="{ ${nd_out}, ${mld_types}, mld2-listener-report }"
     local rfc1918_v4="{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,"
     rfc1918_v4+=" 169.254.0.0/16, 224.0.0.0/4 }"
 
-    _nft_rule input 'iifname "lo" counter accept'
-    _nft_rule input \
-        'icmp type destination-unreachable icmp code frag-needed' \
-        'counter accept'
-    _nft_rule input \
-        'meta nfproto ipv6 icmpv6 type packet-too-big counter accept'
-    _nft_rule input \
-        'iifname "vp_*" ip saddr 169.254.240.0/22' \
-        'ct state established,related counter accept'
-    _nft_rule input \
-        "iifname \"vp_*\" ip saddr 169.254.240.0/22" \
-        "ip daddr ${P2P_SUBNET} counter accept"
-    _nft_rule input 'iifname "ws-inet" ip saddr 10.255.255.0/24 counter accept'
-    _nft_rule input \
-        "iifname \"ws-inet\" ip saddr ${rfc1918_v4} counter drop"
-    _nft_rule input \
-        'iifname "ws-inet" ip6 saddr { fc00::/7, ff00::/8 } counter drop'
-    _nft_rule input 'ct state established,related counter accept'
-    _nft_rule input 'iifname "ws-inet" meta nfproto ipv4 counter accept'
-    if [[ -n "${ws_inet_v6}" ]]; then
-        _nft_rule input 'iifname "ws-inet" meta nfproto ipv6 counter accept'
-        _nft_rule input \
-            'iifname "ws-inet" icmpv6 type { 1, 2, 3, 4 } counter accept'
-    fi
-    _nft_rule input 'iifname "wg-p2p" counter accept'
-    _nft_rule input \
-        'meta nfproto ipv4 udp sport 67 udp dport 68 counter accept'
-    _nft_rule input \
-        'meta nfproto ipv6 udp sport 547 udp dport 546 counter accept'
-    _nft_rule input \
-        "ip6 saddr fe80::/10 meta l4proto ipv6-icmp" \
-        "icmpv6 type ${icmp_in} counter accept"
-    _nft_rule input \
-        'iifname != "ws-inet" ip saddr @excludes_v4 counter accept'
-    _nft_rule input \
-        'iifname != "ws-inet" ip6 saddr @excludes_v6 counter accept'
-
-    if ((ALLOW_LAN_BYPASS == 1)); then
-        _nft_rule input \
-            'iifname != "ws-inet" ip saddr 10.255.255.0/24 counter drop'
-        _nft_rule input \
-            'iifname != "ws-inet" ip daddr 224.0.0.251 udp dport 5353' \
-            'counter accept'
-        _nft_rule input \
-            'iifname != "ws-inet" ip6 daddr ff02::fb udp dport 5353' \
-            'counter accept'
-        _nft_rule input \
-            "iifname != \"ws-inet\" ip saddr ${rfc1918_v4} counter accept"
-        _nft_rule input \
-            'iifname != "ws-inet" ip6 saddr { fc00::/7, fe80::/10, ff00::/8 }' \
-            'counter accept'
-    fi
-
-    _nft_rule output 'tcp flags syn tcp option maxseg size set rt mtu'
-    _nft_rule output 'oifname "lo" counter accept'
-    _nft_rule output 'oifname "vp_*" ip daddr 169.254.240.0/22 counter accept'
-    _nft_rule output \
-        'oifname "ws-inet" ip daddr 10.255.255.0/24 counter accept'
-    _nft_rule output \
-        "oifname \"ws-inet\" ip daddr ${rfc1918_v4} counter drop"
-    _nft_rule output \
-        'oifname "ws-inet" ip6 daddr { fc00::/7, ff00::/8 } counter drop'
-    if [[ -n "${ws_inet_v6}" ]]; then
-        _nft_rule output \
-            'oifname { "ws-inet", "wg-p2p" } ct state' \
-            'established,related counter accept'
-    else
-        _nft_rule output \
-            'oifname { "ws-inet", "wg-p2p" } meta nfproto ipv4' \
-            'ct state established,related counter accept'
-    fi
-    _nft_rule output \
-        "ip daddr ${P2P_SUBNET} oifname != \"wg-p2p\" counter drop"
-    _nft_rule output \
-        "oifname \"wg-p2p\" ip daddr ${P2P_SUBNET} counter accept"
-    _nft_rule output 'oifname "ws-inet" meta nfproto ipv4 counter accept'
-    if [[ -n "${ws_inet_v6}" ]]; then
-        _nft_rule output 'oifname "ws-inet" meta nfproto ipv6 counter accept'
-    fi
-    _nft_rule output \
-        'oifname != "ws-inet" meta l4proto { tcp, udp }' \
-        'th dport { 137, 138, 5355 } counter drop'
-    _nft_rule output \
-        'meta nfproto ipv4 udp sport 68 udp dport 67 counter accept'
-    _nft_rule output \
-        'meta nfproto ipv6 udp sport 546 udp dport 547 counter accept'
-    _nft_rule output \
-        "ip6 daddr { fe80::/10, ff02::/16 } meta l4proto ipv6-icmp" \
-        "icmpv6 type ${icmp_out} counter accept"
-    _nft_rule output \
-        'meta l4proto udp meta mark & 0xfff00 == 0x51800 counter accept'
-    _nft_rule output \
-        "meta skuid 0 ip daddr @api_ips tcp dport ${api_port} counter accept"
-    _nft_rule output \
-        'oifname != "ws-inet" ip daddr @excludes_v4 counter accept'
-    _nft_rule output \
-        'oifname != "ws-inet" ip6 daddr @excludes_v6 counter accept'
-
-    if ((ALLOW_LAN_BYPASS == 1)); then
-        _nft_rule output \
-            'oifname != "ws-inet" ip daddr 10.255.255.0/24 counter drop'
-        _nft_rule output \
-            'oifname != "ws-inet" ip daddr 224.0.0.251 udp dport 5353' \
-            'counter accept'
-        _nft_rule output \
-            'oifname != "ws-inet" ip6 daddr ff02::fb udp dport 5353' \
-            'counter accept'
-        _nft_rule output \
-            "oifname != \"ws-inet\" ip daddr ${rfc1918_v4} counter accept"
-        _nft_rule output \
-            'oifname != "ws-inet" ip6 daddr { fc00::/7, fe80::/10, ff00::/8 }' \
-            'counter accept'
-    fi
+    _fw_emit_sets "${GCM_NFT_TABLE}" "${ex4_str}" "${ex6_str}" \
+        "${d4_str}" "${d6_str}" "${api_str}"
+    _fw_emit_chains "${GCM_NFT_TABLE}"
+    _fw_emit_forward_rules "${GCM_NFT_TABLE}"
+    _fw_emit_raw_mangle_rules "${GCM_NFT_TABLE}" "${ws_inet_v4}" \
+        "${ws_inet_v6}" "${wg_p2p_v4}"
+    _fw_emit_dns_guard_rules "${GCM_NFT_TABLE}" "${dns_mode}" "${has_v6}" \
+        "${#dns4[@]}" "${#dns6[@]}"
+    _fw_emit_input_rules "${GCM_NFT_TABLE}" "${ws_inet_v6}" "${rfc1918_v4}"
+    _fw_emit_output_rules "${GCM_NFT_TABLE}" "${ws_inet_v6}" "${api_port}" \
+        "${rfc1918_v4}"
 }
 
 fw_apply_ruleset() {

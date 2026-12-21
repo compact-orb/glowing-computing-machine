@@ -374,17 +374,18 @@ _setup_wg_p2p_overlay() {
 }
 
 _build_ws_p2p_json() {
-    local p_ep="$1" p_port="$2" p_key="$3" p_v4="$4" p_c4="$5" p_mtu="$6"
-    local p_proto="${7:-wireguard}" p_s4="${8:-0}"
+    local -n _bwp_dev="$1"
+    local _bwp_proto="${2:-wireguard}"
+    local _bwp_s4="${3:-0}"
     jq --null-input \
-        --arg p_c4 "${p_c4}" \
-        --arg p_ep "${p_ep}" \
-        --arg p_key "${p_key}" \
-        --arg p_proto "${p_proto}" \
-        --arg p_v4 "${p_v4}" \
-        --argjson p_mtu "${p_mtu:-0}" \
-        --argjson p_port "${p_port:-0}" \
-        --argjson p_s4 "${p_s4:-0}" \
+        --arg p_c4 "${_bwp_dev[cidr_v4]}" \
+        --arg p_ep "${_bwp_dev[ep_ip]}" \
+        --arg p_key "${_bwp_dev[peer_key]}" \
+        --arg p_proto "${_bwp_proto}" \
+        --arg p_v4 "${_bwp_dev[ip_v4]}" \
+        --argjson p_mtu "${_bwp_dev[outer_mtu]:-0}" \
+        --argjson p_port "${_bwp_dev[ep_port]:-0}" \
+        --argjson p_s4 "${_bwp_s4:-0}" \
         '{
           endpoint_ip: $p_ep, port: $p_port, wg_pubkey: $p_key,
           ipv4: $p_v4, hashed_v4: $p_c4, mtu: $p_mtu,
@@ -420,44 +421,41 @@ _refresh_ws_p2p_mtu() {
 }
 
 _write_tunnels_state_json() {
-    local state_dir="$1"
-    local node_inet="$2"
-    local i_ep="$3" i_port="$4" i_key="$5" i_v4="$6" i_v6="$7"
-    local i_c4="$8" i_dns="$9" i_sv6="${10}" i_mtu="${11}"
-    local ws_p2p_json="${12}"
-    local awg_summary_json="${13:-null}"
-    local cfg_hash="${14:-}"
-    shift 14
-    local -a api_ips=("$@")
+    local _wts_state="$1"
+    local _wts_node="$2"
+    local -n _wts_dev="$3"
+    local -n _wts_meta="$4"
+    local -n _wts_api_ips="$5"
 
-    local api_json="[]"
-    if ((${#api_ips[@]} > 0)); then
-        api_json="$(
-            printf '%s\n' "${api_ips[@]}" |
+    local _wts_api_json="[]"
+    if ((${#_wts_api_ips[@]} > 0)); then
+        _wts_api_json="$(
+            printf '%s\n' "${_wts_api_ips[@]}" |
                 jq --raw-input --slurp \
                     'split("\n") | map(select(length > 0))'
         )"
     fi
-    [[ -n "${awg_summary_json}" ]] || awg_summary_json="null"
-    local meta_json
-    meta_json="$(
+    local _wts_awg="${_wts_meta[awg_summary_json]:-null}"
+    [[ -n "${_wts_awg}" ]] || _wts_awg="null"
+    local _wts_json
+    _wts_json="$(
         jq --null-input \
-            --arg cfg_hash "${cfg_hash}" \
-            --arg i_c4 "${i_c4}" \
-            --arg i_dns "${i_dns}" \
-            --arg i_ep "${i_ep}" \
-            --arg i_host "$(jq -r '.host' "${node_inet}")" \
-            --arg i_key "${i_key}" \
-            --arg i_v4 "${i_v4}" \
-            --arg i_v6 "${i_v6}" \
+            --arg cfg_hash "${_wts_meta[cfg_hash]:-}" \
+            --arg i_c4 "${_wts_dev[cidr_v4]}" \
+            --arg i_dns "${_wts_dev[dns]}" \
+            --arg i_ep "${_wts_dev[ep_ip]}" \
+            --arg i_host "$(jq -r '.host' "${_wts_node}")" \
+            --arg i_key "${_wts_dev[peer_key]}" \
+            --arg i_v4 "${_wts_dev[ip_v4]}" \
+            --arg i_v6 "${_wts_dev[ip_v6]}" \
             --arg proto "${WS_PROTOCOL:-wireguard}" \
             --arg rt_mode "$(gcm_runtime_mode)" \
-            --argjson api_ips "${api_json}" \
-            --argjson awg "${awg_summary_json}" \
-            --argjson i_mtu "${i_mtu:-0}" \
-            --argjson i_port "${i_port:-0}" \
-            --argjson i_sv6 "${i_sv6:-0}" \
-            --argjson ws_p2p "${ws_p2p_json}" \
+            --argjson api_ips "${_wts_api_json}" \
+            --argjson awg "${_wts_awg}" \
+            --argjson i_mtu "${_wts_dev[outer_mtu]:-0}" \
+            --argjson i_port "${_wts_dev[ep_port]:-0}" \
+            --argjson i_sv6 "${_wts_dev[effective_v6]:-0}" \
+            --argjson ws_p2p "${_wts_meta[ws_p2p_json]:-null}" \
             '{
               schema_version: 1,
               p2p_mode: $rt_mode,
@@ -473,7 +471,7 @@ _write_tunnels_state_json() {
               ws_p2p: $ws_p2p
             }'
     )"
-    tunnels_state_write "${state_dir}" "${meta_json}"
+    tunnels_state_write "${_wts_state}" "${_wts_json}"
 }
 
 _reconcile_p2p_only_cleanup() {
@@ -489,8 +487,8 @@ _reconcile_init_p2p_only() {
     cfg_hash="$(config_awg_fingerprint)"
 
     local tmp_dir tmp_trap="" cleanup_trap=""
-    local p_c4="" p_ep="" p_port="" p_key="" p_v4="" p_mtu=""
-    local has_ws_p2p=0 has_wg_p2p=0 p2p_line="" awg_json="" awg_s4=0
+    local has_ws_p2p=0 has_wg_p2p=0 awg_json="" awg_s4=0
+    local -A p2p_dev=()
     gcm_mktemp_dir tmp_dir tmp_trap
     _clear_gcm_rules 2>/dev/null || true
     gcm_push_trap "_reconcile_p2p_only_cleanup" cleanup_trap
@@ -547,15 +545,16 @@ _reconcile_init_p2p_only() {
         _awg_preflight
         awg_json="${tmp_dir}/next_awg.json"
     fi
-    _init_ws_p2p_transport "${cfg_dir}" "${tmp_dir}" p2p_line "${awg_json}"
-    IFS='|' read -r p_ep p_port p_key p_v4 p_c4 p_mtu <<<"${p2p_line}"
+    _init_ws_p2p_transport p2p_dev "${cfg_dir}" "${tmp_dir}" "${awg_json}"
+    awg_json="${p2p_dev[awg_json]:-${awg_json}}"
     if [[ -n "${awg_json}" && -r "${awg_json}" ]]; then
         awg_s4="$(jq -r '.s4 // 0' "${awg_json}")"
     fi
 
     if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
         is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
-        if _reconcile_check_p2p_collision "${P2P_SUBNET}" "${p_c4}"; then
+        if _reconcile_check_p2p_collision "${P2P_SUBNET}" \
+            "${p2p_dev[cidr_v4]}"; then
             _setup_wg_p2p_overlay "${cfg_dir}" "${state_dir}" "${peers_f}"
             has_wg_p2p=1
         fi
@@ -564,7 +563,7 @@ _reconcile_init_p2p_only() {
     fw_teardown
     rules_install_p2p_only "${has_ws_p2p}" "${has_wg_p2p}"
     wg_wait_handshake_or_die "${GCM_IF_WSP2P}" "${HANDSHAKE_WAIT_SEC}" \
-        "${GCM_P2P_NS}" "${p_key}" "${WS_PROTOCOL:-wireguard}" \
+        "${GCM_P2P_NS}" "${p2p_dev[peer_key]}" "${WS_PROTOCOL:-wireguard}" \
         "${GCM_IF_WSP2P} handshake"
     if [[ -n "${awg_json}" && -r "${awg_json}" ]]; then
         write_file_atomic "${state_dir}/awg_active.json" "0600" <"${awg_json}"
@@ -572,8 +571,7 @@ _reconcile_init_p2p_only() {
         force_remove "${state_dir}/awg_active.json"
     fi
     local ws_p2p_json awg_sum meta_json
-    ws_p2p_json="$(_build_ws_p2p_json "${p_ep}" "${p_port}" "${p_key}" \
-        "${p_v4}" "${p_c4}" "${p_mtu}" "${WS_PROTOCOL:-wireguard}" \
+    ws_p2p_json="$(_build_ws_p2p_json p2p_dev "${WS_PROTOCOL:-wireguard}" \
         "${awg_s4}")"
     awg_sum="$(_awg_summary_json "${awg_json}")"
     meta_json="$(
@@ -614,8 +612,10 @@ _reconcile_init_impl() {
     _gcm_fp_clear
 
     dns_require_resolved
-    config_load_auth "${cfg_dir}"
-    [[ -n "${SESSION_AUTH_HASH}" ]] || die "Not logged in; run 'gcm login'."
+    local -A inet_auth=()
+    config_load_auth "${cfg_dir}" inet_auth
+    [[ -n "${inet_auth[SESSION_AUTH_HASH]}" ]] ||
+        die "Not logged in; run 'gcm login'."
     [[ -r "${cfg_dir}/wg_inet.key" ]] ||
         die "Missing ${cfg_dir}/wg_inet.key; run 'gcm login'."
 
@@ -624,8 +624,12 @@ _reconcile_init_impl() {
     IFS='|' read -r host api_port < <(_api_host_and_port)
 
     local -a api_ips=()
-    _recover_begin api_ips "${state_dir}" "" "" "" "10.255.255.1" 0 \
-        "${tmp_dir}"
+    local -A rec_req=(
+        [has_wgp2p]=0
+        [prev_awg_dir]="${tmp_dir}"
+        [prev_dns]="10.255.255.1"
+    )
+    _recover_begin api_ips "${state_dir}" rec_req
 
     local inv_dir="${tmp_dir}/inv"
     local node_inet="${tmp_dir}/node_inet.json"
@@ -641,40 +645,50 @@ _reconcile_init_impl() {
         (
             gcm_init_traps
             local p2p_cfg="${cfg_dir}/p2p"
-            config_load_auth "${p2p_cfg}"
-            [[ -n "${SESSION_AUTH_HASH}" && -r "${p2p_cfg}/wg_inet.key" ]] ||
+            local -A p2p_auth=()
+            config_load_auth "${p2p_cfg}" p2p_auth
+            [[ -n "${p2p_auth[SESSION_AUTH_HASH]}" &&
+                -r "${p2p_cfg}/wg_inet.key" ]] ||
                 die "WS_P2P_ENABLED=1 requires P2P Windscribe auth;" \
                     "run 'gcm p2p login'."
-            ws_wg_init "${SESSION_AUTH_HASH}" \
-                "$(<"${p2p_cfg}/wg_inet.pub")" "${DEVICE_ID_INET}" 0 \
-                "${init_p2p}" "gcm p2p login"
+            ws_wg_init "${p2p_auth[SESSION_AUTH_HASH]}" \
+                "$(<"${p2p_cfg}/wg_inet.pub")" "${p2p_auth[DEVICE_ID_INET]}" \
+                0 "${init_p2p}" "gcm p2p login"
         ) &
         p2p_init_pid=$!
     fi
-    ws_provision_fetch_tunnel "${SESSION_AUTH_HASH}" \
-        "$(<"${cfg_dir}/wg_inet.pub")" "${DEVICE_ID_INET}" \
-        "${WS_LOCATION}" 0 "${WS_PORT}" "${state_dir}" "${tmp_dir}" \
-        "${node_inet}" "${init_inet}" awg_json "${inv_dir}" 0 "" \
-        "${p2p_init_pid}"
+    local -A fetch_req=(
+        [awg_json]=""
+        [device_id]="${inet_auth[DEVICE_ID_INET]}"
+        [extra_wait_pid]="${p2p_init_pid}"
+        [init_out]="${init_inet}"
+        [inv_dir]="${inv_dir}"
+        [is_premium]="${inet_auth[WS_IS_PREMIUM]}"
+        [location]="${WS_LOCATION}"
+        [node_out]="${node_inet}"
+        [pub_key]="$(<"${cfg_dir}/wg_inet.pub")"
+        [require_p2p]=0
+        [reuse_inv]=0
+        [session_hash]="${inet_auth[SESSION_AUTH_HASH]}"
+        [state_dir]="${state_dir}"
+        [tmp_dir]="${tmp_dir}"
+        [ws_port]="${WS_PORT}"
+    )
+    ws_provision_fetch_tunnel fetch_req
+    awg_json="${fetch_req[awg_json]}"
     if [[ -n "${awg_json}" && -r "${awg_json}" ]]; then
         awg_s4="$(jq -r '.s4 // 0' "${awg_json}")"
     fi
 
-    local i_ep i_port i_key i_sv6 i_dns i_v4 i_v6 i_c4 i_mtu inet_line
-    inet_line="$(
-        gcm_init_traps
-        _configure_ws_inet_dev "${cfg_dir}" "${node_inet}" \
-            "${init_inet}" "${awg_json}"
-    )"
-    IFS='|' read -r i_ep i_port i_key i_sv6 i_dns i_v4 i_v6 i_c4 i_mtu \
-        <<<"${inet_line}"
+    local -A inet_dev=()
+    _configure_ws_inet_dev inet_dev "${cfg_dir}" "${node_inet}" \
+        "${init_inet}" "${awg_json}"
 
-    local has_ws_p2p=0 p_c4="" p_ep="" p_port="" p_key="" p_v4="" p_mtu=""
-    local p2p_line=""
+    local has_ws_p2p=0
+    local -A p2p_dev=()
     if ((WS_P2P_ENABLED == 1)); then
-        _init_ws_p2p_transport "${cfg_dir}" "${tmp_dir}" p2p_line \
+        _init_ws_p2p_transport p2p_dev "${cfg_dir}" "${tmp_dir}" \
             "${awg_json}" "${inv_dir}" "${init_p2p}"
-        IFS='|' read -r p_ep p_port p_key p_v4 p_c4 p_mtu <<<"${p2p_line}"
         has_ws_p2p=1
     fi
 
@@ -684,7 +698,7 @@ _reconcile_init_impl() {
     if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
         is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
         if _reconcile_check_p2p_collision "${P2P_SUBNET}" \
-            "${i_c4}" "${p_c4}"; then
+            "${inet_dev[cidr_v4]}" "${p2p_dev[cidr_v4]:-}"; then
             _setup_wg_p2p_overlay "${cfg_dir}" "${state_dir}" "${peers_f}"
             wg_p2p_ip="${P2P_ASSIGNED_IP}/32"
             has_wg_p2p=1
@@ -692,19 +706,20 @@ _reconcile_init_impl() {
     fi
 
     local has_v6=0
-    [[ -n "${i_v6}" ]] && has_v6=1
+    [[ -n "${inet_dev[ip_v6]}" ]] && has_v6=1
 
-    fw_apply_ruleset "${i_v4}" "${i_v6}" "${wg_p2p_ip}" \
-        "${api_port}" "${api_ips[@]}"
+    fw_apply_ruleset "${inet_dev[ip_v4]}" "${inet_dev[ip_v6]}" \
+        "${wg_p2p_ip}" "${api_port}" "${api_ips[@]}"
     rules_install "${has_wg_p2p}" "${has_v6}"
-    dns_apply "${GCM_IF_INET}" "${i_dns}" "${has_v6}" "${peers_f}"
+    dns_apply "${GCM_IF_INET}" "${inet_dev[dns]}" "${has_v6}" "${peers_f}"
 
     wg_wait_handshake_or_die "${GCM_IF_INET}" "${HANDSHAKE_WAIT_SEC}" "" \
-        "${i_key}" "${WS_PROTOCOL:-wireguard}" "${GCM_IF_INET} handshake"
+        "${inet_dev[peer_key]}" "${WS_PROTOCOL:-wireguard}" \
+        "${GCM_IF_INET} handshake"
     if ((has_ws_p2p == 1)); then
         wg_wait_handshake_or_die "${GCM_IF_WSP2P}" "${HANDSHAKE_WAIT_SEC}" \
-            "${GCM_P2P_NS}" "${p_key}" "${WS_PROTOCOL:-wireguard}" \
-            "${GCM_IF_WSP2P} handshake"
+            "${GCM_P2P_NS}" "${p2p_dev[peer_key]}" \
+            "${WS_PROTOCOL:-wireguard}" "${GCM_IF_WSP2P} handshake"
     fi
     _recover_end
 
@@ -715,15 +730,17 @@ _reconcile_init_impl() {
     fi
     local ws_p2p_json="null" awg_sum
     if ((has_ws_p2p == 1)); then
-        ws_p2p_json="$(_build_ws_p2p_json "${p_ep}" "${p_port}" "${p_key}" \
-            "${p_v4}" "${p_c4}" "${p_mtu}" "${WS_PROTOCOL:-wireguard}" \
+        ws_p2p_json="$(_build_ws_p2p_json p2p_dev "${WS_PROTOCOL:-wireguard}" \
             "${awg_s4}")"
     fi
     awg_sum="$(_awg_summary_json "${awg_json}")"
-    _write_tunnels_state_json "${state_dir}" "${node_inet}" \
-        "${i_ep}" "${i_port}" "${i_key}" "${i_v4}" "${i_v6}" "${i_c4}" \
-        "${i_dns}" "${i_sv6}" "${i_mtu}" "${ws_p2p_json}" "${awg_sum}" \
-        "${cfg_hash}" "${api_ips[@]}"
+    local -A state_meta=(
+        [awg_summary_json]="${awg_sum}"
+        [cfg_hash]="${cfg_hash}"
+        [ws_p2p_json]="${ws_p2p_json}"
+    )
+    _write_tunnels_state_json "${state_dir}" "${node_inet}" inet_dev \
+        state_meta api_ips
     if ((has_wg_p2p == 1)); then
         _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 1 || true
     fi
@@ -743,8 +760,10 @@ _reconcile_inet_only_impl() {
     if [[ -n "${GCM_SWITCH_LOCATION:-}" ]]; then
         WS_LOCATION="${GCM_SWITCH_LOCATION}"
     fi
-    config_load_auth "${cfg_dir}"
-    [[ -n "${SESSION_AUTH_HASH}" ]] || die "Not logged in; run 'gcm login'."
+    local -A inet_auth=()
+    config_load_auth "${cfg_dir}" inet_auth
+    [[ -n "${inet_auth[SESSION_AUTH_HASH]}" ]] ||
+        die "Not logged in; run 'gcm login'."
 
     if ((GCM_DRY_RUN == 1)); then
         log_info "Dry-run: would switch ws-inet in place"
@@ -781,34 +800,56 @@ _reconcile_inet_only_impl() {
     IFS='|' read -r host api_port < <(_api_host_and_port)
 
     local -a api_ips=()
-    _recover_begin api_ips "${state_dir}" "${prev_v4}" "${prev_v6}" \
-        "${wg_p2p_v4}" "${prev_dns}" "${prev_wgp2p}" "${tmp_dir}" \
-        "${prev_ep}" "${prev_port}" "${prev_key}" "${prev_mtu}" "${prev_psk}"
+    # shellcheck disable=SC2034
+    local -A rec_req=(
+        [has_wgp2p]="${prev_wgp2p}"
+        [prev_awg_dir]="${tmp_dir}"
+        [prev_dns]="${prev_dns}"
+        [prev_ep]="${prev_ep}"
+        [prev_key]="${prev_key}"
+        [prev_mtu]="${prev_mtu}"
+        [prev_port]="${prev_port}"
+        [prev_psk]="${prev_psk}"
+        [prev_v4]="${prev_v4}"
+        [prev_v6]="${prev_v6}"
+        [prev_wgp2p]="${wg_p2p_v4}"
+    )
+    _recover_begin api_ips "${state_dir}" rec_req
 
     local inv_dir="${tmp_dir}/inv"
     local node_inet="${tmp_dir}/node_inet.json"
     local init_inet="${tmp_dir}/init_inet.json"
     local awg_json="" cfg_hash
     cfg_hash="$(config_awg_fingerprint)"
-    ws_provision_fetch_tunnel "${SESSION_AUTH_HASH}" \
-        "$(<"${cfg_dir}/wg_inet.pub")" "${DEVICE_ID_INET}" \
-        "${WS_LOCATION}" 0 "${WS_PORT}" "${state_dir}" "${tmp_dir}" \
-        "${node_inet}" "${init_inet}" awg_json "${inv_dir}" 0
+    local -A fetch_req=(
+        [awg_json]=""
+        [device_id]="${inet_auth[DEVICE_ID_INET]}"
+        [init_out]="${init_inet}"
+        [inv_dir]="${inv_dir}"
+        [is_premium]="${inet_auth[WS_IS_PREMIUM]}"
+        [location]="${WS_LOCATION}"
+        [node_out]="${node_inet}"
+        [pub_key]="$(<"${cfg_dir}/wg_inet.pub")"
+        [require_p2p]=0
+        [reuse_inv]=0
+        [session_hash]="${inet_auth[SESSION_AUTH_HASH]}"
+        [state_dir]="${state_dir}"
+        [tmp_dir]="${tmp_dir}"
+        [ws_port]="${WS_PORT}"
+    )
+    ws_provision_fetch_tunnel fetch_req
+    awg_json="${fetch_req[awg_json]}"
 
-    local i_ep i_port i_key i_sv6 i_dns i_v4 i_v6 i_c4 i_mtu inet_line
-    inet_line="$(
-        gcm_init_traps
-        _configure_ws_inet_dev "${cfg_dir}" "${node_inet}" \
-            "${init_inet}" "${awg_json}"
-    )"
-    IFS='|' read -r i_ep i_port i_key i_sv6 i_dns i_v4 i_v6 i_c4 i_mtu \
-        <<<"${inet_line}"
+    local -A inet_dev=()
+    _configure_ws_inet_dev inet_dev "${cfg_dir}" "${node_inet}" \
+        "${init_inet}" "${awg_json}"
 
     local has_wg_p2p=0 has_v6=0
     if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
         is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
         if ((WS_P2P_ENABLED == 0)); then
-            if ! _reconcile_check_p2p_collision "${P2P_SUBNET}" "${i_c4}"; then
+            if ! _reconcile_check_p2p_collision "${P2P_SUBNET}" \
+                "${inet_dev[cidr_v4]}"; then
                 wg_p2p_v4=""
             elif _wg_link_exists "${GCM_IF_P2P}"; then
                 local new_inner_mtu cur_p2p_mtu=""
@@ -821,25 +862,25 @@ _reconcile_inet_only_impl() {
                 has_wg_p2p=1
             fi
         elif _wg_link_exists "${GCM_IF_P2P}"; then
-            if _reconcile_check_p2p_collision "${P2P_SUBNET}" "${i_c4}" \
-                "${prev_c4_p2p}"; then
+            if _reconcile_check_p2p_collision "${P2P_SUBNET}" \
+                "${inet_dev[cidr_v4]}" "${prev_c4_p2p}"; then
                 has_wg_p2p=1
             else
                 wg_p2p_v4=""
             fi
         fi
     fi
-    [[ -n "${i_v6}" ]] && has_v6=1
+    [[ -n "${inet_dev[ip_v6]}" ]] && has_v6=1
 
     local peers_f=""
     peers_f="$(find_peers_json || true)"
-    fw_apply_ruleset "${i_v4}" "${i_v6}" "${wg_p2p_v4}" \
+    fw_apply_ruleset "${inet_dev[ip_v4]}" "${inet_dev[ip_v6]}" "${wg_p2p_v4}" \
         "${api_port}" "${api_ips[@]}"
     rules_install "${has_wg_p2p}" "${has_v6}"
-    dns_apply "${GCM_IF_INET}" "${i_dns}" "${has_v6}" "${peers_f}"
+    dns_apply "${GCM_IF_INET}" "${inet_dev[dns]}" "${has_v6}" "${peers_f}"
 
     wg_wait_handshake_or_die "${GCM_IF_INET}" "${HANDSHAKE_WAIT_SEC}" "" \
-        "${i_key}" "${WS_PROTOCOL:-wireguard}" \
+        "${inet_dev[peer_key]}" "${WS_PROTOCOL:-wireguard}" \
         "${GCM_IF_INET} handshake during --inet-only"
     _recover_end
 
@@ -853,10 +894,14 @@ _reconcile_inet_only_impl() {
         existing_p2p="$(jq -c '.ws_p2p // null' <<<"${prev_json}")"
     fi
     awg_sum="$(_awg_summary_json "${awg_json}")"
-    _write_tunnels_state_json "${state_dir}" "${node_inet}" \
-        "${i_ep}" "${i_port}" "${i_key}" "${i_v4}" "${i_v6}" "${i_c4}" \
-        "${i_dns}" "${i_sv6}" "${i_mtu}" "${existing_p2p}" "${awg_sum}" \
-        "${cfg_hash}" "${api_ips[@]}"
+    # shellcheck disable=SC2034
+    local -A state_meta=(
+        [awg_summary_json]="${awg_sum}"
+        [cfg_hash]="${cfg_hash}"
+        [ws_p2p_json]="${existing_p2p}"
+    )
+    _write_tunnels_state_json "${state_dir}" "${node_inet}" inet_dev \
+        state_meta api_ips
     if ((has_wg_p2p == 1 && WS_P2P_ENABLED == 0)); then
         _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 1 || true
     fi

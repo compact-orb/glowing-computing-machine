@@ -1196,20 +1196,21 @@ ws_list_awg_presets() {
         return 0
     fi
 
+    local -A auth=()
     if [[ -r "${cfg_dir}/auth.env" ]]; then
-        config_load_auth "${cfg_dir}"
+        config_load_auth "${cfg_dir}" auth
     elif [[ -r "${cfg_dir}/p2p/auth.env" ]]; then
-        config_load_auth "${cfg_dir}/p2p"
+        config_load_auth "${cfg_dir}/p2p" auth
     else
         die "Not logged in; run 'gcm login' or 'gcm p2p login'."
     fi
-    [[ -n "${SESSION_AUTH_HASH}" ]] ||
+    [[ -n "${auth[SESSION_AUTH_HASH]}" ]] ||
         die "Not logged in; run 'gcm login' or 'gcm p2p login'."
 
     local tmp_dir tmp_trap="" presets_f fetch_err=""
     gcm_mktemp_dir tmp_dir tmp_trap
     presets_f="${tmp_dir}/presets.json"
-    if ! ws_fetch_awg_params "${SESSION_AUTH_HASH}" "${presets_f}" \
+    if ! ws_fetch_awg_params "${auth[SESSION_AUTH_HASH]}" "${presets_f}" \
         fetch_err; then
         force_remove "${tmp_dir}"
         gcm_disarm_trap "${tmp_trap}"
@@ -1245,7 +1246,7 @@ ws_list_awg_presets() {
 
     if [[ "${WS_PROTOCOL:-wireguard}" == "amneziawg" ]]; then
         local eff_f="${tmp_dir}/effective.json"
-        ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${state_dir}" \
+        ws_resolve_awg_preset "${auth[SESSION_AUTH_HASH]}" "${state_dir}" \
             "${WS_AWG_PRESET:-}" "" "${eff_f}" 1
         jq -r "${_WS_JQ_STRIP_CTRL}"'
             "Effective: title=\(.title // "" | strip_ctrl)" +
@@ -1285,16 +1286,17 @@ ws_list_locations() {
     local loc_filter="${3:-}"
 
     local login_cmd=""
+    local -A auth=()
     if [[ -r "${cfg_dir}/auth.env" ]]; then
-        config_load_auth "${cfg_dir}"
+        config_load_auth "${cfg_dir}" auth
         login_cmd="$(_ws_login_cmd_for_dir "${cfg_dir}")"
     elif [[ -r "${cfg_dir}/p2p/auth.env" ]]; then
-        config_load_auth "${cfg_dir}/p2p"
+        config_load_auth "${cfg_dir}/p2p" auth
         login_cmd="gcm p2p login"
     else
         die "Not logged in; run 'gcm login' or 'gcm p2p login'."
     fi
-    [[ -n "${SESSION_AUTH_HASH}" ]] ||
+    [[ -n "${auth[SESSION_AUTH_HASH]}" ]] ||
         die "Not logged in; run 'gcm login' or 'gcm p2p login'."
 
     if ((${GCM_DRY_RUN:-0} == 1)); then
@@ -1307,7 +1309,7 @@ ws_list_locations() {
     pmap_f="${tmp_dir}/portmap.json"
     locs_f="${tmp_dir}/locations.json"
     srvs_f="${tmp_dir}/servers.json"
-    _ws_fetch_inventory "${SESSION_AUTH_HASH}" "${pmap_f}" "${locs_f}" \
+    _ws_fetch_inventory "${auth[SESSION_AUTH_HASH]}" "${pmap_f}" "${locs_f}" \
         "${srvs_f}" "${login_cmd}"
 
     jq -r \
@@ -1608,15 +1610,16 @@ ws_logout_session() {
     local config_dir="${1:?missing config dir}"
     local purge_keys="${2:-0}"
 
-    config_load_auth "${config_dir}"
-    if [[ -n "${SESSION_AUTH_HASH}" ]]; then
+    local -A auth=()
+    config_load_auth "${config_dir}" auth
+    if [[ -n "${auth[SESSION_AUTH_HASH]}" ]]; then
         if ((GCM_DRY_RUN == 1)); then
             log_info "Dry-run: would call DELETE Session"
         else
             local tmp_dir tmp_trap="" body rc=0 hc=""
             gcm_mktemp_dir tmp_dir tmp_trap
             body="${tmp_dir}/logout.json"
-            hc="$(ws_http_call DELETE "Session" "${SESSION_AUTH_HASH}" \
+            hc="$(ws_http_call DELETE "Session" "${auth[SESSION_AUTH_HASH]}" \
                 "${body}")" || rc=$?
             if ((rc != 0)); then
                 log_warn "DELETE Session failed (curl exit ${rc}," \

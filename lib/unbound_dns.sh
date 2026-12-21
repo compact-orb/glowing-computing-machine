@@ -46,34 +46,80 @@ _dns_effective_policy() {
     printf -v "${_dep_out_ups}" '%s' "${_dep_ups}"
 }
 
-dns_upstream_ips() {
-    local -n out_v4="$1"
-    local -n out_v6="$2"
-    local peers_f="${3:-}"
-    out_v4=()
-    out_v6=()
+_dns_parse_upstreams() {
+    local _dpu_raw="${1:-}"
+    local _dpu_has_v6="${2:-1}"
+    local _dpu_v4_name="${3:-}"
+    local _dpu_v6_name="${4:-}"
+    local _dpu_specs_name="${5:-}"
+    if [[ -n "${_dpu_v4_name}" ]]; then
+        local -n _dpu_v4="${_dpu_v4_name}"
+        _dpu_v4=()
+    fi
+    if [[ -n "${_dpu_v6_name}" ]]; then
+        local -n _dpu_v6="${_dpu_v6_name}"
+        _dpu_v6=()
+    fi
+    if [[ -n "${_dpu_specs_name}" ]]; then
+        local -n _dpu_specs="${_dpu_specs_name}"
+        _dpu_specs=()
+    fi
+    [[ -n "${_dpu_raw}" ]] || return 0
 
-    local _mode="" _dom="" raw_ups=""
-    _dns_effective_policy "${peers_f}" _mode _dom raw_ups
-    [[ "${_mode}" == "dot" && -n "${raw_ups}" ]] || return 0
-
-    local normalized="${raw_ups//,/ }"
-    local -a entries=()
-    IFS=' ' read -r -a entries <<<"${normalized}"
-    local e hp ip _u
-    for e in "${entries[@]}"; do
-        [[ -n "${e}" ]] || continue
-        hp="${e%%#*}"
-        ip="${hp%%@*}"
-        ip="${ip#[}"
-        ip="${ip%]}"
-        if [[ "${ip}" == *:* ]]; then
-            ipv6_expand_bytes "${ip}" _u || continue
-            out_v6+=("${ip}")
-        elif is_valid_ipv4 "${ip}"; then
-            out_v4+=("${ip}")
+    local _dpu_norm="${_dpu_raw//,/ }"
+    local -a _dpu_entries=()
+    IFS=' ' read -r -a _dpu_entries <<<"${_dpu_norm}"
+    local _dpu_e _dpu_hp _dpu_ip _dpu_u
+    for _dpu_e in "${_dpu_entries[@]}"; do
+        [[ -n "${_dpu_e}" ]] || continue
+        _dpu_hp="${_dpu_e%%#*}"
+        _dpu_ip="${_dpu_hp%%@*}"
+        _dpu_ip="${_dpu_ip#[}"
+        _dpu_ip="${_dpu_ip%]}"
+        if [[ "${_dpu_ip}" == *:* ]]; then
+            ipv6_expand_bytes "${_dpu_ip}" _dpu_u || continue
+            if [[ -n "${_dpu_v6_name}" ]]; then
+                _dpu_v6+=("${_dpu_ip}")
+            fi
+            if ((_dpu_has_v6 == 1)) && [[ -n "${_dpu_specs_name}" ]]; then
+                _dpu_specs+=("${_dpu_e}")
+            fi
+        elif is_valid_ipv4 "${_dpu_ip}"; then
+            if [[ -n "${_dpu_v4_name}" ]]; then
+                _dpu_v4+=("${_dpu_ip}")
+            fi
+            if [[ -n "${_dpu_specs_name}" ]]; then
+                _dpu_specs+=("${_dpu_e}")
+            fi
         fi
     done
+}
+
+dns_upstream_ips() {
+    local _dui_v4_name="${1:?missing v4 out}"
+    local _dui_v6_name="${2:?missing v6 out}"
+    local _dui_peers="${3:-}"
+    local -n _dui_v4="${_dui_v4_name}"
+    local -n _dui_v6="${_dui_v6_name}"
+    # shellcheck disable=SC2034
+    _dui_v4=()
+    # shellcheck disable=SC2034
+    _dui_v6=()
+
+    local _dui_mode="" _dui_dom="" _dui_raw=""
+    _dns_effective_policy "${_dui_peers}" _dui_mode _dui_dom _dui_raw
+    [[ "${_dui_mode}" == "dot" && -n "${_dui_raw}" ]] || return 0
+    _dns_parse_upstreams "${_dui_raw}" 1 "${_dui_v4_name}" "${_dui_v6_name}"
+}
+
+_unbound_emit_robert_forward_zone() {
+    local robert_dns="$1"
+    ((${WS_INET_ENABLED:-1} == 1)) || return 0
+    printf '%s\n' \
+        'forward-zone:' \
+        '    name: "."' \
+        '    forward-tls-upstream: no' \
+        "    forward-addr: ${robert_dns}@53"
 }
 
 _unbound_render_conf() {
@@ -142,46 +188,21 @@ _unbound_render_conf() {
         done <<<"${rows}"
     fi
 
-    if [[ "${mode}" != "dot" || -z "${upstreams_csv}" ]]; then
-        if ((${WS_INET_ENABLED:-1} == 1)); then
-            printf '%s\n' \
-                'forward-zone:' \
-                '    name: "."' \
-                '    forward-tls-upstream: no' \
-                "    forward-addr: ${robert_dns}@53"
-        fi
-    else
-        local normalized="${upstreams_csv//,/ }"
-        local -a specs=()
-        local -a addrs=()
-        IFS=' ' read -r -a specs <<<"${normalized}"
-        local spec hp ip
-        for spec in "${specs[@]}"; do
-            [[ -n "${spec}" ]] || continue
-            hp="${spec%%#*}"
-            ip="${hp%%@*}"
-            ip="${ip#[}"
-            ip="${ip%]}"
-            if ((has_v6 == 0)) && [[ "${ip}" == *:* ]]; then
-                continue
-            fi
-            addrs+=("${spec}")
+    local -a addrs=()
+    if [[ "${mode}" == "dot" && -n "${upstreams_csv}" ]]; then
+        _dns_parse_upstreams "${upstreams_csv}" "${has_v6}" "" "" addrs
+    fi
+    if ((${#addrs[@]} > 0)); then
+        printf '%s\n' \
+            'forward-zone:' \
+            '    name: "."' \
+            '    forward-tls-upstream: yes'
+        local spec
+        for spec in "${addrs[@]}"; do
+            printf '    forward-addr: %s\n' "${spec}"
         done
-        if ((${#addrs[@]} > 0)); then
-            printf '%s\n' \
-                'forward-zone:' \
-                '    name: "."' \
-                '    forward-tls-upstream: yes'
-            for spec in "${addrs[@]}"; do
-                printf '    forward-addr: %s\n' "${spec}"
-            done
-        elif ((${WS_INET_ENABLED:-1} == 1)); then
-            printf '%s\n' \
-                'forward-zone:' \
-                '    name: "."' \
-                '    forward-tls-upstream: no' \
-                "    forward-addr: ${robert_dns}@53"
-        fi
+    else
+        _unbound_emit_robert_forward_zone "${robert_dns}"
     fi
 }
 
