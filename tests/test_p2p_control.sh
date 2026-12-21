@@ -544,6 +544,54 @@ if command -v strace >/dev/null 2>&1 &&
     bench_reads="${bench_reads:-0}"
     ((bench_reads > 0 && bench_reads < 500)) ||
         die "Too many read(2) syscalls in snapshot validation: ${bench_reads}"
+
+    # Also verify 200-peer SSE event framing avoids per-byte read(2) syscalls.
+    sse_st_dir="${tmp_dir}/sse_strace"
+    create_directory "${sse_st_dir}/st" "${sse_st_dir}/rn"
+    sse_st_hdr="${sse_st_dir}/sse.hdr"
+    sse_st_in="${sse_st_dir}/sse_200.txt"
+    sse_st_log="${sse_st_dir}/strace.txt"
+    printf 'HTTP/1.1 200 OK\r\nX-Request-Id: req-sse-st\r\n\r\n' \
+        >"${sse_st_hdr}"
+    printf 'id: 42\nevent: snapshot\ndata: %s\n\n' "${bench_snap}" \
+        >"${sse_st_in}"
+    if ! strace -f -e trace=read -c -o "${sse_st_log}" \
+        bash -c '
+            set -euo pipefail
+            source "$1"
+            hdr="$2"; work="$3"; sse_in="$4"; pub="$5"
+            fifo="${work}/sse.fifo"
+            mkfifo --mode=0600 "${fifo}"
+            (
+                LC_ALL=C stdbuf -oL fold -b -w 262161 <"${sse_in}" |
+                    LC_ALL=C awk \
+                        -v hdr_file="${hdr}" \
+                        -v tmp_dir="${work}" \
+                        -v max_bytes=262144 \
+                        -v max_line=262160 \
+                        "${_P2P_AWK_SSE_FRAME}" >"${fifo}"
+            ) &
+            pid="$!"
+            last_rev=0; delay_sec=2; err_body=""
+            exec {fd}<"${fifo}"
+            _p2p_sync_consume_stream "${fd}" "${hdr}" "req-sse-st" \
+                "${pid}" "${pub}" "198.18.0.0/15" "${work}/st" \
+                "${work}/rn" 262144 "${work}" last_rev delay_sec err_body
+            exec {fd}<&-
+            wait "${pid}" 2>/dev/null || true
+            [[ "${last_rev}" == "42" ]]
+        ' _ "${REPO_ROOT}/lib/p2p_sync.sh" "${sse_st_hdr}" "${sse_st_dir}" \
+        "${sse_st_in}" "${peer_b_pub}"; then
+        sse_st_out="$(cat "${sse_st_log}" 2>/dev/null || true)"
+        die "strace SSE event framing failed: ${sse_st_out}"
+    fi
+    sse_reads="$(
+        awk '$NF == "read" && $4 ~ /^[0-9]+$/ { print $4; exit }' \
+            "${sse_st_log}"
+    )"
+    sse_reads="${sse_reads:-0}"
+    ((sse_reads > 0 && sse_reads < 2000)) ||
+        die "Too many read(2) syscalls in SSE framing: ${sse_reads}"
 fi
 
 # 11) Unit tests: SSE overflow reset, _p2p_post_json cleanup, register commit.
