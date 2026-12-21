@@ -1,49 +1,22 @@
 #include "store.hpp"
+#include "test_common.hpp"
 
 #include <atomic>
 #include <chrono>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
-#include <openssl/evp.h>
 #include <sqlite3.h>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <unistd.h>
 
-#define CHECK(cond)                                                          \
-    do {                                                                     \
-        if (!(cond)) {                                                       \
-            std::cerr << __FILE__ << ":" << __LINE__                         \
-                      << ": CHECK failed: " << #cond << "\n";                \
-            std::abort();                                                    \
-        }                                                                    \
-    } while (0)
-
 namespace {
 
-std::string make_wg_pubkey(unsigned char tag) {
-    unsigned char raw[32];
-    for (int i = 0; i < 32; ++i) {
-        raw[i] = static_cast<unsigned char>((tag * 37 + i) & 0xFF);
-    }
-    raw[0] &= 248;
-    raw[31] &= 127;
-    raw[31] |= 64;
-    char b64[64] = {};
-    int len = EVP_EncodeBlock(reinterpret_cast<unsigned char *>(b64), raw, 32);
-    CHECK(len == 44);
-    return std::string(b64, static_cast<std::size_t>(len));
-}
-
-void cleanup_db(const std::string &path) {
-    std::remove(path.c_str());
-    std::remove((path + "-wal").c_str());
-    std::remove((path + "-shm").c_str());
-}
+using gcm::test::TempDb;
+using gcm::test::cleanup_db;
+using gcm::test::make_wg_pubkey;
 
 std::string explain_auth_query_plan(const std::string &db_path) {
     sqlite3 *raw = nullptr;
@@ -217,12 +190,9 @@ void test_validators_and_crypto() {
 }
 
 void test_store_ipam_and_lifecycle() {
-    char dir_tmpl[] = "/tmp/gcm-store-asan-XXXXXX";
-    char *dir_ptr = ::mkdtemp(dir_tmpl);
-    CHECK(dir_ptr != nullptr);
-    std::string tmp_dir(dir_ptr);
-    std::string db_path = tmp_dir + "/control.db";
-    cleanup_db(db_path);
+    TempDb tmp("gcm-store-asan");
+    const std::string &tmp_dir = tmp.dir;
+    const std::string &db_path = tmp.db_path;
 
     gcm::SubnetRange subnet{};
     std::string err;
@@ -242,7 +212,7 @@ void test_store_ipam_and_lifecycle() {
         for (int i = 1; i <= 5; ++i) {
             auto res = store.register_device(
                 "dev-" + std::to_string(i),
-                make_wg_pubkey(static_cast<unsigned char>(i)),
+                make_wg_pubkey(static_cast<unsigned int>(i)),
                 std::nullopt, std::nullopt);
             CHECK(res.ok);
             CHECK(res.http_status == 200);
@@ -507,18 +477,11 @@ void test_store_ipam_and_lifecycle() {
         sqlite3_close(raw_db);
         cleanup_db(bad_db);
     }
-
-    cleanup_db(db_path);
-    ::rmdir(tmp_dir.c_str());
 }
 
 void test_endpoint_readonly_fast_path() {
-    char dir_tmpl[] = "/tmp/gcm-store-ep-XXXXXX";
-    char *dir_ptr = ::mkdtemp(dir_tmpl);
-    CHECK(dir_ptr != nullptr);
-    std::string tmp_dir(dir_ptr);
-    std::string db_path = tmp_dir + "/control.db";
-    cleanup_db(db_path);
+    TempDb tmp("gcm-store-ep");
+    const std::string &db_path = tmp.db_path;
 
     gcm::SubnetRange subnet{};
     std::string err;
@@ -742,24 +705,15 @@ void test_endpoint_readonly_fast_path() {
                   res.error_code == "invalid_token");
         }
     }
-
-    cleanup_db(db_path);
-    ::rmdir(tmp_dir.c_str());
 }
 
 void test_prepared_statement_reuse_and_lifecycle() {
-    char dir_tmpl[] = "/tmp/gcm-store-stmt-XXXXXX";
-    char *dir_ptr = ::mkdtemp(dir_tmpl);
-    CHECK(dir_ptr != nullptr);
-    std::string tmp_dir(dir_ptr);
+    TempDb tmp("gcm-store-stmt");
+    const std::string &tmp_dir = tmp.dir;
     std::string db_a = tmp_dir + "/a.db";
     std::string db_b = tmp_dir + "/b.db";
     std::string leg_db = tmp_dir + "/legacy_no_mode.db";
     std::string missing_db = tmp_dir + "/does_not_exist.db";
-    cleanup_db(db_a);
-    cleanup_db(db_b);
-    cleanup_db(leg_db);
-    cleanup_db(missing_db);
 
     gcm::SubnetRange subnet{};
     std::string err;
@@ -950,20 +904,11 @@ void test_prepared_statement_reuse_and_lifecycle() {
               snap->peers.size() == 1 &&
               snap->peers[0].device_id == "leg-active");
     }
-
-    cleanup_db(db_a);
-    cleanup_db(db_b);
-    cleanup_db(leg_db);
-    cleanup_db(missing_db);
-    ::rmdir(tmp_dir.c_str());
 }
 
 void test_authenticate_token_with_revision() {
-    char tmpl[] = "/tmp/gcm_store_sse_auth_XXXXXX";
-    char *dir = ::mkdtemp(tmpl);
-    CHECK(dir != nullptr);
-    const std::string tmp_dir(dir);
-    const std::string db_path = tmp_dir + "/control.db";
+    TempDb tmp("gcm-store-sse-auth");
+    const std::string &db_path = tmp.db_path;
 
     gcm::SubnetRange subnet{};
     std::string err;
@@ -1056,9 +1001,6 @@ void test_authenticate_token_with_revision() {
 
         sqlite3_close(locker);
     }
-
-    cleanup_db(db_path);
-    ::rmdir(tmp_dir.c_str());
 }
 
 void test_authenticate_token_db_error_vs_invalid() {
@@ -1085,12 +1027,8 @@ void test_authenticate_token_db_error_vs_invalid() {
     }
 
     // 2. Live store under SQLite lock contention vs invalid/revoked/empty tokens.
-    char dir_tmpl[] = "/tmp/gcm-store-auth-err-XXXXXX";
-    char *dir_ptr = ::mkdtemp(dir_tmpl);
-    CHECK(dir_ptr != nullptr);
-    std::string tmp_dir(dir_ptr);
-    std::string db_path = tmp_dir + "/control.db";
-    cleanup_db(db_path);
+    TempDb tmp("gcm-store-auth-err");
+    const std::string &db_path = tmp.db_path;
 
     gcm::SubnetRange subnet{};
     std::string err;
@@ -1181,17 +1119,11 @@ void test_authenticate_token_db_error_vs_invalid() {
         auto rec3 = store.authenticate_token_for_endpoint(tok);
         CHECK(rec3.ok && !rec3.db_error);
     }
-
-    cleanup_db(db_path);
-    ::rmdir(tmp_dir.c_str());
 }
 
 void test_db_error_sanitization_and_stderr_logging() {
-    char dir_tmpl[] = "/tmp/gcm-store-dberr-XXXXXX";
-    char *dir_ptr = ::mkdtemp(dir_tmpl);
-    CHECK(dir_ptr != nullptr);
-    std::string tmp_dir(dir_ptr);
-    std::string db_path = tmp_dir + "/control.db";
+    TempDb tmp("gcm-store-dberr");
+    const std::string &db_path = tmp.db_path;
 
     gcm::SubnetRange subnet{};
     std::string err;
@@ -1242,9 +1174,6 @@ void test_db_error_sanitization_and_stderr_logging() {
         CHECK(logs.find("db_error op=remove_device") != std::string::npos);
         CHECK(logs.find("database is locked") != std::string::npos);
     }
-
-    cleanup_db(db_path);
-    ::rmdir(tmp_dir.c_str());
 }
 
 } // namespace
