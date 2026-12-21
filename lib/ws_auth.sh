@@ -1,0 +1,302 @@
+# shellcheck shell=bash
+# Windscribe interactive login, session commit, and logout helpers.
+
+[[ -n "${_GCM_WS_AUTH_LOADED:-}" ]] && return 0
+readonly _GCM_WS_AUTH_LOADED=1
+
+if [[ -z "${GCM_LIB_DIR:-}" ]]; then
+    _gcm_wsau_self="$(realpath "${BASH_SOURCE[0]}")"
+    GCM_LIB_DIR="${_gcm_wsau_self%/*}"
+    unset _gcm_wsau_self
+fi
+# shellcheck source=../lib/config.sh
+source "${GCM_LIB_DIR}/config.sh"
+# shellcheck source=../lib/ws_http.sh
+source "${GCM_LIB_DIR}/ws_http.sh"
+
+# Upstream Windscribe public API signing salt for secure_token_sig.
+readonly WS_SIG_TOKEN="if_you_copy_this_you_might_die_a_painful_death"
+
+_ws_tty_prompt() {
+    local prompt="$1"
+    local silent="$2"
+    local -n _tty_out="$3"
+    local use_tty=0
+    if [[ -t 0 && "${GCM_FORCE_STDIN:-0}" != "1" ]] &&
+        [[ -r /dev/tty && -w /dev/tty ]]; then
+        use_tty=1
+    fi
+    if ((use_tty == 1)); then
+        printf '%s' "${prompt}" >/dev/tty
+        if ((silent == 1)); then
+            IFS= read -rs _tty_out </dev/tty
+            printf '\n' >/dev/tty
+        else
+            IFS= read -r _tty_out </dev/tty
+        fi
+    else
+        printf '%s' "${prompt}" >&2
+        if ((silent == 1)); then
+            IFS= read -rs _tty_out
+            printf '\n' >&2
+        else
+            IFS= read -r _tty_out
+        fi
+    fi
+}
+
+_ws_run_with_locks() {
+    if (($# == 0)); then
+        return 0
+    fi
+    if [[ "$1" == "--" ]]; then
+        shift
+        "$@"
+        return $?
+    fi
+    local lock_file="$1"
+    shift
+    with_flock "${lock_file}" _ws_run_with_locks "$@"
+}
+
+_ws_login_commit() {
+    local config_dir="${1:?missing config dir}"
+    local state_dir="${2:?missing state dir}"
+    local stage_dir="${3:?missing stage dir}"
+    if [[ -r "${stage_dir}/wg_inet.key" ]]; then
+        write_file_atomic "${config_dir}/wg_inet.key" "0600" \
+            <"${stage_dir}/wg_inet.key"
+    fi
+    if [[ -r "${stage_dir}/wg_inet.pub" ]]; then
+        write_file_atomic "${config_dir}/wg_inet.pub" "0644" \
+            <"${stage_dir}/wg_inet.pub"
+    fi
+    write_file_atomic "${config_dir}/wg_inet.psk" "0600" \
+        <"${stage_dir}/wg_inet.psk"
+    write_file_atomic "${config_dir}/auth.env" "0600" \
+        <"${stage_dir}/auth.env"
+    create_directory "${state_dir}"
+}
+
+ws_login_interactive() {
+    local config_dir="${1:?missing config dir}"
+    local state_dir="${2:?missing state dir}"
+    local username="${3:-}"
+    local force_init="${4:-0}"
+    shift 4 2>/dev/null || shift $#
+    local -a commit_locks=("$@")
+    local login_cmd
+    login_cmd="$(_ws_login_cmd_for_dir "${config_dir}")"
+
+    if [[ -z "${username}" ]]; then
+        _ws_tty_prompt "Windscribe username: " 0 username
+    fi
+    [[ -n "${username}" ]] || die "Username cannot be empty."
+    if ((GCM_DRY_RUN == 1)); then
+        log_info "Dry-run: would authenticate '${username}' into" \
+            "${config_dir}."
+        return 0
+    fi
+    local password=""
+    _ws_tty_prompt "Windscribe password: " 1 password
+    [[ -n "${password}" ]] || die "Password cannot be empty."
+
+    local tmp_dir tmp_trap=""
+    gcm_mktemp_dir tmp_dir tmp_trap
+    local auth_f="${tmp_dir}/auth_token.json"
+    local sess_f="${tmp_dir}/session.json"
+    local two_fa="" tries_708=0
+    while true; do
+        local rc=0 hc=""
+        hc="$(ws_http_call POST "AuthToken/login" "0" "${auth_f}" \
+            --data-urlencode "username=${username}" \
+            --data-urlencode "captcha_type=ascii")" || rc=$?
+        ((rc == 0)) ||
+            die "AuthToken/login failed (curl exit ${rc}, HTTP ${hc:-000})."
+
+        local ec
+        ec="$(_ws_extract_err_field "${auth_f}" '.errorCode // 0' 'parse_err')"
+        [[ "${ec}" != "parse_err" ]] ||
+            die "AuthToken/login returned non-JSON HTTP ${hc:-000}."
+        if [[ "${ec}" == "502" ]]; then
+            die "Windscribe rejected username (502); verify your username."
+        elif [[ "${ec}" == "707" ]]; then
+            die "Windscribe rate limit reached (707); retry later."
+        elif [[ "${ec}" != "0" ]]; then
+            local msg
+            msg="$(_ws_extract_err_field "${auth_f}" \
+                '.errorMessage // "unknown error"' 'unknown error')"
+            die "AuthToken/login failed (${ec}): ${msg}"
+        fi
+
+        local sec_token ascii_b64 captcha_sol=""
+        sec_token="$(jq -r '.data.token // empty' "${auth_f}")"
+        [[ -n "${sec_token}" ]] || die "AuthToken/login returned empty token."
+        ascii_b64="$(jq -r '.data.captcha.ascii_art // empty' "${auth_f}")"
+        if [[ -n "${ascii_b64}" ]]; then
+            printf '%s' "${ascii_b64}" | base64 --decode | strip_ansi >&2
+            printf '\n' >&2
+            _ws_tty_prompt "CAPTCHA solution: " 0 captcha_sol
+        fi
+
+        local sec_sig
+        sec_sig="$(printf '%s%s' "${sec_token}" "${WS_SIG_TOKEN}" |
+            openssl dgst -sha256 -r)"
+        sec_sig="${sec_sig%% *}"
+
+        local -a params=(
+            --data-urlencode "username=${username}"
+            --secret-urlencode "password=${password}"
+            --data-urlencode "session_type_id=3"
+            --data-urlencode "secure_token=${sec_token}"
+            --data-urlencode "secure_token_sig=${sec_sig}"
+        )
+        if [[ -n "${captcha_sol}" ]]; then
+            params+=(
+                --data-urlencode "captcha_solution=${captcha_sol}"
+                --data-urlencode "captcha_trail[x][0]=0.000"
+                --data-urlencode "captcha_trail[y][0]=0.000"
+            )
+        fi
+        if [[ -n "${two_fa}" ]]; then
+            params+=(--secret-urlencode "2fa_code=${two_fa}")
+        fi
+
+        rc=0
+        hc="$(ws_http_call POST "Session" "0" "${sess_f}" "${params[@]}")" ||
+            rc=$?
+        ((rc == 0)) ||
+            die "Session login failed (curl exit ${rc}, HTTP ${hc:-000})."
+        ec="$(_ws_extract_err_field "${sess_f}" '.errorCode // 0' 'parse_err')"
+        [[ "${ec}" != "parse_err" ]] ||
+            die "Session login returned non-JSON HTTP ${hc:-000}."
+        if [[ "${ec}" == "0" ]]; then
+            break
+        fi
+        if [[ "${ec}" == "1340" || "${ec}" == "1341" ]]; then
+            if [[ "${ec}" == "1341" ]]; then
+                log_warn "Invalid 2FA code (1341); try again."
+            fi
+            _ws_tty_prompt "2FA code (${ec}): " 0 two_fa
+            [[ -n "${two_fa}" ]] || die "2FA code cannot be empty."
+            continue
+        fi
+        if [[ "${ec}" == "702" ]]; then
+            die "Invalid Windscribe credentials (702); check username/password."
+        elif [[ "${ec}" == "703" || "${ec}" == "706" ]]; then
+            local msg
+            msg="$(_ws_extract_err_field "${sess_f}" \
+                '.errorMessage // "account disabled"' 'account disabled')"
+            die "Windscribe login blocked (${ec}): ${msg}"
+        elif [[ "${ec}" == "707" ]]; then
+            die "Windscribe rate limit reached (707); retry later."
+        elif [[ "${ec}" == "708" ]]; then
+            tries_708=$((tries_708 + 1))
+            if ((tries_708 < 2)); then
+                log_warn "Security token expired (708); refreshing token."
+                continue
+            fi
+            die "Security token expired (708); re-run '${login_cmd}'."
+        fi
+        local msg
+        msg="$(_ws_extract_err_field "${sess_f}" \
+            '.errorMessage // "login failed"' 'login failed')"
+        die "Session login failed (${ec}): ${msg}"
+    done
+    unset password
+
+    config_load_auth "${config_dir}"
+    SESSION_AUTH_HASH="$(jq -r '.data.session_auth_hash // empty' "${sess_f}")"
+    WS_IS_PREMIUM="$(jq -r '.data.is_premium // 0' "${sess_f}")"
+    is_valid_ws_token "${SESSION_AUTH_HASH}" ||
+        die "Invalid or empty session_auth_hash from Windscribe Session."
+    [[ "${WS_IS_PREMIUM}" =~ ^[01]$ ]] ||
+        die "Invalid is_premium value from Windscribe Session."
+    config_ensure_device_ids
+
+    local stage_dir="${tmp_dir}/stage"
+    create_directory "${stage_dir}"
+    local pub="" psk=""
+    if [[ ! -r "${config_dir}/wg_inet.key" ]]; then
+        ensure_wg_keypair "${stage_dir}/wg_inet.key" \
+            "${stage_dir}/wg_inet.pub"
+        pub="$(<"${stage_dir}/wg_inet.pub")"
+    elif [[ ! -r "${config_dir}/wg_inet.pub" ]]; then
+        pub="$(wg pubkey <"${config_dir}/wg_inet.key")"
+        write_secret_file "${stage_dir}/wg_inet.pub" "0644" "${pub}"$'\n'
+    else
+        pub="$(<"${config_dir}/wg_inet.pub")"
+    fi
+
+    ws_wg_init "${SESSION_AUTH_HASH}" "${pub}" "${DEVICE_ID_INET}" \
+        "${force_init}" "${tmp_dir}/wg_init.json" "${login_cmd}"
+    psk="$(jq -r '.data.config.PresharedKey' "${tmp_dir}/wg_init.json")"
+    is_valid_b64_key "${psk}" ||
+        die "Invalid PresharedKey from WgConfigs/init."
+    write_file_atomic "${stage_dir}/wg_inet.psk" "0600" "${psk}"$'\n'
+    config_write_auth_env "${stage_dir}"
+
+    _ws_run_with_locks "${commit_locks[@]}" -- \
+        _ws_login_commit "${config_dir}" "${state_dir}" "${stage_dir}"
+
+    force_remove "${tmp_dir}"
+    gcm_disarm_trap "${tmp_trap}"
+    log_info "Login succeeded (is_premium=${WS_IS_PREMIUM}, dir=${config_dir})."
+}
+
+ws_logout_session() {
+    local config_dir="${1:?missing config dir}"
+    local purge_keys="${2:-0}"
+
+    local -A auth=()
+    config_load_auth "${config_dir}" auth
+    if [[ -n "${auth[SESSION_AUTH_HASH]}" ]]; then
+        if ((GCM_DRY_RUN == 1)); then
+            log_info "Dry-run: would call DELETE Session"
+        else
+            local tmp_dir tmp_trap="" body rc=0 hc=""
+            gcm_mktemp_dir tmp_dir tmp_trap
+            body="${tmp_dir}/logout.json"
+            hc="$(ws_http_call DELETE "Session" "${auth[SESSION_AUTH_HASH]}" \
+                "${body}")" || rc=$?
+            if ((rc != 0)); then
+                log_warn "DELETE Session failed (curl exit ${rc}," \
+                    "HTTP ${hc:-000}); clearing local auth anyway."
+            elif [[ "${hc:-}" != "200" ]]; then
+                local ec em
+                ec="$(_ws_extract_err_field "${body}" \
+                    '.errorCode // "unknown"' 'unknown')"
+                em="$(_ws_extract_err_field "${body}" \
+                    '.errorMessage // ""' '')"
+                log_warn "DELETE Session returned HTTP ${hc:-000}" \
+                    "(errorCode=${ec}${em:+, ${em}}); clearing local auth."
+            else
+                local ec
+                ec="$(_ws_extract_err_field "${body}" \
+                    '.errorCode // 0' 'parse_err')"
+                if [[ "${ec}" != "0" ]]; then
+                    local em
+                    em="$(_ws_extract_err_field "${body}" \
+                        '.errorMessage // ""' '')"
+                    log_warn "DELETE Session rejected (errorCode=${ec}" \
+                        "${em:+, ${em}}); clearing local auth anyway."
+                fi
+            fi
+            force_remove "${tmp_dir}"
+            gcm_disarm_trap "${tmp_trap}"
+        fi
+    fi
+
+    if ((GCM_DRY_RUN == 1)); then
+        log_info "Dry-run: would remove ${config_dir}/auth.env"
+        return 0
+    fi
+
+    force_remove "${config_dir}/auth.env"
+    if ((purge_keys == 1)); then
+        force_remove \
+            "${config_dir}/wg_inet.key" "${config_dir}/wg_inet.psk" \
+            "${config_dir}/wg_inet.pub"
+    fi
+    log_info "Windscribe session cleared from ${config_dir}."
+}

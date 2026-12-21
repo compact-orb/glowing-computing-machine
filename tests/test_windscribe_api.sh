@@ -1796,4 +1796,53 @@ JSON
         "ws_list_locations p2p fallback 701 hint"
 )
 
+# 14. Standalone domain module sourcing and shared AWG bounds validation.
+bash -c '
+    set -euo pipefail
+    source "$1/lib/common.sh"
+    source "$1/lib/ws_cidr.sh"
+    declare -F derive_hashed_ip >/dev/null
+    ! declare -F ws_http_call >/dev/null
+    ! declare -F ws_select_node >/dev/null
+    ! declare -F ws_resolve_awg_preset >/dev/null
+    ! declare -F ws_login_interactive >/dev/null
+' _ "${REPO_ROOT}"
+
+bash -c '
+    set -euo pipefail
+    source "$1/lib/common.sh"
+    source "$1/lib/ws_inventory.sh"
+    declare -F ws_select_node >/dev/null
+    declare -F ws_list_locations >/dev/null
+    declare -F ws_http_call >/dev/null
+    ! declare -F ws_resolve_awg_preset >/dev/null
+    ! declare -F ws_login_interactive >/dev/null
+' _ "${REPO_ROOT}"
+
+bash -c '
+    set -euo pipefail
+    source "$1/lib/common.sh"
+    source "$1/lib/ws_auth.sh"
+    declare -F ws_login_interactive >/dev/null
+    declare -F ws_logout_session >/dev/null
+    ! declare -F ws_select_node >/dev/null
+    ! declare -F ws_resolve_awg_preset >/dev/null
+' _ "${REPO_ROOT}"
+
+config_validate_awg_params 0 "WS_AWG_" "" "" "" "" "" "" "" ""
+config_validate_awg_params 1 "AWG " 4 40 70 "<t>" "" "" "" "<c>"
+if (config_validate_awg_params 1 "AWG " "" 40 70) 2>/dev/null; then
+    die "config_validate_awg_params should require Jc when require_j=1"
+fi
+if (config_validate_awg_params 0 "WS_AWG_" 129 "" "") 2>/dev/null; then
+    die "config_validate_awg_params should reject Jc > 128"
+fi
+if (config_validate_awg_params 0 "WS_AWG_" 4 80 40) 2>/dev/null; then
+    die "config_validate_awg_params should reject Jmin > Jmax"
+fi
+if (config_validate_awg_params 0 "WS_AWG_" 4 40 70 $'bad\nline') \
+    2>/dev/null; then
+    die "config_validate_awg_params should reject non-printable I1"
+fi
+
 printf 'All test_windscribe_api.sh tests passed.\n'

@@ -209,6 +209,56 @@ _validate_dns_upstreams() {
     ((count > 0))
 }
 
+# Validate shared AmneziaWG bounds for Jc, Jmin, Jmax, and I1..I5.
+# Args:
+#   1: require_j (0=optional in config.env, 1=required in merged preset)
+#   2: label_prefix (e.g. "WS_AWG_" or "merged AWG ")
+#   3: jc  4: jmin  5: jmax  6..10: i1..i5
+config_validate_awg_params() {
+    local require_j="${1:?missing require_j}"
+    local prefix="${2:-WS_AWG_}"
+    local jc="${3:-}"
+    local jmin="${4:-}"
+    local jmax="${5:-}"
+    shift 5 2>/dev/null || shift $#
+
+    local jc_lbl="${prefix}JC"
+    local jmin_lbl="${prefix}JMIN"
+    local jmax_lbl="${prefix}JMAX"
+    if [[ "${prefix}" != *"_" ]]; then
+        jc_lbl="${prefix}Jc"
+        jmin_lbl="${prefix}Jmin"
+        jmax_lbl="${prefix}Jmax"
+    fi
+
+    if ((require_j == 1)) || [[ -n "${jc}" ]]; then
+        [[ "${jc}" =~ ^[0-9]+$ ]] && ((10#${jc} >= 0 && 10#${jc} <= 128)) ||
+            die "Invalid ${jc_lbl} '${jc}'; must be in 0..128."
+    fi
+    if ((require_j == 1)) || [[ -n "${jmin}" ]]; then
+        [[ "${jmin}" =~ ^[0-9]+$ ]] &&
+            ((10#${jmin} >= 0 && 10#${jmin} <= 1280)) ||
+            die "Invalid ${jmin_lbl} '${jmin}'; must be in 0..1280."
+    fi
+    if ((require_j == 1)) || [[ -n "${jmax}" ]]; then
+        [[ "${jmax}" =~ ^[0-9]+$ ]] &&
+            ((10#${jmax} >= 0 && 10#${jmax} <= 1280)) ||
+            die "Invalid ${jmax_lbl} '${jmax}'; must be in 0..1280."
+    fi
+    if [[ -n "${jmin}" && -n "${jmax}" ]] && ((10#${jmin} > 10#${jmax})); then
+        die "Invalid ${jmin_lbl}/${jmax_lbl}: Jmin must be <= Jmax."
+    fi
+    local idx=0 iv
+    for iv in "$@"; do
+        idx=$((idx + 1))
+        if [[ -n "${iv}" ]] &&
+            ! is_printable_single_line_ascii "${iv}" 4096; then
+            die "Invalid ${prefix}I${idx};" \
+                "must be printable single-line ASCII (<=4096)."
+        fi
+    done
+}
+
 config_validate() {
     [[ "${WS_PROTOCOL}" == "wireguard" || "${WS_PROTOCOL}" == "amneziawg" ]] ||
         die "Unsupported WS_PROTOCOL '${WS_PROTOCOL}';" \
@@ -235,33 +285,10 @@ config_validate() {
         ! is_printable_single_line_ascii "${WS_AWG_PRESET}" 128; then
         die "Invalid WS_AWG_PRESET; must be printable single-line ASCII."
     fi
-    if [[ -n "${WS_AWG_JC}" ]]; then
-        [[ "${WS_AWG_JC}" =~ ^[0-9]+$ ]] &&
-            ((10#${WS_AWG_JC} >= 0 && 10#${WS_AWG_JC} <= 128)) ||
-            die "Invalid WS_AWG_JC '${WS_AWG_JC}'; must be in 0..128."
-    fi
-    if [[ -n "${WS_AWG_JMIN}" ]]; then
-        [[ "${WS_AWG_JMIN}" =~ ^[0-9]+$ ]] &&
-            ((10#${WS_AWG_JMIN} >= 0 && 10#${WS_AWG_JMIN} <= 1280)) ||
-            die "Invalid WS_AWG_JMIN '${WS_AWG_JMIN}'; must be in 0..1280."
-    fi
-    if [[ -n "${WS_AWG_JMAX}" ]]; then
-        [[ "${WS_AWG_JMAX}" =~ ^[0-9]+$ ]] &&
-            ((10#${WS_AWG_JMAX} >= 0 && 10#${WS_AWG_JMAX} <= 1280)) ||
-            die "Invalid WS_AWG_JMAX '${WS_AWG_JMAX}'; must be in 0..1280."
-    fi
-    if [[ -n "${WS_AWG_JMIN}" && -n "${WS_AWG_JMAX}" ]] &&
-        ((10#${WS_AWG_JMIN} > 10#${WS_AWG_JMAX})); then
-        die "Invalid WS_AWG_JMIN/JMAX: Jmin must be <= Jmax."
-    fi
-    local _ik _iv
-    for _ik in WS_AWG_I1 WS_AWG_I2 WS_AWG_I3 WS_AWG_I4 WS_AWG_I5; do
-        _iv="${!_ik:-}"
-        if [[ -n "${_iv}" ]] &&
-            ! is_printable_single_line_ascii "${_iv}" 4096; then
-            die "Invalid ${_ik}; must be printable single-line ASCII (<=4096)."
-        fi
-    done
+    config_validate_awg_params 0 "WS_AWG_" \
+        "${WS_AWG_JC}" "${WS_AWG_JMIN}" "${WS_AWG_JMAX}" \
+        "${WS_AWG_I1}" "${WS_AWG_I2}" "${WS_AWG_I3}" \
+        "${WS_AWG_I4}" "${WS_AWG_I5}"
     [[ "${ALLOW_LAN_BYPASS}" =~ ^[01]$ ]] ||
         die "Invalid ALLOW_LAN_BYPASS '${ALLOW_LAN_BYPASS}'; must be 0 or 1."
     _validate_p2p_subnet "${P2P_SUBNET}" ||
