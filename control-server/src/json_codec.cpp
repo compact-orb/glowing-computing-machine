@@ -19,6 +19,14 @@ nlohmann::json peer_to_json(const PeerRecord &p) {
     return obj;
 }
 
+nlohmann::json peers_to_json(const std::vector<PeerRecord> &peers) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto &p : peers) {
+        arr.push_back(peer_to_json(p));
+    }
+    return arr;
+}
+
 nlohmann::json dns_policy_to_json(const DnsPolicy &dns) {
     return {
         {"domain", dns.domain},
@@ -28,14 +36,10 @@ nlohmann::json dns_policy_to_json(const DnsPolicy &dns) {
 
 nlohmann::json snapshot_to_json(const Snapshot &s, const DnsPolicy *dns,
                                 int p2p_port) {
-    nlohmann::json arr = nlohmann::json::array();
-    for (const auto &p : s.peers) {
-        arr.push_back(peer_to_json(p));
-    }
     nlohmann::json j = {
         {"schema_version", 1},
         {"revision", s.revision},
-        {"peers", std::move(arr)},
+        {"peers", peers_to_json(s.peers)},
     };
     if (dns != nullptr) {
         j["dns"] = dns_policy_to_json(*dns);
