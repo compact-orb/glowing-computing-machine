@@ -537,8 +537,7 @@ SH
     _mock_reinit=0
     _reconcile_delta_sync_wg_p2p() {
         printf 'sync_wg|%s|%s\n' "$1" "$6" >>"${trace_log}"
-        local -n _out_r="$7"
-        _out_r="${_mock_reinit}"
+        printf -v "$7" '%s' "${_mock_reinit}"
     }
     _reconcile_init_p2p_only() {
         printf 'init_p2p_only|%s\n' "$1" >>"${trace_log}"
@@ -631,7 +630,9 @@ SH
     printf 'secret\n' >"${cfg_dir}/control.secret"
     printf 'token\n' >"${cfg_dir}/p2p.token"
     config_load_p2p() {
+        # shellcheck disable=SC2034
         CONTROL_URL="https://ctrl.example"
+        # shellcheck disable=SC2034
         P2P_DEVICE_ID="dev-1"
     }
     _wg_link_exists() { return 0; }
