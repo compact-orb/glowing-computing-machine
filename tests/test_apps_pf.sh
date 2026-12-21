@@ -461,7 +461,8 @@ rc=0
 (
     gcm_init_traps
     _app_up "torrent"
-) 2>/dev/null || rc=$?
+) 2>/dev/null &
+wait "$!" || rc=$?
 _assert_eq 1 "${rc}" "app_up fails on handshake timeout"
 if [[ -e "${apps_dir}/torrent.pending" ||
     -e "${apps_dir}/torrent.json" ||
