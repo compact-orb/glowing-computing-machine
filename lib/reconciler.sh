@@ -17,6 +17,10 @@ if [[ -z "${GCM_LIB_DIR:-}" ]]; then
     fi
     unset _gcm_self
 fi
+if [[ -z "${_GCM_ROUTING_FW_LOADED:-}" ]]; then
+    # shellcheck source=../lib/routing_fw.sh
+    source "${GCM_LIB_DIR}/routing_fw.sh"
+fi
 if [[ -z "${_GCM_WG_LINK_LOADED:-}" ]]; then
     # shellcheck source=../lib/wg_link.sh
     source "${GCM_LIB_DIR}/wg_link.sh"
@@ -28,10 +32,6 @@ fi
 if [[ -z "${_GCM_WG_RECOVER_LOADED:-}" ]]; then
     # shellcheck source=../lib/wg_recover.sh
     source "${GCM_LIB_DIR}/wg_recover.sh"
-fi
-if [[ -z "${_GCM_P2P_CONTROL_LOADED:-}" ]]; then
-    # shellcheck source=../lib/p2p_control.sh
-    source "${GCM_LIB_DIR}/p2p_control.sh"
 fi
 if [[ -z "${_GCM_P2P_ENDPOINT_LOADED:-}" ]]; then
     # shellcheck source=../lib/p2p_endpoint.sh

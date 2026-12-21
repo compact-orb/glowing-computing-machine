@@ -17,9 +17,25 @@ if [[ -z "${GCM_LIB_DIR:-}" ]]; then
     fi
     unset _gcm_self
 fi
-if [[ -z "${_GCM_NETNS_WG_LOADED:-}" ]]; then
-    # shellcheck source=../lib/netns_wg.sh
-    source "${GCM_LIB_DIR}/netns_wg.sh"
+if [[ -z "${_GCM_COMMON_LOADED:-}" ]]; then
+    # shellcheck source=../lib/common.sh
+    source "${GCM_LIB_DIR}/common.sh"
+fi
+if [[ -z "${_GCM_CONFIG_LOADED:-}" ]]; then
+    # shellcheck source=../lib/config.sh
+    source "${GCM_LIB_DIR}/config.sh"
+fi
+if [[ -z "${_GCM_ROUTING_FW_LOADED:-}" ]]; then
+    # shellcheck source=../lib/routing_fw.sh
+    source "${GCM_LIB_DIR}/routing_fw.sh"
+fi
+if [[ -z "${_GCM_UNBOUND_DNS_LOADED:-}" ]]; then
+    # shellcheck source=../lib/unbound_dns.sh
+    source "${GCM_LIB_DIR}/unbound_dns.sh"
+fi
+if [[ -z "${_GCM_WG_LINK_LOADED:-}" ]]; then
+    # shellcheck source=../lib/wg_link.sh
+    source "${GCM_LIB_DIR}/wg_link.sh"
 fi
 
 _wg_iface_json() {
