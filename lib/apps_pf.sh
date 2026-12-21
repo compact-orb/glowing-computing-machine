@@ -327,8 +327,13 @@ _app_apply_ns_nft() {
 }
 
 _app_login() {
-    local name="$1"
-    shift
+    local name="${1:-}"
+    shift || true
+    if [[ "${name}" == "-h" || "${name}" == "--help" ||
+        "${name}" == "help" ]]; then
+        printf 'Usage: gcm app login <name> [options]\n'
+        return 0
+    fi
     _app_validate_name "${name}"
 
     local force_init=0 username=""
@@ -1116,6 +1121,12 @@ gcm_cmd_app() {
         _app_logout "$@"
         ;;
     status)
+        if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ||
+            "${1:-}" == "help" ]]; then
+            printf 'Usage: gcm app status\n'
+            return 0
+        fi
+        (($# == 0)) || die "Usage: gcm app status"
         _app_status
         ;;
     up)

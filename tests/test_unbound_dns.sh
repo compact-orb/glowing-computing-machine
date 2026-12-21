@@ -232,6 +232,66 @@ rc=0
 ) 2>/dev/null || rc=$?
 _assert_eq 1 "${rc}" "policy rejects invalid upstreams"
 
+peers_osc_dom="${tmp_dir}/peers_osc_dom.json"
+printf '{"dns":{"domain":"\\u001b]0;gcm-title\\u0007"}}\n' >"${peers_osc_dom}"
+dns_err_f="${tmp_dir}/dns_san_err.txt"
+rc=0
+(
+    _dns_effective_policy "${peers_osc_dom}" mode dom ups
+) 2>"${dns_err_f}" || rc=$?
+_assert_eq 1 "${rc}" "policy rejects OSC domain"
+dns_err_txt="$(<"${dns_err_f}")"
+_assert_contains "${dns_err_txt}" "Invalid .dns.domain '<redacted>'" \
+    "policy sanitizes OSC-only domain"
+_assert_not_contains "${dns_err_txt}" $'\x1b' \
+    "policy strips ESC from OSC domain"
+_assert_not_contains "${dns_err_txt}" $'\x07' \
+    "policy strips BEL from OSC domain"
+
+peers_csi_dom="${tmp_dir}/peers_csi_dom.json"
+printf '{"dns":{"domain":"\\u001b[31mbad\\tdom\\u001b[0m"}}\n' \
+    >"${peers_csi_dom}"
+rc=0
+(
+    _dns_effective_policy "${peers_csi_dom}" mode dom ups
+) 2>"${dns_err_f}" || rc=$?
+_assert_eq 1 "${rc}" "policy rejects CSI domain"
+dns_err_txt="$(<"${dns_err_f}")"
+_assert_contains "${dns_err_txt}" "Invalid .dns.domain 'bad dom'" \
+    "policy sanitizes CSI and tab in domain"
+_assert_not_contains "${dns_err_txt}" $'\x1b' \
+    "policy strips ESC from CSI domain"
+
+peers_osc_ups="${tmp_dir}/peers_osc_ups.json"
+printf '{"dns":{"upstreams":["\\u001b]0;gcm-title\\u0007"]}}\n' \
+    >"${peers_osc_ups}"
+rc=0
+(
+    _dns_effective_policy "${peers_osc_ups}" mode dom ups
+) 2>"${dns_err_f}" || rc=$?
+_assert_eq 1 "${rc}" "policy rejects OSC upstreams"
+dns_err_txt="$(<"${dns_err_f}")"
+_assert_contains "${dns_err_txt}" "Invalid .dns.upstreams '<redacted>'" \
+    "policy sanitizes OSC-only upstreams"
+_assert_not_contains "${dns_err_txt}" $'\x1b' \
+    "policy strips ESC from OSC upstreams"
+_assert_not_contains "${dns_err_txt}" $'\x07' \
+    "policy strips BEL from OSC upstreams"
+
+peers_csi_ups="${tmp_dir}/peers_csi_ups.json"
+printf '{"dns":{"upstreams":["\\u001b[31mbad\\r\\tups\\u001b[0m"]}}\n' \
+    >"${peers_csi_ups}"
+rc=0
+(
+    _dns_effective_policy "${peers_csi_ups}" mode dom ups
+) 2>"${dns_err_f}" || rc=$?
+_assert_eq 1 "${rc}" "policy rejects CSI upstreams"
+dns_err_txt="$(<"${dns_err_f}")"
+_assert_contains "${dns_err_txt}" "Invalid .dns.upstreams 'bad ups'" \
+    "policy sanitizes CSI and control chars in upstreams"
+_assert_not_contains "${dns_err_txt}" $'\x1b' \
+    "policy strips ESC from CSI upstreams"
+
 # === Test 3: dns_upstream_ips ===
 declare -a u_v4=() u_v6=()
 dns_upstream_ips u_v4 u_v6 ""

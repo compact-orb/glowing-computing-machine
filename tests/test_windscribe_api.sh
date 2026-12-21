@@ -1334,7 +1334,11 @@ if (ws_select_node "valid-sess-hash" "NO_SUCH_LOC" 1 0 "" \
     die "Expected missing match to fail"
 fi
 [[ ! -s "${reg_out}" ]] || die "Expected out_file to be empty on no match"
-[[ "$(<"${reg_err}")" == *"No eligible Windscribe WireGuard server"* ]] ||
+[[ "$(<"${reg_err}")" == *"No eligible Windscribe WireGuard server"* &&
+    "$(<"${reg_err}")" == *"--location"* &&
+    "$(<"${reg_err}")" == *"WS_LOCATION"* &&
+    "$(<"${reg_err}")" == *"WS_P2P_LOCATION"* &&
+    "$(<"${reg_err}")" == *"apps.d/<name>.conf"* ]] ||
     die "Unexpected no-match error: $(<"${reg_err}")"
 
 # Strict dc_id type rejection when only string/null dc_id servers exist.
@@ -1550,7 +1554,7 @@ PY
         >"${san_cfg}/auth.env"
     ws_logout_session "${san_cfg}" 0 >/dev/null 2>"${err_f}"
     _assert_no_ctrl "${err_f}" \
-        "DELETE Session rejected (errorCode=999 , errtail)" \
+        "DELETE Session rejected (errorCode=999, errtail)" \
         "ws_logout_session HTTP 200 OSC sanitize"
 
     # Regression: derive_hashed_ip & ws_select_node sanitize rejected values.
