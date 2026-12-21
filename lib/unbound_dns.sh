@@ -167,28 +167,20 @@ _unbound_render_conf() {
     fi
 
     if [[ -n "${peers_f}" && -r "${peers_f}" ]]; then
-        local rows
-        rows="$(
-            jq -r '
-                .peers[]? |
-                [
-                    (.device_id // ""),
-                    (.assigned_ip // "")
-                ] |
-                if any(.[]; test("[|\\r\\n]")) then
-                    error("delimiter")
-                else
-                    join("|")
-                end
-            ' "${peers_f}" 2>/dev/null || true
-        )"
-        local phost pip
-        while IFS='|' read -r phost pip; do
-            is_valid_hostname_label "${phost}" || continue
-            is_valid_ipv4 "${pip}" || continue
-            printf '    local-data: "%s.%s. 60 IN A %s"\n' \
-                "${phost}" "${domain}" "${pip}"
-        done <<<"${rows}"
+        jq -r --arg dom "${domain}" '
+            "\\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\z" as $host_re |
+            "(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])" as $oct |
+            ("\\A(" + $oct + "\\.){3}" + $oct + "\\z") as $ip_re |
+            objects | .peers | arrays[] | objects |
+            .device_id as $h | .assigned_ip as $ip |
+            select(
+                ($h | type == "string") and
+                ($ip | type == "string") and
+                ($h | test($host_re)) and
+                ($ip | test($ip_re))
+            ) |
+            "    local-data: \"\($h).\($dom). 60 IN A \($ip)\""
+        ' "${peers_f}" 2>/dev/null || true
     fi
 
     local -a addrs=()
