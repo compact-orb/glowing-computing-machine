@@ -1232,7 +1232,7 @@ _p2p_unregister_impl() {
     force_remove "${cleaned[@]}"
 
     if _wg_link_exists "${GCM_IF_INET:-ws-inet}"; then
-        local tjson="" has_v6=0 i_dns="" i_v4="" i_v6="" has_wsp2p=0
+        local tjson="" has_v6=0 i_dns="" i_v4="" i_v6=""
         local api_port="443"
         local -a api_ips=()
         if tjson="$(tunnels_state_read "${state_dir}" 2>/dev/null)"; then
@@ -1244,12 +1244,8 @@ _p2p_unregister_impl() {
                 jq -r '.api_ips[]? // empty' <<<"${tjson}" 2>/dev/null || true
             )
         fi
-        if _wg_link_exists "${GCM_IF_WSP2P:-ws-p2p}" \
-            "${GCM_P2P_NS:-ns_p2p}"; then
-            has_wsp2p=1
-        fi
         if declare -F rules_install >/dev/null 2>&1; then
-            rules_install "${has_wsp2p}" 0 "${has_v6}"
+            rules_install 0 "${has_v6}"
         fi
         if [[ -n "${i_v4}" ]] && ((${#api_ips[@]} > 0)) &&
             declare -F fw_apply_ruleset >/dev/null 2>&1; then

@@ -247,12 +247,10 @@ _app_sync_root_nft() {
 
 _app_apply_ns_nft() {
     local ns="$1"
-    local app_mark="$2"
-    local allow_p2p="$3"
-    local host_ip="$4"
-    local app_ip="$5"
-    local ports_csv="$6"
-    local ws_v4="$7"
+    local allow_p2p="$2"
+    local host_ip="$3"
+    local ports_csv="$4"
+    local ws_v4="$5"
 
     local batch=""
     batch+="add table inet gcm_app"$'\n'
@@ -438,7 +436,6 @@ _app_up() {
     local cfg_dir="${GCM_CONFIG_DIR:-/etc/gcm}"
     local app_conf="${cfg_dir}/apps.d/${name}.conf"
     local app_dir="${cfg_dir}/apps.d/${name}"
-    local app_state="${GCM_STATE_DIR:-/var/lib/gcm}/apps/${name}"
 
     config_load "${cfg_dir}"
     config_load_app "${app_conf}"
@@ -606,8 +603,8 @@ _app_up() {
     write_file_atomic "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" "0644" \
         "${resolv_body}"
 
-    _app_apply_ns_nft "${ns}" "${app_mark}" "${allow_p2p}" "${host_ip}" \
-        "${app_ip}" "${ports_csv}" "${ws_v4}"
+    _app_apply_ns_nft "${ns}" "${allow_p2p}" "${host_ip}" \
+        "${ports_csv}" "${ws_v4}"
 
     if ! wg_wait_handshake ws-pf "${HANDSHAKE_WAIT_SEC}" "${ns}" \
         "${peer_key}" "${proto}"; then
@@ -805,8 +802,7 @@ _app_restart_batch() {
 }
 
 _app_reconcile_active() {
-    local cfg_dir="${1:-${GCM_CONFIG_DIR:-/etc/gcm}}"
-    local out_var="${2:-}"
+    local out_var="${1:-}"
     [[ -d "${GCM_APPS_RUN_DIR}" ]] || return 0
     compgen -G "${GCM_APPS_RUN_DIR}/*.json" >/dev/null || return 0
     local -a app_files=()

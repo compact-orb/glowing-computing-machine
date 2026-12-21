@@ -136,7 +136,6 @@ main() {
     case "${subcmd}" in
     app)
         _load_module "netns_wg"
-        _load_module "apps_pf"
         gcm_cmd_app "$@"
         ;;
     connect | disconnect | reconcile | switch)
@@ -153,8 +152,6 @@ main() {
     logout) _cmd_logout "$@" ;;
     p2p)
         _load_module "netns_wg"
-        _load_module "apps_pf"
-        _load_module "p2p_control"
         gcm_cmd_p2p "$@"
         ;;
     presets) _cmd_presets "$@" ;;

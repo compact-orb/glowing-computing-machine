@@ -43,28 +43,6 @@ die() {
     exit 1
 }
 
-redact_secret() {
-    local _rs_val="${1:-}"
-    local _rs_outvar="${2:-}"
-    local _rs_out
-    if [[ -z "${_rs_val}" ]]; then
-        _rs_out='<unset>'
-    else
-        local _rs_len="${#_rs_val}"
-        if ((_rs_len <= 8)); then
-            printf -v _rs_out '[REDACTED:%d]' "${_rs_len}"
-        else
-            printf -v _rs_out '%s...[REDACTED:%d]' \
-                "${_rs_val:0:4}" "${_rs_len}"
-        fi
-    fi
-    if [[ -n "${_rs_outvar}" ]]; then
-        printf -v "${_rs_outvar}" '%s' "${_rs_out}"
-    else
-        printf '%s' "${_rs_out}"
-    fi
-}
-
 curl_config_escape() {
     local _ce_val="${1-}"
     local _ce_outvar="${2:-}"
@@ -253,14 +231,6 @@ install_directory() {
     shift
     log_debug "Installing directory ${*} (mode ${mode})"
     install --directory --mode="${mode}" -- "$@"
-}
-
-install_file() {
-    local mode="${1:?missing mode}"
-    local src="${2:?missing source}"
-    local dest="${3:?missing destination}"
-    log_debug "Installing ${src} to ${dest} (mode ${mode})"
-    install --mode="${mode}" -- "${src}" "${dest}"
 }
 
 set_permissions() {
