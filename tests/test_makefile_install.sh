@@ -115,6 +115,10 @@ _assert_mode "${destdir}${localstatedir}/lib/gcm" "700" "localstatedir"
 _assert_mode "${destdir}${bindir}/gcm" "755" "gcm binary"
 _assert_mode "${destdir}${bindir}/gcm-control" "755" "gcm-control binary"
 _assert_mode "${destdir}${libdir}/common.sh" "644" "lib/common.sh"
+for ws_mod in ws_http.sh ws_cidr.sh ws_inventory.sh ws_awg.sh ws_auth.sh \
+    windscribe_api.sh; do
+    _assert_mode "${destdir}${libdir}/${ws_mod}" "644" "lib/${ws_mod}"
+done
 _assert_mode "${destdir}${sysctl_confdir}/90-gcm.conf" "644" "sysctl conf"
 _assert_mode \
     "${destdir}${nm_confdir}/90-glowing-computing-machine.conf" \
