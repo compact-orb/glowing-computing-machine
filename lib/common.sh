@@ -4,8 +4,11 @@
 [[ -n "${_GCM_COMMON_LOADED:-}" ]] && return 0
 readonly _GCM_COMMON_LOADED=1
 
-declare -a _GCM_CLEANUP_STACK=()
+declare -a _GCM_TRAP_ORDER=()
+declare -gA _GCM_TRAP_CMDS=()
+declare -gA _GCM_TRAP_IDX=()
 declare -gA _GCM_HELD_LOCKS=()
+_GCM_TRAP_SEQ=0
 _GCM_TRAP_OWNER_PID=""
 : "${GCM_RUN_DIR:=/run/gcm}"
 
@@ -72,9 +75,17 @@ _gcm_run_traps() {
         "${_GCM_TRAP_OWNER_PID}" != "${BASHPID}" ]]; then
         return "${rc}"
     fi
-    local idx
-    for ((idx = ${#_GCM_CLEANUP_STACK[@]} - 1; idx >= 0; idx--)); do
-        eval "${_GCM_CLEANUP_STACK[${idx}]}" || true
+    local -a idxs=("${!_GCM_TRAP_ORDER[@]}")
+    local pos idx handle cmd
+    for ((pos = ${#idxs[@]} - 1; pos >= 0; pos--)); do
+        idx="${idxs[${pos}]}"
+        handle="${_GCM_TRAP_ORDER[${idx}]}"
+        cmd="${_GCM_TRAP_CMDS[${handle}]-}"
+        unset "_GCM_TRAP_ORDER[${idx}]"
+        unset "_GCM_TRAP_CMDS[${handle}]"
+        unset "_GCM_TRAP_IDX[${handle}]"
+        [[ -n "${cmd}" ]] || continue
+        eval "${cmd}" || true
     done
     return "${rc}"
 }
@@ -85,7 +96,10 @@ _gcm_signal_exit() {
 }
 
 gcm_init_traps() {
-    _GCM_CLEANUP_STACK=()
+    _GCM_TRAP_ORDER=()
+    _GCM_TRAP_CMDS=()
+    _GCM_TRAP_IDX=()
+    _GCM_TRAP_SEQ=0
     _GCM_TRAP_OWNER_PID="${BASHPID}"
     trap '_gcm_run_traps' EXIT
     trap '_gcm_signal_exit 130' INT
@@ -93,19 +107,81 @@ gcm_init_traps() {
 }
 
 gcm_push_trap() {
-    local cmd="${1:?missing trap command}"
-    _GCM_CLEANUP_STACK+=("${cmd}")
+    local _gt_cmd="${1:?missing trap command}"
+    local _gt_out="${2:-}"
+    _GCM_TRAP_SEQ=$((_GCM_TRAP_SEQ + 1))
+    local _gt_owner="${_GCM_TRAP_OWNER_PID:-${BASHPID}}"
+    local _gt_handle="t_${_gt_owner}_${_GCM_TRAP_SEQ}"
+    _GCM_TRAP_ORDER["${_GCM_TRAP_SEQ}"]="${_gt_handle}"
+    _GCM_TRAP_CMDS["${_gt_handle}"]="${_gt_cmd}"
+    _GCM_TRAP_IDX["${_gt_handle}"]="${_GCM_TRAP_SEQ}"
+    if [[ -n "${_gt_out}" ]]; then
+        printf -v "${_gt_out}" '%s' "${_gt_handle}"
+    fi
 }
 
-gcm_pop_trap() {
-    local count="${#_GCM_CLEANUP_STACK[@]}"
-    if ((count > 0)); then
-        unset "_GCM_CLEANUP_STACK[$((count - 1))]"
+gcm_disarm_trap() {
+    local _gd_handle="${1:-}"
+    local _gd_owner="${_GCM_TRAP_OWNER_PID:-${BASHPID}}"
+    if [[ ! "${_gd_handle}" =~ ^t_([0-9]+)_([1-9][0-9]*)$ ]] ||
+        [[ "${BASH_REMATCH[1]}" != "${_gd_owner}" ]] ||
+        ((10#${BASH_REMATCH[2]} > _GCM_TRAP_SEQ)); then
+        local _gd_label="<empty>"
+        if [[ -n "${_gd_handle}" ]]; then
+            _gd_label="$(sanitize_log_value "${_gd_handle}" 64)"
+        fi
+        log_warn "gcm_disarm_trap: unknown or empty trap handle '${_gd_label}'."
+        if ((${GCM_STRICT_TRAPS:-0} == 1)); then
+            return 1
+        fi
+        return 0
     fi
+    if [[ -n "${_GCM_TRAP_CMDS[${_gd_handle}]+x}" ]]; then
+        local _gd_idx="${_GCM_TRAP_IDX[${_gd_handle}]}"
+        unset "_GCM_TRAP_CMDS[${_gd_handle}]"
+        unset "_GCM_TRAP_IDX[${_gd_handle}]"
+        unset "_GCM_TRAP_ORDER[${_gd_idx}]"
+    fi
+    return 0
+}
+
+gcm_run_rollback_step() {
+    local step="${1:?missing rollback step name}"
+    shift
+    (($# > 0)) || return 0
+    local tmp_base="${TMPDIR:-/tmp}"
+    if [[ "${tmp_base}" != /* || ! -d "${tmp_base}" ||
+        ! -w "${tmp_base}" ]]; then
+        tmp_base="/tmp"
+    fi
+    local err_file="" rc=0 err_raw="" err_msg=""
+    err_file="$(
+        umask 077
+        mktemp "${tmp_base}/gcm.rb.XXXXXX" 2>/dev/null || true
+    )"
+    if [[ -n "${err_file}" ]]; then
+        "$@" 2>"${err_file}" || rc=$?
+        if ((rc != 0)); then
+            err_raw="$(head --bytes=512 "${err_file}" 2>/dev/null || true)"
+        fi
+        rm --force -- "${err_file}" 2>/dev/null || true
+    else
+        "$@" 2>/dev/null || rc=$?
+    fi
+    if ((rc != 0)); then
+        err_msg="$(sanitize_log_value "${err_raw}" 200)"
+        if [[ -n "${err_msg}" ]]; then
+            log_warn "Rollback step '${step}' failed (exit ${rc}): ${err_msg}"
+        else
+            log_warn "Rollback step '${step}' failed (exit ${rc})."
+        fi
+    fi
+    return 0
 }
 
 gcm_mktemp_dir() {
     local _mk_out="${1:-}"
+    local _mk_trap_out="${2:-}"
     local _mk_base="${TMPDIR:-/tmp}"
     if [[ "${_mk_base}" != /* || ! -d "${_mk_base}" ||
         ! -w "${_mk_base}" ]]; then
@@ -116,9 +192,12 @@ gcm_mktemp_dir() {
         umask 077
         mktemp --directory "${_mk_base}/gcm.XXXXXX"
     )"
-    local _mk_quoted
+    local _mk_quoted _mk_handle=""
     printf -v _mk_quoted '%q' "${_mk_dir}"
-    gcm_push_trap "force_remove ${_mk_quoted}"
+    gcm_push_trap "force_remove ${_mk_quoted}" _mk_handle
+    if [[ -n "${_mk_trap_out}" ]]; then
+        printf -v "${_mk_trap_out}" '%s' "${_mk_handle}"
+    fi
     if [[ -n "${_mk_out}" ]]; then
         printf -v "${_mk_out}" '%s' "${_mk_dir}"
     else
@@ -460,26 +539,26 @@ write_file_atomic() {
     fi
     create_directory "${parent}"
     log_debug "Writing ${dest} (mode ${mode})"
-    local tmp _wf_q
+    local tmp _wf_q _wf_trap=""
     tmp="$(
         umask 077
         mktemp "${dest}.tmp.XXXXXX"
     )"
     printf -v _wf_q '%q' "${tmp}"
-    gcm_push_trap "force_remove ${_wf_q}"
+    gcm_push_trap "force_remove ${_wf_q}" _wf_trap
     if ((has_content == 1)); then
         if ! printf '%s' "${content}" >"${tmp}"; then
-            gcm_pop_trap
+            gcm_disarm_trap "${_wf_trap}"
             force_remove "${tmp}"
             return 1
         fi
     elif ! cat >"${tmp}"; then
-        gcm_pop_trap
+        gcm_disarm_trap "${_wf_trap}"
         force_remove "${tmp}"
         return 1
     fi
     if ! set_permissions "${mode}" "${tmp}"; then
-        gcm_pop_trap
+        gcm_disarm_trap "${_wf_trap}"
         force_remove "${tmp}"
         return 1
     fi
@@ -492,7 +571,7 @@ write_file_atomic() {
         sync -- "${tmp}"
     fi
     mv --force -- "${tmp}" "${dest}"
-    gcm_pop_trap
+    gcm_disarm_trap "${_wf_trap}"
 }
 
 write_secret_file() {

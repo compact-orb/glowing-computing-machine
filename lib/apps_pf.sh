@@ -375,12 +375,19 @@ _app_logout() {
         _app_logout_impl "${name}" "${purge_keys}"
 }
 
-_GCM_APP_UP_NAME=""
-_GCM_APP_UP_NS=""
-_GCM_APP_UP_SLOT=""
-_GCM_APP_UP_PENDING=""
-_GCM_APP_UP_COMMITTED=0
+declare -gA _GCM_APP_UP_CTX=()
 declare -a _GCM_APP_RESTART_PIDS=()
+
+_app_up_reset_ctx() {
+    _GCM_APP_UP_CTX=(
+        [committed]=0
+        [name]=""
+        [ns]=""
+        [pending]=""
+        [slot]=""
+    )
+}
+_app_up_reset_ctx
 
 _app_restart_batch_cleanup() {
     ((${#_GCM_APP_RESTART_PIDS[@]} > 0)) || return 0
@@ -395,25 +402,29 @@ _app_restart_batch_cleanup() {
 }
 
 _app_up_cleanup() {
-    if ((${_GCM_APP_UP_COMMITTED:-0} == 0)); then
-        if [[ -n "${_GCM_APP_UP_SLOT:-}" ]]; then
-            ip link del "app_tmp_${_GCM_APP_UP_SLOT}" 2>/dev/null || true
-            ip link del "vp_${_GCM_APP_UP_SLOT}" 2>/dev/null || true
+    if ((${_GCM_APP_UP_CTX[committed]:-0} == 0)); then
+        local slot="${_GCM_APP_UP_CTX[slot]:-}"
+        local ns="${_GCM_APP_UP_CTX[ns]:-}"
+        local name="${_GCM_APP_UP_CTX[name]:-}"
+        local pending="${_GCM_APP_UP_CTX[pending]:-}"
+        if [[ -n "${slot}" ]]; then
+            ip link del "app_tmp_${slot}" 2>/dev/null || true
+            ip link del "vp_${slot}" 2>/dev/null || true
         fi
-        if [[ -n "${_GCM_APP_UP_NS:-}" ]]; then
-            ip netns del "${_GCM_APP_UP_NS}" 2>/dev/null || true
-            if [[ -n "${_GCM_APP_UP_NAME:-}" ]]; then
-                force_remove "${GCM_APPS_RUN_DIR}/${_GCM_APP_UP_NAME}.json" \
-                    "${GCM_APPS_RUN_DIR}/${_GCM_APP_UP_NAME}.resolv.conf" \
-                    "/etc/netns/${_GCM_APP_UP_NS}"
+        if [[ -n "${ns}" ]]; then
+            ip netns del "${ns}" 2>/dev/null || true
+            if [[ -n "${name}" ]]; then
+                force_remove "${GCM_APPS_RUN_DIR}/${name}.json" \
+                    "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" \
+                    "/etc/netns/${ns}"
             fi
         fi
-        if [[ -n "${_GCM_APP_UP_PENDING:-}" ]]; then
+        if [[ -n "${pending}" ]]; then
             with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" \
-                force_remove "${_GCM_APP_UP_PENDING}"
-            _GCM_APP_UP_PENDING=""
+                force_remove "${pending}"
         fi
     fi
+    _app_up_reset_ctx
 }
 
 _app_up() {
@@ -447,15 +458,11 @@ _app_up() {
     local ns="ns_app_${name}"
     local apps_lock="${GCM_APPS_LOCK:-/run/gcm/apps.lock}"
     local pending_file="${GCM_APPS_RUN_DIR}/${name}.pending"
-    _GCM_APP_UP_NAME=""
-    _GCM_APP_UP_NS=""
-    _GCM_APP_UP_SLOT=""
-    _GCM_APP_UP_PENDING=""
-    _GCM_APP_UP_COMMITTED=0
-    gcm_push_trap "_app_up_cleanup"
+    local app_trap="" tmp_dir tmp_trap=""
+    _app_up_reset_ctx
+    gcm_push_trap "_app_up_cleanup" app_trap
 
-    local tmp_dir
-    gcm_mktemp_dir tmp_dir
+    gcm_mktemp_dir tmp_dir tmp_trap
     local inv_dir="${tmp_dir}/inv"
     local node_f="${tmp_dir}/node.json"
     local init_f="${tmp_dir}/init.json"
@@ -525,16 +532,17 @@ _app_up() {
                 '{name: $name, vp_if: $vp_if, ports: $ports}'
         )"
         write_file_atomic "${pending_file}" "0644" "${pending_json}"$'\n'
-        _GCM_APP_UP_PENDING="${pending_file}"
-        _GCM_APP_UP_NAME="${name}"
-        _GCM_APP_UP_NS="${ns}"
-        _GCM_APP_UP_SLOT="${slot}"
+        _GCM_APP_UP_CTX[pending]="${pending_file}"
+        _GCM_APP_UP_CTX[name]="${name}"
+        _GCM_APP_UP_CTX[ns]="${ns}"
+        _GCM_APP_UP_CTX[slot]="${slot}"
     }
     with_flock "${apps_lock}" _app_up_reserve
     if ((restart_aborted == 1)); then
         force_remove "${tmp_dir}"
-        gcm_pop_trap
-        gcm_pop_trap
+        gcm_disarm_trap "${tmp_trap}"
+        gcm_disarm_trap "${app_trap}"
+        _app_up_reset_ctx
         log_info "App '${name}' stopped during restart; aborting restart."
         return 0
     fi
@@ -634,30 +642,32 @@ _app_up() {
             ip netns del "${ns}" 2>/dev/null || true
             force_remove "${pending_file}" \
                 "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" "/etc/netns/${ns}"
-            _GCM_APP_UP_PENDING=""
+            _GCM_APP_UP_CTX[pending]=""
             _app_sync_root_nft "${cfg_dir}"
-            _GCM_APP_UP_COMMITTED=1
+            _GCM_APP_UP_CTX[committed]=1
             return 0
         fi
         write_file_atomic "${GCM_APPS_RUN_DIR}/${name}.json" "0644" \
             "${state_json}"$'\n'
         force_remove "${pending_file}"
-        _GCM_APP_UP_PENDING=""
+        _GCM_APP_UP_CTX[pending]=""
         _app_sync_root_nft "${cfg_dir}"
-        _GCM_APP_UP_COMMITTED=1
+        _GCM_APP_UP_CTX[committed]=1
     }
     with_flock "${apps_lock}" _app_up_commit
     if ((restart_aborted == 1)); then
         force_remove "${tmp_dir}"
-        gcm_pop_trap
-        gcm_pop_trap
+        gcm_disarm_trap "${tmp_trap}"
+        gcm_disarm_trap "${app_trap}"
+        _app_up_reset_ctx
         log_info "App '${name}' stopped during restart; cleaned up."
         return 0
     fi
 
     force_remove "${tmp_dir}"
-    gcm_pop_trap
-    gcm_pop_trap
+    gcm_disarm_trap "${tmp_trap}"
+    gcm_disarm_trap "${app_trap}"
+    _app_up_reset_ctx
     log_info "Started app '${name}' (ns=${ns}, veth=${app_ip}, ws-pf=${ws_v4})."
 }
 
@@ -740,8 +750,9 @@ _app_restart_batch() {
     local -A pid_to_app=()
     local -A seen_apps=()
     local -a active_pids=()
+    local batch_trap=""
     _GCM_APP_RESTART_PIDS=()
-    gcm_push_trap "_app_restart_batch_cleanup"
+    gcm_push_trap "_app_restart_batch_cleanup" batch_trap
 
     _app_restart_reap_one() {
         local done_pid="" rc=0
@@ -787,7 +798,7 @@ _app_restart_batch() {
     done
 
     _GCM_APP_RESTART_PIDS=()
-    gcm_pop_trap
+    gcm_disarm_trap "${batch_trap}"
 }
 
 _app_reconcile_active() {
