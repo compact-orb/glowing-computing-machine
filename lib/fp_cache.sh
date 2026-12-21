@@ -6,9 +6,17 @@ readonly _GCM_FP_CACHE_LOADED=1
 
 if [[ -z "${_GCM_COMMON_CORE_LOADED:-}" ]]; then
     if [[ -z "${GCM_LIB_DIR:-}" ]]; then
-        _gcm_fp_self="$(realpath "${BASH_SOURCE[0]}")"
-        GCM_LIB_DIR="${_gcm_fp_self%/*}"
-        unset _gcm_fp_self
+        _gcm_self="${BASH_SOURCE[0]}"
+        if [[ "${_gcm_self}" == /*/* && ! -L "${_gcm_self}" &&
+            "${_gcm_self}" != */../* && "${_gcm_self}" != */.. &&
+            "${_gcm_self}" != */./* && "${_gcm_self}" != */. &&
+            ! -L "${_gcm_self%/*}" ]]; then
+            GCM_LIB_DIR="${_gcm_self%/*}"
+        else
+            _gcm_self="$(realpath "${_gcm_self}")"
+            GCM_LIB_DIR="${_gcm_self%/*}"
+        fi
+        unset _gcm_self
     fi
     # shellcheck source=../lib/common_core.sh
     source "${GCM_LIB_DIR}/common_core.sh"

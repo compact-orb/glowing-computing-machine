@@ -5,22 +5,42 @@
 readonly _GCM_RECONCILER_LOADED=1
 
 if [[ -z "${GCM_LIB_DIR:-}" ]]; then
-    _gcm_rec_self="$(realpath "${BASH_SOURCE[0]}")"
-    GCM_LIB_DIR="${_gcm_rec_self%/*}"
-    unset _gcm_rec_self
+    _gcm_self="${BASH_SOURCE[0]}"
+    if [[ "${_gcm_self}" == /*/* && ! -L "${_gcm_self}" &&
+        "${_gcm_self}" != */../* && "${_gcm_self}" != */.. &&
+        "${_gcm_self}" != */./* && "${_gcm_self}" != */. &&
+        ! -L "${_gcm_self%/*}" ]]; then
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    else
+        _gcm_self="$(realpath "${_gcm_self}")"
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    fi
+    unset _gcm_self
 fi
-# shellcheck source=../lib/wg_link.sh
-source "${GCM_LIB_DIR}/wg_link.sh"
-# shellcheck source=../lib/ws_provision.sh
-source "${GCM_LIB_DIR}/ws_provision.sh"
-# shellcheck source=../lib/wg_recover.sh
-source "${GCM_LIB_DIR}/wg_recover.sh"
-# shellcheck source=../lib/p2p_control.sh
-source "${GCM_LIB_DIR}/p2p_control.sh"
-# shellcheck source=../lib/p2p_endpoint.sh
-source "${GCM_LIB_DIR}/p2p_endpoint.sh"
-# shellcheck source=../lib/reconcile_state.sh
-source "${GCM_LIB_DIR}/reconcile_state.sh"
+if [[ -z "${_GCM_WG_LINK_LOADED:-}" ]]; then
+    # shellcheck source=../lib/wg_link.sh
+    source "${GCM_LIB_DIR}/wg_link.sh"
+fi
+if [[ -z "${_GCM_WS_PROVISION_LOADED:-}" ]]; then
+    # shellcheck source=../lib/ws_provision.sh
+    source "${GCM_LIB_DIR}/ws_provision.sh"
+fi
+if [[ -z "${_GCM_WG_RECOVER_LOADED:-}" ]]; then
+    # shellcheck source=../lib/wg_recover.sh
+    source "${GCM_LIB_DIR}/wg_recover.sh"
+fi
+if [[ -z "${_GCM_P2P_CONTROL_LOADED:-}" ]]; then
+    # shellcheck source=../lib/p2p_control.sh
+    source "${GCM_LIB_DIR}/p2p_control.sh"
+fi
+if [[ -z "${_GCM_P2P_ENDPOINT_LOADED:-}" ]]; then
+    # shellcheck source=../lib/p2p_endpoint.sh
+    source "${GCM_LIB_DIR}/p2p_endpoint.sh"
+fi
+if [[ -z "${_GCM_RECONCILE_STATE_LOADED:-}" ]]; then
+    # shellcheck source=../lib/reconcile_state.sh
+    source "${GCM_LIB_DIR}/reconcile_state.sh"
+fi
 
 readonly GCM_RECONCILE_LOCK="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
 readonly -a _GCM_RECONCILE_FP_DOMAINS=(wg_peers dns_guard dns_apply apps_nft)
