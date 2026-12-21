@@ -157,7 +157,8 @@ void test_framing_unknown_endpoint_and_request_id() {
 
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
-    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+    auto &hub = *hub_ptr;
     gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
 
     // Malformed HTTP request line -> 400 bad_request with generated request id.
@@ -210,7 +211,8 @@ void test_control_secret_precedence_and_413_limits() {
 
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
-    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+    auto &hub = *hub_ptr;
     gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
 
     // Unauthenticated oversized Content-Length must return 403, not 413.
@@ -294,7 +296,8 @@ void test_method_not_allowed_guards() {
 
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
-    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+    auto &hub = *hub_ptr;
     gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
 
     struct Case {
@@ -342,7 +345,8 @@ void test_endpoint_and_unregister_device_id_and_mismatch() {
 
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
-    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+    auto &hub = *hub_ptr;
     gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
 
     auto make_post = [&](const char *path, const std::string &token,
@@ -474,7 +478,8 @@ void test_keep_alive_and_eof_close() {
 
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
-    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+    auto &hub = *hub_ptr;
     gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
 
     auto active = std::make_shared<std::size_t>(0);
@@ -553,7 +558,8 @@ void test_sse_cache_miss_retry_paths() {
         gcm::asio::io_context io_ioc(1);
         gcm::asio::io_context db_ioc(1);
         gcm::ServerConfig cfg = make_cfg();
-        gcm::SseHub hub(io_ioc, db_ioc.get_executor(), store, cfg);
+        auto hub_ptr = gcm::SseHub::create(io_ioc, db_ioc.get_executor(), store, cfg);
+        auto &hub = *hub_ptr;
         gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
 
         auto send_events_req = [&](const std::string &token,
@@ -656,7 +662,8 @@ void test_sse_cache_miss_retry_paths() {
         gcm::asio::io_context io_ioc(1);
         gcm::asio::io_context db_ioc(1);
         gcm::ServerConfig cfg = make_cfg();
-        gcm::SseHub hub(io_ioc, db_ioc.get_executor(), store, cfg);
+        auto hub_ptr = gcm::SseHub::create(io_ioc, db_ioc.get_executor(), store, cfg);
+        auto &hub = *hub_ptr;
         gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
 
         auto snap = store.get_snapshot(false);

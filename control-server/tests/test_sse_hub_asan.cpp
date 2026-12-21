@@ -4,10 +4,12 @@
 
 #include <chrono>
 #include <fcntl.h>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <string>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -163,7 +165,8 @@ void test_hub_cache_hit_and_invalidation() {
 
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
-    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+    auto &hub = *hub_ptr;
 
     auto snap1 = store.get_snapshot(false);
     CHECK(snap1.has_value());
@@ -221,7 +224,8 @@ void test_http_events_cache_last_event_id_and_revoked_token() {
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
     gcm::KeyedRateLimiter limiter(0.0, 100.0);
-    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+    auto &hub = *hub_ptr;
 
     auto rev = store.current_revision();
     CHECK(rev.has_value());
@@ -292,7 +296,8 @@ void test_zero_client_mutation_skip() {
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
     gcm::KeyedRateLimiter limiter(0.0, 100.0);
-    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+    auto &hub = *hub_ptr;
 
     // Pre-populate cache to verify invalidation on zero-client mutation.
     auto pre_snap = store.get_snapshot(false);
@@ -398,7 +403,8 @@ void test_broadcast_shares_single_frame_across_many_sessions() {
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
     gcm::KeyedRateLimiter limiter(0.0, 100.0);
-    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+    auto &hub = *hub_ptr;
 
     std::vector<gcm::stream_protocol::socket> client_socks;
     client_socks.reserve(kClients);
@@ -455,7 +461,8 @@ void test_per_client_rate_limit_isolation() {
     cfg.rate_limit_rps = 0.5;
     cfg.rate_limit_burst = 2.0;
     gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
-    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+    auto &hub = *hub_ptr;
 
     auto make_ep_req = [&](std::string_view bearer,
                            const std::string &real_ip, int port) {
@@ -534,7 +541,8 @@ void test_sse_ping_skips_db_and_hub_evicts_tokens() {
     gcm::ServerConfig cfg = make_cfg();
     cfg.ping_interval_sec = 1;
     gcm::KeyedRateLimiter limiter(0.0, 100.0);
-    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+    auto &hub = *hub_ptr;
 
     CHECK(store.is_token_active_calls() == 0);
 
@@ -644,7 +652,8 @@ void test_secret_rotation_updates_prehashed_digests() {
     CHECK(cfg.control_secret_digest.has_value());
     CHECK(cfg.bootstrap_secret_digest.has_value());
     gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
-    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+    auto &hub = *hub_ptr;
 
     auto make_reg_req = [](std::string_view ctrl, std::string_view boot,
                            const std::string &dev_id, const std::string &pk) {
@@ -739,7 +748,8 @@ void test_http_auth_db_error_returns_500() {
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
     gcm::KeyedRateLimiter limiter(0.0, 100.0);
-    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+    auto &hub = *hub_ptr;
 
     // Hold exclusive OFD locks on SQLite WAL_READ_LOCK(0..4) bytes in the -shm
     // file to force lock contention errors during token auth.
@@ -850,7 +860,8 @@ void test_http_session_closed_state() {
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
     gcm::KeyedRateLimiter limiter(0.0, 100.0);
-    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+    auto &hub = *hub_ptr;
 
     // 1. Non-keep-alive response sets HttpSession::is_closed().
     {
@@ -967,7 +978,8 @@ void test_sse_capacity_global_vs_per_device() {
         gcm::ServerConfig cfg = make_cfg();
         cfg.max_sse_clients = 4;
         gcm::KeyedRateLimiter limiter(0.0, 100.0);
-        gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+        auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+        auto &hub = *hub_ptr;
 
         auto [s1, resp1] = open_sse_client(
             ioc, store, hub, cfg, limiter, r1.bearer_token.view());
@@ -995,7 +1007,8 @@ void test_sse_capacity_global_vs_per_device() {
         gcm::ServerConfig cfg = make_cfg();
         cfg.max_sse_clients = 2;
         gcm::KeyedRateLimiter limiter(0.0, 100.0);
-        gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+        auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+        auto &hub = *hub_ptr;
 
         auto [s1, resp1] = open_sse_client(
             ioc, store, hub, cfg, limiter, r1.bearer_token.view());
@@ -1037,7 +1050,8 @@ void test_http_session_write_timeout() {
         gcm::ServerConfig cfg = make_cfg();
         cfg.http_write_timeout_ms = 50;
         gcm::KeyedRateLimiter limiter(0.0, 100.0);
-        gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+        auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+        auto &hub = *hub_ptr;
         auto active = std::make_shared<std::size_t>(0);
 
         gcm::stream_protocol::socket server_sock(ioc);
@@ -1111,7 +1125,8 @@ void test_http_session_write_timeout() {
         gcm::ServerConfig cfg = make_cfg();
         cfg.http_write_timeout_ms = 50;
         gcm::KeyedRateLimiter limiter(0.0, 100.0);
-        gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+        auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+        auto &hub = *hub_ptr;
         auto active = std::make_shared<std::size_t>(0);
 
         gcm::stream_protocol::socket server_sock(ioc);
@@ -1184,7 +1199,8 @@ void test_http_session_write_timeout() {
         gcm::ServerConfig cfg = make_cfg();
         cfg.http_write_timeout_ms = bad_timeout;
         gcm::KeyedRateLimiter limiter(0.0, 100.0);
-        gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+        auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+        auto &hub = *hub_ptr;
 
         std::string body =
             R"({"endpoint_ip":"198.51.100.40","endpoint_port":51820})";
@@ -1205,6 +1221,179 @@ void test_http_session_write_timeout() {
     }
 }
 
+void test_multithreaded_thread_pool_teardown_and_mid_sync_shutdown() {
+    TempDb tmp("gcm-sse-mt-teardown");
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
+
+    gcm::Store store;
+    CHECK(store.open(tmp.db_path, subnet, &err));
+    auto r1 = store.register_device("dev-mt-1", make_wg_pubkey(1),
+                                    std::string("198.51.100.1"), 51820);
+    auto r2 = store.register_device("dev-mt-2", make_wg_pubkey(2),
+                                    std::string("198.51.100.2"), 51821);
+    CHECK(r1.ok && r2.ok);
+
+    // 1. Mid-sync stop_all() with a real asio::thread_pool(1) worker and
+    //    two-phase drain.
+    {
+        gcm::asio::io_context ioc(1);
+        gcm::ServerConfig cfg = make_cfg();
+        gcm::KeyedRateLimiter limiter(0.0, 100.0);
+        gcm::asio::thread_pool db_pool(1);
+        auto hub = gcm::SseHub::create(ioc, db_pool.get_executor(), store, cfg);
+
+        gcm::stream_protocol::socket server_sock(ioc);
+        gcm::stream_protocol::socket client_sock(ioc);
+        gcm::asio::local::connect_pair(server_sock, client_sock);
+        auto sess = std::make_shared<gcm::HttpSession>(
+            std::move(server_sock), db_pool.get_executor(), store, *hub, cfg,
+            limiter);
+        sess->start();
+        const std::string req =
+            "GET /v1/events HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "X-Control-Secret: " +
+            std::string(cfg.control_secret.view()) +
+            "\r\n"
+            "Authorization: Bearer " +
+            std::string(r1.bearer_token.view()) + "\r\n\r\n";
+        gcm::asio::write(client_sock, gcm::asio::buffer(req));
+
+        for (int i = 0; i < 200 && hub->client_count() == 0; ++i) {
+            if (ioc.stopped()) {
+                ioc.restart();
+            }
+            ioc.poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(hub->client_count() == 1);
+
+        // Pause db_pool worker, queue sync_from_db(), and call stop_all()
+        // while the sync task is still pending on db_pool.
+        auto worker_started = std::make_shared<std::promise<void>>();
+        auto release_worker = std::make_shared<std::promise<void>>();
+        auto release_future = release_worker->get_future().share();
+        gcm::asio::post(db_pool.get_executor(),
+                        [worker_started, release_future]() {
+                            worker_started->set_value();
+                            release_future.wait();
+                        });
+        worker_started->get_future().wait();
+
+        hub->sync_from_db();
+        hub->stop_all();
+        CHECK(hub->is_stopped());
+        CHECK(hub->client_count() == 0);
+        client_sock.close();
+
+        release_worker->set_value();
+        ioc.restart();
+        ioc.run();
+        db_pool.join();
+        ioc.restart();
+        ioc.run();
+    }
+
+    // 2. Drop SseHub strong reference before queued db_exec_ callback runs.
+    {
+        gcm::asio::io_context ioc(1);
+        gcm::ServerConfig cfg = make_cfg();
+        gcm::asio::thread_pool db_pool(1);
+        auto hub = gcm::SseHub::create(ioc, db_pool.get_executor(), store, cfg);
+        std::weak_ptr<gcm::SseHub> weak_hub = hub;
+
+        auto worker_started = std::make_shared<std::promise<void>>();
+        auto release_worker = std::make_shared<std::promise<void>>();
+        auto release_future = release_worker->get_future().share();
+        gcm::asio::post(db_pool.get_executor(),
+                        [worker_started, release_future]() {
+                            worker_started->set_value();
+                            release_future.wait();
+                        });
+        worker_started->get_future().wait();
+
+        hub->sync_from_db();
+        hub->stop_all();
+        hub.reset();
+        CHECK(weak_hub.expired());
+
+        release_worker->set_value();
+        db_pool.join();
+        ioc.restart();
+        ioc.run();
+    }
+
+    // 3. Drop SseHub strong reference after db_exec_ posts back to io_exec_
+    //    but before io_exec_ executes the completion handler.
+    {
+        gcm::asio::io_context ioc(1);
+        gcm::ServerConfig cfg = make_cfg();
+        gcm::asio::thread_pool db_pool(1);
+        auto hub = gcm::SseHub::create(ioc, db_pool.get_executor(), store, cfg);
+        std::weak_ptr<gcm::SseHub> weak_hub = hub;
+
+        hub->sync_from_db();
+        auto db_done = std::make_shared<std::promise<void>>();
+        gcm::asio::post(db_pool.get_executor(),
+                        [db_done]() { db_done->set_value(); });
+        db_done->get_future().wait();
+
+        hub->stop_all();
+        hub.reset();
+        CHECK(weak_hub.expired());
+
+        db_pool.join();
+        ioc.restart();
+        ioc.run();
+    }
+
+    // 4. Verify SseSession::schedule_max_age() uses weak_from_this() and
+    //    SseHub::remove_session() removes sessions via indexed lookup.
+    {
+        gcm::asio::io_context ioc(1);
+        gcm::ServerConfig cfg = make_cfg();
+        cfg.sse_max_age_sec = 60;
+        auto hub = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+
+        gcm::stream_protocol::socket s1(ioc), c1(ioc);
+        gcm::stream_protocol::socket s2(ioc), c2(ioc);
+        gcm::asio::local::connect_pair(s1, c1);
+        gcm::asio::local::connect_pair(s2, c2);
+
+        auto sess1 = std::make_shared<gcm::SseSession>(
+            std::move(s1), *hub, cfg, "dev-mt-1", "hash1", "req-1",
+            std::nullopt);
+        auto sess2 = std::make_shared<gcm::SseSession>(
+            std::move(s2), *hub, cfg, "dev-mt-2", "hash2", "req-2",
+            std::nullopt);
+        std::weak_ptr<gcm::SseSession> weak1 = sess1;
+        sess1->start(1, gcm::sse_connected_frame());
+        sess2->start(1, gcm::sse_connected_frame());
+        CHECK(hub->client_count() == 2);
+
+        // Close sess1 and drop our strong ref; max_age_timer_ holds only a
+        // weak_ptr so sess1 must expire once cancelled handlers drain.
+        sess1->close();
+        sess1.reset();
+        CHECK(hub->client_count() == 1);
+        ioc.restart();
+        for (int i = 0; i < 64 && ioc.poll_one() > 0; ++i) {
+        }
+        CHECK(weak1.expired());
+
+        sess2->close();
+        sess2.reset();
+        CHECK(hub->client_count() == 0);
+        hub->stop_all();
+        ioc.restart();
+        ioc.run();
+        c1.close();
+        c2.close();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1221,6 +1410,7 @@ int main() {
     test_http_session_closed_state();
     test_sse_capacity_global_vs_per_device();
     test_http_session_write_timeout();
+    test_multithreaded_thread_pool_teardown_and_mid_sync_shutdown();
     std::cout << "All test_sse_hub_asan checks passed.\n";
     return 0;
 }

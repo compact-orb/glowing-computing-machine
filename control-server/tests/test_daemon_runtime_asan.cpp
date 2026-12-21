@@ -5,8 +5,10 @@
 #include <cstddef>
 #include <cstring>
 #include <dirent.h>
+#include <future>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -116,21 +118,12 @@ void test_listener_request_and_clean_shutdown() {
         CHECK(store.open(ws.db_path, subnet, &err, 5000, true));
 
         gcm::ServerConfig cfg = make_cfg();
-        gcm::asio::io_context ioc(1);
-        gcm::asio::thread_pool db_pool(1);
-
-        gcm::stream_protocol::acceptor acceptor(ioc);
-        CHECK(gcm::bind_unix_socket(ioc, ws.sock_path, &acceptor, &err));
-
-        gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
-        gcm::SseHub hub(ioc, db_pool.get_executor(), store, cfg);
-        gcm::Listener listener(ioc, db_pool.get_executor(), std::move(acceptor),
-                               store, hub, cfg, limiter);
-        listener.start();
+        gcm::DaemonRuntime runtime(store, cfg);
+        CHECK(runtime.start(ws.sock_path, &err));
 
         // Connect a client over the Unix socket and send a request missing
         // X-Control-Secret; expect 403 forbidden.
-        gcm::stream_protocol::socket client(ioc);
+        gcm::stream_protocol::socket client(runtime.io_context());
         client.connect(gcm::stream_protocol::endpoint(ws.sock_path));
         const std::string req =
             "GET /v1/events HTTP/1.1\r\n"
@@ -143,7 +136,7 @@ void test_listener_request_and_clean_shutdown() {
         char buf[1024];
         client.non_blocking(true);
         for (int i = 0; i < 100; ++i) {
-            ioc.poll();
+            runtime.io_context().poll();
             gcm::beast::error_code rec;
             std::size_t n = client.read_some(gcm::asio::buffer(buf), rec);
             if (n > 0) {
@@ -157,17 +150,9 @@ void test_listener_request_and_clean_shutdown() {
         client.close();
         CHECK(resp.find("403 Forbidden") != std::string::npos);
 
-        listener.stop();
-        CHECK(listener.is_stopping());
-        hub.stop_all();
-
-        // Two-phase drain matching run_daemon().
-        ioc.run();
-        db_pool.join();
-        ioc.restart();
-        ioc.run();
-        CHECK(listener.active_session_count() == 0);
-        CHECK(::unlink(ws.sock_path.c_str()) == 0);
+        runtime.shutdown();
+        CHECK(runtime.listener()->is_stopping());
+        CHECK(runtime.listener()->active_session_count() == 0);
     }
 
     struct stat st{};
@@ -188,42 +173,34 @@ void test_listener_session_cap(std::size_t cap) {
         CHECK(store.open(ws.db_path, subnet, &err, 5000, true));
 
         gcm::ServerConfig cfg = make_cfg();
-        gcm::asio::io_context ioc(1);
-        gcm::asio::thread_pool db_pool(1);
-
-        gcm::stream_protocol::acceptor acceptor(ioc);
-        CHECK(gcm::bind_unix_socket(ioc, ws.sock_path, &acceptor, &err));
-
-        gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
-        gcm::SseHub hub(ioc, db_pool.get_executor(), store, cfg);
-        gcm::Listener listener(ioc, db_pool.get_executor(), std::move(acceptor),
-                               store, hub, cfg, limiter, cap);
-        listener.start();
+        gcm::DaemonRuntime runtime(store, cfg, cap);
+        CHECK(runtime.start(ws.sock_path, &err));
 
         std::vector<gcm::stream_protocol::socket> clients;
         clients.reserve(cap);
         for (std::size_t i = 0; i < cap; ++i) {
-            gcm::stream_protocol::socket c(ioc);
+            gcm::stream_protocol::socket c(runtime.io_context());
             c.connect(gcm::stream_protocol::endpoint(ws.sock_path));
             clients.push_back(std::move(c));
-            pump_ioc(ioc);
+            pump_ioc(runtime.io_context());
         }
-        for (int i = 0; i < 100 && listener.active_session_count() < cap; ++i) {
-            ioc.poll();
+        for (int i = 0;
+             i < 100 && runtime.listener()->active_session_count() < cap; ++i) {
+            runtime.io_context().poll();
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        CHECK(listener.active_session_count() == cap);
+        CHECK(runtime.listener()->active_session_count() == cap);
 
         // One extra connection beyond the cap must be closed immediately.
-        gcm::stream_protocol::socket extra(ioc);
+        gcm::stream_protocol::socket extra(runtime.io_context());
         extra.connect(gcm::stream_protocol::endpoint(ws.sock_path));
-        pump_ioc(ioc);
+        pump_ioc(runtime.io_context());
 
         extra.non_blocking(true);
         char byte = 0;
         bool saw_eof = false;
         for (int i = 0; i < 100; ++i) {
-            ioc.poll();
+            runtime.io_context().poll();
             gcm::beast::error_code rec;
             std::size_t n = extra.read_some(gcm::asio::buffer(&byte, 1), rec);
             if (n == 0 && (rec == gcm::asio::error::eof ||
@@ -234,23 +211,138 @@ void test_listener_session_cap(std::size_t cap) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         CHECK(saw_eof);
-        CHECK(listener.active_session_count() == cap);
+        CHECK(runtime.listener()->active_session_count() == cap);
         extra.close();
 
-        // Stop listener: all active sessions close and drain cleanly.
-        listener.stop();
-        hub.stop_all();
+        // Stop runtime: all active sessions close and drain cleanly via RAII.
+        runtime.stop();
         for (auto &c : clients) {
             gcm::beast::error_code cec;
             c.close(cec);
         }
         clients.clear();
 
+        runtime.shutdown();
+        CHECK(runtime.listener()->active_session_count() == 0);
+    }
+
+    struct stat st{};
+    CHECK(::stat(ws.sock_path.c_str(), &st) != 0);
+    CHECK(count_open_fds() == base_fds);
+}
+
+void test_daemon_runtime_exception_unwinding_and_mid_sync_teardown() {
+    TempWorkspace ws;
+    const int base_fds = count_open_fds();
+    bool caught = false;
+    std::thread unblocker;
+
+    try {
+        gcm::SubnetRange subnet{};
+        std::string err;
+        CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
+
+        gcm::Store store;
+        CHECK(store.open(ws.db_path, subnet, &err, 5000, true));
+
+        auto reg = store.register_device(
+            "dev-unwind", gcm::test::make_wg_pubkey(42),
+            std::string("198.51.100.42"), 51820);
+        CHECK(reg.ok);
+
+        gcm::ServerConfig cfg = make_cfg();
+        gcm::DaemonRuntime runtime(store, cfg);
+        CHECK(runtime.start(ws.sock_path, &err));
+
+        // Open a real SSE connection through Listener over the Unix socket.
+        gcm::stream_protocol::socket sse_client(runtime.io_context());
+        sse_client.connect(gcm::stream_protocol::endpoint(ws.sock_path));
+        const std::string req =
+            "GET /v1/events HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "X-Control-Secret: " +
+            std::string(cfg.control_secret.view()) +
+            "\r\n"
+            "Authorization: Bearer " +
+            std::string(reg.bearer_token.view()) + "\r\n\r\n";
+        gcm::asio::write(sse_client, gcm::asio::buffer(req));
+
+        for (int i = 0; i < 200 && runtime.hub().client_count() == 0; ++i) {
+            runtime.io_context().poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(runtime.hub().client_count() == 1);
+
+        // Pause the real db_pool(1) worker, queue sync_from_db(), and throw
+        // so ~DaemonRuntime() must stop Listener/SseHub and wait for the
+        // active worker to finish before Store and ServerConfig unwind.
+        auto worker_started = std::make_shared<std::promise<void>>();
+        auto release_worker = std::make_shared<std::promise<void>>();
+        auto release_future = release_worker->get_future().share();
+        gcm::asio::post(runtime.db_executor(),
+                        [worker_started, release_future]() {
+                            worker_started->set_value();
+                            release_future.wait();
+                        });
+        worker_started->get_future().wait();
+
+        runtime.hub().sync_from_db();
+
+        unblocker = std::thread([release_worker]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            release_worker->set_value();
+        });
+
+        throw std::runtime_error("simulated daemon failure");
+    } catch (const std::runtime_error &e) {
+        CHECK(std::string(e.what()) == "simulated daemon failure");
+        caught = true;
+    }
+
+    if (unblocker.joinable()) {
+        unblocker.join();
+    }
+
+    CHECK(caught);
+    struct stat st{};
+    CHECK(::stat(ws.sock_path.c_str(), &st) != 0);
+    CHECK(count_open_fds() == base_fds);
+}
+
+void test_listener_weak_from_this_destroyed_before_accept_callback() {
+    TempWorkspace ws;
+    const int base_fds = count_open_fds();
+
+    {
+        gcm::SubnetRange subnet{};
+        std::string err;
+        CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
+
+        gcm::Store store;
+        CHECK(store.open(ws.db_path, subnet, &err, 5000, true));
+
+        gcm::ServerConfig cfg = make_cfg();
+        gcm::asio::io_context ioc(1);
+        gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
+        auto hub = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+
+        gcm::stream_protocol::acceptor acceptor(ioc);
+        CHECK(gcm::bind_unix_socket(ioc, ws.sock_path, &acceptor, &err));
+
+        auto listener = gcm::Listener::create(
+            ioc, ioc.get_executor(), std::move(acceptor), store, *hub, cfg,
+            limiter);
+        std::weak_ptr<gcm::Listener> weak_listener = listener;
+        listener->start();
+
+        // Stop and drop the strong reference before ioc runs the cancelled
+        // async_accept completion handler.
+        listener->stop();
+        listener.reset();
+        CHECK(weak_listener.expired());
+
         ioc.run();
-        db_pool.join();
-        ioc.restart();
-        ioc.run();
-        CHECK(listener.active_session_count() == 0);
+        hub->stop_all();
         CHECK(::unlink(ws.sock_path.c_str()) == 0);
     }
 
@@ -431,6 +523,8 @@ int main() {
 
     test_reload_secrets_from_disk();
     test_sd_notify_state();
+    test_daemon_runtime_exception_unwinding_and_mid_sync_teardown();
+    test_listener_weak_from_this_destroyed_before_accept_callback();
     std::cout << "test_daemon_runtime_asan: ALL PASSED\n";
     return 0;
 }
