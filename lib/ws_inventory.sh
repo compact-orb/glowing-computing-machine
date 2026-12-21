@@ -242,7 +242,8 @@ ws_select_node() {
 
     if ((jq_ok == 0)) || [[ -z "${node_json}" ]]; then
         die "No eligible Windscribe WireGuard server matched filter;" \
-            "check WS_LOCATION or WS_P2P_LOCATION."
+            "check --location, WS_LOCATION, WS_P2P_LOCATION," \
+            "or apps.d/<name>.conf."
     fi
     printf '%s\n' "${node_json}" >"${out_file}"
     [[ "${sel_host}" =~ ^[A-Za-z0-9._-]+$ ]] ||

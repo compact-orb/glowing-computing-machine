@@ -29,13 +29,16 @@ _dns_effective_policy() {
         )
         if [[ -n "${_dep_srv_dom}" ]]; then
             is_valid_dns_domain "${_dep_srv_dom}" ||
-                die "Invalid .dns.domain '${_dep_srv_dom}' in ${_dep_peers}"
+                die "Invalid .dns.domain" \
+                    "'$(sanitize_log_value "${_dep_srv_dom}")'" \
+                    "in ${_dep_peers}"
             _dep_dom="${_dep_srv_dom}"
         fi
         if [[ -n "${_dep_srv_ups}" ]]; then
             _validate_dns_upstreams "${_dep_srv_ups}" ||
-                die "Invalid .dns.upstreams '${_dep_srv_ups}' in" \
-                    "${_dep_peers}"
+                die "Invalid .dns.upstreams" \
+                    "'$(sanitize_log_value "${_dep_srv_ups}")'" \
+                    "in ${_dep_peers}"
             _dep_mode="dot"
             _dep_ups="${_dep_srv_ups}"
         fi

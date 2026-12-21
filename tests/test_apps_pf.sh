@@ -564,7 +564,7 @@ fi
 MOCK_HS_FAIL=0
 MOCK_REMOVE_JSON_ON_HS=0
 
-# === Test 8: gcm app up/down help flags ===
+# === Test 8: gcm app up/down/login/status help flags ===
 for help_flag in --help -h help; do
     up_help="$(
         "${REPO_ROOT}/bin/gcm" app up "${help_flag}"
@@ -576,7 +576,31 @@ for help_flag in --help -h help; do
     )"
     _assert_eq "Usage: gcm app down <name>" "${down_help}" \
         "gcm app down ${help_flag} prints usage"
+    login_help="$(
+        "${REPO_ROOT}/bin/gcm" app login "${help_flag}"
+    )"
+    _assert_eq "Usage: gcm app login <name> [options]" "${login_help}" \
+        "gcm app login ${help_flag} prints usage"
+    status_help="$(
+        "${REPO_ROOT}/bin/gcm" app status "${help_flag}"
+    )"
+    _assert_eq "Usage: gcm app status" "${status_help}" \
+        "gcm app status ${help_flag} prints usage"
 done
+
+rc=0
+status_extra_err="$("${REPO_ROOT}/bin/gcm" app status extra 2>&1)" || rc=$?
+_assert_eq 1 "${rc}" "gcm app status rejects extra args"
+_assert_contains "${status_extra_err}" "Usage: gcm app status" \
+    "gcm app status extra arg prints usage"
+
+rc=0
+("${REPO_ROOT}/bin/gcm" app login) >/dev/null 2>&1 || rc=$?
+_assert_eq 1 "${rc}" "gcm app login rejects missing name"
+
+rc=0
+("${REPO_ROOT}/bin/gcm" app login "bad name") >/dev/null 2>&1 || rc=$?
+_assert_eq 1 "${rc}" "gcm app login rejects invalid name"
 
 # === Test 9: _app_load_run_records batch + corrupted-file fallback ===
 lr_dir="${tmp_dir}/load-records"

@@ -287,6 +287,9 @@ _assert_eq "pubB:1700000000" "${seen_nonzero}" "wg show tab + 0 ts"
 # CLI surface & cli_parse checks.
 "${REPO_ROOT}/bin/gcm" --help >/dev/null
 "${REPO_ROOT}/bin/gcm" -h >/dev/null
+loc_help="$("${REPO_ROOT}/bin/gcm" locations --help)"
+[[ "${loc_help}" == *"IATA"* ]] ||
+    die "Expected IATA in gcm locations --help: ${loc_help}"
 _assert_fails "unknown global option" "${REPO_ROOT}/bin/gcm" --bogus
 _assert_fails "unknown subcommand" "${REPO_ROOT}/bin/gcm" boguscmd
 _assert_fails "mutually exclusive reconcile" \
@@ -326,6 +329,24 @@ _assert_fails "nft api_ips newline injection" fw_render_ruleset \
     "10.0.0.2/32" "" "" "443" $'198.51.100.1\ndrop table inet gcm'
 _assert_fails "nft api_ips semicolon injection" fw_render_ruleset \
     "10.0.0.2/32" "" "" "443" '198.51.100.1; drop'
+for fw_case in \
+    "Invalid api_port|10.0.0.2/32|||badport|" \
+    "Invalid ws_inet_v4|badcidr|||443|" \
+    "Invalid ws_inet_v6||badv6||443|" \
+    "Invalid wg_p2p_v4|||badp2p|443|" \
+    "Invalid API IP|10.0.0.2/32|||443|badip"; do
+    IFS='|' read -r fw_exp fw_v4 fw_v6 fw_p2p fw_port fw_ip <<<"${fw_case}"
+    fw_err=""
+    fw_rc=0
+    fw_err="$(
+        fw_render_ruleset "${fw_v4}" "${fw_v6}" "${fw_p2p}" "${fw_port}" \
+            "${fw_ip}" 2>&1
+    )" || fw_rc=$?
+    ((fw_rc != 0)) || die "Expected fw_render_ruleset to fail for ${fw_exp}"
+    [[ "${fw_err}" == *"${fw_exp}"* &&
+        "${fw_err}" != *"fw_render_ruleset:"* ]] ||
+        die "Unexpected fw_render_ruleset error (${fw_exp}): ${fw_err}"
+done
 nft_out="$(fw_render_ruleset "10.0.0.2/32" "" "" "443" "198.51.100.1")"
 [[ "${nft_out}" == *"add chain inet gcm dns_guard"* ]] ||
     die "Missing dns_guard chain"

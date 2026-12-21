@@ -263,8 +263,9 @@ ws_logout_session() {
                     local em
                     em="$(_ws_extract_err_field "${body}" \
                         '.errorMessage // ""' '')"
-                    log_warn "DELETE Session rejected (errorCode=${ec}" \
-                        "${em:+, ${em}}); clearing local auth anyway."
+                    log_warn "DELETE Session rejected" \
+                        "(errorCode=${ec}${em:+, ${em}});" \
+                        "clearing local auth anyway."
                 fi
             fi
             force_remove "${tmp_dir}"

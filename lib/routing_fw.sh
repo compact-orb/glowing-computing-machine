@@ -442,19 +442,19 @@ fw_render_ruleset() {
     local -a raw_api_ips=("$@")
 
     is_valid_port "${api_port}" ||
-        die "fw_render_ruleset: invalid api_port '${api_port}'."
+        die "Invalid api_port '${api_port}'."
     [[ -z "${ws_inet_v4}" ]] || is_valid_cidr "${ws_inet_v4}" ||
-        die "fw_render_ruleset: invalid ws_inet_v4 '${ws_inet_v4}'."
+        die "Invalid ws_inet_v4 '${ws_inet_v4}'."
     [[ -z "${ws_inet_v6}" ]] || is_valid_cidr "${ws_inet_v6}" ||
-        die "fw_render_ruleset: invalid ws_inet_v6 '${ws_inet_v6}'."
+        die "Invalid ws_inet_v6 '${ws_inet_v6}'."
     [[ -z "${wg_p2p_v4}" ]] || is_valid_cidr "${wg_p2p_v4}" ||
-        die "fw_render_ruleset: invalid wg_p2p_v4 '${wg_p2p_v4}'."
+        die "Invalid wg_p2p_v4 '${wg_p2p_v4}'."
     local -a api_ips=()
     local _aip
     for _aip in "${raw_api_ips[@]}"; do
         [[ -n "${_aip}" ]] || continue
         is_valid_ipv4 "${_aip}" ||
-            die "fw_render_ruleset: invalid API IP '${_aip}'."
+            die "Invalid API IP '${_aip}'."
         api_ips+=("${_aip}")
     done
 
