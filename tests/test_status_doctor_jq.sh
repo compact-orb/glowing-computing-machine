@@ -502,6 +502,7 @@ _assert_contains "${st_bad_p2p_err}" \
 
 st_sync_rc=0
 st_ok[sync_status]="backoff"
+# shellcheck disable=SC2034
 st_ok[sync_http_code]="503"
 st_sync_err="$(_doctor_check_sync_and_dns st_ok 2>&1)" || st_sync_rc=$?
 _assert_eq 0 "${st_sync_rc}" "backoff status warns without failing"

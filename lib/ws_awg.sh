@@ -474,15 +474,15 @@ _ws_awg_apply_env_overrides() {
     _ov_keys=()
 
     if [[ -n "${WS_AWG_JC:-}" ]]; then
-        _ov_p[jc]="${WS_AWG_JC}"
+        _ov_p["jc"]="${WS_AWG_JC}"
         _ov_keys+=("WS_AWG_JC")
     fi
     if [[ -n "${WS_AWG_JMIN:-}" ]]; then
-        _ov_p[jmin]="${WS_AWG_JMIN}"
+        _ov_p["jmin"]="${WS_AWG_JMIN}"
         _ov_keys+=("WS_AWG_JMIN")
     fi
     if [[ -n "${WS_AWG_JMAX:-}" ]]; then
-        _ov_p[jmax]="${WS_AWG_JMAX}"
+        _ov_p["jmax"]="${WS_AWG_JMAX}"
         _ov_keys+=("WS_AWG_JMAX")
     fi
     local _ov_idx _ov_k

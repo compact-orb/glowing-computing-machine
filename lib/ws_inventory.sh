@@ -229,12 +229,12 @@ _ws_run_node_selection() {
         die "No eligible Windscribe WireGuard server matched filter;" \
             "check WS_LOCATION or WS_P2P_LOCATION."
     fi
-    _rns_out[host]="${_rns_host}"
-    _rns_out[ip]="${_rns_ip}"
-    _rns_out[port]="${_rns_port}"
-    _rns_out[pub]="${_rns_pub}"
-    _rns_out[sv6]="${_rns_sv6}"
-    _rns_out[json]="${_rns_json}"
+    _rns_out["host"]="${_rns_host}"
+    _rns_out["ip"]="${_rns_ip}"
+    _rns_out["port"]="${_rns_port}"
+    _rns_out["pub"]="${_rns_pub}"
+    _rns_out["sv6"]="${_rns_sv6}"
+    _rns_out["json"]="${_rns_json}"
 }
 
 _ws_validate_selected_node() {
