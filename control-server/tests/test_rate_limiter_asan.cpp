@@ -1,19 +1,10 @@
 #include "rate_limiter.hpp"
+#include "test_common.hpp"
 
 #include <chrono>
-#include <cstdlib>
 #include <iostream>
 #include <optional>
 #include <string>
-
-#define CHECK(cond)                                                          \
-    do {                                                                     \
-        if (!(cond)) {                                                       \
-            std::cerr << __FILE__ << ":" << __LINE__                         \
-                      << ": CHECK failed: " << #cond << "\n";                \
-            std::abort();                                                    \
-        }                                                                    \
-    } while (0)
 
 namespace {
 

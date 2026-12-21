@@ -11,6 +11,10 @@ if [[ -z "${GCM_LIB_DIR:-}" ]]; then
 fi
 # shellcheck source=../lib/wg_link.sh
 source "${GCM_LIB_DIR}/wg_link.sh"
+if [[ -z "${_GCM_WS_API_LOADED:-}" ]]; then
+    # shellcheck source=../lib/windscribe_api.sh
+    source "${GCM_LIB_DIR}/windscribe_api.sh"
+fi
 
 # Fetch Windscribe inventory/init/node and resolve AmneziaWG preset (if needed).
 # Args:

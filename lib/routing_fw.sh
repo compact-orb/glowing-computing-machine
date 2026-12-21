@@ -11,6 +11,10 @@ if [[ -z "${GCM_LIB_DIR:-}" ]]; then
 fi
 # shellcheck source=../lib/unbound_dns.sh
 source "${GCM_LIB_DIR}/unbound_dns.sh"
+if [[ -z "${_GCM_WS_API_LOADED:-}" ]]; then
+    # shellcheck source=../lib/windscribe_api.sh
+    source "${GCM_LIB_DIR}/windscribe_api.sh"
+fi
 
 readonly GCM_NFT_TABLE="inet gcm"
 readonly GCM_APP_IF_PREFIX="vp_"
