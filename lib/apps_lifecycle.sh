@@ -18,7 +18,9 @@ _app_login() {
     local name="${1:-}" force_init=0 username=""
     shift || true
     if [[ "${name}" == -h || "${name}" == --help || "${name}" == help ]]; then
-        printf 'Usage: gcm app login <name> [options]\n'
+        printf '%s %s\n' \
+            'Usage: gcm app login <name>' \
+            '[-f|--force-init] [-u|--username <user>]'
         return 0
     fi
     _app_validate_name "${name}"

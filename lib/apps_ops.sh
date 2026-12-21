@@ -312,7 +312,9 @@ gcm_cmd_app() {
         with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" _app_down "$1"
         ;;
     login)
-        (($# >= 1)) || die "Usage: gcm app login <name> [options]"
+        (($# >= 1)) || die \
+            "Usage: gcm app login <name>" \
+            "[-f|--force-init] [-u|--username <user>]"
         _app_login "$@"
         ;;
     logout)
