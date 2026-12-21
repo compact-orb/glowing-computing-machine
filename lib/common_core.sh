@@ -1,0 +1,454 @@
+# shellcheck shell=bash
+# Core runtime helpers: logging, trap stack, file operations, and locking.
+
+[[ -n "${_GCM_COMMON_CORE_LOADED:-}" ]] && return 0
+readonly _GCM_COMMON_CORE_LOADED=1
+
+declare -a _GCM_TRAP_ORDER=()
+declare -gA _GCM_TRAP_CMDS=()
+declare -gA _GCM_TRAP_IDX=()
+declare -gA _GCM_HELD_LOCKS=()
+_GCM_TRAP_SEQ=0
+_GCM_TRAP_OWNER_PID=""
+: "${GCM_RUN_DIR:=/run/gcm}"
+
+# === Logging ===
+
+log_info() {
+    local IFS=' '
+    printf '[%s] %s\n' "${0##*/}" "${*}"
+}
+
+log_warn() {
+    local IFS=' '
+    printf '[%s] WARNING: %s\n' "${0##*/}" "${*}" >&2
+}
+
+log_error() {
+    local IFS=' '
+    printf '[%s] ERROR: %s\n' "${0##*/}" "${*}" >&2
+}
+
+log_debug() {
+    local dbg="${GCM_VERBOSE:-${GCM_DEBUG:-${DEBUG:-0}}}"
+    if [[ "${dbg}" != "1" ]]; then
+        return 0
+    fi
+    local IFS=' '
+    printf '[%s] DEBUG: %s\n' "${0##*/}" "${*}" >&2
+}
+
+die() {
+    log_error "$@"
+    exit 1
+}
+
+# === Trap Stack & Temp Workspaces ===
+
+_gcm_run_traps() {
+    local rc="$?"
+    if [[ -n "${_GCM_TRAP_OWNER_PID}" &&
+        "${_GCM_TRAP_OWNER_PID}" != "${BASHPID}" ]]; then
+        return "${rc}"
+    fi
+    local -a idxs=("${!_GCM_TRAP_ORDER[@]}")
+    local pos idx handle cmd
+    for ((pos = ${#idxs[@]} - 1; pos >= 0; pos--)); do
+        idx="${idxs[${pos}]}"
+        handle="${_GCM_TRAP_ORDER[${idx}]}"
+        cmd="${_GCM_TRAP_CMDS[${handle}]-}"
+        unset "_GCM_TRAP_ORDER[${idx}]"
+        unset "_GCM_TRAP_CMDS[${handle}]"
+        unset "_GCM_TRAP_IDX[${handle}]"
+        [[ -n "${cmd}" ]] || continue
+        eval "${cmd}" || true
+    done
+    return "${rc}"
+}
+
+_gcm_signal_exit() {
+    local code="$1"
+    exit "${code}"
+}
+
+gcm_init_traps() {
+    _GCM_TRAP_ORDER=()
+    _GCM_TRAP_CMDS=()
+    _GCM_TRAP_IDX=()
+    _GCM_TRAP_SEQ=0
+    _GCM_TRAP_OWNER_PID="${BASHPID}"
+    trap '_gcm_run_traps' EXIT
+    trap '_gcm_signal_exit 130' INT
+    trap '_gcm_signal_exit 143' TERM
+}
+
+gcm_push_trap() {
+    local _gt_cmd="${1:?missing trap command}"
+    local _gt_out="${2:-}"
+    _GCM_TRAP_SEQ=$((_GCM_TRAP_SEQ + 1))
+    local _gt_owner="${_GCM_TRAP_OWNER_PID:-${BASHPID}}"
+    local _gt_handle="t_${_gt_owner}_${_GCM_TRAP_SEQ}"
+    _GCM_TRAP_ORDER["${_GCM_TRAP_SEQ}"]="${_gt_handle}"
+    _GCM_TRAP_CMDS["${_gt_handle}"]="${_gt_cmd}"
+    _GCM_TRAP_IDX["${_gt_handle}"]="${_GCM_TRAP_SEQ}"
+    if [[ -n "${_gt_out}" ]]; then
+        printf -v "${_gt_out}" '%s' "${_gt_handle}"
+    fi
+}
+
+gcm_disarm_trap() {
+    local _gd_handle="${1:-}"
+    local _gd_owner="${_GCM_TRAP_OWNER_PID:-${BASHPID}}"
+    if [[ ! "${_gd_handle}" =~ ^t_([0-9]+)_([1-9][0-9]*)$ ]] ||
+        [[ "${BASH_REMATCH[1]}" != "${_gd_owner}" ]] ||
+        ((10#${BASH_REMATCH[2]} > _GCM_TRAP_SEQ)); then
+        local _gd_label="<empty>"
+        if [[ -n "${_gd_handle}" ]]; then
+            _gd_label="$(sanitize_log_value "${_gd_handle}" 64)"
+        fi
+        log_warn "gcm_disarm_trap: unknown or empty trap handle '${_gd_label}'."
+        if ((${GCM_STRICT_TRAPS:-0} == 1)); then
+            return 1
+        fi
+        return 0
+    fi
+    if [[ -n "${_GCM_TRAP_CMDS[${_gd_handle}]+x}" ]]; then
+        local _gd_idx="${_GCM_TRAP_IDX[${_gd_handle}]}"
+        unset "_GCM_TRAP_CMDS[${_gd_handle}]"
+        unset "_GCM_TRAP_IDX[${_gd_handle}]"
+        unset "_GCM_TRAP_ORDER[${_gd_idx}]"
+    fi
+    return 0
+}
+
+gcm_interruptible_sleep() {
+    local _is_dur="${1:?missing sleep duration}"
+    local _is_pid="" _is_trap="" _is_rc=0
+    sleep -- "${_is_dur}" &
+    _is_pid="$!"
+    [[ "${_is_pid}" =~ ^[0-9]+$ ]] || die "Invalid sleep PID '${_is_pid}'."
+    local _is_cleanup="kill ${_is_pid} 2>/dev/null || true; "
+    _is_cleanup+="wait ${_is_pid} 2>/dev/null || true"
+    gcm_push_trap "${_is_cleanup}" _is_trap
+    wait "${_is_pid}" || _is_rc=$?
+    if ((_is_rc != 0)); then
+        kill "${_is_pid}" 2>/dev/null || true
+        wait "${_is_pid}" 2>/dev/null || true
+    fi
+    gcm_disarm_trap "${_is_trap}"
+    return "${_is_rc}"
+}
+
+gcm_run_rollback_step() {
+    local step="${1:?missing rollback step name}"
+    shift
+    (($# > 0)) || return 0
+    local tmp_base="${TMPDIR:-/tmp}"
+    if [[ "${tmp_base}" != /* || ! -d "${tmp_base}" ||
+        ! -w "${tmp_base}" ]]; then
+        tmp_base="/tmp"
+    fi
+    local err_file="" rc=0 err_raw="" err_msg=""
+    err_file="$(
+        umask 077
+        mktemp "${tmp_base}/gcm.rb.XXXXXX" 2>/dev/null || true
+    )"
+    if [[ -n "${err_file}" ]]; then
+        "$@" 2>"${err_file}" || rc=$?
+        if ((rc != 0)); then
+            err_raw="$(head --bytes=512 "${err_file}" 2>/dev/null || true)"
+        fi
+        rm --force -- "${err_file}" 2>/dev/null || true
+    else
+        "$@" 2>/dev/null || rc=$?
+    fi
+    if ((rc != 0)); then
+        err_msg="$(sanitize_log_value "${err_raw}" 200)"
+        if [[ -n "${err_msg}" ]]; then
+            log_warn "Rollback step '${step}' failed (exit ${rc}): ${err_msg}"
+        else
+            log_warn "Rollback step '${step}' failed (exit ${rc})."
+        fi
+    fi
+    return 0
+}
+
+gcm_mktemp_dir() {
+    local _mk_out="${1:-}"
+    local _mk_trap_out="${2:-}"
+    local _mk_base="${TMPDIR:-/tmp}"
+    if [[ "${_mk_base}" != /* || ! -d "${_mk_base}" ||
+        ! -w "${_mk_base}" ]]; then
+        _mk_base="/tmp"
+    fi
+    local _mk_dir
+    _mk_dir="$(
+        umask 077
+        mktemp --directory "${_mk_base}/gcm.XXXXXX"
+    )"
+    local _mk_quoted _mk_handle=""
+    printf -v _mk_quoted '%q' "${_mk_dir}"
+    gcm_push_trap "force_remove ${_mk_quoted}" _mk_handle
+    if [[ -n "${_mk_trap_out}" ]]; then
+        printf -v "${_mk_trap_out}" '%s' "${_mk_handle}"
+    fi
+    if [[ -n "${_mk_out}" ]]; then
+        printf -v "${_mk_out}" '%s' "${_mk_dir}"
+    else
+        printf '%s\n' "${_mk_dir}"
+    fi
+}
+
+# === File & Directory Helpers ===
+
+create_directory() {
+    local dir
+    for dir in "$@"; do
+        [[ -d "${dir}" ]] && continue
+        log_debug "Creating ${dir}"
+        mkdir --parents -- "${dir}"
+    done
+}
+
+force_remove() {
+    log_debug "Force removing ${*}"
+    rm --force --recursive -- "$@"
+}
+
+copy_file() {
+    log_debug "Copying ${1} to ${2}"
+    cp --dereference -- "${1}" "${2}"
+}
+
+install_directory() {
+    local mode="${1:?missing mode}"
+    shift
+    log_debug "Installing directory ${*} (mode ${mode})"
+    install --directory --mode="${mode}" -- "$@"
+}
+
+set_permissions() {
+    local mode="${1:?missing mode}"
+    shift
+    log_debug "Setting permissions ${mode} on ${*}"
+    chmod "${mode}" -- "$@"
+}
+
+write_file_atomic() {
+    local dest="${1:?missing destination}"
+    local mode="${2:-0600}"
+    local has_content=0 content=""
+    if (($# >= 3)); then
+        has_content=1
+        content="$3"
+    fi
+    local parent="."
+    if [[ "${dest}" == */* ]]; then
+        parent="${dest%/*}"
+        [[ -n "${parent}" ]] || parent="/"
+    fi
+    create_directory "${parent}"
+    log_debug "Writing ${dest} (mode ${mode})"
+    local tmp _wf_q _wf_trap=""
+    tmp="$(
+        umask 077
+        mktemp "${dest}.tmp.XXXXXX"
+    )"
+    printf -v _wf_q '%q' "${tmp}"
+    gcm_push_trap "force_remove ${_wf_q}" _wf_trap
+    if ((has_content == 1)); then
+        if ! printf '%s' "${content}" >"${tmp}"; then
+            gcm_disarm_trap "${_wf_trap}"
+            force_remove "${tmp}"
+            return 1
+        fi
+    elif ! cat >"${tmp}"; then
+        gcm_disarm_trap "${_wf_trap}"
+        force_remove "${tmp}"
+        return 1
+    fi
+    if ! set_permissions "${mode}" "${tmp}"; then
+        gcm_disarm_trap "${_wf_trap}"
+        force_remove "${tmp}"
+        return 1
+    fi
+    local resolved_parent
+    resolved_parent="$(
+        realpath "${parent}" 2>/dev/null || printf '%s' "${parent}"
+    )"
+    if [[ "${resolved_parent}" != "/run" &&
+        "${resolved_parent}" != /run/* ]]; then
+        sync -- "${tmp}"
+    fi
+    mv --force -- "${tmp}" "${dest}"
+    gcm_disarm_trap "${_wf_trap}"
+}
+
+write_secret_file() {
+    local dest="${1:?missing destination}"
+    local mode="${2:?missing mode}"
+    local content="${3-}"
+    write_file_atomic "${dest}" "${mode}" "${content}"
+}
+
+# === System & Utility Helpers ===
+
+require_commands() {
+    local missing=()
+    local -A seen=()
+    local cmd
+    for cmd in "$@"; do
+        if [[ -v seen["${cmd}"] ]]; then
+            continue
+        fi
+        seen["${cmd}"]=1
+        if ! command -v "${cmd}" >/dev/null 2>&1; then
+            missing+=("${cmd}")
+        fi
+    done
+    if ((${#missing[@]} > 0)); then
+        local IFS=' '
+        die "Missing required commands: ${missing[*]};" \
+            "install the corresponding packages and retry."
+    fi
+}
+
+require_root() {
+    if ((EUID != 0)); then
+        die "Root privileges (EUID 0) required; re-run with sudo or as root."
+    fi
+}
+
+generate_uuid() {
+    local _gu_out="${1:-}"
+    local _gu_hex _gu_uuid=""
+    _gu_hex="$(openssl rand -hex 16)" ||
+        die "Unable to generate UUID via openssl"
+    printf -v _gu_uuid '%s-%s-4%s-8%s-%s' \
+        "${_gu_hex:0:8}" "${_gu_hex:8:4}" "${_gu_hex:13:3}" \
+        "${_gu_hex:17:3}" "${_gu_hex:20:12}"
+    if [[ -n "${_gu_out}" ]]; then
+        printf -v "${_gu_out}" '%s' "${_gu_uuid}"
+        return 0
+    fi
+    printf '%s\n' "${_gu_uuid}"
+}
+
+# shellcheck disable=SC2120
+strip_ansi() {
+    # Strip 7-bit/8-bit OSC, DCS/SOS/PM/APC, CSI, and 2-byte/nF ESC sequences,
+    # then drop remaining C0 (except \t and \n) and DEL. Without --utf8, also
+    # drop C1 and non-ASCII bytes.
+    local keep_utf8=0
+    if [[ "${1:-}" == "--utf8" ]]; then
+        keep_utf8=1
+    fi
+    LC_ALL=C tr -d '\000' | LC_ALL=C awk -v keep_utf8="${keep_utf8}" '
+        BEGIN {
+            osc = "(\033\\]|\235|\302\235)" \
+                "([^\007\033\234]|\033+[^\\\\\007\033\234])*" \
+                "(\033*\007|\033+\\\\|\033*\302?\234|\033*$)"
+            str = "(\033[PX^_]|\302?[\220\230\236\237])" \
+                "([^\033\234]|\033+[^\\\\\033\234])*" \
+                "(\033+\\\\|\033*\302?\234|\033*$)"
+            csi = "(\033\\[|\302?\233)[0-?]*[ -/]*[@-~]"
+            esc = "\033[ -/]*[0-~]"
+            seq = osc "|" str "|" csi "|" esc
+        }
+        {
+            gsub(seq, "")
+            if (keep_utf8) {
+                gsub(/\302[\200-\237]/, "")
+                gsub(/[\001-\010\013-\037\177]/, "")
+            } else {
+                gsub(/[\001-\010\013-\037\177-\377]/, "")
+            }
+            print
+        }
+    '
+}
+
+sanitize_log_value() {
+    local _slv_val="${1-}"
+    local _slv_max="${2:-128}"
+    if [[ -z "${_slv_val}" ]]; then
+        printf '%s' '<empty>'
+        return 0
+    fi
+    local _slv_clean
+    _slv_clean="$(
+        printf '%s' "${_slv_val:0:2048}" |
+            strip_ansi |
+            LC_ALL=C tr '\n\t' '  ' |
+            LC_ALL=C tr -s ' '
+    )"
+    _slv_clean="${_slv_clean# }"
+    _slv_clean="${_slv_clean% }"
+    if [[ -z "${_slv_clean}" ]]; then
+        printf '%s' '<redacted>'
+        return 0
+    fi
+    if ((${#_slv_clean} > _slv_max)); then
+        _slv_clean="${_slv_clean:0:_slv_max}..."
+    fi
+    printf '%s' "${_slv_clean}"
+}
+
+jq_read_kv_map() {
+    local -n _jqkv_out="${1:?missing out map}"
+    local _jqkv_filter="${2:?missing jq filter}"
+    shift 2
+    _jqkv_out=()
+
+    local _jqkv_prog
+    _jqkv_prog="(${_jqkv_filter}) | "
+    _jqkv_prog+='if type != "object" then error("expected object")'
+    _jqkv_prog+=' else . end | to_entries[] | '
+    _jqkv_prog+='(.key | tostring), (.value | tostring) | '
+    _jqkv_prog+='if contains("\u0000") then error("NUL byte in field")'
+    _jqkv_prog+=' else . end | . + "\u0000"'
+
+    local _jqkv_fd="" _jqkv_pid="" _jqkv_rc=0 _jqkv_count=0
+    local _jqkv_k="" _jqkv_v=""
+    exec {_jqkv_fd}< <(jq -j "${_jqkv_prog}" "$@")
+    _jqkv_pid=$!
+    while IFS= read -r -d '' _jqkv_k; do
+        if ! IFS= read -r -d '' _jqkv_v; then
+            _jqkv_rc=1
+            break
+        fi
+        _jqkv_out["${_jqkv_k}"]="${_jqkv_v}"
+        _jqkv_count=$((_jqkv_count + 1))
+    done <&"${_jqkv_fd}"
+    exec {_jqkv_fd}<&-
+    local _jqkv_wait_rc=0
+    wait "${_jqkv_pid}" || _jqkv_wait_rc=$?
+    ((_jqkv_rc == 0 && _jqkv_wait_rc == 0 && _jqkv_count > 0))
+}
+
+with_flock() {
+    local lock_file="${1:?missing lock path}"
+    shift
+    if ((${GCM_DRY_RUN:-0} == 1)); then
+        "$@"
+        return $?
+    fi
+    if [[ -n "${_GCM_HELD_LOCKS[${lock_file}]:-}" ]]; then
+        "$@"
+        return $?
+    fi
+    if [[ "${lock_file}" == */* ]]; then
+        local lock_dir="${lock_file%/*}"
+        [[ -d "${lock_dir:-/}" ]] || install_directory 0755 "${lock_dir:-/}"
+    fi
+    local lock_fd
+    exec {lock_fd}>"${lock_file}"
+    flock "${lock_fd}"
+    _GCM_HELD_LOCKS["${lock_file}"]=1
+    "$@"
+    local rc=$?
+    unset "_GCM_HELD_LOCKS[${lock_file}]"
+    flock -u "${lock_fd}" || true
+    exec {lock_fd}>&-
+    return "${rc}"
+}

@@ -496,7 +496,7 @@ cat >"${state_dir}/tunnels.json" <<EOF
 }
 EOF
 _write_app_json "8080"
-_gcm_fp_clear
+_gcm_fp_clear wg_peers dns_guard dns_apply apps_nft
 _reset_log
 _reconcile_delta_impl
 _assert_eq 1 "$(_count_calls '^wg syncconf ')" "direct_wan run1 wg"
