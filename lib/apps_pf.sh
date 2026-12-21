@@ -418,10 +418,12 @@ declare -a _GCM_APP_RESTART_PIDS=()
 
 _app_up_reset_ctx() {
     _GCM_APP_UP_CTX=(
+        [cfg_dir]=""
         [committed]=0
         [name]=""
         [ns]=""
         [pending]=""
+        [restart]=0
         [slot]=""
     )
 }
@@ -445,6 +447,7 @@ _app_teardown_ns() {
     local vp_if="${3:-}"
     local tmp_if="${4:-}"
     local pending_file="${5:-}"
+    local keep_json="${6:-0}"
 
     [[ -n "${tmp_if}" ]] && _run_ip link del "${tmp_if}" 2>/dev/null || true
     [[ -n "${vp_if}" ]] && _run_ip link del "${vp_if}" 2>/dev/null || true
@@ -452,9 +455,14 @@ _app_teardown_ns() {
         _run_ip netns del "${ns}" 2>/dev/null || true
     fi
     local ns_etc="${GCM_NETNS_ETC_DIR:-/etc/netns}"
-    if [[ -n "${name}" && -n "${ns}" ]]; then
-        force_remove "${GCM_APPS_RUN_DIR}/${name}.json" \
-            "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" "${ns_etc}/${ns}"
+    if ((keep_json == 0)) && [[ -n "${name}" && -n "${ns}" ]]; then
+        force_remove "${GCM_APPS_RUN_DIR}/${name}.json"
+    fi
+    if [[ -n "${name}" ]]; then
+        force_remove "${GCM_APPS_RUN_DIR}/${name}.resolv.conf"
+    fi
+    if [[ -n "${ns}" ]]; then
+        force_remove "${ns_etc}/${ns}"
     fi
     if [[ -n "${pending_file}" ]]; then
         with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" \
@@ -462,17 +470,67 @@ _app_teardown_ns() {
     fi
 }
 
+_app_up_cleanup_restart() {
+    local name="$1" ns="$2" vp_if="$3" pending="$4" cfg_dir="$5"
+    if [[ -n "${name}" && -r "${GCM_APPS_RUN_DIR}/${name}.json" ]]; then
+        if [[ -n "${ns}" ]]; then
+            _ns_ip "${ns}" link del ws-pf 2>/dev/null || true
+        fi
+        if [[ -n "${pending}" ]]; then
+            force_remove "${pending}"
+        fi
+        return 0
+    fi
+    _app_teardown_ns "${name}" "${ns}" "${vp_if}" "" "" 1
+    if [[ -n "${pending}" ]]; then
+        force_remove "${pending}"
+    fi
+    if [[ -n "${cfg_dir}" ]]; then
+        _app_sync_root_nft "${cfg_dir}" || true
+    fi
+}
+
+_app_up_cleanup_initial() {
+    local name="$1" ns="$2" pending="$3" cfg_dir="$4"
+    local removed_state=0
+    if [[ -n "${ns}" && -n "${name}" &&
+        -e "${GCM_APPS_RUN_DIR}/${name}.json" ]]; then
+        removed_state=1
+        force_remove "${GCM_APPS_RUN_DIR}/${name}.json"
+    fi
+    if [[ -n "${pending}" ]]; then
+        force_remove "${pending}"
+    fi
+    if ((removed_state == 1)) && [[ -n "${cfg_dir}" ]]; then
+        _app_sync_root_nft "${cfg_dir}" || true
+    fi
+}
+
 _app_up_cleanup() {
     if ((${_GCM_APP_UP_CTX[committed]:-0} == 0)); then
         local slot="${_GCM_APP_UP_CTX[slot]:-}"
+        local ns="${_GCM_APP_UP_CTX[ns]:-}"
+        local name="${_GCM_APP_UP_CTX[name]:-}"
+        local pending="${_GCM_APP_UP_CTX[pending]:-}"
+        local restart="${_GCM_APP_UP_CTX[restart]:-0}"
+        local cfg_dir="${_GCM_APP_UP_CTX[cfg_dir]:-}"
+        local apps_lock="${GCM_APPS_LOCK:-/run/gcm/apps.lock}"
         local vp_if="" tmp_if=""
         if [[ -n "${slot}" ]]; then
             vp_if="vp_${slot}"
             tmp_if="app_tmp_${slot}"
+            _run_ip link del "${tmp_if}" 2>/dev/null || true
         fi
-        _app_teardown_ns "${_GCM_APP_UP_CTX[name]:-}" \
-            "${_GCM_APP_UP_CTX[ns]:-}" "${vp_if}" "${tmp_if}" \
-            "${_GCM_APP_UP_CTX[pending]:-}"
+        if ((restart == 1)); then
+            with_flock "${apps_lock}" _app_up_cleanup_restart \
+                "${name}" "${ns}" "${vp_if}" "${pending}" "${cfg_dir}" || true
+        else
+            _app_teardown_ns "${name}" "${ns}" "${vp_if}" "" "" 1
+            if [[ -n "${pending}" || (-n "${ns}" && -n "${name}") ]]; then
+                with_flock "${apps_lock}" _app_up_cleanup_initial \
+                    "${name}" "${ns}" "${pending}" "${cfg_dir}" || true
+            fi
+        fi
     fi
     _app_up_reset_ctx
 }
@@ -509,6 +567,8 @@ _app_up_reserve() {
     _GCM_APP_UP_CTX[name]="${name}"
     _GCM_APP_UP_CTX[ns]="${ns}"
     _GCM_APP_UP_CTX[slot]="${slot}"
+    _GCM_APP_UP_CTX[restart]="${_GCM_APP_RESTART:-0}"
+    _GCM_APP_UP_CTX[cfg_dir]="${cfg_dir}"
 }
 
 _app_up_configure_net() {

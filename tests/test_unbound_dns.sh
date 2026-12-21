@@ -55,6 +55,20 @@ is-active)
     [[ -f "${MOCK_STATE_DIR}/active_${unit}" ]]
     exit $?
     ;;
+show)
+    if [[ "${2:-}" == "--property=InvocationID" &&
+        "${3:-}" == "--value" ]]; then
+        if [[ -f "${MOCK_STATE_DIR}/resolved_invocation_fail" ]]; then
+            exit 1
+        fi
+        if [[ -f "${MOCK_STATE_DIR}/resolved_invocation_id" ]]; then
+            cat "${MOCK_STATE_DIR}/resolved_invocation_id"
+        else
+            printf 'inv-default-1\n'
+        fi
+        exit 0
+    fi
+    ;;
 start | reload-or-restart)
     unit="${2:-}"
     : >"${MOCK_STATE_DIR}/active_${unit}"
@@ -428,6 +442,44 @@ _assert_not_contains "${log_body}" "systemctl reload-or-restart" \
     "apply fingerprint skips reload"
 _assert_not_contains "${log_body}" "resolvectl" \
     "apply fingerprint skips resolvectl"
+
+# systemd-resolved restart (new InvocationID) reapplies resolvectl without
+# reloading gcm-unbound.service
+printf 'inv-restarted-2\n' >"${mock_state}/resolved_invocation_id"
+_reset_log
+unbound_dns_apply "ws-inet" "10.255.255.1" 0 "${peers_dot}"
+log_body="$(<"${call_log}")"
+_assert_not_contains "${log_body}" "systemctl start" \
+    "resolved restart skips unbound start"
+_assert_not_contains "${log_body}" "systemctl reload-or-restart" \
+    "resolved restart skips unbound reload"
+_assert_contains "${log_body}" "resolvectl dns ws-inet 127.0.53.1" \
+    "resolved restart reapplies resolvectl dns"
+_assert_contains "${log_body}" "resolvectl default-route ws-inet yes" \
+    "resolved restart reapplies resolvectl default-route"
+
+# Subsequent identical apply with the new InvocationID hits fast-path again
+_reset_log
+unbound_dns_apply "ws-inet" "10.255.255.1" 0 "${peers_dot}"
+log_body="$(<"${call_log}")"
+_assert_not_contains "${log_body}" "resolvectl" \
+    "stable new InvocationID skips resolvectl"
+
+# Empty InvocationID bypasses both fingerprint skips on repeated calls
+: >"${mock_state}/resolved_invocation_id"
+_reset_log
+unbound_dns_apply "ws-inet" "10.255.255.1" 0 "${peers_dot}"
+log_body="$(<"${call_log}")"
+_assert_not_contains "${log_body}" "systemctl reload-or-restart" \
+    "empty InvocationID skips unbound reload"
+_assert_contains "${log_body}" "resolvectl dns ws-inet 127.0.53.1" \
+    "empty InvocationID reapplies resolvectl on first call"
+_reset_log
+unbound_dns_apply "ws-inet" "10.255.255.1" 0 "${peers_dot}"
+log_body="$(<"${call_log}")"
+_assert_contains "${log_body}" "resolvectl dns ws-inet 127.0.53.1" \
+    "empty InvocationID bypasses cache on second call"
+rm -f "${mock_state}/resolved_invocation_id"
 
 # Config change while active reloads gcm-unbound and warns if listen times out
 _reset_log

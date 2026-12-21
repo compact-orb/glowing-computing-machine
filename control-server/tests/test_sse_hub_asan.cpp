@@ -9,6 +9,7 @@
 #include <memory>
 #include <openssl/evp.h>
 #include <string>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
 
@@ -1052,6 +1053,185 @@ void test_sse_capacity_global_vs_per_device() {
     }
 }
 
+void test_http_session_write_timeout() {
+    TempDb tmp;
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
+
+    gcm::Store store;
+    CHECK(store.open(tmp.db_path, subnet, &err));
+    auto r1 = store.register_device("dev-wto", make_wg_pubkey(230),
+                                    std::string("198.51.100.40"), 51820);
+    CHECK(r1.ok);
+
+    // 1. Stalled peer on /v1/register (cleanse_body = true) closes on write
+    //    timeout and releases active_sessions_.
+    {
+        gcm::asio::io_context ioc(1);
+        gcm::ServerConfig cfg = make_cfg();
+        cfg.http_write_timeout_ms = 50;
+        gcm::KeyedRateLimiter limiter(0.0, 100.0);
+        gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+        auto active = std::make_shared<std::size_t>(0);
+
+        gcm::stream_protocol::socket server_sock(ioc);
+        gcm::stream_protocol::socket client_sock(ioc);
+        gcm::asio::local::connect_pair(server_sock, client_sock);
+
+        int buf_sz = 4096;
+        (void)::setsockopt(server_sock.native_handle(), SOL_SOCKET, SO_SNDBUF,
+                           &buf_sz, sizeof(buf_sz));
+        (void)::setsockopt(client_sock.native_handle(), SOL_SOCKET, SO_RCVBUF,
+                           &buf_sz, sizeof(buf_sz));
+
+        // Pre-fill server->client buffer so http::async_write stalls.
+        server_sock.non_blocking(true);
+        std::string filler(4096, 'X');
+        for (;;) {
+            gcm::beast::error_code wec;
+            std::size_t n =
+                server_sock.write_some(gcm::asio::buffer(filler), wec);
+            if (wec == gcm::asio::error::would_block ||
+                wec == gcm::asio::error::try_again) {
+                break;
+            }
+            CHECK(!wec && n > 0);
+        }
+        server_sock.non_blocking(false);
+
+        auto sess = std::make_shared<gcm::HttpSession>(
+            std::move(server_sock), ioc.get_executor(), store, hub, cfg,
+            limiter, active);
+        std::weak_ptr<gcm::HttpSession> weak_sess = sess;
+        CHECK(*active == 1);
+        sess->start();
+        sess.reset();
+
+        std::string reg_body =
+            R"({"device_id":"dev-wto-stalled","wg_p2p_pubkey":")" +
+            make_wg_pubkey(231) + R"("})";
+        std::string reg_req =
+            "POST /v1/register HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Connection: close\r\n"
+            "X-Control-Secret: " + cfg.control_secret + "\r\n"
+            "Authorization: Bearer " + cfg.bootstrap_secret + "\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(reg_body.size()) +
+            "\r\n\r\n" + reg_body;
+        gcm::asio::write(client_sock, gcm::asio::buffer(reg_req));
+
+        auto start = std::chrono::steady_clock::now();
+        ioc.restart();
+        ioc.run();
+        auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count();
+
+        CHECK(elapsed_ms < 5000);
+        CHECK(weak_sess.expired());
+        CHECK(*active == 0);
+        client_sock.close();
+        hub.stop_all();
+    }
+
+    // 2. Keep-alive reuse with short http_write_timeout_ms does not falsely
+    //    time out the subsequent read after write completion.
+    {
+        gcm::asio::io_context ioc(1);
+        gcm::ServerConfig cfg = make_cfg();
+        cfg.http_write_timeout_ms = 50;
+        gcm::KeyedRateLimiter limiter(0.0, 100.0);
+        gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+        auto active = std::make_shared<std::size_t>(0);
+
+        gcm::stream_protocol::socket server_sock(ioc);
+        gcm::stream_protocol::socket client_sock(ioc);
+        gcm::asio::local::connect_pair(server_sock, client_sock);
+
+        auto sess = std::make_shared<gcm::HttpSession>(
+            std::move(server_sock), ioc.get_executor(), store, hub, cfg,
+            limiter, active);
+        std::weak_ptr<gcm::HttpSession> weak_sess = sess;
+        CHECK(*active == 1);
+        sess->start();
+
+        std::string body =
+            R"({"endpoint_ip":"198.51.100.40","endpoint_port":51820})";
+        std::string req1 =
+            "POST /v1/endpoint HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Connection: keep-alive\r\n"
+            "X-Control-Secret: " + cfg.control_secret + "\r\n"
+            "Authorization: Bearer " + r1.bearer_token + "\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" +
+            body;
+        gcm::asio::write(client_sock, gcm::asio::buffer(req1));
+
+        ioc.restart();
+        for (int i = 0; i < 64 && ioc.poll_one() > 0; ++i) {
+        }
+        std::string resp1 = read_available(client_sock);
+        CHECK(resp1.find("HTTP/1.1 200 OK\r\n") == 0);
+        CHECK(!sess->is_closed());
+        CHECK(*active == 1);
+
+        // Wait longer than http_write_timeout_ms while idle on keep-alive.
+        ioc.restart();
+        ioc.run_for(std::chrono::milliseconds(80));
+        CHECK(!sess->is_closed());
+        CHECK(*active == 1);
+
+        std::string req2 =
+            "POST /v1/endpoint HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Connection: close\r\n"
+            "X-Control-Secret: " + cfg.control_secret + "\r\n"
+            "Authorization: Bearer " + r1.bearer_token + "\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" +
+            body;
+        gcm::asio::write(client_sock, gcm::asio::buffer(req2));
+        sess.reset();
+
+        ioc.restart();
+        ioc.run();
+        std::string resp2 = read_available(client_sock);
+        CHECK(resp2.find("HTTP/1.1 200 OK\r\n") == 0);
+        CHECK(weak_sess.expired());
+        CHECK(*active == 0);
+        client_sock.close();
+        hub.stop_all();
+    }
+
+    // 3. Non-positive http_write_timeout_ms falls back to default 15s timeout.
+    for (int bad_timeout : {0, -1}) {
+        gcm::asio::io_context ioc(1);
+        gcm::ServerConfig cfg = make_cfg();
+        cfg.http_write_timeout_ms = bad_timeout;
+        gcm::KeyedRateLimiter limiter(0.0, 100.0);
+        gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+
+        std::string body =
+            R"({"endpoint_ip":"198.51.100.40","endpoint_port":51820})";
+        std::string req =
+            "POST /v1/endpoint HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Connection: close\r\n"
+            "X-Control-Secret: " + cfg.control_secret + "\r\n"
+            "Authorization: Bearer " + r1.bearer_token + "\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" +
+            body;
+        std::string resp = run_http_request(ioc, store, hub, cfg, limiter, req);
+        CHECK(resp.find("HTTP/1.1 200 OK\r\n") == 0);
+        hub.stop_all();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1067,6 +1247,7 @@ int main() {
     test_http_auth_db_error_returns_500();
     test_http_session_closed_state();
     test_sse_capacity_global_vs_per_device();
+    test_http_session_write_timeout();
     std::cout << "All test_sse_hub_asan checks passed.\n";
     return 0;
 }

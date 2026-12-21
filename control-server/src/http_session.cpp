@@ -12,6 +12,7 @@ namespace {
 
 constexpr std::size_t kMaxRequestBodyBytes = 64 * 1024;
 constexpr int kHttpReadTimeoutSec = 15;
+constexpr int kDefaultHttpWriteTimeoutMs = 15000;
 constexpr const char *kInternalDbErrorMessage = "Internal database error";
 // Allow one active SSE stream plus one overlapping reconnect per device.
 constexpr std::size_t kMaxSseStreamsPerDevice = 2;
@@ -29,7 +30,7 @@ HttpSession::HttpSession(stream_protocol::socket socket,
       hub_(hub),
       cfg_(cfg),
       limiter_(limiter),
-      read_timer_(socket_.get_executor()),
+      io_timer_(socket_.get_executor()),
       active_sessions_(std::move(active_sessions)) {
     if (active_sessions_) {
         ++(*active_sessions_);
@@ -37,7 +38,7 @@ HttpSession::HttpSession(stream_protocol::socket socket,
 }
 
 HttpSession::~HttpSession() {
-    cancel_read_timer();
+    cancel_io_timer();
     if (active_sessions_) {
         --(*active_sessions_);
     }
@@ -52,22 +53,22 @@ void HttpSession::close() {
         return;
     }
     closed_ = true;
-    cancel_read_timer();
+    cancel_io_timer();
     beast::error_code sec;
     socket_.shutdown(stream_protocol::socket::shutdown_both, sec);
     socket_.close(sec);
 }
 
-void HttpSession::arm_read_timer() {
-    const std::uint64_t gen = ++read_gen_;
-    read_timer_.expires_after(std::chrono::seconds(kHttpReadTimeoutSec));
-    read_timer_.async_wait(
+void HttpSession::arm_io_timer(std::chrono::milliseconds timeout) {
+    const std::uint64_t gen = ++io_gen_;
+    io_timer_.expires_after(timeout);
+    io_timer_.async_wait(
         [weak = weak_from_this(), gen](const beast::error_code &ec) {
             if (ec) {
                 return;
             }
             if (auto self = weak.lock()) {
-                if (self->closed_ || self->read_gen_ != gen) {
+                if (self->closed_ || self->io_gen_ != gen) {
                     return;
                 }
                 self->close();
@@ -75,9 +76,9 @@ void HttpSession::arm_read_timer() {
         });
 }
 
-void HttpSession::cancel_read_timer() {
-    ++read_gen_;
-    read_timer_.cancel();
+void HttpSession::cancel_io_timer() {
+    ++io_gen_;
+    io_timer_.cancel();
 }
 
 void HttpSession::handle_read_error(const beast::error_code &ec,
@@ -104,7 +105,7 @@ void HttpSession::do_read() {
     // Keep body_limit unbounded while reading headers so unauthenticated
     // oversized requests fail with 403 on X-Control-Secret before 413.
     parser_->body_limit(std::numeric_limits<std::uint64_t>::max());
-    arm_read_timer();
+    arm_io_timer(std::chrono::seconds(kHttpReadTimeoutSec));
 
     auto self = shared_from_this();
     http::async_read_header(
@@ -116,7 +117,7 @@ void HttpSession::do_read() {
             }
             if (ec == http::error::end_of_stream) {
                 self->closed_ = true;
-                self->cancel_read_timer();
+                self->cancel_io_timer();
                 beast::error_code sec;
                 self->socket_.shutdown(stream_protocol::socket::shutdown_send,
                                        sec);
@@ -124,7 +125,7 @@ void HttpSession::do_read() {
                 return;
             }
             if (ec) {
-                self->cancel_read_timer();
+                self->cancel_io_timer();
                 self->handle_read_error(ec, sanitize_request_id(""), false);
                 return;
             }
@@ -137,7 +138,7 @@ void HttpSession::do_read() {
                 ctrl_it != hdrs.end() &&
                 self->cfg_.verify_control_secret(to_sv(ctrl_it->value()));
             if (!ctrl_ok) {
-                self->cancel_read_timer();
+                self->cancel_io_timer();
                 self->send_error(http::status::forbidden, "forbidden",
                                  "Invalid X-Control-Secret", req_id, false);
                 return;
@@ -147,7 +148,7 @@ void HttpSession::do_read() {
             // limit for both Content-Length and chunked/streamed bodies.
             auto cl = self->parser_->content_length();
             if (cl.has_value() && *cl > kMaxRequestBodyBytes) {
-                self->cancel_read_timer();
+                self->cancel_io_timer();
                 self->send_error(http::status::payload_too_large,
                                  "payload_too_large",
                                  "Request body exceeds 64 KiB limit", req_id,
@@ -161,7 +162,7 @@ void HttpSession::do_read() {
                 [self, req_id](const beast::error_code &bec,
                                std::size_t body_bytes) {
                     (void)body_bytes;
-                    self->cancel_read_timer();
+                    self->cancel_io_timer();
                     if (self->closed_) {
                         return;
                     }
@@ -768,17 +769,29 @@ void HttpSession::send_json(http::status status, const nlohmann::json &body,
     res->body() = body.dump();
     res->prepare_payload();
 
+    const int timeout_ms = cfg_.http_write_timeout_ms > 0
+                               ? cfg_.http_write_timeout_ms
+                               : kDefaultHttpWriteTimeoutMs;
+    arm_io_timer(std::chrono::milliseconds(timeout_ms));
+
     auto self = shared_from_this();
     http::async_write(
         socket_, *res,
         [self, res, keep_alive, cleanse_body](const beast::error_code &ec,
                                               std::size_t bytes_written) {
             (void)bytes_written;
+            self->cancel_io_timer();
             if (cleanse_body && !res->body().empty()) {
                 OPENSSL_cleanse(res->body().data(), res->body().size());
                 res->body().clear();
             }
-            if (ec || self->closed_) {
+            if (ec) {
+                if (!self->closed_) {
+                    self->close();
+                }
+                return;
+            }
+            if (self->closed_) {
                 return;
             }
             if (keep_alive) {
