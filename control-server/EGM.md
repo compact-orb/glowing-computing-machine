@@ -4,7 +4,7 @@
 Houses the C++17 P2P mesh control-plane server (`gcm-control`) and its hardened build and sanitizer test matrix (`control-server/Makefile`). Operators run `gcm-control` behind TLS-terminating NGINX over an `AF_UNIX` socket (`/run/gcm-control/control.sock`) to authenticate nodes, allocate RFC 2544 mesh IPs, push DNS/EPF port policy, and stream live peer snapshots via Server-Sent Events (SSE).
 
 ## Subdirectories & Boundaries
-- [src](./src/EGM.md) - Core C++17 single-threaded HTTP/1.1 + SSE server (`main.cpp`, `server_config.{hpp,cpp}`, `http_parsing.{hpp,cpp}`, `sse_hub.{hpp,cpp}`, `http_session.{hpp,cpp}`, `rate_limiter.hpp`) and SQLite WAL IPAM store (`store.{hpp,cpp}`).
+- [src](./src/EGM.md) - Core C++17 single-threaded HTTP/1.1 + SSE server (`main.cpp`, `server_config.{hpp,cpp}`, `http_parsing.{hpp,cpp}`, `sse_hub.{hpp,cpp}`, `http_session.{hpp,cpp}`, `rate_limiter.hpp`), shared crypto/validation/JSON helpers (`crypto.{hpp,cpp}`, `validators.{hpp,cpp}`, `json_codec.{hpp,cpp}`), and SQLite WAL IPAM store (`store.{hpp,cpp}`).
 
 ## Local Interface & Build Boundary
 - `control-server/Makefile` respects overridable `CXX` (`?= g++`), `CXXFLAGS`, and `LDFLAGS` and exposes:
