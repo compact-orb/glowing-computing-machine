@@ -485,6 +485,67 @@ wg_compute_inner_mtu() {
     printf '%d\n' "${mtu}"
 }
 
+readonly _WG_JQ_RENDER_PEERS='
+def ipv4_int:
+    if (type == "string") and
+        test("\\A(0|[1-9][0-9]{0,2})(\\.(0|[1-9][0-9]{0,2})){3}\\z") then
+        split(".") | map(tonumber) |
+        if all(.[]; . <= 255) then
+            ((.[0] * 256 + .[1]) * 256 + .[2]) * 256 + .[3]
+        else null end
+    else null end;
+
+def parse_subnet:
+    if (type == "string") and (test("[|\\r\\n]") | not) then
+        (if contains("/") then . else . + "/32" end) |
+        split("/") |
+        if length == 2 and (.[1] | test("\\A[0-9]+\\z")) then
+            (.[0] | ipv4_int) as $ip |
+            (.[1] | try tonumber catch -1) as $pref |
+            if $ip != null and $pref >= 0 and $pref <= 32 then
+                pow(2; 32 - $pref) as $div |
+                {div: $div, net: ($ip / $div | floor)}
+            else null end
+        else null end
+    else null end;
+
+def is_port:
+    (type == "string") and
+    test("\\A[0-9]+\\z") and
+    ((try tonumber catch 0) | . >= 1 and . <= 65535);
+
+($subnet | parse_subnet) as $sub |
+select($sub != null) |
+objects | .peers | arrays | .[] | objects |
+select(
+    (.wg_p2p_pubkey | type) == "string" and
+    (.assigned_ip | type) == "string"
+) |
+.wg_p2p_pubkey as $pub |
+.assigned_ip as $aip_raw |
+(if (.endpoint_ip | type) == "string" then .endpoint_ip else "" end)
+    as $ep_ip |
+(if (.endpoint_port | type) == "string" or
+    (.endpoint_port | type) == "number" then
+    (.endpoint_port | tostring)
+else "" end) as $ep_port |
+select([$pub, $aip_raw, $ep_ip, $ep_port] |
+    any(.[]; test("[|\\r\\n]")) | not) |
+select($pub != "" and $pub != $own_pub and
+    ($pub | test("\\A[A-Za-z0-9+/]{43}=\\z"))) |
+(if ($aip_raw | contains("/")) then $aip_raw else $aip_raw + "/32" end)
+    as $aip |
+($aip | split("/")) as $aip_parts |
+select(($aip_parts | length) == 2 and $aip_parts[1] == "32") |
+($aip_parts[0] | ipv4_int) as $aip_int |
+select($aip_int != null and
+    (($aip_int / $sub.div | floor) == $sub.net)) |
+"\n[Peer]\nPublicKey = \($pub)\nAllowedIPs = \($aip)" +
+(if ($ep_ip | ipv4_int) != null and ($ep_port | is_port) then
+    "\nEndpoint = \($ep_ip):\($ep_port)\nPersistentKeepalive = 25"
+else "" end)
+'
+
 wg_apply_peers() {
     local iface="${1:?missing wg iface}"
     local priv_key_file="${2:?missing priv key file}"
@@ -521,58 +582,27 @@ wg_apply_peers() {
     cfg_file="${tmp_dir}/${iface}.conf"
     priv_key="$(<"${priv_key_file}")"
     priv_key="${priv_key//[$'\n\r ']/}"
-    {
-        printf '[Interface]\n'
-        printf 'PrivateKey = %s\n' "${priv_key}"
-        if is_valid_port "${listen_port}"; then
-            printf 'ListenPort = %s\n' "${listen_port}"
-        else
-            printf 'ListenPort = 0\n'
-        fi
-    } >"${cfg_file}"
+    (
+        umask 077
+        {
+            printf '[Interface]\n'
+            printf 'PrivateKey = %s\n' "${priv_key}"
+            printf 'ListenPort = %s\n' "${norm_port}"
+        } >"${cfg_file}"
+    )
 
-    local target_count=0
+    local target_has_peers=0
     if [[ -n "${peers_json_file}" && -r "${peers_json_file}" ]]; then
-        local rows
-        rows="$(
-            jq -r '
-                .peers[]? |
-                [
-                  (.wg_p2p_pubkey // ""),
-                  (.assigned_ip // ""),
-                  (.endpoint_ip // ""),
-                  ((.endpoint_port // "") | tostring)
-                ] |
-                select(any(.[]; test("[|\\r\\n]")) | not) |
-                join("|")
-            ' "${peers_json_file}" 2>/dev/null || true
-        )"
-        local pub aip ep_ip ep_port
-        while IFS='|' read -r pub aip ep_ip ep_port; do
-            [[ -n "${pub}" ]] || continue
-            [[ "${pub}" == "${own_pub}" ]] && continue
-            is_valid_b64_key "${pub}" || continue
-            [[ "${aip}" == */* ]] || aip="${aip}/32"
-            local aip_addr="${aip%/*}" aip_pref="${aip#*/}"
-            [[ "${aip_pref}" == "32" ]] || continue
-            is_valid_ipv4 "${aip_addr}" || continue
-            if ! _ipv4_cidrs_overlap "${P2P_SUBNET}" "${aip}"; then
-                continue
-            fi
-            {
-                printf '\n[Peer]\n'
-                printf 'PublicKey = %s\n' "${pub}"
-                printf 'AllowedIPs = %s\n' "${aip}"
-                if is_valid_ipv4 "${ep_ip}" && is_valid_port "${ep_port}"; then
-                    printf 'Endpoint = %s:%s\n' "${ep_ip}" "${ep_port}"
-                    printf 'PersistentKeepalive = 25\n'
-                fi
-            } >>"${cfg_file}"
-            target_count=$((target_count + 1))
-        done <<<"${rows}"
+        if jq -r -e \
+            --arg own_pub "${own_pub}" \
+            --arg subnet "${P2P_SUBNET:-}" \
+            "${_WG_JQ_RENDER_PEERS}" \
+            "${peers_json_file}" >>"${cfg_file}" 2>/dev/null; then
+            target_has_peers=1
+        fi
     fi
 
-    if ((cur_count == 0 || target_count == 0)); then
+    if ((cur_count == 0 || target_has_peers == 0)); then
         _run_wg setconf "${iface}" "${cfg_file}"
     else
         _run_wg syncconf "${iface}" "${cfg_file}"
