@@ -1,6 +1,8 @@
 [Unit]
 After=sleep.target
+BindsTo=gcm-tunnel.service
 Description=GCM Post-Resume Tunnel and Endpoint Reconciler
+PartOf=gcm-tunnel.service
 Requisite=gcm-tunnel.service
 
 [Service]
