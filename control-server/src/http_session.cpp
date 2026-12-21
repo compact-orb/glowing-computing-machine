@@ -1,49 +1,17 @@
 #include "http_session.hpp"
 
 #include <chrono>
-#include <iostream>
 #include <limits>
-#include <type_traits>
 #include <utility>
+
+#include "async_db_dispatch.hpp"
+#include "crypto.hpp"
 
 namespace gcm {
 namespace {
 
 constexpr std::size_t kMaxRequestBodyBytes = 64 * 1024;
 constexpr int kHttpReadTimeoutSec = 15;
-constexpr const char *kInternalDbErrorMessage = "Internal database error";
-// Allow one active SSE stream plus one overlapping reconnect per device.
-constexpr std::size_t kMaxSseStreamsPerDevice = 2;
-
-HttpError make_db_error(std::string_view message) {
-    return HttpError{http::status::internal_server_error, "db_error",
-                     std::string(message)};
-}
-
-HttpError make_invalid_token_error() {
-    return HttpError{http::status::unauthorized, "invalid_token",
-                     "Invalid or removed bearer token"};
-}
-
-std::optional<HttpError> check_pre_device_or_mismatch(
-    std::optional<HttpError> &pre_device_err,
-    const std::optional<std::string> &req_device_id,
-    std::string_view auth_device_id) {
-    if (pre_device_err.has_value()) {
-        return std::move(pre_device_err);
-    }
-    if (has_device_id_mismatch(req_device_id, auth_device_id)) {
-        return HttpError{http::status::forbidden, kDeviceMismatchCode,
-                         kDeviceMismatchMessage};
-    }
-    return std::nullopt;
-}
-
-template <typename StoreResultT>
-HttpError store_result_to_http_error(const StoreResultT &res) {
-    return HttpError{static_cast<http::status>(res.http_status),
-                     res.error_code, res.error_message};
-}
 
 } // namespace
 
@@ -53,11 +21,9 @@ HttpSession::HttpSession(stream_protocol::socket socket,
                          KeyedRateLimiter &limiter,
                          std::shared_ptr<std::size_t> active_sessions)
     : socket_(std::move(socket)),
-      db_exec_(std::move(db_exec)),
-      store_(store),
       hub_(hub),
       cfg_(cfg),
-      limiter_(limiter),
+      router_(std::move(db_exec), store, hub, cfg, limiter),
       io_timer_(socket_.get_executor()),
       active_sessions_(std::move(active_sessions)) {
     if (active_sessions_) {
@@ -194,520 +160,33 @@ void HttpSession::do_read() {
                         self->handle_read_error(bec, req_id, true);
                         return;
                     }
-                    self->handle_request(self->parser_->release(), req_id);
+                    auto req = self->parser_->release();
+                    self->dispatch_request(req, req_id);
                 });
         });
 }
 
-bool HttpSession::parse_json_object(std::string_view body, nlohmann::json *out,
-                                    const std::string &req_id,
-                                    bool keep_alive) {
-    auto parsed = parse_json_bounded(body);
-    if (!parsed.has_value()) {
-        send_error(http::status::bad_request, "bad_request",
-                   "Body must be a bounded JSON object", req_id, keep_alive);
-        return false;
-    }
-    *out = std::move(*parsed);
-    return true;
-}
-
-void HttpSession::handle_request(http::request<http::string_body> req,
-                                 const std::string &req_id) {
-    const bool keep_alive = req.keep_alive();
-
-    if (!limiter_.consume_ip(extract_rate_limit_ip(req))) {
-        send_error(http::status::too_many_requests, "rate_limited",
-                   "Too many requests", req_id, keep_alive);
-        return;
-    }
-
-    const std::string_view path = strip_query(to_sv(req.target()));
-    if (path == "/v1/register") {
-        handle_register(req, req_id, keep_alive);
-    } else if (path == "/v1/endpoint") {
-        handle_endpoint(req, req_id, keep_alive);
-    } else if (path == "/v1/events") {
-        handle_events(req, req_id, keep_alive);
-    } else if (path == "/v1/unregister") {
-        handle_unregister(req, req_id, keep_alive);
-    } else {
-        send_error(http::status::not_found, "not_found", "Unknown endpoint",
-                   req_id, keep_alive);
-    }
-}
-
-bool HttpSession::require_method(const http::request<http::string_body> &req,
-                                 http::verb expected, const std::string &req_id,
-                                 bool keep_alive) {
-    if (req.method() != expected) {
-        send_error(http::status::method_not_allowed, "method_not_allowed",
-                   "Method not allowed", req_id, keep_alive);
-        return false;
-    }
-    return true;
-}
-
-void HttpSession::handle_register(const http::request<http::string_body> &req,
-                                  const std::string &req_id, bool keep_alive) {
-    if (!require_method(req, http::verb::post, req_id, keep_alive)) {
-        return;
-    }
-    auto tok = extract_bearer_token(req);
-    const bool boot_ok =
-        tok.has_value() && cfg_.verify_bootstrap_secret(*tok);
-    if (!boot_ok) {
-        send_error(http::status::forbidden, "forbidden",
-                   "Invalid bootstrap secret", req_id, keep_alive);
-        return;
-    }
-    nlohmann::json j;
-    if (!parse_json_object(req.body(), &j, req_id, keep_alive)) {
-        return;
-    }
-    if (!j.contains("device_id") || !j["device_id"].is_string() ||
-        !j.contains("wg_p2p_pubkey") || !j["wg_p2p_pubkey"].is_string()) {
-        send_error(http::status::bad_request, "bad_request",
-                   "device_id and wg_p2p_pubkey strings are required", req_id,
-                   keep_alive);
-        return;
-    }
-
-    ParsedEndpointPayload ep;
-    if (auto ep_err = parse_endpoint_payload(j, req, false, &ep);
-        ep_err.has_value()) {
-        send_error(*ep_err, req_id, keep_alive);
-        return;
-    }
-
-    std::string device_id = j["device_id"].get<std::string>();
-    std::string wg_pubkey = j["wg_p2p_pubkey"].get<std::string>();
+void HttpSession::dispatch_request(const http::request<http::string_body> &req,
+                                   const std::string &req_id) {
     auto self = shared_from_this();
-    auto io_exec = socket_.get_executor();
-
-    asio::post(
-        db_exec_,
-        [self, io_exec, device_id = std::move(device_id),
-         wg_pubkey = std::move(wg_pubkey), ep_ip = std::move(ep.ip),
-         ep_port = ep.port, ep_mode = ep.mode, req_id, keep_alive]() mutable {
-            RegisterResult res = self->store_.register_device(
-                device_id, wg_pubkey, ep_ip, ep_port, ep_mode);
-            asio::post(
-                io_exec, [self, res = std::move(res), ep_mode, req_id,
-                          keep_alive]() mutable {
-                    if (self->closed_) {
-                        return;
-                    }
-                    if (!res.ok) {
-                        self->send_error(store_result_to_http_error(res),
-                                         req_id, keep_alive);
-                        return;
-                    }
-
-                    self->hub_.evict_device_sessions(res.device_id,
-                                                     res.token_hash);
-                    Snapshot snap{res.revision, res.peers, {}};
-                    self->hub_.broadcast_snapshot(snap);
-                    std::cerr << "register req=" << req_id
-                              << " device=" << res.device_id
-                              << " ip=" << res.assigned_ip
-                              << " mode=" << endpoint_mode_to_string(ep_mode)
-                              << " is_new=" << (res.is_new ? 1 : 0)
-                              << " rev=" << res.revision << "\n";
-
-                    nlohmann::json peers_arr = nlohmann::json::array();
-                    for (const auto &p : res.peers) {
-                        peers_arr.push_back(peer_to_json(p));
-                    }
-                    nlohmann::json resp = {
-                        {"schema_version", 1},
-                        {"device_id", res.device_id},
-                        {"assigned_ip", res.assigned_ip},
-                        {"bearer_token", res.bearer_token.view()},
-                        {"revision", res.revision},
-                        {"dns", dns_policy_to_json(self->cfg_.dns)},
-                        {"p2p_port", self->cfg_.p2p_port > 0
-                                         ? nlohmann::json(self->cfg_.p2p_port)
-                                         : nlohmann::json(nullptr)},
-                        {"peers", std::move(peers_arr)},
-                    };
-                    StringCleanseGuard tok_guard(
-                        &resp["bearer_token"].get_ref<std::string &>());
-                    self->send_json(http::status::ok, resp, req_id, keep_alive,
-                                    true);
-                });
-        });
-}
-
-template <typename AuthFn, typename DbFn, typename IoFn>
-void HttpSession::dispatch_authenticated_db(
-    const http::request<http::string_body> &req, const std::string &req_id,
-    bool unauth_keep_alive, bool check_hub_stopped, AuthFn &&auth_fn,
-    DbFn &&db_fn, IoFn &&io_fn) {
-    auto tok = extract_bearer_token(req);
-    if (!tok.has_value()) {
-        send_error(make_invalid_token_error(), req_id, unauth_keep_alive);
-        return;
-    }
-
-    SecretString bearer_token(*tok);
-    auto self = shared_from_this();
-    auto io_exec = socket_.get_executor();
-
-    asio::post(
-        db_exec_,
-        [self, io_exec, bearer_token = std::move(bearer_token), req_id,
-         unauth_keep_alive, check_hub_stopped,
-         auth_fn = std::forward<AuthFn>(auth_fn),
-         db_fn = std::forward<DbFn>(db_fn),
-         io_fn = std::forward<IoFn>(io_fn)]() mutable {
-            auto auth = auth_fn(self->store_, bearer_token.view());
-            bearer_token.clear();
-
-            std::optional<HttpError> err;
-            bool err_keep_alive = unauth_keep_alive;
-            using OutcomeT = std::invoke_result_t<
-                DbFn &, decltype(auth) &, std::optional<HttpError> &, bool &>;
-            OutcomeT outcome{};
-
-            if (!auth.ok) {
-                if (auth.db_error) {
-                    err = make_db_error("Failed to verify bearer token");
-                } else {
-                    err = make_invalid_token_error();
-                }
-            } else if (!self->limiter_.consume_device(auth.device_id)) {
-                err = HttpError{http::status::too_many_requests, "rate_limited",
-                                "Too many requests"};
-            } else {
-                outcome = db_fn(auth, err, err_keep_alive);
-            }
-
-            asio::post(
-                io_exec,
-                [self, err = std::move(err), err_keep_alive, check_hub_stopped,
-                 auth = std::move(auth), outcome = std::move(outcome), req_id,
-                 io_fn = std::move(io_fn)]() mutable {
-                    if (self->closed_ ||
-                        (check_hub_stopped && self->hub_.is_stopped())) {
-                        return;
-                    }
-                    if (err.has_value()) {
-                        self->send_error(*err, req_id, err_keep_alive);
-                        return;
-                    }
-                    io_fn(std::move(auth), std::move(outcome));
-                });
-        });
-}
-
-void HttpSession::handle_endpoint(const http::request<http::string_body> &req,
-                                  const std::string &req_id, bool keep_alive) {
-    if (!require_method(req, http::verb::post, req_id, keep_alive)) {
-        return;
-    }
-
-    ParsedOptionalDeviceBody body_parsed;
-    std::optional<HttpError> pre_device_err =
-        parse_optional_device_id_body(req.body(), false, &body_parsed);
-    std::optional<HttpError> post_device_err;
-    ParsedEndpointPayload ep;
-    if (!pre_device_err.has_value()) {
-        post_device_err =
-            parse_endpoint_payload(*body_parsed.json, req, true, &ep);
-    }
-
-    struct EndpointDbOutcome {
-        EndpointResult res;
-        std::optional<Snapshot> snap;
-    };
-
-    auto self = shared_from_this();
-    const bool had_clients = hub_.client_count() > 0;
-
-    dispatch_authenticated_db(
-        req, req_id, keep_alive, false,
-        [](Store &store, std::string_view token) {
-            return store.authenticate_token_for_endpoint(token);
+    router_.handle_request(
+        req, req_id, socket_.get_executor(),
+        [self]() { return self->closed_; },
+        [self](http::status status, const nlohmann::json &body,
+               const std::string &rid, bool keep_alive, bool cleanse_body) {
+            self->send_json(status, body, rid, keep_alive, cleanse_body);
         },
-        [self, pre_device_err = std::move(pre_device_err),
-         post_device_err = std::move(post_device_err),
-         req_device_id = std::move(body_parsed.device_id), ep = std::move(ep),
-         had_clients](EndpointAuthResult &auth, std::optional<HttpError> &err,
-                      bool &err_keep_alive) mutable -> EndpointDbOutcome {
-            (void)err_keep_alive;
-            EndpointDbOutcome out;
-            if (auto dev_err = check_pre_device_or_mismatch(
-                    pre_device_err, req_device_id, auth.device_id);
-                dev_err.has_value()) {
-                err = std::move(dev_err);
-            } else if (post_device_err.has_value()) {
-                err = std::move(post_device_err);
-            } else {
-                std::string ep_code, ep_msg;
-                if (!validate_endpoint(ep.ip, ep.port, ep.mode, &ep_code,
-                                       &ep_msg)) {
-                    err = HttpError{http::status::unprocessable_entity,
-                                    std::move(ep_code), std::move(ep_msg)};
-                } else if (evaluate_unchanged_endpoint(
-                               auth.endpoint_ip, auth.endpoint_port,
-                               auth.endpoint_mode, auth.revision, ep.ip,
-                               ep.port, ep.mode, &out.res)) {
-                    if (!out.res.ok) {
-                        err = store_result_to_http_error(out.res);
-                    }
-                } else {
-                    out.res = self->store_.update_endpoint(
-                        auth.device_id, auth.token_hash, req_device_id, ep.ip,
-                        ep.port, ep.mode);
-                    if (!out.res.ok) {
-                        err = store_result_to_http_error(out.res);
-                    } else if (out.res.changed && had_clients) {
-                        out.snap = self->store_.get_snapshot(false);
-                    }
-                }
+        [self](SseUpgradeHandoff handoff) {
+            if (self->closed_) {
+                return;
             }
-            return out;
-        },
-        [self, req_id, keep_alive](EndpointAuthResult auth,
-                                   EndpointDbOutcome outcome) mutable {
-            if (outcome.res.changed) {
-                self->hub_.publish_mutation(outcome.snap, outcome.res.revision);
-            }
-            nlohmann::json resp = {
-                {"schema_version", 1},
-                {"device_id", auth.device_id},
-                {"revision", outcome.res.revision},
-                {"endpoint_ip", outcome.res.resolved_ip.has_value()
-                                    ? nlohmann::json(*outcome.res.resolved_ip)
-                                    : nlohmann::json(nullptr)},
-                {"endpoint_port",
-                 outcome.res.resolved_port.has_value()
-                     ? nlohmann::json(*outcome.res.resolved_port)
-                     : nlohmann::json(nullptr)},
-            };
-            self->send_json(http::status::ok, resp, req_id, keep_alive);
-        });
-}
-
-std::optional<std::string_view> HttpSession::check_sse_capacity(
-    const std::string &device_id) const {
-    if (hub_.client_count() >= cfg_.max_sse_clients) {
-        return std::string_view("Maximum SSE client limit reached");
-    }
-    if (hub_.device_client_count(device_id) >= kMaxSseStreamsPerDevice) {
-        return std::string_view("Maximum SSE streams per device reached");
-    }
-    return std::nullopt;
-}
-
-HttpSession::SseUpgradeStatus HttpSession::upgrade_to_sse(
-    AuthResult &auth, std::int64_t initial_revision,
-    const std::optional<Snapshot> &snap,
-    std::optional<std::int64_t> last_event_id, const std::string &req_id) {
-    if (auto cap_msg = check_sse_capacity(auth.device_id);
-        cap_msg.has_value()) {
-        send_error(http::status::service_unavailable, "too_many_clients",
-                   std::string(*cap_msg), req_id, false);
-        return SseUpgradeStatus::kRejected;
-    }
-    const bool need_frame =
-        !last_event_id.has_value() || *last_event_id != initial_revision;
-    SharedFrame initial_frame;
-    if (need_frame) {
-        if (snap.has_value()) {
-            initial_frame = hub_.get_or_cache_snapshot_frame(*snap);
-        } else {
-            initial_frame = hub_.cached_frame_for_revision(initial_revision);
-        }
-        if (!initial_frame) {
-            return SseUpgradeStatus::kCacheMiss;
-        }
-    }
-    closed_ = true;
-    auto sess = std::make_shared<SseSession>(
-        std::move(socket_), hub_, cfg_, std::move(auth.device_id),
-        std::move(auth.token_hash), req_id, last_event_id);
-    sess->start(initial_revision, std::move(initial_frame));
-    return SseUpgradeStatus::kUpgraded;
-}
-
-void HttpSession::retry_sse_snapshot(AuthResult auth,
-                                     std::optional<std::int64_t> last_event_id,
-                                     const std::string &req_id) {
-    // Cache-miss fallback: re-read the snapshot on db_exec_ and re-check
-    // is_token_active because the device may have been removed or rotated
-    // across the io_exec/db_exec_ hop before SseHub tracks this session.
-    auto self = shared_from_this();
-    auto io_exec = socket_.get_executor();
-    asio::post(
-        db_exec_,
-        [self, io_exec, auth = std::move(auth), last_event_id,
-         req_id]() mutable {
-            auto retry_snap = self->store_.get_snapshot(false);
-            std::optional<HttpError> err;
-            if (!retry_snap.has_value()) {
-                err = make_db_error("Failed to read snapshot");
-            } else {
-                auto active = self->store_.is_token_active(auth.device_id,
-                                                           auth.token_hash);
-                if (!active.has_value()) {
-                    err = make_db_error("Failed to verify bearer token");
-                } else if (!*active) {
-                    err = make_invalid_token_error();
-                }
-            }
-            asio::post(
-                io_exec,
-                [self, auth = std::move(auth),
-                 retry_snap = std::move(retry_snap), err = std::move(err),
-                 last_event_id, req_id]() mutable {
-                    if (self->closed_ || self->hub_.is_stopped()) {
-                        return;
-                    }
-                    if (err.has_value()) {
-                        self->send_error(*err, req_id, false);
-                        return;
-                    }
-                    self->upgrade_to_sse(auth, retry_snap->revision, retry_snap,
-                                         last_event_id, req_id);
-                });
-        });
-}
-
-void HttpSession::handle_events(const http::request<http::string_body> &req,
-                                const std::string &req_id, bool keep_alive) {
-    if (!require_method(req, http::verb::get, req_id, keep_alive)) {
-        return;
-    }
-
-    std::optional<std::int64_t> last_event_id;
-    bool bad_last_event_id = false;
-    auto lei_it = req.find("Last-Event-ID");
-    if (lei_it != req.end()) {
-        std::int64_t parsed = 0;
-        if (!parse_nonneg_int64(to_sv(lei_it->value()), &parsed)) {
-            bad_last_event_id = true;
-        } else {
-            last_event_id = parsed;
-        }
-    }
-
-    struct EventsDbOutcome {
-        std::int64_t initial_revision = 0;
-        std::optional<Snapshot> snap;
-    };
-
-    auto self = shared_from_this();
-    const std::optional<std::int64_t> cached_rev = hub_.cached_revision();
-
-    dispatch_authenticated_db(
-        req, req_id, false, true,
-        [](Store &store, std::string_view token) {
-            return store.authenticate_token_with_revision(token);
-        },
-        [self, last_event_id, bad_last_event_id, cached_rev,
-         keep_alive](AuthResult &auth, std::optional<HttpError> &err,
-                     bool &err_keep_alive) -> EventsDbOutcome {
-            EventsDbOutcome out;
-            if (bad_last_event_id) {
-                err = HttpError{http::status::bad_request, "bad_request",
-                                "Invalid Last-Event-ID header"};
-                err_keep_alive = keep_alive;
-            } else if (!auth.revision.has_value()) {
-                err = make_db_error("Failed to read snapshot");
-            } else {
-                out.initial_revision = *auth.revision;
-                const bool need_frame =
-                    !last_event_id.has_value() ||
-                    *last_event_id != out.initial_revision;
-                const bool cache_hit_expected =
-                    cached_rev.has_value() &&
-                    *cached_rev == out.initial_revision;
-                if (need_frame && !cache_hit_expected) {
-                    out.snap = self->store_.get_snapshot(false);
-                    if (!out.snap.has_value()) {
-                        err = make_db_error("Failed to read snapshot");
-                    } else {
-                        out.initial_revision = out.snap->revision;
-                    }
-                }
-            }
-            return out;
-        },
-        [self, last_event_id, req_id](AuthResult auth,
-                                      EventsDbOutcome outcome) mutable {
-            // A concurrent update can advance or evict the cached frame
-            // between db_exec_ and io_exec; retry with a fresh snapshot.
-            if (self->upgrade_to_sse(auth, outcome.initial_revision,
-                                     outcome.snap, last_event_id,
-                                     req_id) == SseUpgradeStatus::kCacheMiss) {
-                self->retry_sse_snapshot(std::move(auth), last_event_id,
-                                         req_id);
-            }
-        });
-}
-
-void HttpSession::handle_unregister(
-    const http::request<http::string_body> &req, const std::string &req_id,
-    bool keep_alive) {
-    if (!require_method(req, http::verb::post, req_id, keep_alive)) {
-        return;
-    }
-
-    ParsedOptionalDeviceBody body_parsed;
-    std::optional<HttpError> pre_device_err =
-        parse_optional_device_id_body(req.body(), true, &body_parsed);
-
-    struct UnregisterDbOutcome {
-        RemoveResult res;
-        std::optional<Snapshot> snap;
-    };
-
-    auto self = shared_from_this();
-    const bool had_clients = hub_.client_count() > 0;
-
-    dispatch_authenticated_db(
-        req, req_id, keep_alive, false,
-        [](Store &store, std::string_view token) {
-            return store.authenticate_token(token);
-        },
-        [self, pre_device_err = std::move(pre_device_err),
-         req_device_id = std::move(body_parsed.device_id),
-         had_clients](AuthResult &auth, std::optional<HttpError> &err,
-                      bool &err_keep_alive) mutable -> UnregisterDbOutcome {
-            (void)err_keep_alive;
-            UnregisterDbOutcome out;
-            if (auto dev_err = check_pre_device_or_mismatch(
-                    pre_device_err, req_device_id, auth.device_id);
-                dev_err.has_value()) {
-                err = std::move(dev_err);
-            } else {
-                out.res =
-                    self->store_.remove_device(auth.device_id, auth.token_hash);
-                if (!out.res.ok) {
-                    err = store_result_to_http_error(out.res);
-                } else if (had_clients) {
-                    out.snap = self->store_.get_snapshot(false);
-                }
-            }
-            return out;
-        },
-        [self, req_id, keep_alive](AuthResult auth,
-                                   UnregisterDbOutcome outcome) mutable {
-            self->hub_.evict_device_sessions(auth.device_id, std::nullopt);
-            self->hub_.publish_mutation(outcome.snap, outcome.res.revision);
-            std::cerr << "unregister req=" << req_id
-                      << " device=" << auth.device_id
-                      << " ip=" << outcome.res.assigned_ip
-                      << " pub=" << outcome.res.pubkey_prefix
-                      << " rev=" << outcome.res.revision << "\n";
-            nlohmann::json resp = {
-                {"schema_version", 1},
-                {"removed", auth.device_id},
-                {"revision", outcome.res.revision},
-            };
-            self->send_json(http::status::ok, resp, req_id, keep_alive);
+            self->closed_ = true;
+            auto sess = std::make_shared<SseSession>(
+                std::move(self->socket_), self->hub_, self->cfg_,
+                std::move(handoff.device_id), std::move(handoff.token_hash),
+                std::move(handoff.req_id), handoff.last_event_id);
+            sess->start(handoff.initial_revision,
+                        std::move(handoff.initial_frame));
         });
 }
 
@@ -765,26 +244,10 @@ void HttpSession::send_payload_too_large(const std::string &req_id) {
                "Request body exceeds 64 KiB limit", req_id, false);
 }
 
-void HttpSession::send_error(const HttpError &err, const std::string &req_id,
+void HttpSession::send_error(http::status status, std::string_view code,
+                             std::string_view msg, const std::string &req_id,
                              bool keep_alive) {
-    send_error(err.status, err.code, err.message, req_id, keep_alive);
-}
-
-void HttpSession::send_error(http::status status, const std::string &code,
-                             const std::string &msg, const std::string &req_id,
-                             bool keep_alive) {
-    std::cerr << "http_error req=" << req_id
-              << " status=" << static_cast<unsigned>(status)
-              << " error=" << code << " msg=" << msg << "\n";
-    const std::string_view client_msg =
-        (status == http::status::internal_server_error && code == "db_error")
-            ? std::string_view(kInternalDbErrorMessage)
-            : std::string_view(msg);
-    nlohmann::json err = {
-        {"schema_version", 1},
-        {"error", code},
-        {"message", client_msg},
-    };
+    nlohmann::json err = format_http_error_json(status, code, msg, req_id);
     send_json(status, err, req_id, keep_alive);
 }
 

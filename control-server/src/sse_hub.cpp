@@ -27,7 +27,14 @@ std::string format_snapshot_frame(const Snapshot &snap, const DnsPolicy &dns,
            snapshot_to_json(snap, &dns, p2p_port).dump() + "\n\n";
 }
 
-SseHub::SseHub(asio::io_context &ioc, asio::any_io_executor db_exec,
+std::shared_ptr<SseHub> SseHub::create(asio::io_context &ioc,
+                                       asio::any_io_executor db_exec,
+                                       Store &store, const ServerConfig &cfg) {
+    return std::make_shared<SseHub>(PassKey{}, ioc, std::move(db_exec), store,
+                                    cfg);
+}
+
+SseHub::SseHub(PassKey, asio::io_context &ioc, asio::any_io_executor db_exec,
                Store &store, const ServerConfig &cfg)
     : io_exec_(ioc.get_executor()),
       db_exec_(std::move(db_exec)),
@@ -36,9 +43,20 @@ SseHub::SseHub(asio::io_context &ioc, asio::any_io_executor db_exec,
       poll_timer_(ioc),
       last_seen_revision_(store.current_revision().value_or(0)) {}
 
+std::vector<std::shared_ptr<SseSession>> SseHub::snapshot_sessions() const {
+    std::vector<std::shared_ptr<SseSession>> out;
+    out.reserve(sessions_.size());
+    for (const auto &[raw, sess] : sessions_) {
+        (void)raw;
+        out.push_back(sess);
+    }
+    return out;
+}
+
 std::size_t SseHub::device_client_count(const std::string &device_id) const {
     std::size_t count = 0;
-    for (const auto &sess : sessions_) {
+    for (const auto &[raw, sess] : sessions_) {
+        (void)raw;
         if (sess->device_id() == device_id) {
             ++count;
         }
@@ -48,12 +66,15 @@ std::size_t SseHub::device_client_count(const std::string &device_id) const {
 
 void SseHub::add_session(const std::shared_ptr<SseSession> &sess,
                          std::int64_t initial_revision) {
+    if (!sess) {
+        return;
+    }
     if (stopped_) {
         sess->close();
         return;
     }
     bool was_empty = sessions_.empty();
-    sessions_.insert(sess);
+    sessions_.emplace(sess.get(), sess);
     if (was_empty) {
         last_seen_revision_ = initial_revision;
         arm_poll_timer();
@@ -61,12 +82,7 @@ void SseHub::add_session(const std::shared_ptr<SseSession> &sess,
 }
 
 void SseHub::remove_session(SseSession *sess) {
-    for (auto it = sessions_.begin(); it != sessions_.end(); ++it) {
-        if (it->get() == sess) {
-            sessions_.erase(it);
-            break;
-        }
-    }
+    sessions_.erase(sess);
     if (sessions_.empty()) {
         poll_timer_.cancel();
     }
@@ -116,8 +132,7 @@ void SseHub::broadcast_snapshot(const Snapshot &snap) {
         last_seen_revision_ = snap.revision;
     }
     SharedFrame frame = get_or_cache_snapshot_frame(snap);
-    std::vector<std::shared_ptr<SseSession>> targets(sessions_.begin(),
-                                                     sessions_.end());
+    auto targets = snapshot_sessions();
     for (const auto &sess : targets) {
         sess->enqueue_frame(frame);
     }
@@ -137,8 +152,7 @@ void SseHub::publish_mutation(const std::optional<Snapshot> &snap,
 void SseHub::evict_device_sessions(
     const std::string &device_id,
     std::optional<std::string_view> keep_token_hash) {
-    std::vector<std::shared_ptr<SseSession>> current(sessions_.begin(),
-                                                     sessions_.end());
+    auto current = snapshot_sessions();
     for (const auto &sess : current) {
         if (sess->device_id() != device_id) {
             continue;
@@ -168,54 +182,65 @@ void SseHub::sync_from_db() {
     sync_pending_ = false;
     const std::int64_t expected_rev = last_seen_revision_;
     const bool has_sessions = !sessions_.empty();
+    std::weak_ptr<SseHub> weak_self = weak_from_this();
 
-    asio::post(db_exec_, [this, expected_rev, has_sessions]() {
-        auto rev = store_.current_revision();
+    asio::post(db_exec_, [weak_self, expected_rev, has_sessions]() {
+        auto self = weak_self.lock();
+        if (!self) {
+            return;
+        }
+        auto rev = self->store_.current_revision();
         std::optional<Snapshot> snap;
         if (rev.has_value() && has_sessions && *rev != expected_rev) {
-            snap = store_.get_snapshot(true);
+            snap = self->store_.get_snapshot(true);
         }
-        asio::post(io_exec_, [this, rev, snap = std::move(snap)]() mutable {
-            sync_in_flight_ = false;
-            if (stopped_) {
-                sync_pending_ = false;
-                return;
-            }
-            if (rev.has_value()) {
-                if (sessions_.empty()) {
-                    note_revision(*rev);
-                } else if (snap.has_value()) {
-                    if (snap->revision > last_seen_revision_) {
-                        std::vector<std::shared_ptr<SseSession>> current(
-                            sessions_.begin(), sessions_.end());
-                        for (const auto &sess : current) {
-                            auto it = snap->active_token_hashes.find(
-                                sess->device_id());
-                            if (it == snap->active_token_hashes.end() ||
-                                !constant_time_equal_fixed(sess->token_hash(),
-                                                           it->second)) {
-                                std::cerr << "sse_evict device="
-                                          << sess->device_id()
-                                          << " reason=token_inactive\n";
-                                sess->close();
+        auto io_exec = self->io_exec_;
+        self.reset();
+        asio::post(
+            io_exec, [weak_self, rev, snap = std::move(snap)]() mutable {
+                auto hub = weak_self.lock();
+                if (!hub) {
+                    return;
+                }
+                hub->sync_in_flight_ = false;
+                if (hub->stopped_) {
+                    hub->sync_pending_ = false;
+                    return;
+                }
+                if (rev.has_value()) {
+                    if (hub->sessions_.empty()) {
+                        hub->note_revision(*rev);
+                    } else if (snap.has_value()) {
+                        if (snap->revision > hub->last_seen_revision_) {
+                            auto current = hub->snapshot_sessions();
+                            for (const auto &sess : current) {
+                                auto it = snap->active_token_hashes.find(
+                                    sess->device_id());
+                                if (it == snap->active_token_hashes.end() ||
+                                    !constant_time_equal_fixed(
+                                        sess->token_hash(), it->second)) {
+                                    std::cerr << "sse_evict device="
+                                              << sess->device_id()
+                                              << " reason=token_inactive\n";
+                                    sess->close();
+                                }
+                            }
+                            if (hub->sessions_.empty()) {
+                                hub->note_revision(snap->revision);
+                            } else {
+                                hub->last_seen_revision_ = snap->revision;
+                                hub->broadcast_snapshot(*snap);
                             }
                         }
-                        if (sessions_.empty()) {
-                            note_revision(snap->revision);
-                        } else {
-                            last_seen_revision_ = snap->revision;
-                            broadcast_snapshot(*snap);
-                        }
+                    } else if (*rev != hub->last_seen_revision_) {
+                        hub->sync_pending_ = true;
                     }
-                } else if (*rev != last_seen_revision_) {
-                    sync_pending_ = true;
                 }
-            }
-            if (sync_pending_ && !stopped_) {
-                sync_pending_ = false;
-                sync_from_db();
-            }
-        });
+                if (hub->sync_pending_ && !hub->stopped_) {
+                    hub->sync_pending_ = false;
+                    hub->sync_from_db();
+                }
+            });
     });
 }
 
@@ -225,8 +250,7 @@ void SseHub::stop_all() {
     poll_timer_.cancel();
     cached_revision_.reset();
     cached_frame_.reset();
-    std::vector<std::shared_ptr<SseSession>> current(sessions_.begin(),
-                                                     sessions_.end());
+    auto current = snapshot_sessions();
     sessions_.clear();
     for (const auto &sess : current) {
         sess->close();
@@ -238,15 +262,17 @@ void SseHub::arm_poll_timer() {
         return;
     }
     poll_timer_.expires_after(std::chrono::seconds(1));
-    poll_timer_.async_wait([this](const beast::error_code &ec) {
-        if (ec || stopped_ || sessions_.empty()) {
-            return;
-        }
-        sync_from_db();
-        if (!stopped_ && !sessions_.empty()) {
-            arm_poll_timer();
-        }
-    });
+    poll_timer_.async_wait(
+        [weak_self = weak_from_this()](const beast::error_code &ec) {
+            auto self = weak_self.lock();
+            if (ec || !self || self->stopped_ || self->sessions_.empty()) {
+                return;
+            }
+            self->sync_from_db();
+            if (!self->stopped_ && !self->sessions_.empty()) {
+                self->arm_poll_timer();
+            }
+        });
 }
 
 SseSession::SseSession(stream_protocol::socket socket, SseHub &hub,
@@ -343,8 +369,9 @@ void SseSession::schedule_max_age() {
     }
     max_age_timer_.expires_after(std::chrono::seconds(cfg_.sse_max_age_sec));
     max_age_timer_.async_wait(
-        [self = shared_from_this()](const beast::error_code &ec) {
-            if (ec || self->closed_) {
+        [weak = weak_from_this()](const beast::error_code &ec) {
+            auto self = weak.lock();
+            if (ec || !self || self->closed_) {
                 return;
             }
             self->close();

@@ -72,7 +72,18 @@ private:
 
 } // namespace
 
-Listener::Listener(asio::io_context &ioc, asio::any_io_executor db_exec,
+std::shared_ptr<Listener> Listener::create(
+    asio::io_context &ioc, asio::any_io_executor db_exec,
+    stream_protocol::acceptor acceptor, Store &store, SseHub &hub,
+    const ServerConfig &cfg, KeyedRateLimiter &limiter,
+    std::size_t max_sessions) {
+    return std::make_shared<Listener>(PassKey{}, ioc, std::move(db_exec),
+                                      std::move(acceptor), store, hub, cfg,
+                                      limiter, max_sessions);
+}
+
+Listener::Listener(PassKey, asio::io_context &ioc,
+                   asio::any_io_executor db_exec,
                    stream_protocol::acceptor acceptor, Store &store,
                    SseHub &hub, const ServerConfig &cfg,
                    KeyedRateLimiter &limiter, std::size_t max_sessions)
@@ -106,39 +117,125 @@ void Listener::do_accept() {
         return;
     }
     acceptor_.async_accept(
-        [this](const beast::error_code &ec, stream_protocol::socket sock) {
-            if (ec == asio::error::operation_aborted || stopping_) {
+        [weak_self = weak_from_this()](const beast::error_code &ec,
+                                       stream_protocol::socket sock) {
+            auto self = weak_self.lock();
+            if (!self || ec == asio::error::operation_aborted ||
+                self->stopping_) {
                 return;
             }
             if (ec) {
                 std::cerr << "Accept error: " << ec.message() << "\n";
-                retry_timer_.expires_after(std::chrono::milliseconds(50));
-                retry_timer_.async_wait(
-                    [this](const beast::error_code &tec) {
-                        if (!tec && !stopping_) {
-                            do_accept();
+                self->retry_timer_.expires_after(
+                    std::chrono::milliseconds(50));
+                self->retry_timer_.async_wait(
+                    [weak_retry = self->weak_from_this()](
+                        const beast::error_code &tec) {
+                        auto retry_self = weak_retry.lock();
+                        if (retry_self && !tec && !retry_self->stopping_) {
+                            retry_self->do_accept();
                         }
                     });
                 return;
             }
-            if (*active_sessions_ >= max_sessions_) {
+            if (*self->active_sessions_ >= self->max_sessions_) {
                 beast::error_code sec;
                 sock.close(sec);
             } else {
-                sessions_.erase(
-                    std::remove_if(sessions_.begin(), sessions_.end(),
+                self->sessions_.erase(
+                    std::remove_if(self->sessions_.begin(),
+                                   self->sessions_.end(),
                                    [](const auto &wp) {
                                        return wp.expired();
                                    }),
-                    sessions_.end());
+                    self->sessions_.end());
                 auto sess = std::make_shared<HttpSession>(
-                    std::move(sock), db_exec_, store_, hub_, cfg_, limiter_,
-                    active_sessions_);
-                sessions_.push_back(sess);
+                    std::move(sock), self->db_exec_, self->store_, self->hub_,
+                    self->cfg_, self->limiter_, self->active_sessions_);
+                self->sessions_.push_back(sess);
                 sess->start();
             }
-            do_accept();
+            self->do_accept();
         });
+}
+
+DaemonRuntime::DaemonRuntime(Store &store, const ServerConfig &cfg,
+                             std::size_t max_sessions)
+    : store_(store),
+      cfg_(cfg),
+      max_sessions_(max_sessions),
+      limiter_(cfg.rate_limit_rps, cfg.rate_limit_burst) {
+    hub_ = SseHub::create(ioc_, db_pool_.get_executor(), store_, cfg_);
+}
+
+DaemonRuntime::~DaemonRuntime() noexcept { shutdown(); }
+
+bool DaemonRuntime::start(const std::string &socket_path, std::string *err) {
+    if (listener_ || stopped_ || drained_) {
+        if (err != nullptr) {
+            *err = "DaemonRuntime already started or stopped";
+        }
+        return false;
+    }
+    stream_protocol::acceptor acceptor(ioc_);
+    if (!bind_unix_socket(ioc_, socket_path, &acceptor, err)) {
+        return false;
+    }
+    socket_path_ = socket_path;
+    listener_ = Listener::create(ioc_, db_pool_.get_executor(),
+                                 std::move(acceptor), store_, *hub_, cfg_,
+                                 limiter_, max_sessions_);
+    listener_->start();
+    return true;
+}
+
+void DaemonRuntime::run() { ioc_.run(); }
+
+void DaemonRuntime::stop() {
+    if (stopped_) {
+        return;
+    }
+    stopped_ = true;
+    if (listener_) {
+        listener_->stop();
+    }
+    if (hub_) {
+        hub_->stop_all();
+    }
+}
+
+void DaemonRuntime::shutdown() noexcept {
+    if (drained_) {
+        return;
+    }
+    drained_ = true;
+    try {
+        stop();
+        // Phase 1: drain pending cancellations on ioc_ before joining db_pool_.
+        ioc_.restart();
+        ioc_.run();
+        // Join db_pool_ so no worker can post further work or touch Store.
+        db_pool_.join();
+        // Phase 2: drain any final callbacks posted by db_pool_ before exit.
+        ioc_.restart();
+        ioc_.run();
+    } catch (const std::exception &e) {
+        std::cerr << "DaemonRuntime shutdown error: " << e.what() << "\n";
+        try {
+            db_pool_.join();
+        } catch (...) {
+        }
+    } catch (...) {
+        std::cerr << "DaemonRuntime shutdown unknown error\n";
+        try {
+            db_pool_.join();
+        } catch (...) {
+        }
+    }
+    if (!socket_path_.empty()) {
+        ::unlink(socket_path_.c_str());
+        socket_path_.clear();
+    }
 }
 
 bool bind_unix_socket(asio::io_context &ioc, const std::string &socket_path,
@@ -262,23 +359,15 @@ void sd_notify_state(const char *state, const EnvLookup &env_lookup) {
 }
 
 int run_daemon(const CliOptions &opts, Store &store, ServerConfig &cfg) {
-    asio::io_context ioc(1);
-    asio::thread_pool db_pool(1);
-    asio::signal_set sighup_sig(ioc, SIGHUP);
-    asio::signal_set stop_sig(ioc, SIGINT, SIGTERM);
+    DaemonRuntime runtime(store, cfg);
+    asio::signal_set sighup_sig(runtime.io_context(), SIGHUP);
+    asio::signal_set stop_sig(runtime.io_context(), SIGINT, SIGTERM);
 
-    stream_protocol::acceptor acceptor(ioc);
     std::string err;
-    if (!bind_unix_socket(ioc, opts.socket_path, &acceptor, &err)) {
+    if (!runtime.start(opts.socket_path, &err)) {
         std::cerr << err << "\n";
         return 1;
     }
-
-    KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
-    SseHub hub(ioc, db_pool.get_executor(), store, cfg);
-    Listener listener(ioc, db_pool.get_executor(), std::move(acceptor), store,
-                      hub, cfg, limiter);
-    listener.start();
 
     std::function<void()> arm_sighup;
     arm_sighup = [&]() {
@@ -288,7 +377,7 @@ int run_daemon(const CliOptions &opts, Store &store, ServerConfig &cfg) {
                 return;
             }
             reload_secrets_from_disk(opts, &cfg, std::cerr);
-            hub.sync_from_db();
+            runtime.hub().sync_from_db();
             arm_sighup();
         });
     };
@@ -300,20 +389,13 @@ int run_daemon(const CliOptions &opts, Store &store, ServerConfig &cfg) {
             return;
         }
         sd_notify_state("STOPPING=1");
-        listener.stop();
-        hub.stop_all();
+        runtime.stop();
         sighup_sig.cancel();
     });
 
     sd_notify_state("READY=1");
-
-    // After the first run exits, join db_pool so no worker can post more
-    // work, then restart and run ioc again to drain final DB callbacks.
-    ioc.run();
-    db_pool.join();
-    ioc.restart();
-    ioc.run();
-    ::unlink(opts.socket_path.c_str());
+    runtime.run();
+    runtime.shutdown();
     return 0;
 }
 

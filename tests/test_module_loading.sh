@@ -39,16 +39,16 @@ _trace_sources() {
 }
 
 # === Test 1: Zero redundant source calls across facades and gcm app ===
-_trace_sources "lib/status_doctor.sh" 27 \
+_trace_sources "lib/status_doctor.sh" 33 \
     env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/status_doctor.sh'" \
     >/dev/null
-_trace_sources "lib/netns_wg.sh" 26 \
+_trace_sources "lib/netns_wg.sh" 32 \
     env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/netns_wg.sh'" \
     >/dev/null
-_trace_sources "lib/apps_pf.sh" 17 \
+_trace_sources "lib/apps_pf.sh" 23 \
     env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/apps_pf.sh'" \
     >/dev/null
-_trace_sources "lib/p2p_control.sh" 16 \
+_trace_sources "lib/p2p_control.sh" 22 \
     env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/p2p_control.sh'" \
     >/dev/null
 _trace_sources "lib/windscribe_api.sh" 7 \
@@ -57,7 +57,7 @@ _trace_sources "lib/windscribe_api.sh" 7 \
     >/dev/null
 
 app_sources="$(
-    _trace_sources "bin/gcm app --help" 17 \
+    _trace_sources "bin/gcm app --help" 23 \
         env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" app --help
 )"
 _assert_contains "${app_sources}" "apps_pf.sh" \

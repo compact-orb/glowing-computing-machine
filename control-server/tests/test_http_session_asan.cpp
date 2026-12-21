@@ -45,7 +45,8 @@ void test_framing_unknown_endpoint_and_request_id() {
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg("ctrl-secret-session",
                                      "boot-secret-session");
-    gcm::SseHub hub(ioc, ioc.get_executor(), fx.store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), fx.store, cfg);
+    auto &hub = *hub_ptr;
     gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
 
     // Malformed HTTP request line -> 400 bad_request with generated request id.
@@ -93,7 +94,8 @@ void test_control_secret_precedence_and_413_limits() {
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg("ctrl-secret-session",
                                      "boot-secret-session");
-    gcm::SseHub hub(ioc, ioc.get_executor(), fx.store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), fx.store, cfg);
+    auto &hub = *hub_ptr;
     gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
 
     // Unauthenticated oversized Content-Length must return 403, not 413.
@@ -172,7 +174,8 @@ void test_method_not_allowed_guards() {
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg("ctrl-secret-session",
                                      "boot-secret-session");
-    gcm::SseHub hub(ioc, ioc.get_executor(), fx.store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), fx.store, cfg);
+    auto &hub = *hub_ptr;
     gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
 
     struct Case {
@@ -215,7 +218,8 @@ void test_endpoint_and_unregister_device_id_and_mismatch() {
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg("ctrl-secret-session",
                                      "boot-secret-session");
-    gcm::SseHub hub(ioc, ioc.get_executor(), fx.store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), fx.store, cfg);
+    auto &hub = *hub_ptr;
     gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
 
     auto make_post = [&](const char *path, const std::string &token,
@@ -342,7 +346,8 @@ void test_keep_alive_and_eof_close() {
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg("ctrl-secret-session",
                                      "boot-secret-session");
-    gcm::SseHub hub(ioc, ioc.get_executor(), fx.store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), fx.store, cfg);
+    auto &hub = *hub_ptr;
     gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
 
     auto active = std::make_shared<std::size_t>(0);
@@ -416,7 +421,9 @@ void test_sse_cache_miss_retry_paths() {
         gcm::asio::io_context db_ioc(1);
         gcm::ServerConfig cfg = make_cfg("ctrl-secret-session",
                                          "boot-secret-session");
-        gcm::SseHub hub(io_ioc, db_ioc.get_executor(), fx.store, cfg);
+        auto hub_ptr =
+            gcm::SseHub::create(io_ioc, db_ioc.get_executor(), fx.store, cfg);
+        auto &hub = *hub_ptr;
         gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
 
         auto send_events_req = [&](const std::string &token,
@@ -514,7 +521,9 @@ void test_sse_cache_miss_retry_paths() {
         gcm::asio::io_context db_ioc(1);
         gcm::ServerConfig cfg = make_cfg("ctrl-secret-session",
                                          "boot-secret-session");
-        gcm::SseHub hub(io_ioc, db_ioc.get_executor(), fx.store, cfg);
+        auto hub_ptr =
+            gcm::SseHub::create(io_ioc, db_ioc.get_executor(), fx.store, cfg);
+        auto &hub = *hub_ptr;
         gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
 
         auto snap = fx.store.get_snapshot(false);
@@ -591,7 +600,8 @@ void test_per_client_rate_limit_isolation() {
     cfg.rate_limit_rps = 0.5;
     cfg.rate_limit_burst = 2.0;
     gcm::KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
-    gcm::SseHub hub(ioc, ioc.get_executor(), fx.store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), fx.store, cfg);
+    auto &hub = *hub_ptr;
 
     auto make_ep_req = [&](std::string_view bearer,
                            const std::string &real_ip, int port) {
@@ -655,7 +665,8 @@ void test_http_auth_db_error_returns_500() {
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
     gcm::KeyedRateLimiter limiter(0.0, 100.0);
-    gcm::SseHub hub(ioc, ioc.get_executor(), fx.store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), fx.store, cfg);
+    auto &hub = *hub_ptr;
 
     // Hold exclusive OFD locks on SQLite WAL_READ_LOCK(0..4) bytes in the -shm
     // file to force lock contention errors during token auth.
@@ -761,7 +772,8 @@ void test_http_session_closed_state() {
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
     gcm::KeyedRateLimiter limiter(0.0, 100.0);
-    gcm::SseHub hub(ioc, ioc.get_executor(), fx.store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), fx.store, cfg);
+    auto &hub = *hub_ptr;
 
     // 1. Non-keep-alive response sets HttpSession::is_closed().
     {
@@ -866,7 +878,9 @@ void test_http_session_write_timeout() {
         gcm::ServerConfig cfg = make_cfg();
         cfg.http_write_timeout_ms = 50;
         gcm::KeyedRateLimiter limiter(0.0, 100.0);
-        gcm::SseHub hub(ioc, ioc.get_executor(), fx.store, cfg);
+        auto hub_ptr =
+            gcm::SseHub::create(ioc, ioc.get_executor(), fx.store, cfg);
+        auto &hub = *hub_ptr;
         auto active = std::make_shared<std::size_t>(0);
 
         gcm::stream_protocol::socket server_sock(ioc);
@@ -940,7 +954,9 @@ void test_http_session_write_timeout() {
         gcm::ServerConfig cfg = make_cfg();
         cfg.http_write_timeout_ms = 50;
         gcm::KeyedRateLimiter limiter(0.0, 100.0);
-        gcm::SseHub hub(ioc, ioc.get_executor(), fx.store, cfg);
+        auto hub_ptr =
+            gcm::SseHub::create(ioc, ioc.get_executor(), fx.store, cfg);
+        auto &hub = *hub_ptr;
         auto active = std::make_shared<std::size_t>(0);
 
         gcm::stream_protocol::socket server_sock(ioc);
@@ -1011,7 +1027,9 @@ void test_http_session_write_timeout() {
         gcm::ServerConfig cfg = make_cfg();
         cfg.http_write_timeout_ms = bad_timeout;
         gcm::KeyedRateLimiter limiter(0.0, 100.0);
-        gcm::SseHub hub(ioc, ioc.get_executor(), fx.store, cfg);
+        auto hub_ptr =
+            gcm::SseHub::create(ioc, ioc.get_executor(), fx.store, cfg);
+        auto &hub = *hub_ptr;
 
         std::string body =
             R"({"endpoint_ip":"198.51.100.40","endpoint_port":51820})";
