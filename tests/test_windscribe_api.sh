@@ -2041,4 +2041,214 @@ if (_ws_validate_selected_node "us-east.windscribe.com" "198.51.100.10" \
     die "_ws_validate_selected_node should reject invalid srv_ipv6"
 fi
 
+# 15. Single-jq-pass inventory validation: jq spawn counts and fresh-fetch
+# single-endpoint faults for ws_select_node, ws_list_locations, and
+# _ws_fetch_inventory.
+(
+    gcm_init_traps
+    sp_dir="${tmp_dir}/single_pass_inv"
+    create_directory "${sp_dir}/bin" "${sp_dir}/cfg" \
+        "${sp_dir}/cfg_p2p/p2p" "${sp_dir}/cfg_app/apps.d/torrent"
+
+    sp_jq_real="$(command -v jq)"
+    sp_jq_cnt="${sp_dir}/jq.count"
+    cat >"${sp_dir}/bin/jq" <<SH
+#!/usr/bin/env bash
+printf '1\n' >>"${sp_jq_cnt}"
+exec "${sp_jq_real}" "\$@"
+SH
+    set_permissions 0755 "${sp_dir}/bin/jq"
+
+    sp_pub="QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+    cat >"${sp_dir}/ok_pm.json" <<'JSON'
+{"data":{"portmap":[{"heading":"WireGuard","use":"ip3","ports":["443"]}]}}
+JSON
+    cat >"${sp_dir}/ok_lo.json" <<JSON
+{"data":{"locations":[{"country_code":"NL","short_name":"nl","name":"NL",
+"datacenters":[{"id":100,"city":"Amsterdam","nick":"ams","iata":"AMS",
+"status":1,"p2p":1,"premium":0,"wg_pubkey":"${sp_pub}"}]}]}}
+JSON
+    cat >"${sp_dir}/ok_sr.json" <<'JSON'
+{"data":{"amneziawg_config_id":"p1","servers":[{"dc_id":100,
+"host":"nl-1.windscribe.com","ip":"198.51.100.10","ip3":"198.51.100.11",
+"net_load":15,"weight":50,"fd":0,"ipv6":1}]}}
+JSON
+
+    printf 'SESSION_AUTH_HASH=1:2:3:sp\nWS_IS_PREMIUM=1\n' \
+        >"${sp_dir}/cfg/auth.env"
+    printf 'SESSION_AUTH_HASH=1:2:3:sp-p2p\nWS_IS_PREMIUM=1\n' \
+        >"${sp_dir}/cfg_p2p/p2p/auth.env"
+    printf 'SESSION_AUTH_HASH=1:2:3:sp-app\nWS_IS_PREMIUM=1\n' \
+        >"${sp_dir}/cfg_app/apps.d/torrent/auth.env"
+
+    sp_fault_ep=""
+    sp_fault_kind=""
+    ws_http_call() {
+        local ep="$2" out="$4"
+        if [[ "${ep}" == "${sp_fault_ep}" ]]; then
+            case "${sp_fault_kind}" in
+            invalid_json)
+                printf 'not-valid-json\n' >"${out}"
+                ;;
+            701)
+                printf '{"errorCode":701,"errorMessage":"expired"}\n' \
+                    >"${out}"
+                ;;
+            err500_esc)
+                printf '{"errorCode":500,"errorMessage":' >"${out}"
+                printf '"\\u001b]0;SP_TITLE\\u0007\\u001b[31mSpBoom' >>"${out}"
+                printf '\\u001b[0m"}\n' >>"${out}"
+                ;;
+            *)
+                die "Unknown sp_fault_kind: ${sp_fault_kind}"
+                ;;
+            esac
+            printf '200\n'
+            return 0
+        fi
+        case "${ep}" in
+        PortMap)
+            cp "${sp_dir}/ok_pm.json" "${out}"
+            ;;
+        Inventory/locations)
+            cp "${sp_dir}/ok_lo.json" "${out}"
+            ;;
+        Inventory/servers)
+            cp "${sp_dir}/ok_sr.json" "${out}"
+            ;;
+        *)
+            die "Unexpected endpoint: ${ep}"
+            ;;
+        esac
+        printf '200\n'
+    }
+
+    # Count jq invocations on success: 1 each for fresh ws_select_node,
+    # fresh ws_list_locations, and _ws_fetch_inventory.
+    : >"${sp_jq_cnt}"
+    PATH="${sp_dir}/bin:${PATH}" ws_select_node "1:2:3:sp" "NL" 1 0 "" \
+        "${sp_dir}/fresh_sel.json"
+    _assert_eq "1" "$(wc -l <"${sp_jq_cnt}")" \
+        "fresh ws_select_node invokes jq exactly once"
+    _assert_eq "nl-1.windscribe.com" \
+        "$(jq -r '.host' "${sp_dir}/fresh_sel.json")" \
+        "fresh ws_select_node selects expected host"
+
+    : >"${sp_jq_cnt}"
+    PATH="${sp_dir}/bin:${PATH}" ws_list_locations "${sp_dir}/cfg" 1 "NL" \
+        >"${sp_dir}/fresh_loc.out"
+    _assert_eq "1" "$(wc -l <"${sp_jq_cnt}")" \
+        "fresh ws_list_locations invokes jq exactly once"
+    _assert_contains "$(<"${sp_dir}/fresh_loc.out")" "nl-1.windscribe.com" \
+        "fresh ws_list_locations renders expected row"
+
+    : >"${sp_jq_cnt}"
+    PATH="${sp_dir}/bin:${PATH}" _ws_fetch_inventory "1:2:3:sp" \
+        "${sp_dir}/fi_pm.json" "${sp_dir}/fi_lo.json" "${sp_dir}/fi_sr.json"
+    _assert_eq "1" "$(wc -l <"${sp_jq_cnt}")" \
+        "_ws_fetch_inventory invokes jq exactly once on success"
+
+    # Single-endpoint invalid JSON faults on fresh ws_select_node and
+    # ws_list_locations (verifying exact endpoint diagnostic and empty stdout).
+    sp_out="${sp_dir}/fault.out"
+    sp_err="${sp_dir}/fault.err"
+    sp_sel="${sp_dir}/fault_sel.json"
+    for sp_ep in "PortMap" "Inventory/locations" "Inventory/servers"; do
+        sp_fault_ep="${sp_ep}"
+        sp_fault_kind="invalid_json"
+        printf 'stale\n' >"${sp_sel}"
+        if (ws_select_node "1:2:3:sp" "NL" 1 0 "" "${sp_sel}") \
+            2>"${sp_err}"; then
+            die "Expected fresh ws_select_node to fail on ${sp_ep} bad JSON"
+        fi
+        _assert_contains "$(<"${sp_err}")" \
+            "Invalid JSON returned from ${sp_ep}" \
+            "fresh ws_select_node invalid JSON (${sp_ep})"
+        [[ ! -s "${sp_sel}" ]] ||
+            die "fresh ws_select_node should leave out_file empty on fault"
+
+        if (ws_list_locations "${sp_dir}/cfg" 0 "") \
+            >"${sp_out}" 2>"${sp_err}"; then
+            die "Expected ws_list_locations to fail on ${sp_ep} bad JSON"
+        fi
+        _assert_contains "$(<"${sp_err}")" \
+            "Invalid JSON returned from ${sp_ep}" \
+            "ws_list_locations invalid JSON (${sp_ep})"
+        [[ ! -s "${sp_out}" ]] ||
+            die "ws_list_locations must not print table header on ${sp_ep} err"
+    done
+
+    # 701 with slot-specific login_cmd on fresh ws_select_node and
+    # ws_list_locations.
+    sp_fault_ep="Inventory/locations"
+    sp_fault_kind="701"
+    if (ws_select_node "1:2:3:sp" "NL" 1 0 "" "${sp_sel}" "" \
+        "gcm p2p login") 2>"${sp_err}"; then
+        die "Expected fresh ws_select_node 701 p2p to fail"
+    fi
+    _assert_contains "$(<"${sp_err}")" \
+        "run 'gcm p2p login' to re-authenticate." \
+        "fresh ws_select_node 701 p2p hint"
+
+    if (ws_select_node "1:2:3:sp" "NL" 1 0 "" "${sp_sel}" "" \
+        "gcm app login torrent") 2>"${sp_err}"; then
+        die "Expected fresh ws_select_node 701 app to fail"
+    fi
+    _assert_contains "$(<"${sp_err}")" \
+        "run 'gcm app login torrent' to re-authenticate." \
+        "fresh ws_select_node 701 app hint"
+
+    if (ws_list_locations "${sp_dir}/cfg_p2p" 0 "") \
+        >"${sp_out}" 2>"${sp_err}"; then
+        die "Expected ws_list_locations 701 p2p to fail"
+    fi
+    _assert_contains "$(<"${sp_err}")" \
+        "run 'gcm p2p login' to re-authenticate." \
+        "ws_list_locations 701 p2p hint"
+    [[ ! -s "${sp_out}" ]] ||
+        die "ws_list_locations must not print table header on 701"
+
+    if (ws_list_locations "${sp_dir}/cfg_app/apps.d/torrent" 0 "") \
+        >"${sp_out}" 2>"${sp_err}"; then
+        die "Expected ws_list_locations 701 app to fail"
+    fi
+    _assert_contains "$(<"${sp_err}")" \
+        "run 'gcm app login torrent' to re-authenticate." \
+        "ws_list_locations 701 app hint"
+    [[ ! -s "${sp_out}" ]] ||
+        die "ws_list_locations must not print table header on app 701"
+
+    # Sanitized 500 errorMessage on fresh ws_select_node and ws_list_locations.
+    sp_fault_ep="Inventory/servers"
+    sp_fault_kind="err500_esc"
+    sp_err_sel="${sp_dir}/err500_sel.err"
+    sp_err_loc="${sp_dir}/err500_loc.err"
+    if (ws_select_node "1:2:3:sp" "NL" 1 0 "" "${sp_sel}") \
+        2>"${sp_err_sel}"; then
+        die "Expected fresh ws_select_node 500 to fail"
+    fi
+    if (ws_list_locations "${sp_dir}/cfg" 0 "") \
+        >"${sp_out}" 2>"${sp_err_loc}"; then
+        die "Expected ws_list_locations 500 to fail"
+    fi
+    [[ ! -s "${sp_out}" ]] ||
+        die "ws_list_locations must not print table header on 500"
+
+    python3 - "${sp_err_sel}" "${sp_err_loc}" <<'PY'
+import pathlib
+import sys
+
+for name, path in [
+    ("ws_select_node", sys.argv[1]),
+    ("ws_list_locations", sys.argv[2]),
+]:
+    data = pathlib.Path(path).read_bytes()
+    assert b"\x1b" not in data, f"{name} contained ESC: {data!r}"
+    assert b"\x07" not in data, f"{name} contained BEL: {data!r}"
+    text = data.decode("utf-8")
+    assert "Inventory fetch failed on Inventory/servers (500): " in text, text
+    assert "SpBoom" in text and "SP_TITLE" not in text, text
+PY
+)
+
 printf 'All test_windscribe_api.sh tests passed.\n'
