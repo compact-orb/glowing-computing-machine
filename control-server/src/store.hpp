@@ -132,6 +132,11 @@ public:
 private:
     struct PreparedStmtTable;
     struct DeviceEndpointState;
+    enum class ExistingDeviceStatus {
+        kNotFound,
+        kRotated,
+        kError,
+    };
 
     std::string db_errmsg() const;
     template <typename ResultT>
@@ -150,10 +155,38 @@ private:
     std::optional<std::vector<PeerRecord>> fetch_active_peers_locked(
         std::unordered_map<std::string, std::string> *token_hashes = nullptr);
     EndpointAuthResult authenticate_token_row(std::string_view bearer_token);
+    static bool validate_register_inputs(
+        const std::string &device_id,
+        const std::string &wg_pubkey,
+        const std::optional<std::string> &endpoint_ip,
+        const std::optional<int> &endpoint_port,
+        EndpointMode endpoint_mode,
+        RegisterResult *err_out);
+    ExistingDeviceStatus rotate_existing_device_locked(
+        const std::string &device_id,
+        const std::string &wg_pubkey,
+        const std::string &tok_hash,
+        const std::optional<std::string> &endpoint_ip,
+        const std::optional<int> &endpoint_port,
+        std::string_view mode_sv,
+        std::int64_t now,
+        std::string *assigned_ip_out,
+        RegisterResult *err_out);
+    bool check_pubkey_available_locked(const std::string &wg_pubkey,
+                                       RegisterResult *err_out);
+    bool allocate_ip_locked(std::string *chosen_ip_out,
+                            RegisterResult *err_out);
     bool load_verified_endpoint_state(const std::string &device_id,
                                       const std::string &auth_token_hash,
                                       DeviceEndpointState *state,
                                       EndpointResult *err_out);
+    bool read_policy_hash_locked(std::optional<std::string> *hash_out,
+                                 std::string *err_msg);
+    bool upsert_policy_hash_locked(std::string_view policy_hash, bool exists,
+                                   std::string *err_msg);
+    bool clear_epf_endpoints_locked(int *cleared_out,
+                                    int *direct_preserved_out,
+                                    std::string *err_msg);
 
     sqlite3 *db_ = nullptr;
     std::unique_ptr<PreparedStmtTable> stmts_;
