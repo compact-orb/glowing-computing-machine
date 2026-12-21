@@ -19,8 +19,6 @@ readonly GCM_LIB_DIR
 source "${GCM_LIB_DIR}/common.sh"
 # shellcheck source=../lib/config.sh
 source "${GCM_LIB_DIR}/config.sh"
-# shellcheck source=../lib/windscribe_api.sh
-source "${GCM_LIB_DIR}/windscribe_api.sh"
 
 GCM_CONFIG_DIR="${GCM_CONFIG_DIR:-/etc/gcm}"
 GCM_STATE_DIR="${GCM_STATE_DIR:-/var/lib/gcm}"
@@ -52,6 +50,7 @@ _cmd_locations() {
     cli_parse "$@"
     ((GCM_DRY_RUN == 1)) || require_root
     require_commands awk curl jq
+    _load_module "windscribe_api"
     ws_list_locations "${GCM_CONFIG_DIR}" "${require_p2p}" "${loc_filter}"
 }
 
@@ -62,10 +61,12 @@ _cmd_presets() {
     ((GCM_DRY_RUN == 1)) || require_root
     require_commands awk curl jq openssl
     config_load "${GCM_CONFIG_DIR}"
+    _load_module "windscribe_api"
     ws_list_awg_presets "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}"
 }
 
 _cmd_login() {
+    _load_module "windscribe_api"
     ws_cmd_login "Usage: gcm login [options]" \
         "Force replacement of existing WireGuard key slot" \
         "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" "${GCM_STATE_DIR}" \
@@ -73,6 +74,7 @@ _cmd_login() {
 }
 
 _cmd_logout() {
+    _load_module "windscribe_api"
     ws_cmd_logout "Usage: gcm logout [options]" \
         "Remove local WireGuard keys in addition to auth.env" \
         "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" "$@"
@@ -114,10 +116,12 @@ main() {
     shift
     case "${subcmd}" in
     app)
+        _load_module "windscribe_api"
         _load_module "netns_wg"
         gcm_cmd_app "$@"
         ;;
     connect | disconnect | reconcile | switch)
+        _load_module "windscribe_api"
         _load_module "netns_wg"
         "gcm_cmd_${subcmd}" "$@"
         ;;
@@ -130,8 +134,34 @@ main() {
     login) _cmd_login "$@" ;;
     logout) _cmd_logout "$@" ;;
     p2p)
-        _load_module "netns_wg"
-        gcm_cmd_p2p "$@"
+        case "${1:-}" in
+        sync)
+            shift
+            _load_module "p2p_sync"
+            _p2p_cmd_sync "$@"
+            ;;
+        login | logout)
+            _load_module "windscribe_api"
+            _load_module "p2p_lifecycle"
+            gcm_cmd_p2p "$@"
+            ;;
+        rotate-port | refresh-endpoint)
+            _load_module "windscribe_api"
+            _load_module "p2p_lifecycle"
+            _load_module "reconciler"
+            gcm_cmd_p2p "$@"
+            ;;
+        register | unregister)
+            _load_module "windscribe_api"
+            _load_module "p2p_lifecycle"
+            _load_module "apps_pf"
+            gcm_cmd_p2p "$@"
+            ;;
+        *)
+            _load_module "p2p_lifecycle"
+            gcm_cmd_p2p "$@"
+            ;;
+        esac
         ;;
     presets) _cmd_presets "$@" ;;
     *) die "Unknown subcommand '${subcmd}'; run 'gcm --help' for usage." ;;

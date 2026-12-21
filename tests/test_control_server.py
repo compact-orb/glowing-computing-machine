@@ -2098,6 +2098,102 @@ class TestControlServer(unittest.TestCase):
         self.assertIn("db_error op=remove_device", stderr)
         self.assertIn("database is locked", stderr)
 
+    def test_systemd_notify_ready_and_stopping_filesystem(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gcm-notify-") as notify_dir:
+            notify_path = str(Path(notify_dir) / "notify.sock")
+            notify_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            try:
+                notify_sock.bind(notify_path)
+                notify_sock.settimeout(5.0)
+                self.fix = DaemonFixture(
+                    extra_env={"NOTIFY_SOCKET": notify_path}
+                )
+                self.fix.start()
+
+                ready_msg = notify_sock.recv(1024)
+                self.assertEqual(ready_msg, b"READY=1")
+
+                probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    probe.connect(self.fix.sock_path)
+                finally:
+                    probe.close()
+
+                st, _, _ = self.fix.request(
+                    "POST",
+                    "/v1/register",
+                    body={
+                        "device_id": "dev-notify-fs",
+                        "wg_p2p_pubkey": make_pubkey(61),
+                    },
+                    bearer=self.fix.boot_secret,
+                )
+                self.assertEqual(st, 200)
+
+                self.fix.stop()
+                stopping_msg = notify_sock.recv(1024)
+                self.assertEqual(stopping_msg, b"STOPPING=1")
+            finally:
+                notify_sock.close()
+
+    def test_systemd_notify_ready_and_stopping_abstract(self) -> None:
+        abstract_name = f"gcm-notify-{os.getpid()}-{time.monotonic_ns()}"
+        notify_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            notify_sock.bind("\0" + abstract_name)
+            notify_sock.settimeout(5.0)
+            self.fix = DaemonFixture(
+                extra_env={"NOTIFY_SOCKET": "@" + abstract_name}
+            )
+            self.fix.start()
+
+            ready_msg = notify_sock.recv(1024)
+            self.assertEqual(ready_msg, b"READY=1")
+
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.connect(self.fix.sock_path)
+            finally:
+                probe.close()
+
+            self.fix.stop()
+            stopping_msg = notify_sock.recv(1024)
+            self.assertEqual(stopping_msg, b"STOPPING=1")
+        finally:
+            notify_sock.close()
+
+    def test_systemd_notify_missing_or_invalid_nonfatal(self) -> None:
+        cases = [
+            ("unset", None),
+            ("empty", ""),
+            ("unreachable", "/nonexistent/gcm-notify-unreachable.sock"),
+            ("invalid_prefix", "relative/notify.sock"),
+            ("too_long", "/" + "a" * 200),
+        ]
+        saved_notify = os.environ.pop("NOTIFY_SOCKET", None)
+        try:
+            for name, value in cases:
+                with self.subTest(case=name):
+                    extra_env = (
+                        {} if value is None else {"NOTIFY_SOCKET": value}
+                    )
+                    fix = DaemonFixture(extra_env=extra_env)
+                    try:
+                        fix.start()
+                        probe = socket.socket(
+                            socket.AF_UNIX, socket.SOCK_STREAM
+                        )
+                        try:
+                            probe.connect(fix.sock_path)
+                        finally:
+                            probe.close()
+                        fix.stop()
+                    finally:
+                        fix.cleanup()
+        finally:
+            if saved_notify is not None:
+                os.environ["NOTIFY_SOCKET"] = saved_notify
+
 
 if __name__ == "__main__":
     unittest.main()

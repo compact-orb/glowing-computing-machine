@@ -1,4 +1,5 @@
 *.asan.o
+*.d
 *.o
 *.pyc
 __pycache__/

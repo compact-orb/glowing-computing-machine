@@ -1202,4 +1202,77 @@ EOF
         "_configure_ws_inet_dev OSC DNS IPv6"
 )
 
+# 10) Regression: lazy module dispatch and isolated P2P module sourcing.
+(
+    gcm_init_traps
+    lazy_dir=""
+    gcm_mktemp_dir lazy_dir
+
+    sync_sources="$(
+        bash -x "${REPO_ROOT}/bin/gcm" --dry-run p2p sync 2>&1 >/dev/null |
+            awk '/^\++ source / { print $3 }'
+    )"
+    expected_sync_sources="$(
+        printf '%s\n' \
+            "${REPO_ROOT}/lib/common.sh" \
+            "${REPO_ROOT}/lib/config.sh" \
+            "${REPO_ROOT}/lib/p2p_sync.sh"
+    )"
+    _assert_eq "${expected_sync_sources}" "${sync_sources}" \
+        "gcm p2p sync loads only common, config, and p2p_sync"
+
+    help_sources="$(
+        bash -x "${REPO_ROOT}/bin/gcm" help 2>&1 >/dev/null |
+            awk '/^\++ source / { print $3 }'
+    )"
+    expected_help_sources="$(
+        printf '%s\n' \
+            "${REPO_ROOT}/lib/common.sh" \
+            "${REPO_ROOT}/lib/config.sh"
+    )"
+    _assert_eq "${expected_help_sources}" "${help_sources}" \
+        "gcm help does not eagerly load windscribe_api"
+
+    # Isolated sourcing of lib/p2p_sync.sh requires only common and config.
+    bash -euo pipefail -c '
+        source "$1/lib/p2p_sync.sh"
+        declare -F p2p_sync_loop >/dev/null
+        declare -F _p2p_cmd_sync >/dev/null
+        [[ -z "${_GCM_WS_API_LOADED:-}" ]]
+        [[ -z "${_GCM_P2P_LIFECYCLE_LOADED:-}" ]]
+        [[ -z "${_GCM_NETNS_WG_LOADED:-}" ]]
+    ' _ "${REPO_ROOT}"
+
+    # Isolated sourcing of lib/p2p_lifecycle.sh loads host dependencies
+    # explicitly and runs _p2p_unregister_impl without netns_wg.sh.
+    iso_cfg="${lazy_dir}/cfg"
+    iso_st="${lazy_dir}/st"
+    iso_sync_st="${lazy_dir}/sync-st"
+    iso_sync_run="${lazy_dir}/sync-run"
+    create_directory "${iso_cfg}" "${iso_st}" "${iso_sync_st}" "${iso_sync_run}"
+    printf 'P2P_SUBNET=198.19.240.0/24\nWS_P2P_ENABLED=0\n' \
+        >"${iso_cfg}/config.env"
+    printf 'P2P_DEVICE_ID=iso-dev\n' >"${iso_cfg}/p2p.env"
+    env \
+        "GCM_SYNC_STATE_DIR=${iso_sync_st}" \
+        "GCM_SYNC_RUN_DIR=${iso_sync_run}" \
+        "GCM_UNBOUND_CONF=${lazy_dir}/unbound.conf" \
+        "GCM_APPS_RUN_DIR=${lazy_dir}/apps" \
+        bash -euo pipefail -c '
+        source "$1/lib/p2p_lifecycle.sh"
+        for fn in _wg_link_exists _run_ip rules_install fw_apply_ruleset \
+            _api_host_and_port fw_sync_dns_guard dns_apply \
+            _del_rules_for_prefs dns_revert; do
+            declare -F "${fn}" >/dev/null
+        done
+        _wg_link_exists() { return 1; }
+        _run_ip() { return 0; }
+        _del_rules_for_prefs() { return 0; }
+        dns_revert() { return 0; }
+        systemctl() { return 1; }
+        _p2p_unregister_impl "$2" "$3" 1 >/dev/null 2>&1
+        [[ ! -e "$2/p2p.env" ]]
+    ' _ "${REPO_ROOT}" "${iso_cfg}" "${iso_st}"
+)
+
 printf 'All test_p2p_control.sh tests passed.\n'
