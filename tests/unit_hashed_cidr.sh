@@ -2,9 +2,11 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
-REPO_ROOT="${_gcm_self%/*/*}"
-unset _gcm_self
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
+
+test_require_tools awk base64 curl flock jq openssl python3
+
 # shellcheck source=../lib/common.sh
 source "${REPO_ROOT}/lib/common.sh"
 # shellcheck source=../lib/config.sh
@@ -17,29 +19,6 @@ source "${REPO_ROOT}/lib/routing_fw.sh"
 source "${REPO_ROOT}/lib/apps_pf.sh"
 
 gcm_init_traps
-
-missing_tools=()
-for cmd in awk base64 curl flock jq openssl python3; do
-    if ! command -v "${cmd}" >/dev/null 2>&1; then
-        missing_tools+=("${cmd}")
-    fi
-done
-if ((${#missing_tools[@]} > 0)); then
-    printf 'SKIP: unit_hashed_cidr.sh requires: %s\n' \
-        "${missing_tools[*]}" >&2
-    exit 77
-fi
-
-_assert_eq() {
-    local expected="$1"
-    local actual="$2"
-    local label="$3"
-    if [[ "${expected}" != "${actual}" ]]; then
-        printf 'FAIL [%s]: expected=%q actual=%q\n' \
-            "${label}" "${expected}" "${actual}" >&2
-        exit 1
-    fi
-}
 
 _assert_fails() {
     local label="$1"
@@ -287,6 +266,9 @@ _assert_eq "pubB:1700000000" "${seen_nonzero}" "wg show tab + 0 ts"
 # CLI surface & cli_parse checks.
 "${REPO_ROOT}/bin/gcm" --help >/dev/null
 "${REPO_ROOT}/bin/gcm" -h >/dev/null
+loc_help="$("${REPO_ROOT}/bin/gcm" locations --help)"
+[[ "${loc_help}" == *"IATA"* ]] ||
+    die "Expected IATA in gcm locations --help: ${loc_help}"
 _assert_fails "unknown global option" "${REPO_ROOT}/bin/gcm" --bogus
 _assert_fails "unknown subcommand" "${REPO_ROOT}/bin/gcm" boguscmd
 _assert_fails "mutually exclusive reconcile" \
@@ -326,6 +308,24 @@ _assert_fails "nft api_ips newline injection" fw_render_ruleset \
     "10.0.0.2/32" "" "" "443" $'198.51.100.1\ndrop table inet gcm'
 _assert_fails "nft api_ips semicolon injection" fw_render_ruleset \
     "10.0.0.2/32" "" "" "443" '198.51.100.1; drop'
+for fw_case in \
+    "Invalid api_port|10.0.0.2/32|||badport|" \
+    "Invalid ws_inet_v4|badcidr|||443|" \
+    "Invalid ws_inet_v6||badv6||443|" \
+    "Invalid wg_p2p_v4|||badp2p|443|" \
+    "Invalid API IP|10.0.0.2/32|||443|badip"; do
+    IFS='|' read -r fw_exp fw_v4 fw_v6 fw_p2p fw_port fw_ip <<<"${fw_case}"
+    fw_err=""
+    fw_rc=0
+    fw_err="$(
+        fw_render_ruleset "${fw_v4}" "${fw_v6}" "${fw_p2p}" "${fw_port}" \
+            "${fw_ip}" 2>&1
+    )" || fw_rc=$?
+    ((fw_rc != 0)) || die "Expected fw_render_ruleset to fail for ${fw_exp}"
+    [[ "${fw_err}" == *"${fw_exp}"* &&
+        "${fw_err}" != *"fw_render_ruleset:"* ]] ||
+        die "Unexpected fw_render_ruleset error (${fw_exp}): ${fw_err}"
+done
 nft_out="$(fw_render_ruleset "10.0.0.2/32" "" "" "443" "198.51.100.1")"
 [[ "${nft_out}" == *"add chain inet gcm dns_guard"* ]] ||
     die "Missing dns_guard chain"

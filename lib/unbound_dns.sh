@@ -29,13 +29,16 @@ _dns_effective_policy() {
         )
         if [[ -n "${_dep_srv_dom}" ]]; then
             is_valid_dns_domain "${_dep_srv_dom}" ||
-                die "Invalid .dns.domain '${_dep_srv_dom}' in ${_dep_peers}"
+                die "Invalid .dns.domain" \
+                    "'$(sanitize_log_value "${_dep_srv_dom}")'" \
+                    "in ${_dep_peers}"
             _dep_dom="${_dep_srv_dom}"
         fi
         if [[ -n "${_dep_srv_ups}" ]]; then
             _validate_dns_upstreams "${_dep_srv_ups}" ||
-                die "Invalid .dns.upstreams '${_dep_srv_ups}' in" \
-                    "${_dep_peers}"
+                die "Invalid .dns.upstreams" \
+                    "'$(sanitize_log_value "${_dep_srv_ups}")'" \
+                    "in ${_dep_peers}"
             _dep_mode="dot"
             _dep_ups="${_dep_srv_ups}"
         fi
@@ -301,6 +304,72 @@ _dns_resolved_invocation_id() {
     fi
 }
 
+_unbound_compute_input_fp() {
+    local iface="${1:?missing iface}"
+    local robert_dns="${2:-10.255.255.1}"
+    local has_v6="${3:-0}"
+    local cfg_dir="${4:-/etc/gcm}"
+    local peers_f="${5:-}"
+    local uplinks_list="${6:-}"
+    local resolved_id="${7:-}"
+
+    local p2p_env_tag="0:" peers_tag="0:" conf_tag="0:"
+    local p2p_env_f="${cfg_dir}/p2p.env"
+    if [[ -r "${p2p_env_f}" ]]; then
+        p2p_env_tag="1:$(<"${p2p_env_f}")"
+    fi
+    if [[ -n "${peers_f}" && -r "${peers_f}" ]]; then
+        peers_tag="1:$(<"${peers_f}")"
+    fi
+    if (($# >= 8)); then
+        conf_tag="1:${8}"
+    elif [[ -r "${GCM_UNBOUND_CONF}" ]]; then
+        conf_tag="1:$(<"${GCM_UNBOUND_CONF}")"
+    fi
+    _gcm_fp_hash "${iface}" "${robert_dns}" "${has_v6}" \
+        "${WS_INET_ENABLED:-1}" "${uplinks_list}" "${p2p_env_tag}" \
+        "${peers_tag}" "${conf_tag}" "${resolved_id}"
+}
+
+_unbound_sync_conf_file() {
+    local conf_body="${1:?missing conf body}"
+    local -n _us_changed="${2:?missing changed outvar}"
+    _us_changed=1
+    if [[ -r "${GCM_UNBOUND_CONF}" ]] &&
+        printf '%s\n' "${conf_body}" | cmp --quiet "${GCM_UNBOUND_CONF}" -; then
+        _us_changed=0
+        return 0
+    fi
+    create_directory "${GCM_RUN_DIR:-/run/gcm}"
+    if command -v unbound-checkconf >/dev/null 2>&1; then
+        local chk_dir chk_trap="" chk_f
+        gcm_mktemp_dir chk_dir chk_trap
+        chk_f="${chk_dir}/unbound.conf"
+        printf '%s\n' "${conf_body}" >"${chk_f}"
+        unbound-checkconf "${chk_f}" >/dev/null
+        force_remove "${chk_dir}"
+        gcm_disarm_trap "${chk_trap}"
+    fi
+    write_file_atomic "${GCM_UNBOUND_CONF}" "0644" "${conf_body}"$'\n'
+}
+
+_unbound_apply_resolvectl() {
+    local iface="${1:?missing iface}"
+    local domain="${2:?missing domain}"
+    log_debug "resolvectl dns ${iface} ${GCM_UNBOUND_ADDR}"
+    resolvectl dns "${iface}" "${GCM_UNBOUND_ADDR}"
+    if [[ "${iface}" == "wg-p2p" ]]; then
+        resolvectl domain "${iface}" "~${domain}"
+        resolvectl default-route "${iface}" no
+    else
+        _dns_set_uplinks_default_route "no"
+        resolvectl domain "${iface}" "~." "${domain}"
+        resolvectl default-route "${iface}" yes
+    fi
+    resolvectl dnssec "${iface}" no
+    resolvectl dnsovertls "${iface}" no
+}
+
 unbound_dns_apply() {
     local iface="${1:?missing iface}"
     local robert_dns="${2:-10.255.255.1}"
@@ -313,27 +382,16 @@ unbound_dns_apply() {
     fi
 
     local cfg_dir="${GCM_CONFIG_DIR:-/etc/gcm}"
-    local uplinks_list="" p2p_env_tag="0:" peers_tag="0:" conf_tag="0:"
-    local resolved_id=""
+    local uplinks_list="" resolved_id=""
     local input_fp="" was_active=0 stored_in_fp="" stored_out_fp=""
     if ((${GCM_SKIP_RESOLVECTL:-0} == 0)); then
         if [[ "${iface}" != "wg-p2p" ]]; then
             uplinks_list="$(_dns_active_uplinks)"
         fi
         resolved_id="$(_dns_resolved_invocation_id)"
-        local p2p_env_f="${cfg_dir}/p2p.env"
-        if [[ -r "${p2p_env_f}" ]]; then
-            p2p_env_tag="1:$(<"${p2p_env_f}")"
-        fi
-        if [[ -n "${peers_f}" && -r "${peers_f}" ]]; then
-            peers_tag="1:$(<"${peers_f}")"
-        fi
-        if [[ -r "${GCM_UNBOUND_CONF}" ]]; then
-            conf_tag="1:$(<"${GCM_UNBOUND_CONF}")"
-        fi
-        input_fp="$(_gcm_fp_hash "${iface}" "${robert_dns}" "${has_v6}" \
-            "${WS_INET_ENABLED:-1}" "${uplinks_list}" "${p2p_env_tag}" \
-            "${peers_tag}" "${conf_tag}" "${resolved_id}")"
+        input_fp="$(_unbound_compute_input_fp "${iface}" "${robert_dns}" \
+            "${has_v6}" "${cfg_dir}" "${peers_f}" "${uplinks_list}" \
+            "${resolved_id}")"
         if systemctl is-active --quiet gcm-unbound.service 2>/dev/null; then
             was_active=1
         fi
@@ -357,29 +415,12 @@ unbound_dns_apply() {
     local mode="" domain="" upstreams=""
     _dns_effective_policy "${peers_f}" mode domain upstreams
 
-    local conf_body
+    local conf_body changed=0
     conf_body="$(
         _unbound_render_conf "${mode}" "${domain}" "${upstreams}" \
             "${has_v6}" "${robert_dns}" "${cfg_dir}" "${peers_f}"
     )"
-    local changed=1
-    if [[ -r "${GCM_UNBOUND_CONF}" ]] &&
-        printf '%s\n' "${conf_body}" | cmp --quiet "${GCM_UNBOUND_CONF}" -; then
-        changed=0
-    fi
-    if ((changed == 1)); then
-        create_directory "${GCM_RUN_DIR:-/run/gcm}"
-        if command -v unbound-checkconf >/dev/null 2>&1; then
-            local chk_dir chk_trap="" chk_f
-            gcm_mktemp_dir chk_dir chk_trap
-            chk_f="${chk_dir}/unbound.conf"
-            printf '%s\n' "${conf_body}" >"${chk_f}"
-            unbound-checkconf "${chk_f}" >/dev/null
-            force_remove "${chk_dir}"
-            gcm_disarm_trap "${chk_trap}"
-        fi
-        write_file_atomic "${GCM_UNBOUND_CONF}" "0644" "${conf_body}"$'\n'
-    fi
+    _unbound_sync_conf_file "${conf_body}" changed
 
     if ((${GCM_SKIP_RESOLVECTL:-0} == 1)); then
         return 0
@@ -406,23 +447,11 @@ unbound_dns_apply() {
         return 0
     fi
 
-    log_debug "resolvectl dns ${iface} ${GCM_UNBOUND_ADDR}"
-    resolvectl dns "${iface}" "${GCM_UNBOUND_ADDR}"
-    if [[ "${iface}" == "wg-p2p" ]]; then
-        resolvectl domain "${iface}" "~${domain}"
-        resolvectl default-route "${iface}" no
-    else
-        _dns_set_uplinks_default_route "no"
-        resolvectl domain "${iface}" "~." "${domain}"
-        resolvectl default-route "${iface}" yes
-    fi
-    resolvectl dnssec "${iface}" no
-    resolvectl dnsovertls "${iface}" no
+    _unbound_apply_resolvectl "${iface}" "${domain}"
     if ((changed == 1)); then
-        conf_tag="1:${conf_body}"
-        input_fp="$(_gcm_fp_hash "${iface}" "${robert_dns}" "${has_v6}" \
-            "${WS_INET_ENABLED:-1}" "${uplinks_list}" "${p2p_env_tag}" \
-            "${peers_tag}" "${conf_tag}" "${resolved_id}")"
+        input_fp="$(_unbound_compute_input_fp "${iface}" "${robert_dns}" \
+            "${has_v6}" "${cfg_dir}" "${peers_f}" "${uplinks_list}" \
+            "${resolved_id}" "${conf_body}")"
     fi
     if [[ -n "${resolved_id}" ]]; then
         _gcm_fp_write "dns_apply" "${input_fp}:${render_fp}"

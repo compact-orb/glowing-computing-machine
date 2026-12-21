@@ -2,28 +2,14 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
-REPO_ROOT="${_gcm_self%/*/*}"
-unset _gcm_self
-# shellcheck source=../lib/common.sh
-source "${REPO_ROOT}/lib/common.sh"
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 
-gcm_init_traps
+test_require_tools curl jq openssl python3 wg
 
-missing_tools=()
-for cmd in curl jq openssl python3 wg; do
-    if ! command -v "${cmd}" >/dev/null 2>&1; then
-        missing_tools+=("${cmd}")
-    fi
-done
-if ((${#missing_tools[@]} > 0)); then
-    printf 'SKIP: test_p2p_control.sh requires: %s\n' \
-        "${missing_tools[*]}" >&2
-    exit 77
-fi
+tmp_dir="" cfg_dir="" state_dir=""
+test_init_sandbox
 
-tmp_dir=""
-gcm_mktemp_dir tmp_dir
 export GCM_APPS_RUN_DIR="${tmp_dir}/run-apps"
 export GCM_APPS_LOCK="${tmp_dir}/apps.lock"
 export GCM_RECONCILE_LOCK="${tmp_dir}/reconcile.lock"
@@ -34,35 +20,14 @@ source "${REPO_ROOT}/lib/config.sh"
 source "${REPO_ROOT}/lib/p2p_control.sh"
 # shellcheck source=../lib/netns_wg.sh
 source "${REPO_ROOT}/lib/netns_wg.sh"
+# shellcheck disable=SC2034
 mock_pid=""
 sync_pid=""
-
-_cleanup_procs() {
-    if [[ -n "${sync_pid}" ]]; then
-        kill "${sync_pid}" 2>/dev/null || true
-        wait "${sync_pid}" 2>/dev/null || true
-    fi
-    if [[ -n "${mock_pid}" ]]; then
-        kill "${mock_pid}" 2>/dev/null || true
-        wait "${mock_pid}" 2>/dev/null || true
-    fi
-}
 gcm_push_trap "_cleanup_procs"
 
-_assert_eq() {
-    local expected="$1" actual="$2" label="$3"
-    if [[ "${expected}" != "${actual}" ]]; then
-        printf 'FAIL [%s]: expected=%s actual=%s\n' \
-            "${label}" "${expected}" "${actual}" >&2
-        exit 1
-    fi
-}
-
-cfg_dir="${tmp_dir}/etc-gcm"
-state_dir="${tmp_dir}/var-gcm"
 sync_state="${tmp_dir}/var-sync"
 sync_run="${tmp_dir}/run-sync"
-create_directory "${cfg_dir}" "${state_dir}" "${sync_state}" "${sync_run}"
+create_directory "${sync_state}" "${sync_run}"
 set_permissions 0750 "${cfg_dir}" "${state_dir}" "${sync_state}" "${sync_run}"
 
 cat >"${cfg_dir}/config.env" <<'EOF'
@@ -320,6 +285,7 @@ PY
 
 python3 "${tmp_dir}/mock_ctrl.py" "${peer_b_pub}" "${port_file}" \
     "${log_file}" "${ctrl_sec}" "${boot_sec}" &
+# shellcheck disable=SC2034
 mock_pid="$!"
 
 for ((_i = 0; _i < 50; _i++)); do
@@ -1275,6 +1241,129 @@ EOF
         _p2p_unregister_impl "$2" "$3" 1 >/dev/null 2>&1
         [[ ! -e "$2/p2p.env" ]]
     ' _ "${REPO_ROOT}" "${iso_cfg}" "${iso_st}"
+)
+
+# 11) Unit tests: SSE overflow reset, _p2p_post_json cleanup, register commit.
+(
+    gcm_init_traps
+    unit_dir=""
+    gcm_mktemp_dir unit_dir
+
+    # 11a) _p2p_sync_reset_overflow clears buffers, restores delay, kills PID.
+    sleep 30 &
+    ovf_pid="$!"
+    ev_id="42"
+    ev_name="snapshot"
+    ev_data='{"schema_version":1}'
+    ev_data_len="${#ev_data}"
+    delay_sec=2
+    ovf_log="${unit_dir}/ovf.log"
+    _p2p_sync_reset_overflow "event" 262144 "req-ovf" "${ovf_pid}" 16 \
+        ev_id ev_name ev_data ev_data_len delay_sec 2>"${ovf_log}"
+    wait "${ovf_pid}" 2>/dev/null || true
+    if kill -0 "${ovf_pid}" 2>/dev/null; then
+        die "Expected _p2p_sync_reset_overflow to terminate curl_pid"
+    fi
+    _assert_eq "" "${ev_id}" "overflow reset clears ev_id"
+    _assert_eq "" "${ev_name}" "overflow reset clears ev_name"
+    _assert_eq "" "${ev_data}" "overflow reset clears ev_data"
+    _assert_eq "0" "${ev_data_len}" "overflow reset clears ev_data_len"
+    _assert_eq "16" "${delay_sec}" "overflow reset restores prev_delay_sec"
+    grep --fixed-strings --quiet \
+        "SSE event exceeded 262144 bytes (id=req-ovf); resetting stream" \
+        "${ovf_log}" ||
+        die "Expected overflow warning in log: $(<"${ovf_log}")"
+
+    # 11b) _p2p_post_json cleans temp dir and disarms trap on error paths.
+    post_tmp="${unit_dir}/post-tmp"
+    create_directory "${post_tmp}"
+    (
+        gcm_init_traps
+        export TMPDIR="${post_tmp}"
+        traps_before="${#_GCM_TRAP_ORDER[@]}"
+
+        # Transport failure path (_p2p_http_post returns 1).
+        _p2p_http_post() { return 1; }
+        declare -A post_res=()
+        if _p2p_post_json post_res "http://127.0.0.1:1/v1/endpoint" \
+            "ctrl" "tok" '{}'; then
+            die "Expected _p2p_post_json to fail on transport error"
+        fi
+        _assert_eq "${traps_before}" "${#_GCM_TRAP_ORDER[@]}" \
+            "_p2p_post_json disarms trap on transport failure"
+        if compgen -G "${post_tmp}/*" >/dev/null; then
+            die "_p2p_post_json leaked temp dir on transport failure"
+        fi
+
+        # Non-200 HTTP error path.
+        _p2p_http_post() {
+            local out_body="$5" out_hdrs="$6"
+            printf 'HTTP/1.1 500 Internal Server Error\r\n' >"${out_hdrs}"
+            printf 'X-Request-Id: req-err-500\r\n\r\n' >>"${out_hdrs}"
+            printf '{"error":"boom","message":"server exploded"}\n' \
+                >"${out_body}"
+            return 0
+        }
+        post_res=()
+        _p2p_post_json post_res "http://127.0.0.1:1/v1/endpoint" \
+            "ctrl" "tok" '{}'
+        _assert_eq "500" "${post_res[http_code]}" \
+            "_p2p_post_json parses HTTP 500"
+        _assert_eq "req-err-500" "${post_res[req_id]}" \
+            "_p2p_post_json parses X-Request-Id"
+        _assert_eq "boom" "${post_res[err_code]}" \
+            "_p2p_post_json extracts err_code"
+        _assert_eq "server exploded" "${post_res[err_msg]}" \
+            "_p2p_post_json extracts err_msg"
+        _assert_eq "${traps_before}" "${#_GCM_TRAP_ORDER[@]}" \
+            "_p2p_post_json disarms trap on HTTP 500"
+        if compgen -G "${post_tmp}/*" >/dev/null; then
+            die "_p2p_post_json leaked temp dir on HTTP 500"
+        fi
+    )
+
+    # 11c) Top-level _p2p_register_commit takes explicit positional args.
+    cm_cfg="${unit_dir}/cm-cfg"
+    cm_st="${unit_dir}/cm-st"
+    cm_stage="${unit_dir}/cm-stage"
+    cm_sync_st="${unit_dir}/cm-sync-st"
+    cm_sync_run="${unit_dir}/cm-sync-run"
+    create_directory "${cm_cfg}" "${cm_st}" "${cm_stage}" \
+        "${cm_sync_st}" "${cm_sync_run}"
+    printf 'stale-ep\n' >"${cm_st}/p2p_endpoint"
+    printf 'fake-priv-key\n' >"${cm_stage}/wg_p2p.key"
+    printf 'fake-pub-key\n' >"${cm_stage}/wg_p2p.pub"
+    cm_snap='{"schema_version":1,"revision":7,"dns":null,'
+    cm_snap+='"p2p_port":null,"peers":[]}'
+    env \
+        "GCM_SYNC_STATE_DIR=${cm_sync_st}" \
+        "GCM_SYNC_RUN_DIR=${cm_sync_run}" \
+        bash -euo pipefail -c '
+        source "$1/lib/p2p_lifecycle.sh"
+        declare -F _p2p_register_commit >/dev/null
+        systemctl() { return 1; }
+        _p2p_register_commit "$2" "$3" "$4" \
+            "https://ctrl.example.test" "unit-host" "198.19.240.9" \
+            "tok-unit-123" "$5" "7"
+    ' _ "${REPO_ROOT}" "${cm_cfg}" "${cm_st}" "${cm_stage}" "${cm_snap}"
+    _assert_eq "fake-priv-key" "$(<"${cm_cfg}/wg_p2p.key")" \
+        "_p2p_register_commit writes wg_p2p.key"
+    _assert_eq "fake-pub-key" "$(<"${cm_cfg}/wg_p2p.pub")" \
+        "_p2p_register_commit writes wg_p2p.pub"
+    _assert_eq "tok-unit-123" "$(<"${cm_cfg}/p2p.token")" \
+        "_p2p_register_commit writes p2p.token"
+    grep --fixed-strings --quiet "CONTROL_URL=https://ctrl.example.test" \
+        "${cm_cfg}/p2p.env" || die "_p2p_register_commit missing CONTROL_URL"
+    grep --fixed-strings --quiet "P2P_ASSIGNED_IP=198.19.240.9" \
+        "${cm_cfg}/p2p.env" || die "_p2p_register_commit missing assigned IP"
+    grep --fixed-strings --quiet "P2P_DEVICE_ID=unit-host" \
+        "${cm_cfg}/p2p.env" || die "_p2p_register_commit missing device ID"
+    [[ ! -e "${cm_st}/p2p_endpoint" ]] ||
+        die "_p2p_register_commit did not remove stale p2p_endpoint"
+    _assert_eq "7" "$(<"${cm_sync_st}/last_event_id")" \
+        "_p2p_register_commit seeds last_event_id"
+    _assert_eq "${cm_snap}" "$(<"${cm_sync_run}/peers.json")" \
+        "_p2p_register_commit seeds run peers.json"
 )
 
 printf 'All test_p2p_control.sh tests passed.\n'

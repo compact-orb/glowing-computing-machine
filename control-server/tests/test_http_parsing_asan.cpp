@@ -63,6 +63,77 @@ void test_depth_guard_and_parse_json_bounded() {
     CHECK(!gcm::parse_json_bounded("").has_value());
 }
 
+void test_parse_optional_device_id_body() {
+    gcm::ParsedOptionalDeviceBody out;
+
+    // Empty body allowed (e.g. /v1/unregister).
+    out.device_id = "stale";
+    out.json = nlohmann::json::object();
+    auto err = gcm::parse_optional_device_id_body("", true, &out);
+    CHECK(!err.has_value());
+    CHECK(!out.json.has_value());
+    CHECK(!out.device_id.has_value());
+
+    // Empty body disallowed (e.g. /v1/endpoint).
+    err = gcm::parse_optional_device_id_body("", false, &out);
+    CHECK(err.has_value());
+    CHECK(err->status == gcm::http::status::bad_request);
+    CHECK(err->code == "bad_request");
+    CHECK(err->message == "Body must be a bounded JSON object");
+    CHECK(!out.json.has_value());
+    CHECK(!out.device_id.has_value());
+
+    // Whitespace-only body is non-empty and rejected even when empty is allowed.
+    err = gcm::parse_optional_device_id_body("   ", true, &out);
+    CHECK(err.has_value());
+    CHECK(err->status == gcm::http::status::bad_request);
+    CHECK(err->code == "bad_request");
+
+    // Malformed, non-object, and too-deep JSON are rejected.
+    err = gcm::parse_optional_device_id_body("{bad", false, &out);
+    CHECK(err.has_value() && err->status == gcm::http::status::bad_request);
+    err = gcm::parse_optional_device_id_body("[1,2]", true, &out);
+    CHECK(err.has_value() && err->status == gcm::http::status::bad_request);
+    err = gcm::parse_optional_device_id_body(
+        make_nested_objects(gcm::kMaxJsonDepth + 1), false, &out);
+    CHECK(err.has_value() && err->status == gcm::http::status::bad_request);
+
+    // Valid object without device_id.
+    err = gcm::parse_optional_device_id_body(R"({"endpoint_port":51820})",
+                                             false, &out);
+    CHECK(!err.has_value());
+    CHECK(out.json.has_value());
+    CHECK((*out.json)["endpoint_port"] == 51820);
+    CHECK(!out.device_id.has_value());
+
+    // Valid object with null device_id treated as omitted.
+    err = gcm::parse_optional_device_id_body(R"({"device_id":null})", true,
+                                             &out);
+    CHECK(!err.has_value());
+    CHECK(out.json.has_value());
+    CHECK(!out.device_id.has_value());
+
+    // Valid object with string device_id.
+    err = gcm::parse_optional_device_id_body(R"({"device_id":"node-42"})",
+                                             false, &out);
+    CHECK(!err.has_value());
+    CHECK(out.json.has_value());
+    CHECK(out.device_id == "node-42");
+
+    // Non-string device_id is rejected.
+    for (const char *bad_body :
+         {R"({"device_id":123})", R"({"device_id":true})",
+          R"({"device_id":[]})", R"({"device_id":{}})"}) {
+        err = gcm::parse_optional_device_id_body(bad_body, true, &out);
+        CHECK(err.has_value());
+        CHECK(err->status == gcm::http::status::bad_request);
+        CHECK(err->code == "bad_request");
+        CHECK(err->message == "device_id must be a string");
+        CHECK(!out.json.has_value());
+        CHECK(!out.device_id.has_value());
+    }
+}
+
 void test_to_sv_and_strip_query() {
     gcm::beast::string_view bsv("hello-world", 11);
     std::string_view sv = gcm::to_sv(bsv);
@@ -569,6 +640,7 @@ void test_server_config_secret_helpers() {
 
 int main() {
     test_depth_guard_and_parse_json_bounded();
+    test_parse_optional_device_id_body();
     test_to_sv_and_strip_query();
     test_extract_bearer_token();
     test_parse_optional_port_int();

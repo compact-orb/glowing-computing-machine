@@ -2,32 +2,21 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
-REPO_ROOT="${_gcm_self%/*/*}"
-unset _gcm_self
-# shellcheck source=../lib/common.sh
-source "${REPO_ROOT}/lib/common.sh"
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
+# shellcheck source=./test_stubs.sh
+source "${REPO_ROOT}/tests/test_stubs.sh"
+
+test_require_tools curl jq openssl
+
+tmp_dir=""
+test_init_sandbox
+
 # shellcheck source=../lib/config.sh
 source "${REPO_ROOT}/lib/config.sh"
 # shellcheck source=../lib/windscribe_api.sh
 source "${REPO_ROOT}/lib/windscribe_api.sh"
 
-gcm_init_traps
-
-missing_tools=()
-for cmd in curl jq openssl; do
-    if ! command -v "${cmd}" >/dev/null 2>&1; then
-        missing_tools+=("${cmd}")
-    fi
-done
-if ((${#missing_tools[@]} > 0)); then
-    printf 'SKIP: test_windscribe_api.sh requires: %s\n' \
-        "${missing_tools[*]}" >&2
-    exit 77
-fi
-
-tmp_dir=""
-gcm_mktemp_dir tmp_dir
 port_file="${tmp_dir}/mock.port"
 mock_pid=""
 
@@ -57,15 +46,6 @@ export WS_API_BASE="http://127.0.0.1:${MOCK_PORT}"
 export WS_RETRY_SLEEP_SEC=0
 export GCM_FORCE_STDIN=1
 
-_assert_eq() {
-    local expected="$1" actual="$2" label="$3"
-    if [[ "${expected}" != "${actual}" ]]; then
-        printf 'FAIL [%s]: expected=%s actual=%s\n' \
-            "${label}" "${expected}" "${actual}" >&2
-        exit 1
-    fi
-}
-
 # 1. Test MyIp with Bearer 0 -> user_ip extraction.
 ip_res="$(ws_myip)"
 _assert_eq "203.0.113.55" "${ip_res}" "MyIp user_ip"
@@ -77,21 +57,7 @@ create_directory "${cfg_a}" "${st_a}"
 export WS_P2P_ENABLED=0
 config_set_defaults
 
-if ! command -v wg >/dev/null 2>&1; then
-    # Provide deterministic valid 32-byte keypair stub for keygen tests only.
-    fake_bin="${tmp_dir}/fake_wg"
-    create_directory "${fake_bin}"
-    cat >"${fake_bin}/wg" <<'SH'
-#!/usr/bin/env bash
-if [[ "$1" == "genkey" ]]; then
-    openssl rand -base64 32
-elif [[ "$1" == "pubkey" ]]; then
-    openssl rand -base64 32
-fi
-SH
-    set_permissions 0755 "${fake_bin}/wg"
-    PATH="${fake_bin}:${PATH}"
-fi
+stub_wg_keygen_fallback
 
 # shellcheck disable=SC2034
 GCM_DRY_RUN=0
@@ -792,17 +758,6 @@ _mock_count() {
         jq -r --arg p "${path}" '.counts[$p] // 0'
 }
 
-_now_ms() {
-    local now="${EPOCHREALTIME:-}"
-    if [[ "${now}" == *.* || "${now}" == *,* ]]; then
-        local sec="${now%%[.,]*}"
-        local frac="${now#*[.,]}000"
-        printf '%d\n' $((10#${sec} * 1000 + 10#${frac:0:3}))
-        return 0
-    fi
-    date +%s%3N
-}
-
 _start_extra_mock() {
     local pf="$1"
     local pid_var="$2"
@@ -1334,8 +1289,13 @@ if (ws_select_node "valid-sess-hash" "NO_SUCH_LOC" 1 0 "" \
     die "Expected missing match to fail"
 fi
 [[ ! -s "${reg_out}" ]] || die "Expected out_file to be empty on no match"
-[[ "$(<"${reg_err}")" == *"No eligible Windscribe WireGuard server"* ]] ||
-    die "Unexpected no-match error: $(<"${reg_err}")"
+reg_err_txt="$(<"${reg_err}")"
+[[ "${reg_err_txt}" == *"No eligible Windscribe WireGuard server"* ]] &&
+    [[ "${reg_err_txt}" == *"--location"* ]] &&
+    [[ "${reg_err_txt}" == *"WS_LOCATION"* ]] &&
+    [[ "${reg_err_txt}" == *"WS_P2P_LOCATION"* ]] &&
+    [[ "${reg_err_txt}" == *"apps.d/<name>.conf"* ]] ||
+    die "Unexpected no-match error: ${reg_err_txt}"
 
 # Strict dc_id type rejection when only string/null dc_id servers exist.
 create_directory "${reg_dir}/inv_str"
@@ -1550,7 +1510,7 @@ PY
         >"${san_cfg}/auth.env"
     ws_logout_session "${san_cfg}" 0 >/dev/null 2>"${err_f}"
     _assert_no_ctrl "${err_f}" \
-        "DELETE Session rejected (errorCode=999 , errtail)" \
+        "DELETE Session rejected (errorCode=999, errtail)" \
         "ws_logout_session HTTP 200 OSC sanitize"
 
     # Regression: derive_hashed_ip & ws_select_node sanitize rejected values.
@@ -1843,6 +1803,159 @@ fi
 if (config_validate_awg_params 0 "WS_AWG_" 4 40 70 $'bad\nline') \
     2>/dev/null; then
     die "config_validate_awg_params should reject non-printable I1"
+fi
+
+# 15. Stage helper unit tests (AWG, wg_link pre-mktemp, node validation).
+stage_dir="${tmp_dir}/stage_helpers"
+create_directory "${stage_dir}"
+
+# _ws_awg_normalize_params_json: keeps valid, drops non-printable with warning
+norm_raw="${stage_dir}/norm_raw.json"
+norm_out="${stage_dir}/norm_out.json"
+norm_err=""
+cat >"${norm_raw}" <<'JSON'
+{
+  "data": {
+    "params": [
+      {"id": "ok1", "title": "Good", "Jc": 4, "Jmin": 40, "Jmax": 70,
+       "S1": 15, "S2": 20, "H1": "100", "I1": "<t>"},
+      {"id": "bad1", "title": "BadI2", "Jc": 4, "Jmin": 40, "Jmax": 70,
+       "I2": "bad\nctrl"}
+    ]
+  }
+}
+JSON
+norm_warn="$(
+    _ws_awg_normalize_params_json "${norm_raw}" "${norm_out}" norm_err \
+        "${stage_dir}" 2>&1
+)"
+[[ "${norm_warn}" == *"Dropping AWG preset 'BadI2' (non-printable I2)."* ]] ||
+    die "_ws_awg_normalize_params_json did not warn on dropped preset"
+_assert_eq "1" "$(jq '.params | length' "${norm_out}")" \
+    "_ws_awg_normalize_params_json keeps only valid preset"
+_assert_eq "ok1" "$(jq -r '.params[0].id' "${norm_out}")" \
+    "_ws_awg_normalize_params_json preserves valid id"
+
+norm_empty="${stage_dir}/norm_empty.json"
+printf '{"data":{"params":[]}}\n' >"${norm_empty}"
+if _ws_awg_normalize_params_json "${norm_empty}" "${norm_out}" norm_err \
+    "${stage_dir}" 2>/dev/null; then
+    die "_ws_awg_normalize_params_json should reject empty params"
+fi
+_assert_eq "no valid AmneziaWG presets returned" "${norm_err}" \
+    "_ws_awg_normalize_params_json sets error on empty params"
+
+# _ws_awg_apply_env_overrides and _ws_awg_validate_merged_preset
+declare -A st_preset=(
+    [id]="p1" [title]="Stage"
+    [jc]="4" [jmin]="40" [jmax]="70"
+    [s1]="10" [s2]="20" [s3]="0" [s4]="0"
+    [h1]="100-200" [h2]="" [h3]="" [h4]=""
+    [i1]="<t>" [i2]="" [i3]="" [i4]="" [i5]=""
+)
+declare -a st_ovr=()
+WS_AWG_JC="9" WS_AWG_I3="<r 4>" \
+    _ws_awg_apply_env_overrides st_preset st_ovr
+_assert_eq "9" "${st_preset[jc]}" "override updates jc"
+_assert_eq "<r 4>" "${st_preset[i3]}" "override updates i3"
+_assert_eq $'WS_AWG_JC\nWS_AWG_I3' "${st_ovr[*]}" "override keys order"
+_ws_awg_validate_merged_preset st_preset
+
+if (
+    st_preset[s1]="1133"
+    _ws_awg_validate_merged_preset st_preset
+) 2>/dev/null; then
+    die "_ws_awg_validate_merged_preset should reject S1 > 1132"
+fi
+if (
+    st_preset[h2]="999-100"
+    _ws_awg_validate_merged_preset st_preset
+) 2>/dev/null; then
+    die "_ws_awg_validate_merged_preset should reject inverted H2 range"
+fi
+if (
+    # shellcheck disable=SC2034
+    declare -A empty_preset=(
+        [jc]="0" [jmin]="0" [jmax]="0"
+        [s1]="0" [s2]="0" [s3]="0" [s4]="0"
+        [h1]="" [h2]="" [h3]="" [h4]=""
+        [i1]="" [i2]="" [i3]="" [i4]="" [i5]=""
+    )
+    _ws_awg_validate_merged_preset empty_preset
+) 2>/dev/null; then
+    die "_ws_awg_validate_merged_preset should reject all-empty preset"
+fi
+
+# _awg_load_and_validate_params: pre-mktemp validation in isolation
+(
+    gcm_init_traps
+    # shellcheck source=../lib/wg_link.sh
+    source "${REPO_ROOT}/lib/wg_link.sh"
+    st_priv="${stage_dir}/priv.key"
+    st_psk="${stage_dir}/psk.key"
+    st_awg_json="${stage_dir}/awg_ok.json"
+    printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n' >"${st_priv}"
+    printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\n' >"${st_psk}"
+    printf '{"jc":4,"jmin":40,"jmax":70,"h1":"100-200","i1":"<t>"}\n' \
+        >"${st_awg_json}"
+
+    got_priv="" got_psk=""
+    declare -A got_awg=()
+    _awg_load_and_validate_params "ws-inet" "${st_priv}" "${st_psk}" \
+        "${st_awg_json}" got_priv got_psk got_awg
+    _assert_eq "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" "${got_priv}" \
+        "_awg_load_and_validate_params trims private key"
+    _assert_eq "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=" "${got_psk}" \
+        "_awg_load_and_validate_params trims preshared key"
+    _assert_eq "100-200" "${got_awg[h1]}" \
+        "_awg_load_and_validate_params populates awg map"
+
+    st_bad_priv="${stage_dir}/bad_priv.key"
+    printf 'not-a-valid-key\n' >"${st_bad_priv}"
+    if (_awg_load_and_validate_params "ws-inet" "${st_bad_priv}" "${st_psk}" \
+        "${st_awg_json}" got_priv got_psk got_awg) 2>/dev/null; then
+        die "_awg_load_and_validate_params should reject invalid private key"
+    fi
+
+    st_bad_awg="${stage_dir}/awg_bad_ascii.json"
+    printf '{"jc":4,"jmin":40,"jmax":70,"i1":"bad\\tval"}\n' >"${st_bad_awg}"
+    if (_awg_load_and_validate_params "ws-inet" "${st_priv}" "${st_psk}" \
+        "${st_bad_awg}" got_priv got_psk got_awg) 2>/dev/null; then
+        die "_awg_load_and_validate_params should reject non-printable I1"
+    fi
+)
+
+# _ws_validate_selected_node: valid fields and sanitized rejections
+_ws_validate_selected_node "us-east.windscribe.com" "198.51.100.10" \
+    "51820" "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=" "1"
+
+st_val_err="${stage_dir}/node_val.err"
+if (_ws_validate_selected_node $'bad\033[31mhost' "198.51.100.10" \
+    "51820" "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=" "1") \
+    2>"${st_val_err}"; then
+    die "_ws_validate_selected_node should reject invalid host"
+fi
+[[ "$(<"${st_val_err}")" != *$'\033'* ]] ||
+    die "_ws_validate_selected_node must sanitize ANSI escapes in host error"
+
+if (_ws_validate_selected_node "us-east.windscribe.com" "999.1.1.1" \
+    "51820" "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=" "1") \
+    2>/dev/null; then
+    die "_ws_validate_selected_node should reject invalid endpoint_ip"
+fi
+if (_ws_validate_selected_node "us-east.windscribe.com" "198.51.100.10" \
+    "70000" "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=" "1") \
+    2>/dev/null; then
+    die "_ws_validate_selected_node should reject invalid port"
+fi
+if (_ws_validate_selected_node "us-east.windscribe.com" "198.51.100.10" \
+    "51820" "not-base64" "1") 2>/dev/null; then
+    die "_ws_validate_selected_node should reject invalid wg_pubkey"
+fi
+if (_ws_validate_selected_node "us-east.windscribe.com" "198.51.100.10" \
+    "51820" "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=" "2") \
+    2>/dev/null; then
+    die "_ws_validate_selected_node should reject invalid srv_ipv6"
 fi
 
 printf 'All test_windscribe_api.sh tests passed.\n'

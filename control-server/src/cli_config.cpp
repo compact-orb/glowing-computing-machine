@@ -21,10 +21,6 @@
 namespace gcm {
 namespace {
 
-const char *lookup_env(const EnvLookup &env_lookup, const char *name) {
-    return env_lookup ? env_lookup(name) : std::getenv(name);
-}
-
 std::string format_one_decimal(double value) {
     std::ostringstream oss;
     oss.imbue(std::locale::classic());
@@ -206,6 +202,10 @@ const OptionSpec *find_option_spec(std::string_view key) {
 } // namespace
 
 const char *default_env_lookup(const char *name) { return std::getenv(name); }
+
+const char *lookup_env(const EnvLookup &env_lookup, const char *name) {
+    return env_lookup ? env_lookup(name) : std::getenv(name);
+}
 
 void print_usage(std::ostream &os, const char *prog) {
     os << "Usage: " << prog << " [OPTIONS]\n"

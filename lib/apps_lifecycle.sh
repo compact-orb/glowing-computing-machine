@@ -15,8 +15,12 @@ source "${GCM_LIB_DIR}/ws_provision.sh"
 source "${GCM_LIB_DIR}/apps_nft.sh"
 
 _app_login() {
-    local name="$1" force_init=0 username=""
-    shift
+    local name="${1:-}" force_init=0 username=""
+    shift || true
+    if [[ "${name}" == -h || "${name}" == --help || "${name}" == help ]]; then
+        printf 'Usage: gcm app login <name> [options]\n'
+        return 0
+    fi
     _app_validate_name "${name}"
     cli_reset
     cli_set_help "Usage: gcm app login <name> [options]"

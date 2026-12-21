@@ -320,6 +320,12 @@ gcm_cmd_app() {
         _app_logout "$@"
         ;;
     status)
+        if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ||
+            "${1:-}" == "help" ]]; then
+            printf 'Usage: gcm app status\n'
+            return 0
+        fi
+        (($# == 0)) || die "Usage: gcm app status"
         _app_status
         ;;
     up)

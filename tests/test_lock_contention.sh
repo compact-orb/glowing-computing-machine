@@ -2,42 +2,18 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
-REPO_ROOT="${_gcm_self%/*/*}"
-unset _gcm_self
-# shellcheck source=../lib/common.sh
-source "${REPO_ROOT}/lib/common.sh"
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
+# shellcheck source=./test_stubs.sh
+source "${REPO_ROOT}/tests/test_stubs.sh"
 
-gcm_init_traps
-
-missing_tools=()
-for cmd in curl flock jq openssl python3; do
-    if ! command -v "${cmd}" >/dev/null 2>&1; then
-        missing_tools+=("${cmd}")
-    fi
-done
-if ((${#missing_tools[@]} > 0)); then
-    printf 'SKIP: test_lock_contention.sh requires: %s\n' \
-        "${missing_tools[*]}" >&2
-    exit 77
-fi
+test_require_tools curl flock jq openssl python3
 
 tmp_dir=""
-gcm_mktemp_dir tmp_dir
+test_init_sandbox
 
 # Provide deterministic wg stub when wireguard-tools is not installed.
-if ! command -v wg >/dev/null 2>&1; then
-    fake_wg="${tmp_dir}/fake_bin"
-    create_directory "${fake_wg}"
-    cat >"${fake_wg}/wg" <<'SH'
-#!/usr/bin/env bash
-if [[ "$1" == "genkey" || "$1" == "pubkey" ]]; then
-    openssl rand -base64 32
-fi
-SH
-    set_permissions 0755 "${fake_wg}/wg"
-    export PATH="${fake_wg}:${PATH}"
-fi
+stub_wg_keygen_fallback
 
 # Start mock Windscribe API server.
 ws_port_file="${tmp_dir}/ws.port"
@@ -70,26 +46,6 @@ WS_PORT_NUM="$(<"${ws_port_file}")"
 export WS_API_BASE="http://127.0.0.1:${WS_PORT_NUM}"
 export WS_RETRY_SLEEP_SEC=0
 export GCM_FORCE_STDIN=1
-
-_now_ms() {
-    local now="${EPOCHREALTIME:-}"
-    if [[ "${now}" == *.* || "${now}" == *,* ]]; then
-        local sec="${now%%[.,]*}"
-        local frac="${now#*[.,]}000"
-        printf '%d\n' $((10#${sec} * 1000 + 10#${frac:0:3}))
-        return 0
-    fi
-    date +%s%3N
-}
-
-_assert_eq() {
-    local expected="$1" actual="$2" label="$3"
-    if [[ "${expected}" != "${actual}" ]]; then
-        printf 'FAIL [%s]: expected=%s actual=%s\n' \
-            "${label}" "${expected}" "${actual}" >&2
-        exit 1
-    fi
-}
 
 _mode_of() {
     stat --format='%a' "$1"

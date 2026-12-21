@@ -2,87 +2,31 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
-REPO_ROOT="${_gcm_self%/*/*}"
-unset _gcm_self
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
+# shellcheck source=./test_stubs.sh
+source "${REPO_ROOT}/tests/test_stubs.sh"
 
-# shellcheck source=../lib/common.sh
-source "${REPO_ROOT}/lib/common.sh"
-gcm_init_traps
+test_require_tools jq
 
-real_jq="$(command -v jq || true)"
-if [[ -z "${real_jq}" ]]; then
-    printf 'SKIP: test_status_doctor_jq.sh requires: jq\n' >&2
-    exit 77
-fi
+real_jq="$(command -v jq)"
 
-tmp_dir=""
-gcm_mktemp_dir tmp_dir
+tmp_dir="" stub_bin=""
+test_init_sandbox
 
-stub_bin="${tmp_dir}/bin"
 jq_log="${tmp_dir}/jq_calls.log"
-create_directory "${stub_bin}"
-
-export REAL_JQ="${real_jq}"
 export MOCK_JQ_LOG="${jq_log}"
 export GCM_DRY_RUN=1
 export GCM_SKIP_RESOLVECTL=0
-export GCM_CONFIG_DIR="${tmp_dir}/cfg"
-export GCM_STATE_DIR="${tmp_dir}/state"
-create_directory "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}"
 
-cat >"${stub_bin}/jq" <<'EOF'
-#!/usr/bin/env bash
-printf 'jq\n' >>"${MOCK_JQ_LOG}"
-exec "${REAL_JQ}" "$@"
-EOF
-
-cat >"${stub_bin}/ip" <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-
-cat >"${stub_bin}/nft" <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-
-cat >"${stub_bin}/resolvectl" <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-
-cat >"${stub_bin}/awg" <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-
-chmod 0755 "${stub_bin}/jq" "${stub_bin}/ip" "${stub_bin}/nft" \
-    "${stub_bin}/resolvectl" "${stub_bin}/awg"
+stub_passthrough_log jq "${real_jq}" MOCK_JQ_LOG name
+stub_noop ip nft resolvectl awg
 export PATH="${stub_bin}:${PATH}"
 
 # shellcheck source=../lib/config.sh
 source "${REPO_ROOT}/lib/config.sh"
 # shellcheck source=../lib/status_doctor.sh
 source "${REPO_ROOT}/lib/status_doctor.sh"
-
-_assert_eq() {
-    local expected="$1" actual="$2" label="$3"
-    if [[ "${expected}" != "${actual}" ]]; then
-        printf 'FAIL [%s]: expected=%s actual=%s\n' \
-            "${label}" "${expected}" "${actual}" >&2
-        exit 1
-    fi
-}
-
-_assert_contains() {
-    local haystack="$1" needle="$2" label="$3"
-    if [[ "${haystack}" != *"${needle}"* ]]; then
-        printf 'FAIL [%s]: missing substring %q\n' \
-            "${label}" "${needle}" >&2
-        exit 1
-    fi
-}
 
 _reset_jq_count() {
     : >"${jq_log}"
@@ -433,5 +377,80 @@ _assert_eq "51900" \
 _assert_eq "203.0.113.5:51900" \
     "$("${real_jq}" -r '.direct_wan.endpoint' <<<"${status_fb}")" \
     "direct_wan reads p2p_endpoint fixture"
+
+# === Test 8: Direct stage helper unit tests (zero jq spawns) ===
+_reset_jq_count
+# shellcheck disable=SC2034
+declare -A st_ok=(
+    [p2p_mode]="full_tunnel"
+    [ws_protocol]="amneziawg"
+    [ws_inet_enabled]="true"
+    [ws_inet_up]="true"
+    [ws_inet_kind]="amneziawg"
+    [ws_p2p_up]="true"
+    [ws_p2p_kind]="amneziawg"
+    [wg_p2p_up]="true"
+    [awg_module_loaded]="true"
+    [fw_table_present]="true"
+    [fw_api_ips_count]="0"
+    [fw_rule_count]="9"
+    [fw_has_pref600]="true"
+    [dns_stub_ok]="true"
+    [dns_ws_inet]="DNS Servers: 127.0.0.53"
+    [sync_status]="ok"
+    [sync_http_code]="200"
+    [direct_port]="0"
+    [direct_endpoint]=""
+    [wg_p2p_port]="51822"
+)
+_doctor_check_awg_runtime st_ok
+_doctor_check_full_tunnel st_ok
+_doctor_check_sync_and_dns st_ok
+_assert_eq 0 "$(_jq_count)" "direct doctor helpers spawn zero jq"
+
+st_bad_awg_rc=0
+st_ok[awg_module_loaded]="false"
+st_bad_awg_err="$(_doctor_check_awg_runtime st_ok 2>&1)" || st_bad_awg_rc=$?
+_assert_eq 1 "${st_bad_awg_rc}" "awg runtime fails when module unloaded"
+_assert_contains "${st_bad_awg_err}" "amneziawg kernel module is not loaded." \
+    "awg runtime logs unloaded module"
+st_ok[awg_module_loaded]="true"
+
+st_bad_ft_rc=0
+st_ok[fw_has_pref600]="false"
+st_bad_ft_err="$(_doctor_check_full_tunnel st_ok 2>&1)" || st_bad_ft_rc=$?
+_assert_eq 1 "${st_bad_ft_rc}" "full tunnel fails without pref 600"
+_assert_contains "${st_bad_ft_err}" \
+    "Catch-all policy rule pref 600 is absent;" \
+    "full tunnel logs missing pref 600"
+
+# shellcheck disable=SC2034
+declare -A st_p2p=(
+    [p2p_mode]="ws_p2p_only"
+    [ws_protocol]="amneziawg"
+    [ws_inet_up]="false"
+    [ws_p2p_up]="true"
+    [ws_p2p_kind]="wireguard"
+    [wg_p2p_up]="true"
+    [fw_rule_count]="2"
+    [direct_port]="0"
+    [direct_endpoint]=""
+    [wg_p2p_port]="0"
+)
+st_bad_p2p_rc=0
+st_bad_p2p_err="$(_doctor_check_p2p_only st_p2p 2>&1)" || st_bad_p2p_rc=$?
+_assert_eq 1 "${st_bad_p2p_rc}" "ws_p2p_only fails on wrong ws-p2p awg kind"
+_assert_contains "${st_bad_p2p_err}" \
+    "ws-p2p link kind is 'wireguard', expected amneziawg." \
+    "ws_p2p_only reports wrong kind"
+
+st_sync_rc=0
+st_ok[sync_status]="backoff"
+# shellcheck disable=SC2034
+st_ok[sync_http_code]="503"
+st_sync_err="$(_doctor_check_sync_and_dns st_ok 2>&1)" || st_sync_rc=$?
+_assert_eq 0 "${st_sync_rc}" "backoff status warns without failing"
+_assert_contains "${st_sync_err}" "gcm-sync is in backoff (HTTP 503)." \
+    "sync helper logs backoff warning"
 
 printf 'PASS: status_doctor.sh jq consolidation tests verified.\n'

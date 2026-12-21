@@ -44,7 +44,7 @@ _cmd_locations() {
     cli_reset
     cli_set_help "Usage: gcm locations [options]"
     cli_define_option "loc_filter" "-l|--location" \
-        "Filter by CC, city, nick, host, or IP" 0 ""
+        "Filter by CC, IATA, city, nick, host, or IP" 0 ""
     cli_define_flag "require_p2p" "-p|--p2p" \
         "Show only datacenters supporting P2P traffic" 0
     cli_parse "$@"

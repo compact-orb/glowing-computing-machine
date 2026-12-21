@@ -158,33 +158,18 @@ _ws_query_inventory() {
         ${jq_tail}"
 }
 
-ws_select_node() {
-    local session_hash="${1:?missing session hash}"
-    local location_filter="${2:-}"
-    local require_p2p="${3:-0}"
-    local is_prem="${4:-0}"
-    local port_override="${5:-}"
-    local out_file="${6:?missing out file}"
-    local inv_dir="${7:-}"
-    local login_cmd="${8:-gcm login}"
+_ws_run_node_selection() {
+    local _rns_pmap="${1:?missing portmap json}"
+    local _rns_locs="${2:?missing locs json}"
+    local _rns_srvs="${3:?missing srvs json}"
+    local _rns_loc_f="${4:-}"
+    local _rns_req_p2p="${5:-0}"
+    local _rns_is_prem="${6:-0}"
+    local _rns_port_ovr="${7:-}"
+    local -n _rns_out="${8:?missing out map}"
+    _rns_out=()
 
-    local tmp_dir="" tmp_trap="" pmap_f="" locs_f="" srvs_f=""
-    if [[ -n "${inv_dir}" ]]; then
-        pmap_f="${inv_dir}/portmap.json"
-        locs_f="${inv_dir}/locs.json"
-        srvs_f="${inv_dir}/srvs.json"
-        [[ -r "${pmap_f}" && -r "${locs_f}" && -r "${srvs_f}" ]] ||
-            die "Pre-fetched inventory directory missing required JSON files."
-    else
-        gcm_mktemp_dir tmp_dir tmp_trap
-        pmap_f="${tmp_dir}/portmap.json"
-        locs_f="${tmp_dir}/locs.json"
-        srvs_f="${tmp_dir}/srvs.json"
-        _ws_fetch_inventory "${session_hash}" "${pmap_f}" "${locs_f}" \
-            "${srvs_f}" "${login_cmd}"
-    fi
-
-    local sel_tail='
+    local _rns_tail='
         (if $port_ovr != "" then ($port_ovr | tonumber? // $port_ovr)
          else ($wg.ports[0] | tonumber? // .) end) as $port |
         (reduce (
@@ -220,31 +205,46 @@ ws_select_node() {
         end
     '
 
-    local sel_ip="" sel_port="" sel_pub="" sel_host="" sel_sv6="" node_json=""
-    local jq_ok=0 sel_rc=0
-    : >"${out_file}"
+    local _rns_host="" _rns_ip="" _rns_port="" _rns_pub=""
+    local _rns_sv6="" _rns_json="" _rns_ok=0 _rns_rc=0
     if {
-        IFS= read -r -d '' sel_host &&
-            IFS= read -r -d '' sel_ip &&
-            IFS= read -r -d '' sel_port &&
-            IFS= read -r -d '' sel_pub &&
-            IFS= read -r -d '' sel_sv6 &&
-            IFS= read -r -d '' node_json
+        IFS= read -r -d '' _rns_host &&
+            IFS= read -r -d '' _rns_ip &&
+            IFS= read -r -d '' _rns_port &&
+            IFS= read -r -d '' _rns_pub &&
+            IFS= read -r -d '' _rns_sv6 &&
+            IFS= read -r -d '' _rns_json
     } < <(
-        _ws_query_inventory "-rj" "${pmap_f}" "${locs_f}" "${srvs_f}" \
-            "${location_filter}" "${require_p2p}" "${is_prem}" "${sel_tail}" \
-            --arg port_ovr "${port_override}"
+        _ws_query_inventory "-rj" "${_rns_pmap}" "${_rns_locs}" \
+            "${_rns_srvs}" "${_rns_loc_f}" "${_rns_req_p2p}" \
+            "${_rns_is_prem}" "${_rns_tail}" \
+            --arg port_ovr "${_rns_port_ovr}"
     ); then
-        jq_ok=1
+        _rns_ok=1
     fi
-    wait "$!" || sel_rc=$?
-    ((sel_rc == 0)) || return "${sel_rc}"
+    wait "$!" || _rns_rc=$?
+    ((_rns_rc == 0)) || return "${_rns_rc}"
 
-    if ((jq_ok == 0)) || [[ -z "${node_json}" ]]; then
+    if ((_rns_ok == 0)) || [[ -z "${_rns_json}" ]]; then
         die "No eligible Windscribe WireGuard server matched filter;" \
-            "check WS_LOCATION or WS_P2P_LOCATION."
+            "check --location, WS_LOCATION, WS_P2P_LOCATION," \
+            "or apps.d/<name>.conf."
     fi
-    printf '%s\n' "${node_json}" >"${out_file}"
+    _rns_out["host"]="${_rns_host}"
+    _rns_out["ip"]="${_rns_ip}"
+    _rns_out["port"]="${_rns_port}"
+    _rns_out["pub"]="${_rns_pub}"
+    _rns_out["sv6"]="${_rns_sv6}"
+    _rns_out["json"]="${_rns_json}"
+}
+
+_ws_validate_selected_node() {
+    local sel_host="${1:-}"
+    local sel_ip="${2:-}"
+    local sel_port="${3:-}"
+    local sel_pub="${4:-}"
+    local sel_sv6="${5:-}"
+
     [[ "${sel_host}" =~ ^[A-Za-z0-9._-]+$ ]] ||
         die "Invalid server host from API:" \
             "$(sanitize_log_value "${sel_host}")"
@@ -256,6 +256,42 @@ ws_select_node() {
     is_valid_b64_key "${sel_pub}" || die "Invalid wg_pubkey from API."
     [[ "${sel_sv6}" =~ ^[01]$ ]] ||
         die "Invalid srv_ipv6 from API: $(sanitize_log_value "${sel_sv6}")"
+}
+
+ws_select_node() {
+    local session_hash="${1:?missing session hash}"
+    local location_filter="${2:-}"
+    local require_p2p="${3:-0}"
+    local is_prem="${4:-0}"
+    local port_override="${5:-}"
+    local out_file="${6:?missing out file}"
+    local inv_dir="${7:-}"
+    local login_cmd="${8:-gcm login}"
+
+    local tmp_dir="" tmp_trap="" pmap_f="" locs_f="" srvs_f=""
+    if [[ -n "${inv_dir}" ]]; then
+        pmap_f="${inv_dir}/portmap.json"
+        locs_f="${inv_dir}/locs.json"
+        srvs_f="${inv_dir}/srvs.json"
+        [[ -r "${pmap_f}" && -r "${locs_f}" && -r "${srvs_f}" ]] ||
+            die "Pre-fetched inventory directory missing required JSON files."
+    else
+        gcm_mktemp_dir tmp_dir tmp_trap
+        pmap_f="${tmp_dir}/portmap.json"
+        locs_f="${tmp_dir}/locs.json"
+        srvs_f="${tmp_dir}/srvs.json"
+        _ws_fetch_inventory "${session_hash}" "${pmap_f}" "${locs_f}" \
+            "${srvs_f}" "${login_cmd}"
+    fi
+
+    : >"${out_file}"
+    local -A sel=()
+    _ws_run_node_selection "${pmap_f}" "${locs_f}" "${srvs_f}" \
+        "${location_filter}" "${require_p2p}" "${is_prem}" \
+        "${port_override}" sel
+    printf '%s\n' "${sel[json]}" >"${out_file}"
+    _ws_validate_selected_node "${sel[host]}" "${sel[ip]}" "${sel[port]}" \
+        "${sel[pub]}" "${sel[sv6]}"
     if [[ -n "${tmp_dir}" ]]; then
         force_remove "${tmp_dir}"
         gcm_disarm_trap "${tmp_trap}"

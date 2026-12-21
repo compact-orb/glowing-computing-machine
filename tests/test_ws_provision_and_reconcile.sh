@@ -2,18 +2,8 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
-REPO_ROOT="${_gcm_self%/*/*}"
-unset _gcm_self
-
-assert_eq() {
-    local expected="$1" actual="$2" msg="$3"
-    if [[ "${expected}" != "${actual}" ]]; then
-        printf 'FAIL [%s]: expected=%q actual=%q\n' \
-            "${msg}" "${expected}" "${actual}" >&2
-        exit 1
-    fi
-}
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 
 assert_unset() {
     local var="$1" msg="$2"
@@ -34,11 +24,11 @@ assert_unset() {
     # shellcheck source=../lib/wg_link.sh
     source "${REPO_ROOT}/lib/wg_link.sh"
 
-    assert_eq "" "${_GCM_APPS_PF_LOADED:-}" \
+    _assert_eq "" "${_GCM_APPS_PF_LOADED:-}" \
         "wg_link.sh must not source apps_pf.sh"
-    assert_eq "" "${_GCM_WG_RECOVER_LOADED:-}" \
+    _assert_eq "" "${_GCM_WG_RECOVER_LOADED:-}" \
         "wg_link.sh must not source wg_recover.sh"
-    assert_eq "" "${_GCM_RECONCILER_LOADED:-}" \
+    _assert_eq "" "${_GCM_RECONCILER_LOADED:-}" \
         "wg_link.sh must not source reconciler.sh"
     assert_unset "_GCM_RECOVER_CTX" \
         "wg_link.sh must not define _GCM_RECOVER_CTX"
@@ -46,25 +36,25 @@ assert_unset() {
     # shellcheck source=../lib/apps_nft.sh
     source "${REPO_ROOT}/lib/apps_nft.sh"
 
-    assert_eq "1" "${_GCM_APPS_STATE_LOADED:-}" "apps_state.sh loaded"
-    assert_eq "1" "${_GCM_APPS_NFT_LOADED:-}" "apps_nft.sh loaded"
-    assert_eq "" "${_GCM_WS_PROVISION_LOADED:-}" \
+    _assert_eq "1" "${_GCM_APPS_STATE_LOADED:-}" "apps_state.sh loaded"
+    _assert_eq "1" "${_GCM_APPS_NFT_LOADED:-}" "apps_nft.sh loaded"
+    _assert_eq "" "${_GCM_WS_PROVISION_LOADED:-}" \
         "apps_nft.sh must not source ws_provision.sh"
-    assert_eq "" "${_GCM_WG_RECOVER_LOADED:-}" \
+    _assert_eq "" "${_GCM_WG_RECOVER_LOADED:-}" \
         "apps_nft.sh must not source wg_recover.sh"
-    assert_eq "" "${_GCM_APPS_LIFECYCLE_LOADED:-}" \
+    _assert_eq "" "${_GCM_APPS_LIFECYCLE_LOADED:-}" \
         "apps_nft.sh must not source apps_lifecycle.sh"
-    assert_eq "" "${_GCM_APPS_OPS_LOADED:-}" \
+    _assert_eq "" "${_GCM_APPS_OPS_LOADED:-}" \
         "apps_nft.sh must not source apps_ops.sh"
-    assert_eq "" "${_GCM_APPS_PF_LOADED:-}" \
+    _assert_eq "" "${_GCM_APPS_PF_LOADED:-}" \
         "apps_nft.sh must not source apps_pf.sh"
 
     # shellcheck source=../lib/ws_provision.sh
     source "${REPO_ROOT}/lib/ws_provision.sh"
 
-    assert_eq "" "${_GCM_APPS_PF_LOADED:-}" \
+    _assert_eq "" "${_GCM_APPS_PF_LOADED:-}" \
         "ws_provision.sh must not source apps_pf.sh"
-    assert_eq "" "${_GCM_WG_RECOVER_LOADED:-}" \
+    _assert_eq "" "${_GCM_WG_RECOVER_LOADED:-}" \
         "ws_provision.sh must not source wg_recover.sh"
     assert_unset "_GCM_RECOVER_CTX" \
         "ws_provision.sh must not define _GCM_RECOVER_CTX"
@@ -72,10 +62,10 @@ assert_unset() {
     # shellcheck source=../lib/apps_pf.sh
     source "${REPO_ROOT}/lib/apps_pf.sh"
 
-    assert_eq "1" "${_GCM_APPS_PF_LOADED:-}" "apps_pf.sh loaded"
-    assert_eq "" "${_GCM_WG_RECOVER_LOADED:-}" \
+    _assert_eq "1" "${_GCM_APPS_PF_LOADED:-}" "apps_pf.sh loaded"
+    _assert_eq "" "${_GCM_WG_RECOVER_LOADED:-}" \
         "apps_pf.sh must not source wg_recover.sh"
-    assert_eq "" "${_GCM_RECONCILER_LOADED:-}" \
+    _assert_eq "" "${_GCM_RECONCILER_LOADED:-}" \
         "apps_pf.sh must not source reconciler.sh"
     assert_unset "_GCM_RECOVER_CTX" \
         "apps_pf.sh must not define _GCM_RECOVER_CTX"
@@ -135,15 +125,15 @@ EOF
     declare -A prov=()
     ws_provision_parse_tunnel prov "${node_f}" "${init_f}" "${pub}" \
         "0x51801" "" 1 "any" "inet"
-    assert_eq "198.51.100.10" "${prov[ep_ip]}" "inet ep_ip"
-    assert_eq "443" "${prov[ep_port]}" "inet ep_port"
-    assert_eq "${peer}" "${prov[peer_key]}" "inet peer_key"
-    assert_eq "${psk}" "${prov[psk]}" "inet psk"
-    assert_eq "10.255.255.2" "${prov[dns]}" "inet first dns"
-    assert_eq "1" "${prov[effective_v6]}" "inet effective_v6"
-    assert_eq "0.0.0.0/0, ::/0" "${prov[allowed_ips]}" "inet allowed_ips"
-    assert_eq "1420" "${prov[outer_mtu]}" "inet outer_mtu"
-    assert_eq "0" "${prov[awg_s4]}" "inet awg_s4"
+    _assert_eq "198.51.100.10" "${prov[ep_ip]}" "inet ep_ip"
+    _assert_eq "443" "${prov[ep_port]}" "inet ep_port"
+    _assert_eq "${peer}" "${prov[peer_key]}" "inet peer_key"
+    _assert_eq "${psk}" "${prov[psk]}" "inet psk"
+    _assert_eq "10.255.255.2" "${prov[dns]}" "inet first dns"
+    _assert_eq "1" "${prov[effective_v6]}" "inet effective_v6"
+    _assert_eq "0.0.0.0/0, ::/0" "${prov[allowed_ips]}" "inet allowed_ips"
+    _assert_eq "1420" "${prov[outer_mtu]}" "inet outer_mtu"
+    _assert_eq "0" "${prov[awg_s4]}" "inet awg_s4"
     [[ "${prov[ip_v4]}" == 100.64.* ]] || {
         printf 'FAIL [inet ip_v4]: %s\n' "${prov[ip_v4]}" >&2
         exit 1
@@ -158,27 +148,27 @@ EOF
     prov=()
     ws_provision_parse_tunnel prov "${node_f}" "${init_f}" "${pub}" \
         "0x51801" "${awg_f}" 1 "any" "inet" 2>/dev/null
-    assert_eq "1220" "${prov[outer_mtu]}" "awg outer_mtu with s4=200"
-    assert_eq "200" "${prov[awg_s4]}" "awg s4=200"
-    assert_eq "0" "${prov[effective_v6]}" "awg disables v6 when mtu < 1280"
-    assert_eq "" "${prov[ip_v6]}" "awg clears ip_v6 when mtu < 1280"
-    assert_eq "0.0.0.0/0" "${prov[allowed_ips]}" "awg allowed_ips v4 only"
+    _assert_eq "1220" "${prov[outer_mtu]}" "awg outer_mtu with s4=200"
+    _assert_eq "200" "${prov[awg_s4]}" "awg s4=200"
+    _assert_eq "0" "${prov[effective_v6]}" "awg disables v6 when mtu < 1280"
+    _assert_eq "" "${prov[ip_v6]}" "awg clears ip_v6 when mtu < 1280"
+    _assert_eq "0.0.0.0/0" "${prov[allowed_ips]}" "awg allowed_ips v4 only"
 
     # 2c) ws-p2p: IPv4-only, no DNS validation, uses s4=200.
     prov=()
     ws_provision_parse_tunnel prov "${node_f}" "${init_f}" "${pub}" \
         "0x51802" "${awg_f}" 0 "none" "p2p"
-    assert_eq "1220" "${prov[outer_mtu]}" "ws-p2p outer_mtu"
-    assert_eq "0" "${prov[effective_v6]}" "ws-p2p no v6"
-    assert_eq "" "${prov[dns]}" "ws-p2p dns skipped"
+    _assert_eq "1220" "${prov[outer_mtu]}" "ws-p2p outer_mtu"
+    _assert_eq "0" "${prov[effective_v6]}" "ws-p2p no v6"
+    _assert_eq "" "${prov[dns]}" "ws-p2p dns skipped"
 
     # 2d) ws-pf (app): IPv4-only DNS validation rejects IPv6 DNS.
     WS_PROTOCOL="wireguard"
     prov=()
     ws_provision_parse_tunnel prov "${node_f}" "${init_f}" "${pub}" \
         "0x51811" "" 0 "ipv4" "app 'demo'"
-    assert_eq "10.255.255.2" "${prov[dns]}" "ws-pf ipv4 dns"
-    assert_eq "1420" "${prov[outer_mtu]}" "ws-pf outer_mtu"
+    _assert_eq "10.255.255.2" "${prov[dns]}" "ws-pf ipv4 dns"
+    _assert_eq "1420" "${prov[outer_mtu]}" "ws-pf outer_mtu"
 
     init_v6dns="${tmp_dir}/init_v6dns.json"
     cat >"${init_v6dns}" <<EOF
@@ -258,17 +248,17 @@ EOF
     )
     : >"${call_log}"
     ws_provision_fetch_tunnel req1
-    assert_eq "${tmp_dir}/next_awg.json" "${req1[awg_json]}" \
+    _assert_eq "${tmp_dir}/next_awg.json" "${req1[awg_json]}" \
         "fresh awg_json path"
-    assert_eq "1" "$(grep -c '^awg_preflight$' "${call_log}")" \
+    _assert_eq "1" "$(grep -c '^awg_preflight$' "${call_log}")" \
         "fresh calls _awg_preflight"
-    assert_eq "1" \
+    _assert_eq "1" \
         "$(grep -c "^prefetch|${tmp_dir}/inv1|${tmp_dir}/init1.json|99999$" \
             "${call_log}")" "fresh calls ws_prefetch_tunnel_api with extra pid"
-    assert_eq "1" \
+    _assert_eq "1" \
         "$(grep -c "^select_node|US|0|${tmp_dir}/inv1$" "${call_log}")" \
         "fresh calls ws_select_node"
-    assert_eq "1" \
+    _assert_eq "1" \
         "$(grep -c "^resolve_awg|preset-1|${tmp_dir}/next_awg.json$" \
             "${call_log}")" "fresh calls ws_resolve_awg_preset"
 
@@ -293,15 +283,15 @@ EOF
         [pre_init]="${tmp_dir}/pre_init.json"
     )
     ws_provision_fetch_tunnel req2
-    assert_eq "0" "$(grep -c '^awg_preflight$' "${call_log}")" \
+    _assert_eq "0" "$(grep -c '^awg_preflight$' "${call_log}")" \
         "reuse skips _awg_preflight when awg_json readable"
-    assert_eq "0" "$(grep -c '^prefetch|' "${call_log}")" \
+    _assert_eq "0" "$(grep -c '^prefetch|' "${call_log}")" \
         "reuse skips ws_prefetch_tunnel_api"
-    assert_eq "0" "$(grep -c '^wg_init|' "${call_log}")" \
+    _assert_eq "0" "$(grep -c '^wg_init|' "${call_log}")" \
         "reuse with pre_init skips ws_wg_init"
-    assert_eq '{"pre":true}' "$(<"${tmp_dir}/init2.json")" \
+    _assert_eq '{"pre":true}' "$(<"${tmp_dir}/init2.json")" \
         "reuse copies pre_init to init_out"
-    assert_eq "1" \
+    _assert_eq "1" \
         "$(grep -c "^select_node|CA|1|${tmp_dir}/inv1$" "${call_log}")" \
         "reuse calls ws_select_node with inv_dir"
 )
@@ -340,7 +330,7 @@ EOF
     # 4a) _reconcile_check_p2p_collision: non-overlapping passes, no link del.
     : >"${ops_log}"
     _reconcile_check_p2p_collision "198.19.240.0/24" "100.64.0.0/16"
-    assert_eq "0" "$(grep -c 'ip|link del wg-p2p' "${ops_log}")" \
+    _assert_eq "0" "$(grep -c 'ip|link del wg-p2p' "${ops_log}")" \
         "no collision does not delete wg-p2p"
 
     # 4b) _reconcile_check_p2p_collision: overlapping deletes wg-p2p.
@@ -348,8 +338,8 @@ EOF
     rc=0
     _reconcile_check_p2p_collision "198.19.240.0/24" "198.19.0.0/16" \
         2>/dev/null || rc=$?
-    assert_eq "1" "${rc}" "collision returns 1"
-    assert_eq "1" "$(grep -c '^ip|link del wg-p2p$' "${ops_log}")" \
+    _assert_eq "1" "${rc}" "collision returns 1"
+    _assert_eq "1" "$(grep -c '^ip|link del wg-p2p$' "${ops_log}")" \
         "collision deletes wg-p2p fail-closed"
 
     # 4c) _reconcile_delta_sync_wg_p2p: missing wg-p2p sets reinit=1.
@@ -359,8 +349,8 @@ EOF
     declare -a sync_q=()
     _reconcile_delta_sync_wg_p2p "direct_wan" "${cfg_dir}" "${state_dir}" \
         "${peers_f}" sync_q 0 reinit_flag
-    assert_eq "1" "${reinit_flag}" "missing wg-p2p sets reinit=1"
-    assert_eq "0" "${#sync_q[@]}" "missing wg-p2p does not queue sync"
+    _assert_eq "1" "${reinit_flag}" "missing wg-p2p sets reinit=1"
+    _assert_eq "0" "${#sync_q[@]}" "missing wg-p2p does not queue sync"
 
     # 4d) _reconcile_delta_sync_wg_p2p across all three modes when link up.
     _wg_link_exists() { return 0; }
@@ -385,31 +375,31 @@ EOF
     sync_q=()
     _reconcile_delta_sync_wg_p2p "direct_wan" "${cfg_dir}" "${state_dir}" \
         "${peers_f}" sync_q 1 reinit_flag
-    assert_eq "0" "${reinit_flag}" "direct_wan reinit=0"
-    assert_eq "1" "$(grep -c '^apply_peers|wg-p2p|51999$' "${ops_log}")" \
+    _assert_eq "0" "${reinit_flag}" "direct_wan reinit=0"
+    _assert_eq "1" "$(grep -c '^apply_peers|wg-p2p|51999$' "${ops_log}")" \
         "direct_wan applies peers with direct port"
-    assert_eq "1" "$(grep -c '^ip|link set wg-p2p mtu 1380$' "${ops_log}")" \
+    _assert_eq "1" "$(grep -c '^ip|link set wg-p2p mtu 1380$' "${ops_log}")" \
         "direct_wan updates wg-p2p mtu"
-    assert_eq "1" "$(grep -c '^dns_apply|wg-p2p$' "${ops_log}")" \
+    _assert_eq "1" "$(grep -c '^dns_apply|wg-p2p$' "${ops_log}")" \
         "direct_wan applies split-dns"
-    assert_eq "4" "${#sync_q[@]}" "direct_wan queues deferred p2p sync"
-    assert_eq "1" "${sync_q[3]}" "direct_wan preserves force_ep=1"
+    _assert_eq "4" "${#sync_q[@]}" "direct_wan queues deferred p2p sync"
+    _assert_eq "1" "${sync_q[3]}" "direct_wan preserves force_ep=1"
 
     # ws_p2p_only
     : >"${ops_log}"
     sync_q=()
     _reconcile_delta_sync_wg_p2p "ws_p2p_only" "${cfg_dir}" "${state_dir}" \
         "${peers_f}" sync_q 0 reinit_flag
-    assert_eq "0" "${reinit_flag}" "ws_p2p_only reinit=0"
-    assert_eq "1" "$(grep -c '^apply_peers|wg-p2p|51888$' "${ops_log}")" \
+    _assert_eq "0" "${reinit_flag}" "ws_p2p_only reinit=0"
+    _assert_eq "1" "$(grep -c '^apply_peers|wg-p2p|51888$' "${ops_log}")" \
         "ws_p2p_only applies peers with peer port"
-    assert_eq "1" "$(grep -c '^inner_mtu|ws-p2p|ns_p2p$' "${ops_log}")" \
+    _assert_eq "1" "$(grep -c '^inner_mtu|ws-p2p|ns_p2p$' "${ops_log}")" \
         "ws_p2p_only computes inner mtu from ws-p2p"
-    assert_eq "1" "$(grep -c '^ip|link set wg-p2p mtu 1300$' "${ops_log}")" \
+    _assert_eq "1" "$(grep -c '^ip|link set wg-p2p mtu 1300$' "${ops_log}")" \
         "ws_p2p_only updates wg-p2p mtu"
-    assert_eq "1" "$(grep -c '^dns_apply|wg-p2p$' "${ops_log}")" \
+    _assert_eq "1" "$(grep -c '^dns_apply|wg-p2p$' "${ops_log}")" \
         "ws_p2p_only applies split-dns"
-    assert_eq "4" "${#sync_q[@]}" "ws_p2p_only queues deferred p2p sync"
+    _assert_eq "4" "${#sync_q[@]}" "ws_p2p_only queues deferred p2p sync"
 
     # full_tunnel (WS_P2P_ENABLED=0 -> inner mtu from ws-inet, no dns_apply)
     export WS_P2P_ENABLED=0
@@ -417,14 +407,14 @@ EOF
     sync_q=()
     _reconcile_delta_sync_wg_p2p "full_tunnel" "${cfg_dir}" "${state_dir}" \
         "${peers_f}" sync_q 0 reinit_flag
-    assert_eq "0" "${reinit_flag}" "full_tunnel reinit=0"
-    assert_eq "1" "$(grep -c '^inner_mtu|ws-inet|$' "${ops_log}")" \
+    _assert_eq "0" "${reinit_flag}" "full_tunnel reinit=0"
+    _assert_eq "1" "$(grep -c '^inner_mtu|ws-inet|$' "${ops_log}")" \
         "full_tunnel (WS_P2P_ENABLED=0) computes inner mtu from ws-inet"
-    assert_eq "1" "$(grep -c '^ip|link set wg-p2p mtu 1340$' "${ops_log}")" \
+    _assert_eq "1" "$(grep -c '^ip|link set wg-p2p mtu 1340$' "${ops_log}")" \
         "full_tunnel updates wg-p2p mtu"
-    assert_eq "0" "$(grep -c '^dns_apply|' "${ops_log}")" \
+    _assert_eq "0" "$(grep -c '^dns_apply|' "${ops_log}")" \
         "full_tunnel leaves dns_apply to caller"
-    assert_eq "4" "${#sync_q[@]}" "full_tunnel queues deferred p2p sync"
+    _assert_eq "4" "${#sync_q[@]}" "full_tunnel queues deferred p2p sync"
 )
 
 # === Test 5: Diagnostics (mode wording, handshake wrapper, strict lint) ===
@@ -472,9 +462,9 @@ EOF
         [login_cmd]="gcm app login demo"
     )
     ws_provision_fetch_tunnel fwd_req
-    assert_eq "1" "$(grep -c '^prefetch|gcm app login demo$' "${fwd_log}")" \
+    _assert_eq "1" "$(grep -c '^prefetch|gcm app login demo$' "${fwd_log}")" \
         "ws_provision_fetch_tunnel forwards login_cmd to prefetch"
-    assert_eq "1" "$(grep -c '^select|gcm app login demo$' "${fwd_log}")" \
+    _assert_eq "1" "$(grep -c '^select|gcm app login demo$' "${fwd_log}")" \
         "ws_provision_fetch_tunnel forwards login_cmd to select_node"
 
     # 5b) _reconcile_inet_only_impl reports actual gcm_runtime_mode.
@@ -537,7 +527,7 @@ EOF
     rc=0
     out_lint="$(PATH="${mini_bin}" "${REPO_ROOT}/tests/lint.sh" \
         --require-tools 2>&1)" || rc=$?
-    assert_eq "1" "${rc}" "lint --require-tools fails without shellcheck"
+    _assert_eq "1" "${rc}" "lint --require-tools fails without shellcheck"
     if [[ "${out_lint}" != *"ERROR: shellcheck is not installed"* ||
         "${out_lint}" == *"ERROR: SKIP:"* ]]; then
         printf 'FAIL [lint missing shellcheck]: %s\n' "${out_lint}" >&2
@@ -552,7 +542,7 @@ SH
     rc=0
     out_lint="$(PATH="${mini_bin}" "${REPO_ROOT}/tests/lint.sh" \
         --require-tools 2>&1)" || rc=$?
-    assert_eq "1" "${rc}" "lint --require-tools fails without shfmt"
+    _assert_eq "1" "${rc}" "lint --require-tools fails without shfmt"
     if [[ "${out_lint}" != *"ERROR: shfmt is not installed"* ||
         "${out_lint}" == *"ERROR: SKIP:"* ]]; then
         printf 'FAIL [lint missing shfmt]: %s\n' "${out_lint}" >&2
@@ -587,10 +577,10 @@ SH
     declare -A kv_ok=()
     jq_read_kv_map kv_ok '.' \
         <<<$'{"a":"line1\\nline2","b":42,"c":false,"d":""}'
-    assert_eq $'line1\nline2' "${kv_ok[a]}" "jq_read_kv_map multiline value"
-    assert_eq "42" "${kv_ok[b]}" "jq_read_kv_map numeric value"
-    assert_eq "false" "${kv_ok[c]}" "jq_read_kv_map boolean value"
-    assert_eq "" "${kv_ok[d]}" "jq_read_kv_map empty string value"
+    _assert_eq $'line1\nline2' "${kv_ok[a]}" "jq_read_kv_map multiline value"
+    _assert_eq "42" "${kv_ok[b]}" "jq_read_kv_map numeric value"
+    _assert_eq "false" "${kv_ok[c]}" "jq_read_kv_map boolean value"
+    _assert_eq "" "${kv_ok[d]}" "jq_read_kv_map empty string value"
 
     # shellcheck disable=SC2034
     declare -A kv_bad=()
@@ -626,30 +616,30 @@ SH
 
     declare -A auth_m=()
     config_load_auth "${app_dir}" auth_m
-    assert_eq "12345678:1:abcdef0123456789" "${auth_m[SESSION_AUTH_HASH]}" \
+    _assert_eq "12345678:1:abcdef0123456789" "${auth_m[SESSION_AUTH_HASH]}" \
         "config_load_auth map session"
-    assert_eq "dev-app" "${auth_m[DEVICE_ID_INET]}" \
+    _assert_eq "dev-app" "${auth_m[DEVICE_ID_INET]}" \
         "config_load_auth map device_id"
-    assert_eq "1" "${auth_m[WS_IS_PREMIUM]}" \
+    _assert_eq "1" "${auth_m[WS_IS_PREMIUM]}" \
         "config_load_auth map is_premium"
-    assert_eq "orig-sess" "${SESSION_AUTH_HASH}" \
+    _assert_eq "orig-sess" "${SESSION_AUTH_HASH}" \
         "config_load_auth map preserves global session"
-    assert_eq "orig-dev" "${DEVICE_ID_INET}" \
+    _assert_eq "orig-dev" "${DEVICE_ID_INET}" \
         "config_load_auth map preserves global device_id"
-    assert_eq "0" "${WS_IS_PREMIUM}" \
+    _assert_eq "0" "${WS_IS_PREMIUM}" \
         "config_load_auth map preserves global is_premium"
 
     declare -A app_m=()
     config_load_app "${app_dir}/config.env" app_m
-    assert_eq "9" "${app_m[APP_SLOT]}" "config_load_app map slot"
-    assert_eq "DE" "${app_m[WS_LOCATION]}" "config_load_app map location"
-    assert_eq "1194" "${app_m[WS_PORT]}" "config_load_app map port"
-    assert_eq "1" "${app_m[APP_ALLOW_P2P]}" "config_load_app map allow_p2p"
-    assert_eq "1" "${APP_SLOT}" "config_load_app map preserves global slot"
-    assert_eq "US" "${WS_LOCATION}" \
+    _assert_eq "9" "${app_m[APP_SLOT]}" "config_load_app map slot"
+    _assert_eq "DE" "${app_m[WS_LOCATION]}" "config_load_app map location"
+    _assert_eq "1194" "${app_m[WS_PORT]}" "config_load_app map port"
+    _assert_eq "1" "${app_m[APP_ALLOW_P2P]}" "config_load_app map allow_p2p"
+    _assert_eq "1" "${APP_SLOT}" "config_load_app map preserves global slot"
+    _assert_eq "US" "${WS_LOCATION}" \
         "config_load_app map preserves global location"
-    assert_eq "443" "${WS_PORT}" "config_load_app map preserves global port"
-    assert_eq "0" "${APP_ALLOW_P2P}" \
+    _assert_eq "443" "${WS_PORT}" "config_load_app map preserves global port"
+    _assert_eq "0" "${APP_ALLOW_P2P}" \
         "config_load_app map preserves global allow_p2p"
 
     # 6c) _configure_ws_inet_dev and _configure_ws_p2p_dev emit zero stdout.
@@ -684,19 +674,19 @@ SH
     out_file="${tmp_dir}/inet.stdout"
     _configure_ws_inet_dev inet_res "${cfg_t}" "${node_f}" "${init_f}" \
         >"${out_file}"
-    assert_eq "" "$(<"${out_file}")" "_configure_ws_inet_dev emits zero stdout"
-    assert_eq "198.51.100.10" "${inet_res[ep_ip]}" "inet_res ep_ip"
-    assert_eq "443" "${inet_res[ep_port]}" "inet_res ep_port"
-    assert_eq "10.255.255.1" "${inet_res[dns]}" "inet_res dns"
-    assert_eq "1420" "${inet_res[outer_mtu]}" "inet_res outer_mtu"
+    _assert_eq "" "$(<"${out_file}")" "_configure_ws_inet_dev emits zero stdout"
+    _assert_eq "198.51.100.10" "${inet_res[ep_ip]}" "inet_res ep_ip"
+    _assert_eq "443" "${inet_res[ep_port]}" "inet_res ep_port"
+    _assert_eq "10.255.255.1" "${inet_res[dns]}" "inet_res dns"
+    _assert_eq "1420" "${inet_res[outer_mtu]}" "inet_res outer_mtu"
 
     declare -A p2p_res=()
     out_file="${tmp_dir}/p2p.stdout"
     _configure_ws_p2p_dev p2p_res "${cfg_t}" "${node_f}" "${init_f}" \
         >"${out_file}"
-    assert_eq "" "$(<"${out_file}")" "_configure_ws_p2p_dev emits zero stdout"
-    assert_eq "198.51.100.10" "${p2p_res[ep_ip]}" "p2p_res ep_ip"
-    assert_eq "443" "${p2p_res[ep_port]}" "p2p_res ep_port"
+    _assert_eq "" "$(<"${out_file}")" "_configure_ws_p2p_dev emits zero stdout"
+    _assert_eq "198.51.100.10" "${p2p_res[ep_ip]}" "p2p_res ep_ip"
+    _assert_eq "443" "${p2p_res[ep_port]}" "p2p_res ep_port"
     if [[ "${p2p_res[ip_v4]}" != 100.*/32 ]]; then
         printf 'FAIL [p2p_res ip_v4]: %s\n' "${p2p_res[ip_v4]}" >&2
         exit 1
@@ -722,13 +712,13 @@ SH
     )
     declare -a api_ips_out=()
     _recover_begin api_ips_out "${tmp_dir}/st" rec_req
-    assert_eq "2" "${#api_ips_out[@]}" \
+    _assert_eq "2" "${#api_ips_out[@]}" \
         "_recover_begin populates api_ips_out array"
-    assert_eq "198.51.100.1" "${api_ips_out[0]}" \
+    _assert_eq "198.51.100.1" "${api_ips_out[0]}" \
         "_recover_begin first api_ip"
-    assert_eq "198.51.100.9" "${_GCM_RECOVER_CTX[prev_ep]}" \
+    _assert_eq "198.51.100.9" "${_GCM_RECOVER_CTX[prev_ep]}" \
         "_recover_begin stores prev_ep in context"
-    assert_eq "1" "${_GCM_RECOVER_CTX[has_wgp2p]}" \
+    _assert_eq "1" "${_GCM_RECOVER_CTX[has_wgp2p]}" \
         "_recover_begin stores has_wgp2p in context"
     _recover_end
 )
@@ -783,20 +773,20 @@ SH
     _mock_reinit=0
     _reconcile_delta_p2p_and_apps "direct_wan" "${cfg_dir}" "${state_dir}" \
         "r_apps" "p_sync" 1
-    assert_eq "1" "$(grep -c '^sync_wg|direct_wan|1$' "${trace_log}")" \
+    _assert_eq "1" "$(grep -c '^sync_wg|direct_wan|1$' "${trace_log}")" \
         "delta tail direct_wan syncs wg-p2p"
-    assert_eq "1" "$(grep -c '^app_reconcile|r_apps$' "${trace_log}")" \
+    _assert_eq "1" "$(grep -c '^app_reconcile|r_apps$' "${trace_log}")" \
         "delta tail direct_wan reconciles apps"
-    assert_eq "0" "$(grep -c '^dns_guard|' "${trace_log}")" \
+    _assert_eq "0" "$(grep -c '^dns_guard|' "${trace_log}")" \
         "delta tail direct_wan skips dns_guard"
 
     : >"${trace_log}"
     _mock_reinit=1
     _reconcile_delta_p2p_and_apps "ws_p2p_only" "${cfg_dir}" "${state_dir}" \
         "r_apps" "p_sync" 0
-    assert_eq "1" "$(grep -c "^init_p2p_only|${cfg_dir}$" "${trace_log}")" \
+    _assert_eq "1" "$(grep -c "^init_p2p_only|${cfg_dir}$" "${trace_log}")" \
         "delta tail ws_p2p_only reinit calls _reconcile_init_p2p_only"
-    assert_eq "0" "$(grep -c '^app_reconcile|' "${trace_log}")" \
+    _assert_eq "0" "$(grep -c '^app_reconcile|' "${trace_log}")" \
         "delta tail stops on reinit"
 
     # 7b) full_tunnel normal + reinit
@@ -804,18 +794,18 @@ SH
     _mock_reinit=0
     _reconcile_delta_p2p_and_apps "full_tunnel" "${cfg_dir}" "${state_dir}" \
         "r_apps" "p_sync" 0 1 "10.255.255.2"
-    assert_eq "1" "$(grep -c '^dns_guard|1$' "${trace_log}")" \
+    _assert_eq "1" "$(grep -c '^dns_guard|1$' "${trace_log}")" \
         "delta tail full_tunnel syncs dns_guard"
-    assert_eq "1" "$(grep -c '^dns_apply|ws-inet|10.255.255.2|1$' \
+    _assert_eq "1" "$(grep -c '^dns_apply|ws-inet|10.255.255.2|1$' \
         "${trace_log}")" "delta tail full_tunnel applies dns"
-    assert_eq "1" "$(grep -c "^app_nft|${cfg_dir}$" "${trace_log}")" \
+    _assert_eq "1" "$(grep -c "^app_nft|${cfg_dir}$" "${trace_log}")" \
         "delta tail full_tunnel syncs root app nft"
 
     : >"${trace_log}"
     _mock_reinit=1
     _reconcile_delta_p2p_and_apps "full_tunnel" "${cfg_dir}" "${state_dir}" \
         "r_apps" "p_sync" 0 0 "10.255.255.1"
-    assert_eq "1" "$(grep -c '^init_impl$' "${trace_log}")" \
+    _assert_eq "1" "$(grep -c '^init_impl$' "${trace_log}")" \
         "delta tail full_tunnel reinit calls _reconcile_init_impl"
 
     # 7c) _reconcile_persist_state writes/removes awg_active.json & tunnels.json
@@ -839,11 +829,11 @@ SH
     inet_json="$(_build_ws_inet_json "${node_f}" inet_dev_t)"
     _reconcile_persist_state "${state_dir}" "full_tunnel" "hash123" \
         "${awg_src}" "${inet_json}" "null" "198.51.100.5" "198.51.100.6"
-    assert_eq "1" \
+    _assert_eq "1" \
         "$([[ -r "${state_dir}/awg_active.json" ]] && echo 1 || echo 0)" \
         "persist_state writes awg_active.json"
     t_json="$(tunnels_state_read "${state_dir}")"
-    assert_eq "full_tunnel|amneziawg|hash123|us-nyc-1.windscribe.com|2" \
+    _assert_eq "full_tunnel|amneziawg|hash123|us-nyc-1.windscribe.com|2" \
         "$(jq -r '[.p2p_mode, .protocol, .config_hash, .ws_inet.host,
             (.api_ips | length | tostring)] | join("|")' <<<"${t_json}")" \
         "persist_state writes full_tunnel tunnels.json schema"
@@ -851,11 +841,11 @@ SH
     export WS_PROTOCOL="wireguard"
     _reconcile_persist_state "${state_dir}" "direct_wan" "hash456" \
         "" "null" "null"
-    assert_eq "0" \
+    _assert_eq "0" \
         "$([[ -e "${state_dir}/awg_active.json" ]] && echo 1 || echo 0)" \
         "persist_state removes stale awg_active.json when awg_json empty"
     t_json="$(tunnels_state_read "${state_dir}")"
-    assert_eq "direct_wan|null|null|null" \
+    _assert_eq "direct_wan|null|null|null" \
         "$(jq -r '[.p2p_mode, (.awg | tostring), (.ws_inet | tostring),
             (.ws_p2p | tostring)] | join("|")' <<<"${t_json}")" \
         "persist_state writes direct_wan tunnels.json schema"
@@ -882,17 +872,17 @@ SH
         return 0
     }
     _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "" 0
-    assert_eq "1" "${pub_calls}" "direct_wan publishes when cache empty"
-    assert_eq "203.0.113.9:51820" "$(<"${state_dir}/p2p_endpoint")" \
+    _assert_eq "1" "${pub_calls}" "direct_wan publishes when cache empty"
+    _assert_eq "203.0.113.9:51820" "$(<"${state_dir}/p2p_endpoint")" \
         "direct_wan writes ep_cache"
     _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "" 0
-    assert_eq "1" "${pub_calls}" "direct_wan skips publish on cache hit"
+    _assert_eq "1" "${pub_calls}" "direct_wan skips publish on cache hit"
 
     gcm_runtime_mode() { printf 'ws_p2p_only\n'; }
     peers_f="${tmp_dir}/epf_peers.json"
     printf '{"p2p_port":0}\n' >"${peers_f}"
     _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 0
-    assert_eq "0" \
+    _assert_eq "0" \
         "$([[ -e "${state_dir}/p2p_endpoint" ]] && echo 1 || echo 0)" \
         "epf port=0 clears ep_cache"
 )
