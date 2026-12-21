@@ -66,37 +66,16 @@ _cmd_presets() {
 }
 
 _cmd_login() {
-    local force_init=0
-    local username=""
-    cli_reset
-    cli_set_help "Usage: gcm login [options]"
-    cli_define_flag "force_init" "-f|--force-init" \
-        "Force replacement of existing WireGuard key slot" 0
-    cli_define_option "username" "-u|--username" \
-        "Windscribe account username" 0 ""
-    cli_parse "$@"
-    ((GCM_DRY_RUN == 1)) || require_root
-    require_commands curl jq openssl base64 wg
-    config_load "${GCM_CONFIG_DIR}"
-    local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
-    ws_login_interactive "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
-        "${username}" "${force_init}" \
-        "${rec_lock}" "${GCM_STATE_DIR}/state.lock"
+    ws_cmd_login "Usage: gcm login [options]" \
+        "Force replacement of existing WireGuard key slot" \
+        "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" "${GCM_STATE_DIR}" \
+        "config" "$@"
 }
 
 _cmd_logout() {
-    local purge_keys=0
-    cli_reset
-    cli_set_help "Usage: gcm logout [options]"
-    cli_define_flag "purge_keys" "-p|--purge-keys" \
-        "Remove local WireGuard keys in addition to auth.env" 0
-    cli_parse "$@"
-    ((GCM_DRY_RUN == 1)) || require_root
-    require_commands curl jq
-    local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
-    with_flock "${rec_lock}" \
-        with_flock "${GCM_STATE_DIR}/state.lock" \
-        ws_logout_session "${GCM_CONFIG_DIR}" "${purge_keys}"
+    ws_cmd_logout "Usage: gcm logout [options]" \
+        "Remove local WireGuard keys in addition to auth.env" \
+        "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" "$@"
 }
 
 _load_module() {

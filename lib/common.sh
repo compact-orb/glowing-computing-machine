@@ -67,6 +67,46 @@ curl_tls_args() {
     fi
 }
 
+curl_common_args() {
+    local -n _cca_args="$1"
+    local _cca_url="${2:-}"
+    if [[ -n "${_cca_url}" ]]; then
+        curl_tls_args "${_cca_url}" _cca_args
+    fi
+    local _cca_ipv4="${GCM_CURL_FORCE_IPV4:-${WS_CURL_FORCE_IPV4:-0}}"
+    if [[ "${_cca_ipv4}" == "1" ]]; then
+        _cca_args+=(--ipv4)
+    fi
+    local _cca_ca="${GCM_CURL_CA_FILE:-${WS_CURL_CA_FILE:-}}"
+    if [[ -n "${_cca_ca}" ]]; then
+        _cca_args+=(--cacert "${_cca_ca}")
+    fi
+    local _cca_iface="${GCM_CURL_INTERFACE:-${WS_CURL_INTERFACE:-}}"
+    if [[ -n "${_cca_iface}" ]]; then
+        _cca_args+=(--interface "${_cca_iface}")
+    fi
+    local _cca_resolve="${GCM_CURL_RESOLVE:-${WS_CURL_RESOLVE:-}}"
+    if [[ -n "${_cca_resolve}" ]]; then
+        _cca_args+=(--resolve "${_cca_resolve}")
+    fi
+}
+
+curl_append_config_entry() {
+    local -n _cac_lines="$1"
+    local _cac_kind="${2:?missing curl config key}"
+    local _cac_val="${3-}"
+    local _cac_esc=""
+    curl_config_escape "${_cac_val}" _cac_esc
+    case "${_cac_kind}" in
+    url | header | data-urlencode)
+        _cac_lines+=("${_cac_kind} = \"${_cac_esc}\"")
+        ;;
+    *)
+        die "Unsupported curl config key '${_cac_kind}'."
+        ;;
+    esac
+}
+
 # === Trap Stack & Temp Workspaces ===
 
 _gcm_run_traps() {
@@ -477,22 +517,32 @@ generate_uuid() {
 
 strip_ansi() {
     # Strip 7-bit/8-bit OSC, DCS/SOS/PM/APC, CSI, and 2-byte/nF ESC sequences,
-    # then drop remaining C0 (except \t and \n), DEL, C1, and non-ASCII bytes.
-    LC_ALL=C tr -d '\000' | LC_ALL=C awk '
+    # then drop remaining C0 (except \t and \n) and DEL. Without --utf8, also
+    # drop C1 and non-ASCII bytes.
+    local keep_utf8=0
+    if [[ "${1:-}" == "--utf8" ]]; then
+        keep_utf8=1
+    fi
+    LC_ALL=C tr -d '\000' | LC_ALL=C awk -v keep_utf8="${keep_utf8}" '
         BEGIN {
-            osc = "(\033\\]|\235)" \
+            osc = "(\033\\]|\235|\302\235)" \
                 "([^\007\033\234]|\033+[^\\\\\007\033\234])*" \
-                "(\033*\007|\033+\\\\|\033*\234|\033*$)"
-            str = "(\033[PX^_]|[\220\230\236\237])" \
+                "(\033*\007|\033+\\\\|\033*\302?\234|\033*$)"
+            str = "(\033[PX^_]|\302?[\220\230\236\237])" \
                 "([^\033\234]|\033+[^\\\\\033\234])*" \
-                "(\033+\\\\|\033*\234|\033*$)"
-            csi = "(\033\\[|\233)[0-?]*[ -/]*[@-~]"
+                "(\033+\\\\|\033*\302?\234|\033*$)"
+            csi = "(\033\\[|\302?\233)[0-?]*[ -/]*[@-~]"
             esc = "\033[ -/]*[0-~]"
             seq = osc "|" str "|" csi "|" esc
         }
         {
             gsub(seq, "")
-            gsub(/[\001-\010\013-\037\177-\377]/, "")
+            if (keep_utf8) {
+                gsub(/\302[\200-\237]/, "")
+                gsub(/[\001-\010\013-\037\177]/, "")
+            } else {
+                gsub(/[\001-\010\013-\037\177-\377]/, "")
+            }
             print
         }
     '
@@ -638,6 +688,51 @@ ensure_wg_keypair() {
         local pub
         pub="$(wg pubkey <"${priv_path}")"
         write_secret_file "${pub_path}" "${pub_mode}" "${pub}"$'\n'
+    fi
+}
+
+stage_wg_keypair() {
+    local _swk_priv="${1:?missing private key path}"
+    local _swk_pub="${2:?missing public key path}"
+    local _swk_stage="${3:?missing stage dir}"
+    local _swk_pub_mode="${4:-0644}"
+    local _swk_outvar="${5:-}"
+    local _swk_priv_stage="${_swk_stage}/${_swk_priv##*/}"
+    local _swk_pub_stage="${_swk_stage}/${_swk_pub##*/}"
+    local _swk_val=""
+
+    create_directory "${_swk_stage}"
+    if [[ ! -r "${_swk_priv}" ]]; then
+        ensure_wg_keypair "${_swk_priv_stage}" "${_swk_pub_stage}" \
+            "${_swk_pub_mode}"
+        _swk_val="$(<"${_swk_pub_stage}")"
+    elif [[ ! -r "${_swk_pub}" ]]; then
+        _swk_val="$(wg pubkey <"${_swk_priv}")"
+        write_secret_file "${_swk_pub_stage}" "${_swk_pub_mode}" \
+            "${_swk_val}"$'\n'
+    else
+        _swk_val="$(<"${_swk_pub}")"
+    fi
+    if [[ -n "${_swk_outvar}" ]]; then
+        printf -v "${_swk_outvar}" '%s' "${_swk_val}"
+    else
+        printf '%s\n' "${_swk_val}"
+    fi
+}
+
+commit_wg_keypair() {
+    local priv_path="${1:?missing private key path}"
+    local pub_path="${2:?missing public key path}"
+    local stage_dir="${3:?missing stage dir}"
+    local pub_mode="${4:-0644}"
+    local priv_stage="${stage_dir}/${priv_path##*/}"
+    local pub_stage="${stage_dir}/${pub_path##*/}"
+
+    if [[ -r "${priv_stage}" ]]; then
+        write_file_atomic "${priv_path}" "0600" <"${priv_stage}"
+    fi
+    if [[ -r "${pub_stage}" ]]; then
+        write_file_atomic "${pub_path}" "${pub_mode}" <"${pub_stage}"
     fi
 }
 

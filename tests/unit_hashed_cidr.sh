@@ -732,4 +732,141 @@ bash -c '
     [[ -z "${_GCM_APP_UP_CTX[name]}" ]] || exit 27
 ' _ "${REPO_ROOT}" "${tmp_dir}" "${app_pend}"
 
+# strip_ansi --utf8 preserves UTF-8 while stripping 7-bit/8-bit/UTF-8 C1 ESC.
+ansi_utf8="$(
+    printf 'M\xc3\xbcnchen\033]0;title\007\xc2\x9b31mZ\xc3\xbcrich\xc2\x9b0m' |
+        strip_ansi --utf8
+)"
+_assert_eq $'M\xc3\xbcnchenZ\xc3\xbcrich' "${ansi_utf8}" "strip_ansi --utf8"
+
+# stage_wg_keypair / commit_wg_keypair: missing key, missing pubkey, existing.
+for kp_case in "wg_inet:0644" "wg_p2p:0600"; do
+    kp_name="${kp_case%%:*}"
+    kp_mode="${kp_case#*:}"
+    kp_dir="${tmp_dir}/kp_${kp_name}"
+    kp_stage="${tmp_dir}/kp_stage_${kp_name}"
+    kp_priv="${kp_dir}/${kp_name}.key"
+    kp_pub="${kp_dir}/${kp_name}.pub"
+    create_directory "${kp_dir}"
+
+    # Branch 1: missing private and public key.
+    staged_pub=""
+    stage_wg_keypair "${kp_priv}" "${kp_pub}" "${kp_stage}" "${kp_mode}" \
+        staged_pub
+    is_valid_b64_key "${staged_pub}" ||
+        die "stage_wg_keypair(${kp_name}) invalid pubkey: ${staged_pub}"
+    [[ ! -e "${kp_priv}" && ! -e "${kp_pub}" ]] ||
+        die "stage_wg_keypair(${kp_name}) wrote target before commit"
+    [[ -r "${kp_stage}/${kp_name}.key" && -r "${kp_stage}/${kp_name}.pub" ]] ||
+        die "stage_wg_keypair(${kp_name}) missing staged files"
+    commit_wg_keypair "${kp_priv}" "${kp_pub}" "${kp_stage}" "${kp_mode}"
+    _assert_eq "600" "$(stat -c '%a' "${kp_priv}")" \
+        "commit_wg_keypair ${kp_name} priv mode"
+    _assert_eq "${kp_mode#0}" "$(stat -c '%a' "${kp_pub}")" \
+        "commit_wg_keypair ${kp_name} pub mode"
+    _assert_eq "$(wg pubkey <"${kp_priv}")" "${staged_pub}" \
+        "commit_wg_keypair ${kp_name} pub matches priv"
+
+    # Branch 2: existing private key, missing public key.
+    orig_priv="$(<"${kp_priv}")"
+    rm --force -- "${kp_pub}"
+    kp_stage2="${tmp_dir}/kp_stage2_${kp_name}"
+    staged_pub2=""
+    stage_wg_keypair "${kp_priv}" "${kp_pub}" "${kp_stage2}" "${kp_mode}" \
+        staged_pub2
+    _assert_eq "${staged_pub}" "${staged_pub2}" \
+        "stage_wg_keypair(${kp_name}) derived pub matches"
+    [[ ! -e "${kp_stage2}/${kp_name}.key" &&
+        -r "${kp_stage2}/${kp_name}.pub" ]] ||
+        die "stage_wg_keypair(${kp_name}) should only stage pubkey"
+    commit_wg_keypair "${kp_priv}" "${kp_pub}" "${kp_stage2}" "${kp_mode}"
+    _assert_eq "${orig_priv}" "$(<"${kp_priv}")" \
+        "commit_wg_keypair(${kp_name}) preserved priv"
+    _assert_eq "${kp_mode#0}" "$(stat -c '%a' "${kp_pub}")" \
+        "commit_wg_keypair(${kp_name}) derived pub mode"
+
+    # Branch 3: existing keypair.
+    kp_stage3="${tmp_dir}/kp_stage3_${kp_name}"
+    staged_pub3=""
+    stage_wg_keypair "${kp_priv}" "${kp_pub}" "${kp_stage3}" "${kp_mode}" \
+        staged_pub3
+    _assert_eq "${staged_pub}" "${staged_pub3}" \
+        "stage_wg_keypair(${kp_name}) reused existing pub"
+    [[ ! -e "${kp_stage3}/${kp_name}.key" &&
+        ! -e "${kp_stage3}/${kp_name}.pub" ]] ||
+        die "stage_wg_keypair(${kp_name}) should stage nothing when both exist"
+    commit_wg_keypair "${kp_priv}" "${kp_pub}" "${kp_stage3}" "${kp_mode}"
+    _assert_eq "${orig_priv}" "$(<"${kp_priv}")" \
+        "commit_wg_keypair(${kp_name}) existing noop"
+done
+
+# ws_cmd_login / ws_cmd_logout CLI delegation, lock ordering, and dry-run.
+auth_trace="${tmp_dir}/auth_cmd.trace"
+bash -c '
+    set -euo pipefail
+    source "$1/lib/common.sh"
+    source "$1/lib/config.sh"
+    source "$1/lib/windscribe_api.sh"
+    source "$1/lib/p2p_control.sh"
+    trace_f="$3"
+    export GCM_CONFIG_DIR="$2/cfg"
+    export GCM_STATE_DIR="$2/st"
+    export GCM_RECONCILE_LOCK="$2/rec.lock"
+    create_directory "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}"
+    require_root() { printf "root\n" >>"${trace_f}"; }
+    with_flock() {
+        printf "flock:%s\n" "$1" >>"${trace_f}"
+        shift
+        "$@"
+    }
+    ws_login_interactive() {
+        printf "login:%s|%s|%s|%s|%s|%s\n" \
+            "$1" "$2" "$3" "$4" "$5" "$6" >>"${trace_f}"
+    }
+    ws_logout_session() {
+        printf "logout:%s|%s\n" "$1" "$2" >>"${trace_f}"
+    }
+    ws_cmd_login "Usage: gcm login [options]" "desc" \
+        "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" "${GCM_STATE_DIR}" \
+        "config" -u alice -f
+    _p2p_cmd_login -u bob
+    _p2p_cmd_logout -p
+' _ "${REPO_ROOT}" "${tmp_dir}/auth_cli" "${auth_trace}"
+auth_base="${tmp_dir}/auth_cli"
+exp_login_a="login:${auth_base}/cfg|${auth_base}/st|alice|1"
+exp_login_a+="|${auth_base}/rec.lock|${auth_base}/st/state.lock"
+exp_login_b="login:${auth_base}/cfg/p2p|${auth_base}/st/p2p|bob|0"
+exp_login_b+="|${auth_base}/rec.lock|${auth_base}/st/state.lock"
+_assert_eq "$(
+    printf '%s\n' \
+        "root" \
+        "${exp_login_a}" \
+        "root" \
+        "${exp_login_b}" \
+        "root" \
+        "flock:${auth_base}/rec.lock" \
+        "flock:${auth_base}/st/state.lock" \
+        "logout:${auth_base}/cfg/p2p|1"
+)" "$(<"${auth_trace}")" "ws_cmd_login/ws_cmd_logout delegation and lock order"
+
+# bin/gcm dry-run delegation for login, logout, p2p login, and p2p logout.
+dry_cfg="${tmp_dir}/dry_cfg"
+dry_st="${tmp_dir}/dry_st"
+create_directory "${dry_cfg}" "${dry_st}"
+gcm_out="$("${REPO_ROOT}/bin/gcm" -n -c "${dry_cfg}" -s "${dry_st}" \
+    login -u alice)"
+[[ "${gcm_out}" == *"Dry-run: would authenticate 'alice'"* ]] ||
+    die "bin/gcm -n login unexpected output: ${gcm_out}"
+gcm_out="$("${REPO_ROOT}/bin/gcm" -n -c "${dry_cfg}" -s "${dry_st}" logout -p)"
+[[ "${gcm_out}" == *"Dry-run: would remove ${dry_cfg}/auth.env"* ]] ||
+    die "bin/gcm -n logout unexpected output: ${gcm_out}"
+gcm_out="$("${REPO_ROOT}/bin/gcm" -n -c "${dry_cfg}" -s "${dry_st}" \
+    p2p login -u bob)"
+[[ "${gcm_out}" == *"Dry-run: would authenticate 'bob'"*"${dry_cfg}/p2p"* ]] ||
+    die "bin/gcm -n p2p login unexpected output: ${gcm_out}"
+gcm_out="$("${REPO_ROOT}/bin/gcm" -n -c "${dry_cfg}" -s "${dry_st}" \
+    p2p logout -p)"
+[[ "${gcm_out}" == *"Dry-run: would remove ${dry_cfg}/p2p/auth.env"* ]] ||
+    die "bin/gcm -n p2p logout unexpected output: ${gcm_out}"
+
 printf 'All unit_hashed_cidr.sh tests passed.\n'

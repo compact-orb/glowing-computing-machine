@@ -9,24 +9,21 @@ readonly WS_AWG_VER="2.0.0"
 readonly WS_PLATFORM="linux_deb_x64_cli"
 # Upstream Windscribe public API signing salt for secure_token_sig.
 readonly WS_SIG_TOKEN="if_you_copy_this_you_might_die_a_painful_death"
-readonly _WS_JQ_STRIP_CTRL='
-    def strip_ctrl:
-        tostring
-        | gsub("(\u001b\\]|\u009d)[^\u0007\u001b\u009c]*" +
-            "(\u0007|\u001b\\\\|\u009c)"; "")
-        | gsub("(\u001b\\[|\u009b)[0-?]*[ -/]*[@-~]"; "")
-        | gsub("(\u001b[PX^_]|[\u0090\u0098\u009e\u009f])" +
-            "[^\u001b\u009c]*(\u001b\\\\|\u009c)"; "")
-        | gsub("\u001b[@-Z\\\\-_]"; "")
-        | gsub("[\u0000-\u001f\u007f-\u009f]"; "");
-'
 
 _ws_extract_err_field() {
     local file="$1"
     local expr="$2"
     local fallback="$3"
-    jq -r "${_WS_JQ_STRIP_CTRL} (${expr}) | strip_ctrl" \
-        "${file}" 2>/dev/null || printf '%s' "${fallback}"
+    local raw=""
+    if ! raw="$(jq -r "(${expr}) | tostring" "${file}" 2>/dev/null)"; then
+        printf '%s' "${fallback}"
+        return 0
+    fi
+    if [[ -z "${raw}" ]]; then
+        printf '%s' "${fallback}"
+        return 0
+    fi
+    sanitize_log_value "${raw}" 256
 }
 
 _ws_api_base() {
@@ -64,18 +61,9 @@ ws_http_call() {
         --user-agent "${ua}"
         --write-out '%{http_code}'
     )
-    curl_tls_args "${base_url}" curl_args
+    curl_common_args curl_args "${base_url}"
     if [[ "${method}" == "GET" || "${method}" == "DELETE" ]]; then
         curl_args+=(--get)
-    fi
-    if [[ -n "${WS_CURL_CA_FILE:-}" ]]; then
-        curl_args+=(--cacert "${WS_CURL_CA_FILE}")
-    fi
-    if [[ -n "${WS_CURL_INTERFACE:-}" ]]; then
-        curl_args+=(--interface "${WS_CURL_INTERFACE}")
-    fi
-    if [[ -n "${WS_CURL_RESOLVE:-}" ]]; then
-        curl_args+=(--resolve "${WS_CURL_RESOLVE}")
     fi
 
     local -a secret_kv=()
@@ -89,24 +77,19 @@ ws_http_call() {
         fi
     done
 
-    local auth_esc kv kv_esc
-    curl_config_escape "${auth_token}" auth_esc
-    local -a escaped_kv=()
+    local -a curl_cfg=()
+    curl_append_config_entry curl_cfg header \
+        "Authorization: Bearer ${auth_token}"
+    local kv
     for kv in "${secret_kv[@]}"; do
-        curl_config_escape "${kv}" kv_esc
-        escaped_kv+=("${kv_esc}")
+        curl_append_config_entry curl_cfg data-urlencode "${kv}"
     done
     local -a ns_prefix=()
     if [[ -n "${WS_NETNS:-}" ]]; then
         ns_prefix=(nsenter --net="/run/netns/${WS_NETNS}" --)
     fi
     "${ns_prefix[@]}" curl \
-        --config <(
-            printf 'header = "Authorization: Bearer %s"\n' "${auth_esc}"
-            for kv_esc in "${escaped_kv[@]}"; do
-                printf 'data-urlencode = "%s"\n' "${kv_esc}"
-            done
-        ) \
+        --config <(printf '%s\n' "${curl_cfg[@]}") \
         "${curl_args[@]}" \
         --data-urlencode "platform=${WS_PLATFORM}" \
         --data-urlencode "app_version=${WS_APP_VER}"
@@ -373,8 +356,7 @@ _ws_check_api_json() {
     local endpoint="${2:-${f##*/}}"
     local login_cmd="${3:-gcm login}"
     local ec
-    ec="$(jq -r "${_WS_JQ_STRIP_CTRL} (.errorCode // 0) | strip_ctrl" \
-        "${f}" 2>/dev/null || printf 'bad')"
+    ec="$(_ws_extract_err_field "${f}" '.errorCode // 0' 'bad')"
     [[ "${ec}" != "bad" ]] || die "Invalid JSON returned from ${endpoint}"
     if [[ "${ec}" == "701" ]]; then
         die "Windscribe session expired (701);" \
@@ -382,9 +364,7 @@ _ws_check_api_json() {
     fi
     if [[ "${ec}" != "0" ]]; then
         local em
-        em="$(jq -r \
-            "${_WS_JQ_STRIP_CTRL} (.errorMessage // \"error\") | strip_ctrl" \
-            "${f}" 2>/dev/null || printf 'error')"
+        em="$(_ws_extract_err_field "${f}" '.errorMessage // "error"' 'error')"
         die "Inventory fetch failed on ${endpoint} (${ec}): ${em}"
     fi
 }
@@ -719,8 +699,7 @@ ws_fetch_awg_params() {
         return 1
     fi
     local ec
-    ec="$(jq -r "${_WS_JQ_STRIP_CTRL} (.errorCode // 0) | strip_ctrl" \
-        "${raw_f}" 2>/dev/null || printf 'parse_err')"
+    ec="$(_ws_extract_err_field "${raw_f}" '.errorCode // 0' 'parse_err')"
     if [[ "${ec}" == "parse_err" ]]; then
         force_remove "${tmp_dir}"
         gcm_disarm_trap "${tmp_trap}"
@@ -729,9 +708,8 @@ ws_fetch_awg_params() {
     fi
     if [[ "${ec}" != "0" ]]; then
         local em
-        em="$(jq -r \
-            "${_WS_JQ_STRIP_CTRL} (.errorMessage // \"error\") | strip_ctrl" \
-            "${raw_f}" 2>/dev/null || printf 'error')"
+        em="$(_ws_extract_err_field "${raw_f}" \
+            '.errorMessage // "error"' 'error')"
         force_remove "${tmp_dir}"
         gcm_disarm_trap "${tmp_trap}"
         _ws_fa_fail "${_fa_errvar}" "API error ${ec}: ${em}"
@@ -1219,23 +1197,23 @@ ws_list_awg_presets() {
         write_file_atomic "${state_dir}/awg_presets.json" "0600" \
         <"${presets_f}"
 
-    jq -r "${_WS_JQ_STRIP_CTRL}"'
+    jq -r '
         .params[] |
         [
-            (.id // "" | strip_ctrl),
-            (.title // "" | strip_ctrl),
+            (.id // "" | tostring),
+            (.title // "" | tostring),
             (if (.countries | type == "array") and ((.countries | length) > 0)
              then (
-                 [.countries[] | strip_ctrl | select(. != "")] |
+                 [.countries[] | tostring | select(. != "")] |
                  if length > 0 then join(",") else "-" end
              )
              else "-" end),
-            (.jc | tostring | strip_ctrl),
-            ("\(.s1)/\(.s2)/\(.s3)/\(.s4)" | strip_ctrl),
+            (.jc | tostring),
+            "\(.s1)/\(.s2)/\(.s3)/\(.s4)",
             ([.i1, .i2, .i3, .i4, .i5] | map(select(. != "")) | length |
              tostring)
         ] | @tsv
-    ' "${presets_f}" | awk -F '\t' '
+    ' "${presets_f}" | strip_ansi | awk -F '\t' '
         BEGIN {
             fmt = "%-10s %-26s %-14s %-4s %-15s %s\n"
             printf fmt, "ID", "TITLE", "COUNTRIES", "JC", "S1/S2/S3/S4", "I_CNT"
@@ -1247,17 +1225,17 @@ ws_list_awg_presets() {
         local eff_f="${tmp_dir}/effective.json"
         ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${state_dir}" \
             "${WS_AWG_PRESET:-}" "" "${eff_f}" 1
-        jq -r "${_WS_JQ_STRIP_CTRL}"'
-            "Effective: title=\(.title // "" | strip_ctrl)" +
-            " id=\(.id // "" | strip_ctrl)" +
-            " source=\(.source // "" | strip_ctrl)" +
+        jq -r '
+            "Effective: title=\(.title // "")" +
+            " id=\(.id // "")" +
+            " source=\(.source // "")" +
             " jc=\(.jc) jmin=\(.jmin) jmax=\(.jmax)" +
             " s=\(.s1)/\(.s2)/\(.s3)/\(.s4)" +
             " overrides=\(if (.overrides | type == "array") and
                 ((.overrides | length) > 0)
-                then ([.overrides[] | strip_ctrl] | join(","))
+                then ([.overrides[] | tostring] | join(","))
                 else "none" end)"
-        ' "${eff_f}"
+        ' "${eff_f}" | strip_ansi
     fi
     force_remove "${tmp_dir}"
     gcm_disarm_trap "${tmp_trap}"
@@ -1317,10 +1295,10 @@ ws_list_locations() {
         --null-input \
         --slurpfile locs_a "${locs_f}" \
         --slurpfile pmap_a "${pmap_f}" \
-        --slurpfile srvs_a "${srvs_f}" "${_WS_JQ_STRIP_CTRL}"'
+        --slurpfile srvs_a "${srvs_f}" '
         def clean_field:
             if . == null then "-"
-            else (strip_ctrl | if . == "" then "-" else . end) end;
+            else (tostring | if . == "" then "-" else . end) end;
         ($pmap_a[0].data.portmap[] | select(.heading == "WireGuard")) as $wg |
         ($wg.use // "") as $use |
         ($loc_f | ascii_downcase) as $lf |
@@ -1392,13 +1370,20 @@ ws_list_locations() {
         | .[]
         | [.cc, .city, .nick, .host, .ping_ip, .wg_ip, .load, .p2p]
         | @tsv
-    ' | awk -F '\t' '
+    ' | strip_ansi --utf8 | awk -F '\t' '
         BEGIN {
             fmt = "%-4s %-16s %-16s %-28s %-16s %-16s %-5s %s\n"
             printf fmt, "CC", "CITY", "NICK", "HOST", "PING_IP",
                 "WG_IP", "LOAD", "P2P"
         }
-        { printf fmt, $1, $2, $3, $4, $5, $6, $7, $8 }
+        {
+            for (i = 1; i <= 8; i++) {
+                if ($i == "") {
+                    $i = "-"
+                }
+            }
+            printf fmt, $1, $2, $3, $4, $5, $6, $7, $8
+        }
     '
 
     force_remove "${tmp_dir}"
@@ -1423,14 +1408,8 @@ _ws_login_commit() {
     local config_dir="${1:?missing config dir}"
     local state_dir="${2:?missing state dir}"
     local stage_dir="${3:?missing stage dir}"
-    if [[ -r "${stage_dir}/wg_inet.key" ]]; then
-        write_file_atomic "${config_dir}/wg_inet.key" "0600" \
-            <"${stage_dir}/wg_inet.key"
-    fi
-    if [[ -r "${stage_dir}/wg_inet.pub" ]]; then
-        write_file_atomic "${config_dir}/wg_inet.pub" "0644" \
-            <"${stage_dir}/wg_inet.pub"
-    fi
+    commit_wg_keypair "${config_dir}/wg_inet.key" \
+        "${config_dir}/wg_inet.pub" "${stage_dir}" "0644"
     write_file_atomic "${config_dir}/wg_inet.psk" "0600" \
         <"${stage_dir}/wg_inet.psk"
     write_file_atomic "${config_dir}/auth.env" "0600" \
@@ -1575,18 +1554,9 @@ ws_login_interactive() {
     config_ensure_device_ids
 
     local stage_dir="${tmp_dir}/stage"
-    create_directory "${stage_dir}"
     local pub="" psk=""
-    if [[ ! -r "${config_dir}/wg_inet.key" ]]; then
-        ensure_wg_keypair "${stage_dir}/wg_inet.key" \
-            "${stage_dir}/wg_inet.pub"
-        pub="$(<"${stage_dir}/wg_inet.pub")"
-    elif [[ ! -r "${config_dir}/wg_inet.pub" ]]; then
-        pub="$(wg pubkey <"${config_dir}/wg_inet.key")"
-        write_secret_file "${stage_dir}/wg_inet.pub" "0644" "${pub}"$'\n'
-    else
-        pub="$(<"${config_dir}/wg_inet.pub")"
-    fi
+    stage_wg_keypair "${config_dir}/wg_inet.key" \
+        "${config_dir}/wg_inet.pub" "${stage_dir}" "0644" pub
 
     ws_wg_init "${SESSION_AUTH_HASH}" "${pub}" "${DEVICE_ID_INET}" \
         "${force_init}" "${tmp_dir}/wg_init.json" "${login_cmd}"
@@ -1658,4 +1628,56 @@ ws_logout_session() {
             "${config_dir}/wg_inet.pub"
     fi
     log_info "Windscribe session cleared from ${config_dir}."
+}
+
+ws_cmd_login() {
+    local usage="${1:?missing usage}"
+    local force_desc="${2:?missing force-init description}"
+    local cfg_dir="${3:?missing config dir}"
+    local state_dir="${4:?missing state dir}"
+    local lock_state_dir="${5:?missing lock state dir}"
+    local prep_mode="${6:-config}"
+    shift 6
+
+    local force_init=0 username=""
+    cli_reset
+    cli_set_help "${usage}"
+    cli_define_flag "force_init" "-f|--force-init" "${force_desc}" 0
+    cli_define_option "username" "-u|--username" \
+        "Windscribe account username" 0 ""
+    cli_parse "$@"
+
+    ((${GCM_DRY_RUN:-0} == 1)) || require_root
+    require_commands curl jq openssl base64 wg
+    if [[ "${prep_mode}" == "config" ]]; then
+        config_load "${cfg_dir}"
+    elif [[ "${prep_mode}" == "private_dirs" ]] &&
+        ((${GCM_DRY_RUN:-0} == 0)); then
+        create_directory "${cfg_dir}" "${state_dir}"
+        set_permissions 0700 "${cfg_dir}" "${state_dir}"
+    fi
+    local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
+    ws_login_interactive "${cfg_dir}" "${state_dir}" "${username}" \
+        "${force_init}" "${rec_lock}" "${lock_state_dir}/state.lock"
+}
+
+ws_cmd_logout() {
+    local usage="${1:?missing usage}"
+    local purge_desc="${2:?missing purge-keys description}"
+    local cfg_dir="${3:?missing config dir}"
+    local lock_state_dir="${4:?missing lock state dir}"
+    shift 4
+
+    local purge_keys=0
+    cli_reset
+    cli_set_help "${usage}"
+    cli_define_flag "purge_keys" "-p|--purge-keys" "${purge_desc}" 0
+    cli_parse "$@"
+
+    ((${GCM_DRY_RUN:-0} == 1)) || require_root
+    require_commands curl jq
+    local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
+    with_flock "${rec_lock}" \
+        with_flock "${lock_state_dir}/state.lock" \
+        ws_logout_session "${cfg_dir}" "${purge_keys}"
 }
