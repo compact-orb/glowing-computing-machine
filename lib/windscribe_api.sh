@@ -277,12 +277,35 @@ _ws_tty_prompt() {
     fi
 }
 
+_ws_login_cmd_for_dir() {
+    local dir="${1:-}"
+    dir="${dir%/}"
+    case "${dir}" in
+    p2p | */p2p)
+        printf 'gcm p2p login\n'
+        ;;
+    apps.d/* | */apps.d/*)
+        local app_name="${dir##*apps.d/}"
+        app_name="${app_name%%/*}"
+        if [[ -n "${app_name}" ]]; then
+            printf 'gcm app login %s\n' "${app_name}"
+        else
+            printf 'gcm login\n'
+        fi
+        ;;
+    *)
+        printf 'gcm login\n'
+        ;;
+    esac
+}
+
 ws_wg_init() {
     local session_hash="${1:?missing session hash}"
     local wg_pubkey="${2:?missing wg pubkey}"
     local device_id="${3:?missing device id}"
     local force_init="${4:-0}"
     local out_file="${5:?missing output file}"
+    local login_cmd="${6:-gcm login}"
 
     is_valid_b64_key "${wg_pubkey}" ||
         die "Invalid WireGuard public key for WgConfigs/init."
@@ -331,11 +354,11 @@ ws_wg_init() {
         fi
         if [[ "${err_code}" == "1313" ]]; then
             die "Windscribe WireGuard key limit reached (1313);" \
-                "run 'gcm login --force-init'."
+                "run '${login_cmd} --force-init'."
         fi
         if [[ "${err_code}" == "701" ]]; then
             die "Windscribe session rejected (701);" \
-                "run 'gcm login' to re-authenticate."
+                "run '${login_cmd}' to re-authenticate."
         fi
         local msg
         msg="$(_ws_extract_err_field "${out_file}" \
@@ -346,20 +369,22 @@ ws_wg_init() {
 
 _ws_check_api_json() {
     local f="$1"
+    local endpoint="${2:-${f##*/}}"
+    local login_cmd="${3:-gcm login}"
     local ec
     ec="$(jq -r "${_WS_JQ_STRIP_CTRL} (.errorCode // 0) | strip_ctrl" \
         "${f}" 2>/dev/null || printf 'bad')"
-    [[ "${ec}" != "bad" ]] || die "Invalid JSON returned from ${f##*/}"
+    [[ "${ec}" != "bad" ]] || die "Invalid JSON returned from ${endpoint}"
     if [[ "${ec}" == "701" ]]; then
         die "Windscribe session expired (701);" \
-            "run 'gcm login' to re-authenticate."
+            "run '${login_cmd}' to re-authenticate."
     fi
     if [[ "${ec}" != "0" ]]; then
         local em
         em="$(jq -r \
             "${_WS_JQ_STRIP_CTRL} (.errorMessage // \"error\") | strip_ctrl" \
             "${f}" 2>/dev/null || printf 'error')"
-        die "Inventory fetch failed on ${f##*/} (${ec}): ${em}"
+        die "Inventory fetch failed on ${endpoint} (${ec}): ${em}"
     fi
 }
 
@@ -368,6 +393,7 @@ _ws_fetch_inventory() {
     local pmap_f="$2"
     local locs_f="$3"
     local srvs_f="$4"
+    local login_cmd="${5:-gcm login}"
 
     local pmap_hc_f="${pmap_f}.hc"
     local locs_hc_f="${locs_f}.hc"
@@ -411,20 +437,21 @@ _ws_fetch_inventory() {
         die "Inventory/servers failed" \
             "(curl exit ${srvs_rc}, HTTP ${srvs_hc:-000})."
 
-    local f
-    for f in "${pmap_f}" "${locs_f}" "${srvs_f}"; do
-        _ws_check_api_json "${f}"
-    done
+    _ws_check_api_json "${pmap_f}" "PortMap" "${login_cmd}"
+    _ws_check_api_json "${locs_f}" "Inventory/locations" "${login_cmd}"
+    _ws_check_api_json "${srvs_f}" "Inventory/servers" "${login_cmd}"
 }
 
 ws_fetch_inventory_dir() {
     local session_hash="${1:?missing session hash}"
     local inv_dir="${2:?missing inventory dir}"
+    local login_cmd="${3:-gcm login}"
     create_directory "${inv_dir}"
     _ws_fetch_inventory "${session_hash}" \
         "${inv_dir}/portmap.json" \
         "${inv_dir}/locs.json" \
-        "${inv_dir}/srvs.json"
+        "${inv_dir}/srvs.json" \
+        "${login_cmd}"
 }
 
 ws_select_node() {
@@ -435,6 +462,7 @@ ws_select_node() {
     local port_override="${5:-}"
     local out_file="${6:?missing out file}"
     local inv_dir="${7:-}"
+    local login_cmd="${8:-gcm login}"
 
     local tmp_dir="" tmp_trap="" pmap_f="" locs_f="" srvs_f=""
     if [[ -n "${inv_dir}" ]]; then
@@ -449,7 +477,7 @@ ws_select_node() {
         locs_f="${tmp_dir}/locs.json"
         srvs_f="${tmp_dir}/srvs.json"
         _ws_fetch_inventory "${session_hash}" "${pmap_f}" "${locs_f}" \
-            "${srvs_f}"
+            "${srvs_f}" "${login_cmd}"
     fi
 
     local sel_ip="" sel_port="" sel_pub="" sel_host="" sel_sv6="" node_json=""
@@ -863,20 +891,21 @@ ws_prefetch_tunnel_api() {
     local awg_presets_out="${7:-}"
     local awg_meta_out="${8:-}"
     local extra_pid="${9:-}"
+    local login_cmd="${10:-gcm login}"
 
     local inv_pid="" init_pid="" awg_pid=""
     local inv_rc=0 init_rc=0 awg_rc=0 extra_rc=0
 
     (
         gcm_init_traps
-        ws_fetch_inventory_dir "${session_hash}" "${inv_dir}"
+        ws_fetch_inventory_dir "${session_hash}" "${inv_dir}" "${login_cmd}"
     ) &
     inv_pid=$!
 
     (
         gcm_init_traps
         ws_wg_init "${session_hash}" "${wg_pubkey}" "${device_id}" 0 \
-            "${init_out}"
+            "${init_out}" "${login_cmd}"
     ) &
     init_pid=$!
 
@@ -1254,10 +1283,13 @@ ws_list_locations() {
     local req_p2p="${2:-0}"
     local loc_filter="${3:-}"
 
+    local login_cmd=""
     if [[ -r "${cfg_dir}/auth.env" ]]; then
         config_load_auth "${cfg_dir}"
+        login_cmd="$(_ws_login_cmd_for_dir "${cfg_dir}")"
     elif [[ -r "${cfg_dir}/p2p/auth.env" ]]; then
         config_load_auth "${cfg_dir}/p2p"
+        login_cmd="gcm p2p login"
     else
         die "Not logged in; run 'gcm login' or 'gcm p2p login'."
     fi
@@ -1275,7 +1307,7 @@ ws_list_locations() {
     locs_f="${tmp_dir}/locations.json"
     srvs_f="${tmp_dir}/servers.json"
     _ws_fetch_inventory "${SESSION_AUTH_HASH}" "${pmap_f}" "${locs_f}" \
-        "${srvs_f}"
+        "${srvs_f}" "${login_cmd}"
 
     jq -r \
         --arg loc_f "${loc_filter}" \
@@ -1412,6 +1444,8 @@ ws_login_interactive() {
     local force_init="${4:-0}"
     shift 4 2>/dev/null || shift $#
     local -a commit_locks=("$@")
+    local login_cmd
+    login_cmd="$(_ws_login_cmd_for_dir "${config_dir}")"
 
     if [[ -z "${username}" ]]; then
         _ws_tty_prompt "Windscribe username: " 0 username
@@ -1521,7 +1555,7 @@ ws_login_interactive() {
                 log_warn "Security token expired (708); refreshing token."
                 continue
             fi
-            die "Security token expired (708); re-run 'gcm login'."
+            die "Security token expired (708); re-run '${login_cmd}'."
         fi
         local msg
         msg="$(_ws_extract_err_field "${sess_f}" \
@@ -1554,7 +1588,7 @@ ws_login_interactive() {
     fi
 
     ws_wg_init "${SESSION_AUTH_HASH}" "${pub}" "${DEVICE_ID_INET}" \
-        "${force_init}" "${tmp_dir}/wg_init.json"
+        "${force_init}" "${tmp_dir}/wg_init.json" "${login_cmd}"
     psk="$(jq -r '.data.config.PresharedKey' "${tmp_dir}/wg_init.json")"
     is_valid_b64_key "${psk}" ||
         die "Invalid PresharedKey from WgConfigs/init."

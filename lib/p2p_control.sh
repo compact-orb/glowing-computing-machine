@@ -892,7 +892,9 @@ p2p_sync_loop() {
 
     local delay_sec=2
     local max_sse_bytes=262144
+    # Allow +16 bytes for the SSE field prefix (e.g. "data: ") and CR.
     local max_line_bytes=$((max_sse_bytes + 16))
+    # Read +1 byte as a truncation sentinel for the > max_line_bytes check.
     local read_limit=$((max_line_bytes + 1))
     local events_url="${CONTROL_URL%/}/v1/events"
     [[ "${events_url}" =~ ^https?://[^[:space:]\"\\]+$ ]] ||

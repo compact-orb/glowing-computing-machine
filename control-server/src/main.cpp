@@ -675,6 +675,8 @@ int main(int argc, char **argv) {
         sighup_sig.cancel();
     });
 
+    // After the first run exits, join db_pool so no worker can post more
+    // work, then restart and run ioc again to drain final DB callbacks.
     ioc.run();
     db_pool.join();
     ioc.restart();

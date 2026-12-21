@@ -232,24 +232,22 @@ if command -v shellcheck >/dev/null 2>&1; then
     printf 'Running shellcheck -S warning...\n'
     shellcheck -S warning "${SHELL_FILES[@]}"
 else
-    msg="SKIP: shellcheck is not installed"
     if ((REQUIRE_TOOLS == 1)); then
-        printf 'ERROR: %s\n' "${msg}" >&2
+        printf 'ERROR: shellcheck is not installed\n' >&2
         exit 1
     fi
-    printf '%s\n' "${msg}"
+    printf 'SKIP: shellcheck is not installed\n'
 fi
 
 if command -v shfmt >/dev/null 2>&1; then
     printf 'Running shfmt -i 4 -d...\n'
     shfmt -i 4 -d "${SHELL_FILES[@]}"
 else
-    msg="SKIP: shfmt is not installed"
     if ((REQUIRE_TOOLS == 1)); then
-        printf 'ERROR: %s\n' "${msg}" >&2
+        printf 'ERROR: shfmt is not installed\n' >&2
         exit 1
     fi
-    printf '%s\n' "${msg}"
+    printf 'SKIP: shfmt is not installed\n'
 fi
 
 printf 'lint.sh finished cleanly.\n'

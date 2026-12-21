@@ -561,10 +561,9 @@ _reconcile_init_p2p_only() {
 
     fw_teardown
     rules_install_p2p_only "${has_ws_p2p}" "${has_wg_p2p}"
-    if ! wg_wait_handshake "${GCM_IF_WSP2P}" "${HANDSHAKE_WAIT_SEC}" \
-        "${GCM_P2P_NS}" "${p_key}" "${WS_PROTOCOL:-wireguard}"; then
-        die "Timed out waiting for ws-p2p handshake."
-    fi
+    wg_wait_handshake_or_die "${GCM_IF_WSP2P}" "${HANDSHAKE_WAIT_SEC}" \
+        "${GCM_P2P_NS}" "${p_key}" "${WS_PROTOCOL:-wireguard}" \
+        "${GCM_IF_WSP2P} handshake"
     if [[ -n "${awg_json}" && -r "${awg_json}" ]]; then
         write_file_atomic "${state_dir}/awg_active.json" "0600" <"${awg_json}"
     else
@@ -646,7 +645,7 @@ _reconcile_init_impl() {
                     "run 'gcm p2p login'."
             ws_wg_init "${SESSION_AUTH_HASH}" \
                 "$(<"${p2p_cfg}/wg_inet.pub")" "${DEVICE_ID_INET}" 0 \
-                "${init_p2p}"
+                "${init_p2p}" "gcm p2p login"
         ) &
         p2p_init_pid=$!
     fi
@@ -698,17 +697,12 @@ _reconcile_init_impl() {
     rules_install "${has_wg_p2p}" "${has_v6}"
     dns_apply "${GCM_IF_INET}" "${i_dns}" "${has_v6}" "${peers_f}"
 
-    if ! wg_wait_handshake "${GCM_IF_INET}" "${HANDSHAKE_WAIT_SEC}" "" \
-        "${i_key}" "${WS_PROTOCOL:-wireguard}"; then
-        die "Timed out after ${HANDSHAKE_WAIT_SEC}s waiting for ws-inet" \
-            "handshake; check connectivity or HANDSHAKE_WAIT_SEC."
-    fi
+    wg_wait_handshake_or_die "${GCM_IF_INET}" "${HANDSHAKE_WAIT_SEC}" "" \
+        "${i_key}" "${WS_PROTOCOL:-wireguard}" "${GCM_IF_INET} handshake"
     if ((has_ws_p2p == 1)); then
-        if ! wg_wait_handshake "${GCM_IF_WSP2P}" "${HANDSHAKE_WAIT_SEC}" \
-            "${GCM_P2P_NS}" "${p_key}" "${WS_PROTOCOL:-wireguard}"; then
-            die "Timed out after ${HANDSHAKE_WAIT_SEC}s waiting for ws-p2p" \
-                "handshake; check connectivity or HANDSHAKE_WAIT_SEC."
-        fi
+        wg_wait_handshake_or_die "${GCM_IF_WSP2P}" "${HANDSHAKE_WAIT_SEC}" \
+            "${GCM_P2P_NS}" "${p_key}" "${WS_PROTOCOL:-wireguard}" \
+            "${GCM_IF_WSP2P} handshake"
     fi
     _recover_end
 
@@ -740,8 +734,10 @@ _reconcile_inet_only_impl() {
     local state_dir="${GCM_STATE_DIR}"
 
     config_load "${cfg_dir}"
-    ((WS_INET_ENABLED == 1)) ||
-        die "WS_INET_ENABLED=0 (P2P-only mode); cannot switch ws-inet."
+    if ((WS_INET_ENABLED != 1)); then
+        die "WS_INET_ENABLED=0 ($(gcm_runtime_mode) mode);" \
+            "cannot switch ws-inet."
+    fi
     if [[ -n "${GCM_SWITCH_LOCATION:-}" ]]; then
         WS_LOCATION="${GCM_SWITCH_LOCATION}"
     fi
@@ -840,12 +836,9 @@ _reconcile_inet_only_impl() {
     rules_install "${has_wg_p2p}" "${has_v6}"
     dns_apply "${GCM_IF_INET}" "${i_dns}" "${has_v6}" "${peers_f}"
 
-    if ! wg_wait_handshake "${GCM_IF_INET}" "${HANDSHAKE_WAIT_SEC}" "" \
-        "${i_key}" "${WS_PROTOCOL:-wireguard}"; then
-        die "Timed out after ${HANDSHAKE_WAIT_SEC}s waiting for ws-inet" \
-            "handshake during --inet-only; check connectivity or" \
-            "HANDSHAKE_WAIT_SEC."
-    fi
+    wg_wait_handshake_or_die "${GCM_IF_INET}" "${HANDSHAKE_WAIT_SEC}" "" \
+        "${i_key}" "${WS_PROTOCOL:-wireguard}" \
+        "${GCM_IF_INET} handshake during --inet-only"
     _recover_end
 
     if [[ -n "${awg_json}" && -r "${awg_json}" ]]; then

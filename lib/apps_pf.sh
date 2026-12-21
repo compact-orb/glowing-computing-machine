@@ -506,7 +506,8 @@ _app_up() {
     ws_provision_fetch_tunnel "${SESSION_AUTH_HASH}" "${app_pub}" \
         "${DEVICE_ID_INET}" "${app_loc}" 1 "${app_port}" \
         "${GCM_STATE_DIR:-/var/lib/gcm}" "${tmp_dir}" "${node_f}" \
-        "${init_f}" awg_json "${inv_dir}" 0
+        "${init_f}" awg_json "${inv_dir}" 0 "" "" \
+        "gcm app login ${name}"
 
     local -A prov=()
     ws_provision_parse_tunnel prov "${node_f}" "${init_f}" "${app_pub}" \
@@ -611,10 +612,8 @@ _app_up() {
     _app_apply_ns_nft "${ns}" "${allow_p2p}" "${host_ip}" \
         "${ports_csv}" "${ws_v4}"
 
-    if ! wg_wait_handshake ws-pf "${HANDSHAKE_WAIT_SEC}" "${ns}" \
-        "${peer_key}" "${proto}"; then
-        die "Timed out waiting for ws-pf handshake for app '${name}'."
-    fi
+    wg_wait_handshake_or_die ws-pf "${HANDSHAKE_WAIT_SEC}" "${ns}" \
+        "${peer_key}" "${proto}" "ws-pf handshake for app '${name}'"
 
     local state_json
     state_json="$(

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mock Windscribe API server for Phase 1/2 offline verification."""
+"""Mock Windscribe API server for offline test verification."""
 
 import argparse
 import base64

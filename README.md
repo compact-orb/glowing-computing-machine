@@ -89,7 +89,7 @@ List Windscribe presets and inspect the merged effective config with `sudo gcm p
 
 ## P2P-Only Host Traffic Mode (Keep Host WAN Default Route)
 
-To keep the host default route intact and route only `wg-p2p` over its own Windscribe exit (`ws-p2p` in `ns_p2p`; native-WAN P2P is forbidden):
+To keep the host default route intact and route only `wg-p2p` over its own Windscribe exit (`ws-p2p` in `ns_p2p`; native-WAN P2P is disallowed unless explicitly enabled with `P2P_DIRECT_WAN=1` for non-NAT IPv4 servers, see [Direct-WAN P2P Mode](#direct-wan-p2p-mode-non-nat-ipv4-servers) above):
 
 ```bash
 # /etc/gcm/config.env
