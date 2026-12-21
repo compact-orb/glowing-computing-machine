@@ -423,6 +423,9 @@ _p2p_sync_apply_snapshot() {
     fi
 }
 
+# mawk -W interactive caps interactive input buffer size and cannot safely
+# read long SSE lines directly. Split each line into 1000-byte C (continue)
+# and E (end) records so _P2P_AWK_SSE_FRAME can reassemble them incrementally.
 readonly _P2P_JQ_CHUNK_MAWK='
 . as $s | ($s | length) as $n |
 if $n <= 1000 then "E" + $s
@@ -667,6 +670,11 @@ p2p_sync_loop() {
         "${P2P_SUBNET}" last_rev
 
     local delay_sec=2
+    # Bound SSE memory: max_sse_line adds +16 bytes of headroom for SSE field
+    # prefixes (e.g. "data: ") and CR, and fold_width adds +1 as an overflow
+    # sentinel so any line exceeding max_sse_line wraps at max_sse_line + 1
+    # bytes and triggers OVERFLOW_LINE in awk. Prefer gawk when awk is mawk;
+    # otherwise fall back to mawk -W interactive with 1000-byte chunking.
     local max_sse_bytes=262144
     local max_sse_line=$((max_sse_bytes + 16))
     local fold_width=$((max_sse_line + 1))
@@ -743,6 +751,11 @@ p2p_sync_loop() {
                 --speed-limit 1 \
                 --speed-time 45 >"${raw_fifo}" &
             _p_curl="$!"
+            # Bounded streaming pipeline: LC_ALL=C stdbuf -oL fold caps each
+            # line at fold_width (max_sse_line + 1) bytes so oversized lines
+            # trip OVERFLOW_LINE without unbounded buffering. When falling back
+            # to mawk -W interactive (awk_chunked=1), jq splits lines into
+            # 1000-byte C/E records before _P2P_AWK_SSE_FRAME frames events.
             LC_ALL=C stdbuf -oL fold -b -w "${fold_width}" \
                 <"${raw_fifo}" >"${fold_fifo}" &
             _p_fold="$!"

@@ -167,6 +167,10 @@ _unbound_render_conf() {
     fi
 
     if [[ -n "${peers_f}" && -r "${peers_f}" ]]; then
+        # Mirrors is_valid_hostname_label and is_valid_ipv4 in
+        # lib/validate.sh; keep in sync when validation rules change. Uses
+        # Oniguruma \A/\z anchors (not ^/$) to prevent newline injection into
+        # unbound.conf local-data directives.
         jq -r --arg dom "${domain}" '
             "\\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\z" as $host_re |
             "(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])" as $oct |

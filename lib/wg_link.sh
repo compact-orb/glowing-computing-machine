@@ -485,6 +485,11 @@ wg_compute_inner_mtu() {
     printf '%d\n' "${mtu}"
 }
 
+# Mirrors ipv4_to_int, is_valid_port, is_valid_b64_key, and is_valid_cidr in
+# lib/validate.sh; keep in sync when validation rules change. Uses Oniguruma
+# \A/\z anchors (not ^/$) so embedded newlines cannot inject WireGuard config
+# lines, and pow(2; 32 - $pref) with floor instead of bitwise CIDR math (jq
+# has no bitwise ops; IEEE-754 doubles represent 32-bit integers exactly).
 readonly _WG_JQ_RENDER_PEERS='
 def ipv4_int:
     if (type == "string") and
@@ -593,6 +598,9 @@ wg_apply_peers() {
 
     local target_has_peers=0
     if [[ -n "${peers_json_file}" && -r "${peers_json_file}" ]]; then
+        # jq -r -e exits 0 only if at least one non-null/non-false peer block
+        # is emitted; use that exit status to set target_has_peers so we run
+        # wg syncconf when both current and target have peers, else setconf.
         if jq -r -e \
             --arg own_pub "${own_pub}" \
             --arg subnet "${P2P_SUBNET:-}" \
