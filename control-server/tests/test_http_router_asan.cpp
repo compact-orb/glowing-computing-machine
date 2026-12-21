@@ -123,7 +123,8 @@ void test_routing_methods_and_ip_rate_limit() {
 
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
-    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+    auto &hub = *hub_ptr;
     gcm::KeyedRateLimiter limiter(0.0, 100.0);
     gcm::HttpRouter router(ioc.get_executor(), store, hub, cfg, limiter);
 
@@ -184,7 +185,8 @@ void test_register_endpoint_and_unregister() {
 
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
-    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+    auto &hub = *hub_ptr;
     gcm::KeyedRateLimiter limiter(0.0, 100.0);
     gcm::HttpRouter router(ioc.get_executor(), store, hub, cfg, limiter);
 
@@ -328,7 +330,8 @@ void test_sse_upgrader_decisions() {
 
     gcm::asio::io_context ioc(1);
     gcm::ServerConfig cfg = make_cfg();
-    gcm::SseHub hub(ioc, ioc.get_executor(), store, cfg);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+    auto &hub = *hub_ptr;
     gcm::KeyedRateLimiter limiter(0.0, 100.0);
     gcm::HttpRouter router(ioc.get_executor(), store, hub, cfg, limiter);
 
@@ -430,7 +433,9 @@ void test_sse_upgrader_decisions() {
     {
         gcm::ServerConfig zero_cfg = make_cfg();
         zero_cfg.max_sse_clients = 0;
-        gcm::SseHub zero_hub(ioc, ioc.get_executor(), store, zero_cfg);
+        auto zero_hub_ptr =
+            gcm::SseHub::create(ioc, ioc.get_executor(), store, zero_cfg);
+        auto &zero_hub = *zero_hub_ptr;
         gcm::SseUpgrader upgrader(ioc.get_executor(), store, zero_hub, zero_cfg,
                                   limiter);
         CHECK(upgrader.check_sse_capacity("dev-sse").has_value());
