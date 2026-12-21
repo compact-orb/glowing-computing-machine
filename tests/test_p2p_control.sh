@@ -452,7 +452,7 @@ dns_snap="$(
 )"
 clean_dns_snap="$(
     _p2p_validate_and_filter_snapshot "${dns_snap}" "" "198.19.240.0/24"
-)"
+)" || die "Should accept valid dns_snap"
 _assert_eq "corp.internal" "$(jq -r '.dns.domain' <<<"${clean_dns_snap}")" \
     "snapshot dns.domain preserved"
 _assert_eq "41234" "$(jq -r '.p2p_port' <<<"${clean_dns_snap}")" \
@@ -580,6 +580,142 @@ done < <(
     '
 )
 
+# DNS domain and upstream parity checks against Bash validators.
+while IFS= read -r ok_dns_case; do
+    _p2p_validate_and_filter_snapshot "${ok_dns_case}" "" \
+        "198.19.240.0/24" >/dev/null ||
+        die "Should accept null/empty DNS case: ${ok_dns_case}"
+done < <(
+    jq -n -c '
+        {schema_version:1,revision:8,dns:null,peers:[]},
+        {schema_version:1,revision:8,dns:{},peers:[]},
+        {schema_version:1,revision:8,dns:{domain:null,upstreams:null},peers:[]},
+        {schema_version:1,revision:8,dns:{domain:"",upstreams:[]},peers:[]}
+    '
+)
+
+while IFS= read -r bad_dns_type; do
+    if _p2p_validate_and_filter_snapshot "${bad_dns_type}" "" \
+        "198.19.240.0/24" >/dev/null 2>&1; then
+        die "Should reject non-string DNS field: ${bad_dns_type}"
+    fi
+done < <(
+    jq -n -c '
+        {schema_version:1,revision:8,dns:{domain:123},peers:[]},
+        {schema_version:1,revision:8,dns:{domain:false},peers:[]},
+        {schema_version:1,revision:8,
+            dns:{upstreams:"1.1.1.1@853#dns.example"},peers:[]},
+        {schema_version:1,revision:8,dns:{upstreams:[123]},peers:[]},
+        {schema_version:1,revision:8,dns:{upstreams:[null]},peers:[]}
+    '
+)
+
+printf -v lbl50 '%50s' ''
+lbl50="${lbl50// /a}"
+dom253="${lbl50}.${lbl50}.${lbl50}.${lbl50}.${lbl50%?}"
+dom254="${dom253}a"
+for dom_case in \
+    "1:a" \
+    "1:corp.internal" \
+    "1:a-b.c-d.example" \
+    "1:${dom253}" \
+    "0:local" \
+    "0:mesh.local" \
+    "0:foo.bar.local" \
+    "0:CORP.INTERNAL" \
+    "0:-bad.example" \
+    "0:bad-.example" \
+    "0:a..b" \
+    "0:.example" \
+    "0:example." \
+    "0:bad_char.example" \
+    "0:${dom254}"; do
+    dom_exp="${dom_case%%:*}"
+    dom_val="${dom_case#*:}"
+    dom_bash=0
+    if is_valid_dns_domain "${dom_val}"; then
+        dom_bash=1
+    fi
+    _assert_eq "${dom_exp}" "${dom_bash}" \
+        "bash is_valid_dns_domain '${dom_val}'"
+    dom_snap="$(
+        jq -n -c --arg d "${dom_val}" \
+            '{schema_version:1,revision:8,dns:{domain:$d},peers:[]}'
+    )"
+    dom_jq=0
+    if _p2p_validate_and_filter_snapshot "${dom_snap}" "" \
+        "198.19.240.0/24" >/dev/null 2>&1; then
+        dom_jq=1
+    fi
+    _assert_eq "${dom_bash}" "${dom_jq}" \
+        "snapshot jq/bash parity for dns.domain '${dom_val}'"
+done
+
+for up_case in \
+    "1|1.1.1.1@853#cloudflare-dns.com" \
+    "1|1.1.1.1@853#CloudFlare-DNS.COM" \
+    "1|1.1.1.1@0853#cloudflare-dns.com" \
+    "1|1.1.1.1@1#dns.example" \
+    "1|1.1.1.1@65535#dns.example" \
+    "1|[1.1.1.1]@853#cloudflare-dns.com" \
+    "1|[2606:4700:4700::1111]@853#cloudflare-dns.com" \
+    "1|2606:4700:4700::1111@853#cloudflare-dns.com" \
+    "1|[::]@853#dns.example" \
+    "1|[::1]@853#dns.example" \
+    "1|[fe80::]@853#dns.example" \
+    "1|[2001:0db8:85a3:0000:0000:8a2e:0370:7334]@853#dns.example" \
+    "1|[1:2:3:4:5:6:7::]@853#dns.example" \
+    "0|" \
+    "0|1.1.1.1@0#dns.example" \
+    "0|1.1.1.1@000#dns.example" \
+    "0|1.1.1.1@65536#dns.example" \
+    "0|1.1.1.1@abc#dns.example" \
+    "0|1.1.1.1@#dns.example" \
+    "0|1.1.1.1@853#" \
+    "0|1.1.1.1@853#foo.local" \
+    "0|1.1.1.1#dns.example" \
+    "0|1.1.1.1@853" \
+    "0|1.1.1.1@853#a#b" \
+    "0|1.1.1.1@853@443#dns.example" \
+    "0|1.1.1.01@853#dns.example" \
+    "0|256.1.1.1@853#dns.example" \
+    "0|[:::]@853#dns.example" \
+    "0|[1::2::3]@853#dns.example" \
+    "0|[:1::2]@853#dns.example" \
+    "0|[1::2:]@853#dns.example" \
+    "0|[1:2:3:4:5:6:7:8::]@853#dns.example" \
+    "0|[1:2:3:4:5:6:7]@853#dns.example" \
+    "0|[1:2:3:4:5:6:7:8:9]@853#dns.example" \
+    "0|[12345::1]@853#dns.example" \
+    "0|[::ffff:192.0.2.1]@853#dns.example" \
+    "0|[[::1]]@853#dns.example" \
+    "0|1.1.1.1@853#dns.example;evil" \
+    '0|1.1.1.1@853#dns.example"evil' \
+    '0|1.1.1.1@853#dns.example\evil' \
+    "0|1.1.1.1@853#dns.example evil" \
+    $'0|1.1.1.1@853#dns.example\tevil' \
+    $'0|1.1.1.1@853#dns.example\nevil'; do
+    up_exp="${up_case%%|*}"
+    up_val="${up_case#*|}"
+    up_bash=0
+    if _validate_dns_upstream_entry "${up_val}"; then
+        up_bash=1
+    fi
+    _assert_eq "${up_exp}" "${up_bash}" \
+        "bash _validate_dns_upstream_entry '${up_val}'"
+    up_snap="$(
+        jq -n -c --arg u "${up_val}" \
+            '{schema_version:1,revision:8,dns:{upstreams:[$u]},peers:[]}'
+    )"
+    up_jq=0
+    if _p2p_validate_and_filter_snapshot "${up_snap}" "" \
+        "198.19.240.0/24" >/dev/null 2>&1; then
+        up_jq=1
+    fi
+    _assert_eq "${up_bash}" "${up_jq}" \
+        "snapshot jq/bash parity for dns.upstreams '${up_val}'"
+done
+
 # 200-peer snapshot validation latency check (baseline ~739 ms).
 bench_snap="$(
     python3 -c '
@@ -609,7 +745,7 @@ print(json.dumps({
 bench_t0="${EPOCHREALTIME}"
 bench_out="$(
     _p2p_validate_and_filter_snapshot "${bench_snap}" "" "198.18.0.0/15"
-)"
+)" || die "Should accept 200-peer bench_snap"
 bench_t1="${EPOCHREALTIME}"
 _assert_eq "200" "$(jq -r '.peers | length' <<<"${bench_out}")" \
     "200-peer snapshot validated"
@@ -621,6 +757,32 @@ bench_max_ms="${GCM_BENCH_MAX_MS:-2000}"
 ((bench_ms < bench_max_ms)) ||
     die "200-peer snapshot validation too slow: ${bench_ms} ms" \
         "(limit ${bench_max_ms} ms)"
+
+# Regression check: ensure snapshot validation does not use per-byte read(2).
+if command -v strace >/dev/null 2>&1 &&
+    strace -f -e trace=read -c bash -c 'true | true' >/dev/null 2>&1; then
+    bench_snap_file="${tmp_dir}/bench_snap.json"
+    bench_strace_log="${tmp_dir}/bench_strace.txt"
+    printf '%s' "${bench_snap}" >"${bench_snap_file}"
+    if ! strace -f -e trace=read -c -o "${bench_strace_log}" \
+        bash -c '
+            set -euo pipefail
+            source "$1"
+            raw="$(<"$2")"
+            _p2p_validate_and_filter_snapshot \
+                "${raw}" "" "198.18.0.0/15" >/dev/null
+        ' _ "${REPO_ROOT}/lib/p2p_sync.sh" "${bench_snap_file}"; then
+        bench_strace_out="$(cat "${bench_strace_log}" 2>/dev/null || true)"
+        die "strace snapshot validation failed: ${bench_strace_out}"
+    fi
+    bench_reads="$(
+        awk '$NF == "read" && $4 ~ /^[0-9]+$/ { print $4; exit }' \
+            "${bench_strace_log}"
+    )"
+    bench_reads="${bench_reads:-0}"
+    ((bench_reads > 0 && bench_reads < 500)) ||
+        die "Too many read(2) syscalls in snapshot validation: ${bench_reads}"
+fi
 
 # 6) NetworkManager dispatcher hook behavior checks.
 disp_log="${tmp_dir}/disp_systemctl.log"
