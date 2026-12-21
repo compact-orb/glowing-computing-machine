@@ -31,6 +31,8 @@ RL_TEST_BIN := test_rate_limiter_asan
 RL_UNIT_BIN := test_rate_limiter
 PARSE_TEST_BIN := test_http_parsing_asan
 PARSE_UNIT_BIN := test_http_parsing
+CFG_TEST_BIN := test_server_config_asan
+CFG_UNIT_BIN := test_server_config
 CLI_TEST_BIN := test_cli_config_asan
 CLI_UNIT_BIN := test_cli_config
 RUNTIME_TEST_BIN := test_daemon_runtime_asan
@@ -41,7 +43,7 @@ STORE_SRCS := src/store_lifecycle.cpp src/store_snapshots.cpp \
 CORE_SRCS := $(VAL_SRCS) src/json_codec.cpp $(STORE_SRCS)
 SSE_SRCS := $(CORE_SRCS) src/server_config.cpp src/http_parsing.cpp \
 	src/sse_hub.cpp src/http_session.cpp
-PARSE_SRCS := $(VAL_SRCS) src/http_parsing.cpp src/server_config.cpp
+PARSE_SRCS := $(VAL_SRCS) src/http_parsing.cpp
 CLI_SRCS := $(CORE_SRCS) src/server_config.cpp src/cli_config.cpp
 RUNTIME_SRCS := $(SSE_SRCS) src/cli_config.cpp src/daemon_runtime.cpp
 SRCS := src/main.cpp $(RUNTIME_SRCS)
@@ -49,8 +51,8 @@ TEST_SRCS := tests/test_validators_crypto_asan.cpp \
 	tests/test_store_lifecycle_asan.cpp tests/test_store_auth_asan.cpp \
 	tests/test_store_devices_asan.cpp tests/test_sse_hub_asan.cpp \
 	tests/test_http_session_asan.cpp tests/test_rate_limiter_asan.cpp \
-	tests/test_http_parsing_asan.cpp tests/test_cli_config_asan.cpp \
-	tests/test_daemon_runtime_asan.cpp
+	tests/test_http_parsing_asan.cpp tests/test_server_config_asan.cpp \
+	tests/test_cli_config_asan.cpp tests/test_daemon_runtime_asan.cpp
 OBJS := $(SRCS:.cpp=.o)
 SAN_OBJS := $(SRCS:.cpp=.asan.o)
 TEST_OBJS := $(TEST_SRCS:.cpp=.o)
@@ -98,15 +100,16 @@ $(eval $(call DEFINE_TEST_SUITE,$(SSE_TEST_BIN),$(SSE_UNIT_BIN),tests/test_sse_h
 $(eval $(call DEFINE_TEST_SUITE,$(HTTP_TEST_BIN),$(HTTP_UNIT_BIN),tests/test_http_session_asan.cpp,$(SSE_SRCS),$(LDLIBS)))
 $(eval $(call DEFINE_TEST_SUITE,$(RL_TEST_BIN),$(RL_UNIT_BIN),tests/test_rate_limiter_asan.cpp,,))
 $(eval $(call DEFINE_TEST_SUITE,$(PARSE_TEST_BIN),$(PARSE_UNIT_BIN),tests/test_http_parsing_asan.cpp,$(PARSE_SRCS),$(PARSE_LDLIBS)))
+$(eval $(call DEFINE_TEST_SUITE,$(CFG_TEST_BIN),$(CFG_UNIT_BIN),tests/test_server_config_asan.cpp,$(SSE_SRCS),$(LDLIBS)))
 $(eval $(call DEFINE_TEST_SUITE,$(CLI_TEST_BIN),$(CLI_UNIT_BIN),tests/test_cli_config_asan.cpp,$(CLI_SRCS),$(LDLIBS)))
 $(eval $(call DEFINE_TEST_SUITE,$(RUNTIME_TEST_BIN),$(RUNTIME_UNIT_BIN),tests/test_daemon_runtime_asan.cpp,$(RUNTIME_SRCS),$(LDLIBS)))
 
 TEST_BINS := $(VAL_TEST_BIN) $(STORE_LIFE_TEST_BIN) $(STORE_AUTH_TEST_BIN) \
 	$(STORE_DEV_TEST_BIN) $(SSE_TEST_BIN) $(HTTP_TEST_BIN) $(RL_TEST_BIN) \
-	$(PARSE_TEST_BIN) $(CLI_TEST_BIN) $(RUNTIME_TEST_BIN)
+	$(PARSE_TEST_BIN) $(CFG_TEST_BIN) $(CLI_TEST_BIN) $(RUNTIME_TEST_BIN)
 UNIT_BINS := $(VAL_UNIT_BIN) $(STORE_LIFE_UNIT_BIN) $(STORE_AUTH_UNIT_BIN) \
 	$(STORE_DEV_UNIT_BIN) $(SSE_UNIT_BIN) $(HTTP_UNIT_BIN) $(RL_UNIT_BIN) \
-	$(PARSE_UNIT_BIN) $(CLI_UNIT_BIN) $(RUNTIME_UNIT_BIN)
+	$(PARSE_UNIT_BIN) $(CFG_UNIT_BIN) $(CLI_UNIT_BIN) $(RUNTIME_UNIT_BIN)
 
 test: $(TEST_BINS) asan-bin
 	./$(VAL_TEST_BIN)
@@ -117,6 +120,7 @@ test: $(TEST_BINS) asan-bin
 	./$(HTTP_TEST_BIN)
 	./$(RL_TEST_BIN)
 	./$(PARSE_TEST_BIN)
+	./$(CFG_TEST_BIN)
 	./$(CLI_TEST_BIN)
 	./$(RUNTIME_TEST_BIN)
 
@@ -129,6 +133,7 @@ test-unit: $(UNIT_BINS)
 	./$(HTTP_UNIT_BIN)
 	./$(RL_UNIT_BIN)
 	./$(PARSE_UNIT_BIN)
+	./$(CFG_UNIT_BIN)
 	./$(CLI_UNIT_BIN)
 	./$(RUNTIME_UNIT_BIN)
 

@@ -5,12 +5,22 @@
 readonly _GCM_ROUTING_FW_LOADED=1
 
 if [[ -z "${GCM_LIB_DIR:-}" ]]; then
-    _gcm_rfw_self="$(realpath "${BASH_SOURCE[0]}")"
-    GCM_LIB_DIR="${_gcm_rfw_self%/*}"
-    unset _gcm_rfw_self
+    _gcm_self="${BASH_SOURCE[0]}"
+    if [[ "${_gcm_self}" == /*/* && ! -L "${_gcm_self}" &&
+        "${_gcm_self}" != */../* && "${_gcm_self}" != */.. &&
+        "${_gcm_self}" != */./* && "${_gcm_self}" != */. &&
+        ! -L "${_gcm_self%/*}" ]]; then
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    else
+        _gcm_self="$(realpath "${_gcm_self}")"
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    fi
+    unset _gcm_self
 fi
-# shellcheck source=../lib/unbound_dns.sh
-source "${GCM_LIB_DIR}/unbound_dns.sh"
+if [[ -z "${_GCM_UNBOUND_DNS_LOADED:-}" ]]; then
+    # shellcheck source=../lib/unbound_dns.sh
+    source "${GCM_LIB_DIR}/unbound_dns.sh"
+fi
 if [[ -z "${_GCM_WS_API_LOADED:-}" ]]; then
     # shellcheck source=../lib/windscribe_api.sh
     source "${GCM_LIB_DIR}/windscribe_api.sh"
