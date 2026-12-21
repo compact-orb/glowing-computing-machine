@@ -55,6 +55,28 @@ _app_fwmark() {
     printf -v "${out_mark}" '0x%x' $((0x51810 + 10#${slot}))
 }
 
+_app_load_run_records() {
+    local -n _alrr_out="${1:?missing out array}"
+    local _alrr_filter="${2:?missing jq filter}"
+    shift 2
+    _alrr_out=()
+    (($# > 0)) || return 0
+
+    local _alrr_batch="" _alrr_rec="" _alrr_f=""
+    if _alrr_batch="$(jq -r "${_alrr_filter}" "$@" 2>/dev/null)"; then
+        if [[ -n "${_alrr_batch}" ]]; then
+            mapfile -t _alrr_out <<<"${_alrr_batch}"
+        fi
+    else
+        for _alrr_f in "$@"; do
+            if _alrr_rec="$(jq -r "${_alrr_filter}" "${_alrr_f}" \
+                2>/dev/null)" && [[ -n "${_alrr_rec}" ]]; then
+                mapfile -t -O "${#_alrr_out[@]}" _alrr_out <<<"${_alrr_rec}"
+            fi
+        done
+    fi
+}
+
 _app_check_collision_entry() {
     local src="$1" app_n="$2" target_name="$3" target_slot="$4"
     local prev_slot="$5" prev_ports="$6"
@@ -127,20 +149,7 @@ _app_check_unique_slot() {
             jq_filter='[input_filename, (.name // ""),'
             jq_filter+=' (.vp_if // ""), (.ports // "")] | join("|")'
             local -a run_records=()
-            local batch_out=""
-            if batch_out="$(
-                jq -r "${jq_filter}" "${run_files[@]}" 2>/dev/null
-            )"; then
-                if [[ -n "${batch_out}" ]]; then
-                    mapfile -t run_records <<<"${batch_out}"
-                fi
-            else
-                local rec=""
-                for f in "${run_files[@]}"; do
-                    rec="$(jq -r "${jq_filter}" "${f}" 2>/dev/null || true)"
-                    [[ -n "${rec}" ]] && run_records+=("${rec}")
-                done
-            fi
+            _app_load_run_records run_records "${jq_filter}" "${run_files[@]}"
             local src vp_if
             for prev_info in "${run_records[@]}"; do
                 IFS='|' read -r src app_n vp_if prev_ports <<<"${prev_info}"
@@ -430,128 +439,88 @@ _app_restart_batch_cleanup() {
     _GCM_APP_RESTART_PIDS=()
 }
 
+_app_teardown_ns() {
+    local name="${1:-}"
+    local ns="${2:-}"
+    local vp_if="${3:-}"
+    local tmp_if="${4:-}"
+    local pending_file="${5:-}"
+
+    [[ -n "${tmp_if}" ]] && _run_ip link del "${tmp_if}" 2>/dev/null || true
+    [[ -n "${vp_if}" ]] && _run_ip link del "${vp_if}" 2>/dev/null || true
+    if [[ -n "${ns}" ]]; then
+        _run_ip netns del "${ns}" 2>/dev/null || true
+    fi
+    local ns_etc="${GCM_NETNS_ETC_DIR:-/etc/netns}"
+    if [[ -n "${name}" && -n "${ns}" ]]; then
+        force_remove "${GCM_APPS_RUN_DIR}/${name}.json" \
+            "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" "${ns_etc}/${ns}"
+    fi
+    if [[ -n "${pending_file}" ]]; then
+        with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" \
+            force_remove "${pending_file}"
+    fi
+}
+
 _app_up_cleanup() {
     if ((${_GCM_APP_UP_CTX[committed]:-0} == 0)); then
         local slot="${_GCM_APP_UP_CTX[slot]:-}"
-        local ns="${_GCM_APP_UP_CTX[ns]:-}"
-        local name="${_GCM_APP_UP_CTX[name]:-}"
-        local pending="${_GCM_APP_UP_CTX[pending]:-}"
+        local vp_if="" tmp_if=""
         if [[ -n "${slot}" ]]; then
-            _run_ip link del "app_tmp_${slot}" 2>/dev/null || true
-            _run_ip link del "vp_${slot}" 2>/dev/null || true
+            vp_if="vp_${slot}"
+            tmp_if="app_tmp_${slot}"
         fi
-        if [[ -n "${ns}" ]]; then
-            _run_ip netns del "${ns}" 2>/dev/null || true
-            if [[ -n "${name}" ]]; then
-                local ns_etc="${GCM_NETNS_ETC_DIR:-/etc/netns}"
-                force_remove "${GCM_APPS_RUN_DIR}/${name}.json" \
-                    "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" \
-                    "${ns_etc}/${ns}"
-            fi
-        fi
-        if [[ -n "${pending}" ]]; then
-            with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" \
-                force_remove "${pending}"
-        fi
+        _app_teardown_ns "${_GCM_APP_UP_CTX[name]:-}" \
+            "${_GCM_APP_UP_CTX[ns]:-}" "${vp_if}" "${tmp_if}" \
+            "${_GCM_APP_UP_CTX[pending]:-}"
     fi
     _app_up_reset_ctx
 }
 
-_app_up() {
-    local name="$1"
-    _app_validate_name "${name}"
-    ((${GCM_DRY_RUN:-0} == 1)) || require_root
-    require_commands curl jq openssl base64 wg ip nft nsenter sysctl
-
-    local cfg_dir="${GCM_CONFIG_DIR:-/etc/gcm}"
-    local app_conf="${cfg_dir}/apps.d/${name}.conf"
-    local app_dir="${cfg_dir}/apps.d/${name}"
-
-    config_load "${cfg_dir}"
-    config_load_app "${app_conf}"
-    _app_check_unique_slot "${cfg_dir}" "${name}" "${APP_SLOT}" \
-        "${APP_LOCAL_PORTS}"
-
-    local app_loc="${WS_LOCATION}" app_port="${WS_PORT}"
-    local allow_p2p="${APP_ALLOW_P2P}" slot="${APP_SLOT}"
-    local ports_csv="${APP_LOCAL_PORTS}"
-
-    if ((${GCM_DRY_RUN:-0} == 1)); then
-        log_info "Dry-run: would start ns_app_${name} (slot=${slot})"
-        return 0
-    fi
-
-    config_load_auth "${app_dir}"
-    [[ -n "${SESSION_AUTH_HASH}" && -r "${app_dir}/wg_inet.key" ]] ||
-        die "App '${name}' not logged in; run 'gcm app login ${name}'."
-
-    local ns="ns_app_${name}"
-    local apps_lock="${GCM_APPS_LOCK:-/run/gcm/apps.lock}"
-    local pending_file="${GCM_APPS_RUN_DIR}/${name}.pending"
-    local app_trap="" tmp_dir tmp_trap=""
+_app_up_finish_traps() {
+    local tmp_dir="$1" tmp_trap="$2" app_trap="$3"
+    force_remove "${tmp_dir}"
+    gcm_disarm_trap "${tmp_trap}"
+    gcm_disarm_trap "${app_trap}"
     _app_up_reset_ctx
-    gcm_push_trap "_app_up_cleanup" app_trap
+}
 
-    gcm_mktemp_dir tmp_dir tmp_trap
-    local inv_dir="${tmp_dir}/inv"
-    local node_f="${tmp_dir}/node.json"
-    local init_f="${tmp_dir}/init.json"
-    local awg_json="" proto="${WS_PROTOCOL:-wireguard}" cfg_hash
-    cfg_hash="$(config_awg_fingerprint)"
+_app_up_reserve() {
+    local cfg_dir="$1" name="$2" ns="$3" slot="$4" vp_if="$5"
+    local ports_csv="$6" pending_file="$7" out_aborted="$8"
 
-    local app_mark host_ip app_ip
-    _app_fwmark "${slot}" app_mark
-    _app_slot_ips "${slot}" host_ip app_ip
-
-    local app_pub=""
-    app_pub="$(<"${app_dir}/wg_inet.pub")"
-    ws_provision_fetch_tunnel "${SESSION_AUTH_HASH}" "${app_pub}" \
-        "${DEVICE_ID_INET}" "${app_loc}" 1 "${app_port}" \
-        "${GCM_STATE_DIR:-/var/lib/gcm}" "${tmp_dir}" "${node_f}" \
-        "${init_f}" awg_json "${inv_dir}" 0 "" "" \
-        "gcm app login ${name}"
-
-    local -A prov=()
-    ws_provision_parse_tunnel prov "${node_f}" "${init_f}" "${app_pub}" \
-        "${app_mark}" "${awg_json}" 0 "ipv4" "app '${name}'"
-    local ep_ip="${prov[ep_ip]}" ep_port="${prov[ep_port]}"
-    local peer_key="${prov[peer_key]}" psk_val="${prov[psk]}"
-    local ws_dns="${prov[dns]}" ws_v4="${prov[ip_v4]}"
-    local awg_s4="${prov[awg_s4]}" outer_mtu="${prov[outer_mtu]}"
-
-    local vp_if="vp_${slot}"
-    local restart_aborted=0
-    _app_up_reserve() {
-        if ((${_GCM_APP_RESTART:-0} == 1)) &&
-            [[ ! -r "${GCM_APPS_RUN_DIR}/${name}.json" ]]; then
-            restart_aborted=1
-            return 0
-        fi
-        _app_check_unique_slot "${cfg_dir}" "${name}" "${slot}" "${ports_csv}"
-        create_directory "${GCM_APPS_RUN_DIR}"
-        local pending_json
-        pending_json="$(
-            jq --null-input \
-                --arg name "${name}" \
-                --arg vp_if "${vp_if}" \
-                --arg ports "${ports_csv}" \
-                '{name: $name, vp_if: $vp_if, ports: $ports}'
-        )"
-        write_file_atomic "${pending_file}" "0644" "${pending_json}"$'\n'
-        _GCM_APP_UP_CTX[pending]="${pending_file}"
-        _GCM_APP_UP_CTX[name]="${name}"
-        _GCM_APP_UP_CTX[ns]="${ns}"
-        _GCM_APP_UP_CTX[slot]="${slot}"
-    }
-    with_flock "${apps_lock}" _app_up_reserve
-    if ((restart_aborted == 1)); then
-        force_remove "${tmp_dir}"
-        gcm_disarm_trap "${tmp_trap}"
-        gcm_disarm_trap "${app_trap}"
-        _app_up_reset_ctx
-        log_info "App '${name}' stopped during restart; aborting restart."
+    if ((${_GCM_APP_RESTART:-0} == 1)) &&
+        [[ ! -r "${GCM_APPS_RUN_DIR}/${name}.json" ]]; then
+        printf -v "${out_aborted}" '1'
         return 0
     fi
+    _app_check_unique_slot "${cfg_dir}" "${name}" "${slot}" "${ports_csv}"
+    create_directory "${GCM_APPS_RUN_DIR}"
+    local pending_json
+    pending_json="$(
+        jq --null-input \
+            --arg name "${name}" \
+            --arg vp_if "${vp_if}" \
+            --arg ports "${ports_csv}" \
+            '{name: $name, vp_if: $vp_if, ports: $ports}'
+    )"
+    write_file_atomic "${pending_file}" "0644" "${pending_json}"$'\n'
+    _GCM_APP_UP_CTX[pending]="${pending_file}"
+    _GCM_APP_UP_CTX[name]="${name}"
+    _GCM_APP_UP_CTX[ns]="${ns}"
+    _GCM_APP_UP_CTX[slot]="${slot}"
+}
+
+_app_up_configure_net() {
+    local name="$1" ns="$2" app_dir="$3" slot="$4" vp_if="$5"
+    local proto="$6" app_mark="$7" host_ip="$8" app_ip="$9"
+    local allow_p2p="${10}" ports_csv="${11}" awg_json="${12}"
+    local -n _aun_prov="${13}"
+
+    local ep_ip="${_aun_prov[ep_ip]}" ep_port="${_aun_prov[ep_port]}"
+    local peer_key="${_aun_prov[peer_key]}" psk_val="${_aun_prov[psk]}"
+    local ws_dns="${_aun_prov[dns]}" ws_v4="${_aun_prov[ip_v4]}"
+    local outer_mtu="${_aun_prov[outer_mtu]}"
 
     write_file_atomic "${app_dir}/wg_inet.psk" "0600" "${psk_val}"$'\n'
 
@@ -618,6 +587,104 @@ _app_up() {
 
     wg_wait_handshake_or_die ws-pf "${HANDSHAKE_WAIT_SEC}" "${ns}" \
         "${peer_key}" "${proto}" "ws-pf handshake for app '${name}'"
+}
+
+_app_up_commit() {
+    local cfg_dir="$1" name="$2" ns="$3" slot="$4" vp_if="$5"
+    local pending_file="$6" state_json="$7" out_aborted="$8"
+
+    if ((${_GCM_APP_RESTART:-0} == 1)) &&
+        [[ ! -r "${GCM_APPS_RUN_DIR}/${name}.json" ]]; then
+        printf -v "${out_aborted}" '1'
+        _app_teardown_ns "${name}" "${ns}" "${vp_if}" "app_tmp_${slot}" \
+            "${pending_file}"
+        _GCM_APP_UP_CTX[pending]=""
+        _app_sync_root_nft "${cfg_dir}"
+        _GCM_APP_UP_CTX[committed]=1
+        return 0
+    fi
+    write_file_atomic "${GCM_APPS_RUN_DIR}/${name}.json" "0644" \
+        "${state_json}"$'\n'
+    force_remove "${pending_file}"
+    _GCM_APP_UP_CTX[pending]=""
+    _app_sync_root_nft "${cfg_dir}"
+    _GCM_APP_UP_CTX[committed]=1
+}
+
+_app_up() {
+    local name="$1"
+    _app_validate_name "${name}"
+    ((${GCM_DRY_RUN:-0} == 1)) || require_root
+    require_commands curl jq openssl base64 wg ip nft nsenter sysctl
+
+    local cfg_dir="${GCM_CONFIG_DIR:-/etc/gcm}"
+    local app_conf="${cfg_dir}/apps.d/${name}.conf"
+    local app_dir="${cfg_dir}/apps.d/${name}"
+
+    config_load "${cfg_dir}"
+    config_load_app "${app_conf}"
+    _app_check_unique_slot "${cfg_dir}" "${name}" "${APP_SLOT}" \
+        "${APP_LOCAL_PORTS}"
+
+    local app_loc="${WS_LOCATION}" app_port="${WS_PORT}"
+    local allow_p2p="${APP_ALLOW_P2P}" slot="${APP_SLOT}"
+    local ports_csv="${APP_LOCAL_PORTS}"
+
+    if ((${GCM_DRY_RUN:-0} == 1)); then
+        log_info "Dry-run: would start ns_app_${name} (slot=${slot})"
+        return 0
+    fi
+
+    config_load_auth "${app_dir}"
+    [[ -n "${SESSION_AUTH_HASH}" && -r "${app_dir}/wg_inet.key" ]] ||
+        die "App '${name}' not logged in; run 'gcm app login ${name}'."
+
+    local ns="ns_app_${name}"
+    local apps_lock="${GCM_APPS_LOCK:-/run/gcm/apps.lock}"
+    local pending_file="${GCM_APPS_RUN_DIR}/${name}.pending"
+    local app_trap="" tmp_dir tmp_trap=""
+    _app_up_reset_ctx
+    gcm_push_trap "_app_up_cleanup" app_trap
+
+    gcm_mktemp_dir tmp_dir tmp_trap
+    local inv_dir="${tmp_dir}/inv"
+    local node_f="${tmp_dir}/node.json"
+    local init_f="${tmp_dir}/init.json"
+    local awg_json="" proto="${WS_PROTOCOL:-wireguard}" cfg_hash
+    cfg_hash="$(config_awg_fingerprint)"
+
+    local app_mark host_ip app_ip
+    _app_fwmark "${slot}" app_mark
+    _app_slot_ips "${slot}" host_ip app_ip
+
+    local app_pub=""
+    app_pub="$(<"${app_dir}/wg_inet.pub")"
+    ws_provision_fetch_tunnel "${SESSION_AUTH_HASH}" "${app_pub}" \
+        "${DEVICE_ID_INET}" "${app_loc}" 1 "${app_port}" \
+        "${GCM_STATE_DIR:-/var/lib/gcm}" "${tmp_dir}" "${node_f}" \
+        "${init_f}" awg_json "${inv_dir}" 0 "" "" \
+        "gcm app login ${name}"
+
+    local -A prov=()
+    ws_provision_parse_tunnel prov "${node_f}" "${init_f}" "${app_pub}" \
+        "${app_mark}" "${awg_json}" 0 "ipv4" "app '${name}'"
+    local ep_ip="${prov[ep_ip]}" ep_port="${prov[ep_port]}"
+    local ws_v4="${prov[ip_v4]}" awg_s4="${prov[awg_s4]}"
+
+    local vp_if="vp_${slot}"
+    local restart_aborted=0
+    with_flock "${apps_lock}" _app_up_reserve "${cfg_dir}" "${name}" \
+        "${ns}" "${slot}" "${vp_if}" "${ports_csv}" "${pending_file}" \
+        restart_aborted
+    if ((restart_aborted == 1)); then
+        _app_up_finish_traps "${tmp_dir}" "${tmp_trap}" "${app_trap}"
+        log_info "App '${name}' stopped during restart; aborting restart."
+        return 0
+    fi
+
+    _app_up_configure_net "${name}" "${ns}" "${app_dir}" "${slot}" \
+        "${vp_if}" "${proto}" "${app_mark}" "${host_ip}" "${app_ip}" \
+        "${allow_p2p}" "${ports_csv}" "${awg_json}" prov
 
     local state_json
     state_json="$(
@@ -641,41 +708,16 @@ _app_up() {
                 awg_s4: $awg_s4, config_hash: $cfg_hash
             }'
     )"
-    _app_up_commit() {
-        if ((${_GCM_APP_RESTART:-0} == 1)) &&
-            [[ ! -r "${GCM_APPS_RUN_DIR}/${name}.json" ]]; then
-            restart_aborted=1
-            _run_ip link del "app_tmp_${slot}" 2>/dev/null || true
-            _run_ip link del "${vp_if}" 2>/dev/null || true
-            _run_ip netns del "${ns}" 2>/dev/null || true
-            force_remove "${pending_file}" \
-                "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" "${ns_etc}/${ns}"
-            _GCM_APP_UP_CTX[pending]=""
-            _app_sync_root_nft "${cfg_dir}"
-            _GCM_APP_UP_CTX[committed]=1
-            return 0
-        fi
-        write_file_atomic "${GCM_APPS_RUN_DIR}/${name}.json" "0644" \
-            "${state_json}"$'\n'
-        force_remove "${pending_file}"
-        _GCM_APP_UP_CTX[pending]=""
-        _app_sync_root_nft "${cfg_dir}"
-        _GCM_APP_UP_CTX[committed]=1
-    }
-    with_flock "${apps_lock}" _app_up_commit
+    with_flock "${apps_lock}" _app_up_commit "${cfg_dir}" "${name}" \
+        "${ns}" "${slot}" "${vp_if}" "${pending_file}" "${state_json}" \
+        restart_aborted
     if ((restart_aborted == 1)); then
-        force_remove "${tmp_dir}"
-        gcm_disarm_trap "${tmp_trap}"
-        gcm_disarm_trap "${app_trap}"
-        _app_up_reset_ctx
+        _app_up_finish_traps "${tmp_dir}" "${tmp_trap}" "${app_trap}"
         log_info "App '${name}' stopped during restart; cleaned up."
         return 0
     fi
 
-    force_remove "${tmp_dir}"
-    gcm_disarm_trap "${tmp_trap}"
-    gcm_disarm_trap "${app_trap}"
-    _app_up_reset_ctx
+    _app_up_finish_traps "${tmp_dir}" "${tmp_trap}" "${app_trap}"
     log_info "Started app '${name}' (ns=${ns}, veth=${app_ip}, ws-pf=${ws_v4})."
 }
 
@@ -692,16 +734,16 @@ _app_down() {
 
     local ns="ns_app_${name}"
     local st_file="${GCM_APPS_RUN_DIR}/${name}.json"
-    local vp_if=""
+    local vp_if="" tmp_if=""
     if [[ -r "${st_file}" ]]; then
         vp_if="$(jq -r '.vp_if // empty' "${st_file}" 2>/dev/null || true)"
     fi
+    if [[ "${vp_if}" == vp_* ]]; then
+        tmp_if="app_tmp_${vp_if#vp_}"
+    fi
 
-    local ns_etc="${GCM_NETNS_ETC_DIR:-/etc/netns}"
-    [[ -n "${vp_if}" ]] && _run_ip link del "${vp_if}" 2>/dev/null || true
-    _run_ip netns del "${ns}" 2>/dev/null || true
-    force_remove "${st_file}" "${GCM_APPS_RUN_DIR}/${name}.pending" \
-        "${GCM_APPS_RUN_DIR}/${name}.resolv.conf" "${ns_etc}/${ns}"
+    _app_teardown_ns "${name}" "${ns}" "${vp_if}" "${tmp_if}" \
+        "${GCM_APPS_RUN_DIR}/${name}.pending"
     _app_sync_root_nft "${GCM_CONFIG_DIR:-/etc/gcm}"
     log_info "Stopped app namespace ns_app_${name}."
 }
@@ -827,18 +869,7 @@ _app_reconcile_active() {
     jq_filter+=' ((.awg_s4 // 0) | tostring), (.config_hash // "")]'
     jq_filter+=' | join("|")'
     local -a app_records=()
-    local batch_out=""
-    if batch_out="$(jq -r "${jq_filter}" "${app_files[@]}" 2>/dev/null)"; then
-        if [[ -n "${batch_out}" ]]; then
-            mapfile -t app_records <<<"${batch_out}"
-        fi
-    else
-        local rec=""
-        for f in "${app_files[@]}"; do
-            rec="$(jq -r "${jq_filter}" "${f}" 2>/dev/null || true)"
-            [[ -n "${rec}" ]] && app_records+=("${rec}")
-        done
-    fi
+    _app_load_run_records app_records "${jq_filter}" "${app_files[@]}"
     ((${#app_records[@]} > 0)) || return 0
 
     local p2p_mtu="" want_proto="${WS_PROTOCOL:-wireguard}" want_hash=""
@@ -906,32 +937,6 @@ _app_reconcile_active() {
     fi
 }
 
-_app_json_escape() {
-    local s="$1" out_var="$2"
-    s="${s//\\/\\\\}"
-    s="${s//\"/\\\"}"
-    s="${s//$'\b'/\\b}"
-    s="${s//$'\f'/\\f}"
-    s="${s//$'\n'/\\n}"
-    s="${s//$'\r'/\\r}"
-    s="${s//$'\t'/\\t}"
-    if [[ "${s}" == *[[:cntrl:]]* ]]; then
-        local out="" ch="" hex=""
-        local -i i len="${#s}"
-        for ((i = 0; i < len; i++)); do
-            ch="${s:i:1}"
-            if [[ "${ch}" == [[:cntrl:]] ]]; then
-                LC_ALL=C printf -v hex '\\u%04x' "'${ch}"
-                out+="${hex}"
-            else
-                out+="${ch}"
-            fi
-        done
-        s="${out}"
-    fi
-    printf -v "${out_var}" '%s' "${s}"
-}
-
 _app_status() {
     local -a state_files=()
     local f
@@ -956,22 +961,7 @@ _app_status() {
     jq_ns_filter+=' error("delimiter") else join("|") end'
 
     local -a ns_records=()
-    local batch_out=""
-    if batch_out="$(
-        jq -r "${jq_ns_filter}" "${state_files[@]}" 2>/dev/null
-    )"; then
-        if [[ -n "${batch_out}" ]]; then
-            mapfile -t ns_records <<<"${batch_out}"
-        fi
-    else
-        local rec=""
-        for f in "${state_files[@]}"; do
-            if rec="$(jq -r "${jq_ns_filter}" "${f}" 2>/dev/null)" &&
-                [[ -n "${rec}" ]]; then
-                mapfile -t -O "${#ns_records[@]}" ns_records <<<"${rec}"
-            fi
-        done
-    fi
+    _app_load_run_records ns_records "${jq_ns_filter}" "${state_files[@]}"
     if ((${#ns_records[@]} == 0)); then
         printf 'No active app namespaces.\n'
         return 0
@@ -981,10 +971,11 @@ _app_status() {
     printf -v now_s '%(%s)T' -1
 
     local -a valid_files=()
-    local prev_src="" meta_json="[" sep="" rec
+    local -a meta_args=()
+    local prev_src="" rec
     for rec in "${ns_records[@]}"; do
         local src="" ns="" kind="" mtu="" hs_age="null" hs_ts=""
-        local kind_esc="" mtu_json="null"
+        local mtu_json="null"
         IFS='|' read -r src ns <<<"${rec}"
         if [[ "${src}" != "${prev_src}" ]]; then
             valid_files+=("${src}")
@@ -1001,13 +992,18 @@ _app_status() {
         if [[ "${mtu}" =~ ^[0-9]+$ ]] && ((10#${mtu} > 0)); then
             mtu_json="$((10#${mtu}))"
         fi
-        _app_json_escape "${kind}" kind_esc
-        meta_json+="${sep}{\"kind\":\"${kind_esc}\""
-        meta_json+=",\"mtu\":${mtu_json}"
-        meta_json+=",\"latest_handshake_age_sec\":${hs_age}}"
-        sep=","
+        meta_args+=("${kind}" "${mtu_json}" "${hs_age}")
     done
-    meta_json+="]"
+
+    local meta_json
+    meta_json="$(
+        jq --null-input \
+            '[range(0; $ARGS.positional | length; 3) | {
+                kind: $ARGS.positional[.],
+                mtu: ($ARGS.positional[. + 1] | fromjson),
+                latest_handshake_age_sec: ($ARGS.positional[. + 2] | fromjson)
+            }]' --args "${meta_args[@]}"
+    )"
 
     jq -c -n \
         --argjson meta "${meta_json}" \

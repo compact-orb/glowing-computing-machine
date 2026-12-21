@@ -509,4 +509,156 @@ SH
     fi
 )
 
+# === Test 6: _reconcile_delta_p2p_and_apps, _reconcile_persist_state, ===
+# ===         and unified _p2p_sync_endpoint ===
+(
+    # shellcheck source=../lib/common.sh
+    source "${REPO_ROOT}/lib/common.sh"
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/windscribe_api.sh
+    source "${REPO_ROOT}/lib/windscribe_api.sh"
+    # shellcheck source=../lib/reconciler.sh
+    source "${REPO_ROOT}/lib/reconciler.sh"
+
+    gcm_init_traps
+    tmp_dir=""
+    gcm_mktemp_dir tmp_dir
+    cfg_dir="${tmp_dir}/cfg"
+    state_dir="${tmp_dir}/state"
+    apps_dir="${tmp_dir}/apps"
+    create_directory "${cfg_dir}" "${state_dir}" "${apps_dir}"
+    export GCM_APPS_RUN_DIR="${apps_dir}"
+    printf '{"name":"demo"}\n' >"${apps_dir}/demo.json"
+
+    trace_log="${tmp_dir}/trace.log"
+    find_peers_json() { printf '%s/peers.json\n' "${tmp_dir}"; }
+    config_load_p2p() { printf 'load_p2p|%s\n' "$1" >>"${trace_log}"; }
+    _mock_reinit=0
+    _reconcile_delta_sync_wg_p2p() {
+        printf 'sync_wg|%s|%s\n' "$1" "$6" >>"${trace_log}"
+        local -n _out_r="$7"
+        _out_r="${_mock_reinit}"
+    }
+    _reconcile_init_p2p_only() {
+        printf 'init_p2p_only|%s\n' "$1" >>"${trace_log}"
+    }
+    _reconcile_init_impl() {
+        printf 'init_impl\n' >>"${trace_log}"
+    }
+    fw_sync_dns_guard() { printf 'dns_guard|%s\n' "$1" >>"${trace_log}"; }
+    dns_apply() {
+        printf 'dns_apply|%s|%s|%s\n' "$1" "$2" "$3" >>"${trace_log}"
+    }
+    _app_reconcile_active() {
+        printf 'app_reconcile|%s\n' "${1:-}" >>"${trace_log}"
+    }
+    _app_sync_root_nft() { printf 'app_nft|%s\n' "$1" >>"${trace_log}"; }
+
+    # 6a) direct_wan normal + reinit
+    : >"${trace_log}"
+    _mock_reinit=0
+    _reconcile_delta_p2p_and_apps "direct_wan" "${cfg_dir}" "${state_dir}" \
+        "r_apps" "p_sync" 1
+    assert_eq "1" "$(grep -c '^sync_wg|direct_wan|1$' "${trace_log}")" \
+        "delta tail direct_wan syncs wg-p2p"
+    assert_eq "1" "$(grep -c '^app_reconcile|r_apps$' "${trace_log}")" \
+        "delta tail direct_wan reconciles apps"
+    assert_eq "0" "$(grep -c '^dns_guard|' "${trace_log}")" \
+        "delta tail direct_wan skips dns_guard"
+
+    : >"${trace_log}"
+    _mock_reinit=1
+    _reconcile_delta_p2p_and_apps "ws_p2p_only" "${cfg_dir}" "${state_dir}" \
+        "r_apps" "p_sync" 0
+    assert_eq "1" "$(grep -c "^init_p2p_only|${cfg_dir}$" "${trace_log}")" \
+        "delta tail ws_p2p_only reinit calls _reconcile_init_p2p_only"
+    assert_eq "0" "$(grep -c '^app_reconcile|' "${trace_log}")" \
+        "delta tail stops on reinit"
+
+    # 6b) full_tunnel normal + reinit
+    : >"${trace_log}"
+    _mock_reinit=0
+    _reconcile_delta_p2p_and_apps "full_tunnel" "${cfg_dir}" "${state_dir}" \
+        "r_apps" "p_sync" 0 1 "10.255.255.2"
+    assert_eq "1" "$(grep -c '^dns_guard|1$' "${trace_log}")" \
+        "delta tail full_tunnel syncs dns_guard"
+    assert_eq "1" "$(grep -c '^dns_apply|ws-inet|10.255.255.2|1$' \
+        "${trace_log}")" "delta tail full_tunnel applies dns"
+    assert_eq "1" "$(grep -c "^app_nft|${cfg_dir}$" "${trace_log}")" \
+        "delta tail full_tunnel syncs root app nft"
+
+    : >"${trace_log}"
+    _mock_reinit=1
+    _reconcile_delta_p2p_and_apps "full_tunnel" "${cfg_dir}" "${state_dir}" \
+        "r_apps" "p_sync" 0 0 "10.255.255.1"
+    assert_eq "1" "$(grep -c '^init_impl$' "${trace_log}")" \
+        "delta tail full_tunnel reinit calls _reconcile_init_impl"
+
+    # 6c) _reconcile_persist_state writes/removes awg_active.json & tunnels.json
+    export WS_PROTOCOL="amneziawg"
+    awg_src="${tmp_dir}/awg.json"
+    printf '{"preset":"P1","jc":3,"jmin":40,"jmax":70,"s4":32}\n' >"${awg_src}"
+    node_f="${tmp_dir}/node.json"
+    printf '{"host":"us-nyc-1.windscribe.com"}\n' >"${node_f}"
+    inet_json="$(_build_ws_inet_json "${node_f}" "198.51.100.1" 443 "k1" \
+        "100.64.0.2/32" "" "100.64.0.0/16" "10.255.255.1" 0 1388)"
+    _reconcile_persist_state "${state_dir}" "full_tunnel" "hash123" \
+        "${awg_src}" "${inet_json}" "null" "198.51.100.5" "198.51.100.6"
+    assert_eq "1" \
+        "$([[ -r "${state_dir}/awg_active.json" ]] && echo 1 || echo 0)" \
+        "persist_state writes awg_active.json"
+    t_json="$(tunnels_state_read "${state_dir}")"
+    assert_eq "full_tunnel|amneziawg|hash123|us-nyc-1.windscribe.com|2" \
+        "$(jq -r '[.p2p_mode, .protocol, .config_hash, .ws_inet.host,
+            (.api_ips | length | tostring)] | join("|")' <<<"${t_json}")" \
+        "persist_state writes full_tunnel tunnels.json schema"
+
+    export WS_PROTOCOL="wireguard"
+    _reconcile_persist_state "${state_dir}" "direct_wan" "hash456" \
+        "" "null" "null"
+    assert_eq "0" \
+        "$([[ -e "${state_dir}/awg_active.json" ]] && echo 1 || echo 0)" \
+        "persist_state removes stale awg_active.json when awg_json empty"
+    t_json="$(tunnels_state_read "${state_dir}")"
+    assert_eq "direct_wan|null|null|null" \
+        "$(jq -r '[.p2p_mode, (.awg | tostring), (.ws_inet | tostring),
+            (.ws_p2p | tostring)] | join("|")' <<<"${t_json}")" \
+        "persist_state writes direct_wan tunnels.json schema"
+
+    # 6d) Unified _p2p_sync_endpoint across direct_wan and epf
+    export GCM_DRY_RUN=0
+    printf 'secret\n' >"${cfg_dir}/control.secret"
+    printf 'token\n' >"${cfg_dir}/p2p.token"
+    config_load_p2p() {
+        CONTROL_URL="https://ctrl.example"
+        P2P_DEVICE_ID="dev-1"
+    }
+    _wg_link_exists() { return 0; }
+    p2p_ensure_direct_port() { printf '51820\n'; }
+    gcm_runtime_mode() { printf 'direct_wan\n'; }
+    pub_calls=0
+    p2p_publish_endpoint() {
+        pub_calls=$((pub_calls + 1))
+        if [[ "$4" == "direct" ]]; then
+            printf -v "$5" '%s' "203.0.113.9"
+        fi
+        return 0
+    }
+    _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "" 0
+    assert_eq "1" "${pub_calls}" "direct_wan publishes when cache empty"
+    assert_eq "203.0.113.9:51820" "$(<"${state_dir}/p2p_endpoint")" \
+        "direct_wan writes ep_cache"
+    _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "" 0
+    assert_eq "1" "${pub_calls}" "direct_wan skips publish on cache hit"
+
+    gcm_runtime_mode() { printf 'ws_p2p_only\n'; }
+    peers_f="${tmp_dir}/epf_peers.json"
+    printf '{"p2p_port":0}\n' >"${peers_f}"
+    _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 0
+    assert_eq "0" \
+        "$([[ -e "${state_dir}/p2p_endpoint" ]] && echo 1 || echo 0)" \
+        "epf port=0 clears ep_cache"
+)
+
 printf 'PASS: ws_provision and reconciler helper unit tests verified.\n'

@@ -492,4 +492,66 @@ for help_flag in --help -h help; do
         "gcm app down ${help_flag} prints usage"
 done
 
+# === Test 9: _app_load_run_records batch + corrupted-file fallback ===
+lr_dir="${tmp_dir}/load-records"
+create_directory "${lr_dir}"
+printf '{"name":"alpha","ns":"ns_app_alpha"}\n' >"${lr_dir}/a.json"
+printf '{broken-json\n' >"${lr_dir}/b.json"
+printf '{"name":"gamma","ns":"ns_app_gamma"}\n' >"${lr_dir}/c.json"
+declare -a lr_out=()
+_app_load_run_records lr_out '[(.name // ""), (.ns // "")] | join("|")' \
+    "${lr_dir}/a.json" "${lr_dir}/c.json"
+_assert_eq "2" "${#lr_out[@]}" "load_run_records batch count"
+_assert_eq "alpha|ns_app_alpha" "${lr_out[0]}" "load_run_records batch[0]"
+_assert_eq "gamma|ns_app_gamma" "${lr_out[1]}" "load_run_records batch[1]"
+
+_app_load_run_records lr_out '[(.name // ""), (.ns // "")] | join("|")' \
+    "${lr_dir}/a.json" "${lr_dir}/b.json" "${lr_dir}/c.json"
+_assert_eq "2" "${#lr_out[@]}" "load_run_records fallback skips corrupt file"
+_assert_eq "alpha|ns_app_alpha" "${lr_out[0]}" "load_run_records fallback[0]"
+_assert_eq "gamma|ns_app_gamma" "${lr_out[1]}" "load_run_records fallback[1]"
+
+# === Test 10: _app_teardown_ns removes links, netns, and runtime files ===
+create_directory "${netns_etc}/ns_app_td"
+: >"${netns_run}/ns_app_td"
+: >"${apps_dir}/td.json"
+: >"${apps_dir}/td.pending"
+: >"${apps_dir}/td.resolv.conf"
+_reset_log
+_app_teardown_ns "td" "ns_app_td" "vp_7" "app_tmp_7" "${apps_dir}/td.pending"
+td_log="$(<"${call_log}")"
+_assert_contains "${td_log}" "ip link del app_tmp_7" \
+    "teardown_ns deletes app_tmp link"
+_assert_contains "${td_log}" "ip link del vp_7" \
+    "teardown_ns deletes vp link"
+_assert_contains "${td_log}" "ip netns del ns_app_td" \
+    "teardown_ns deletes netns"
+if [[ -e "${apps_dir}/td.json" || -e "${apps_dir}/td.pending" ||
+    -e "${apps_dir}/td.resolv.conf" || -e "${netns_etc}/ns_app_td" ]]; then
+    printf 'FAIL: _app_teardown_ns left artifacts behind\n' >&2
+    exit 1
+fi
+
+# === Test 11: _app_status uses jq JSON escaping without _app_json_escape ===
+if declare -F _app_json_escape >/dev/null 2>&1; then
+    printf 'FAIL: _app_json_escape should be removed\n' >&2
+    exit 1
+fi
+printf '{"name":"esc","ns":"ns_app_esc"}\n' >"${apps_dir}/esc.json"
+esc_status="$(
+    _wg_link_kind_mtu() {
+        printf -v "$3" '%s' $'amnezia"wg\\\t1'
+        printf -v "$4" '%s' "1350"
+    }
+    _wg_latest_handshakes() { return 0; }
+    _app_status
+)"
+_assert_eq $'amnezia"wg\\\t1' "$(jq -r '.kind' <<<"${esc_status}")" \
+    "app_status escapes special chars via jq"
+_assert_eq "1350" "$(jq -r '.mtu' <<<"${esc_status}")" \
+    "app_status sets numeric mtu"
+_assert_eq "null" "$(jq -r '.latest_handshake_age_sec' <<<"${esc_status}")" \
+    "app_status sets null handshake age when absent"
+rm -f "${apps_dir}/esc.json"
+
 printf 'PASS: apps_pf.sh unit tests verified.\n'
