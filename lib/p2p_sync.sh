@@ -82,6 +82,9 @@ _p2p_parse_req_id() {
     printf -v "${_pq_out}" '%s' "${_pq_rid:-${_pq_fb}}"
 }
 
+# DNS/IPv6 helpers mirror lib/validate.sh (is_valid_dns_domain,
+# ipv6_expand_bytes, is_valid_port) and lib/config.sh
+# (_validate_dns_upstream_entry); keep in sync when DNS rules change.
 readonly _P2P_JQ_VALIDATE_SNAPSHOT='
     def parse_ipv4:
         if (type == "string") and test(
@@ -102,6 +105,46 @@ readonly _P2P_JQ_VALIDATE_SNAPSHOT='
             test("\\A[0-9]+\\z") and
             (tonumber | . >= 1 and . <= 65535)
         else false end;
+    def valid_dns_domain:
+        (type == "string") and
+        (length >= 1 and length <= 253) and
+        test(
+            "\\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?" +
+            "(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\\z"
+        ) and
+        (. != "local") and (endswith(".local") | not);
+    def valid_ipv6:
+        (type == "string") and (length > 0) and
+        (contains(":::") | not) and (contains(".") | not) and
+        (split("::") as $parts |
+            if ($parts | length) == 1 then
+                ($parts[0] | split(":")) as $g |
+                ($g | length) == 8 and
+                all($g[]; test("\\A[0-9a-fA-F]{1,4}\\z"))
+            elif ($parts | length) == 2 then
+                (if $parts[0] == "" then []
+                    else ($parts[0] | split(":")) end) as $lp |
+                (if $parts[1] == "" then []
+                    else ($parts[1] | split(":")) end) as $rp |
+                (($lp | length) + ($rp | length) <= 7) and
+                all($lp[]; test("\\A[0-9a-fA-F]{1,4}\\z")) and
+                all($rp[]; test("\\A[0-9a-fA-F]{1,4}\\z"))
+            else false end);
+    def valid_dns_upstream:
+        (type == "string") and (length > 0) and
+        (test("[\\s\"\\\\;]") | not) and
+        (index("#") as $hi |
+            $hi != null and
+            (.[0:$hi]) as $hp |
+            (.[$hi + 1:]) as $sni |
+            ($sni | ascii_downcase | valid_dns_domain) and
+            (($hp | index("@")) as $ai |
+                $ai != null and
+                ($hp[0:$ai] | ltrimstr("[") | rtrimstr("]")) as $ip |
+                ($hp[$ai + 1:]) as $port |
+                ($port | valid_port) and
+                (if ($ip | contains(":")) then ($ip | valid_ipv6)
+                    else (($ip | parse_ipv4) != null) end)));
     def valid_peer:
         type == "object" and
         (.device_id | type == "string" and test(
@@ -137,15 +180,11 @@ readonly _P2P_JQ_VALIDATE_SNAPSHOT='
         )) and
         (.dns == null or (
             (.dns | type) == "object" and
-            (.dns.domain == null or (
-                (.dns.domain | type) == "string" and
-                (.dns.domain | test("[\\r\\n]") | not)
-            )) and
+            (.dns.domain == null or .dns.domain == "" or
+                (.dns.domain | valid_dns_domain)) and
             (.dns.upstreams == null or (
                 (.dns.upstreams | type) == "array" and
-                all(.dns.upstreams[];
-                    type == "string" and length > 0 and
-                    (test("[\\r\\n]") | not))
+                all(.dns.upstreams[]; valid_dns_upstream)
             ))
         )) and
         (.peers | type) == "array" and
@@ -159,9 +198,7 @@ readonly _P2P_JQ_VALIDATE_SNAPSHOT='
         peers: [.peers[] | select((.wg_p2p_pubkey // "") != $own)]
     } |
     select(all(.peers[]; valid_peer)) |
-    tojson,
-    (.dns.domain // ""),
-    ((.dns.upstreams // [])[])
+    tojson
 '
 
 _p2p_validate_and_filter_snapshot() {
@@ -178,30 +215,11 @@ _p2p_validate_and_filter_snapshot() {
     ipv4_host_mask "${prefix}" host_mask
     host_size=$((host_mask + 1))
 
-    local jq_out
-    jq_out="$(
-        jq -e -r -s \
-            --arg own "${own_pub}" \
-            --argjson net_int "${net_int}" \
-            --argjson host_size "${host_size}" \
-            "${_P2P_JQ_VALIDATE_SNAPSHOT}" <<<"${raw_json}" 2>/dev/null
-    )" || return 1
-
-    local filtered="" dns_dom="" up_entry=""
-    {
-        IFS= read -r filtered || return 1
-        [[ -n "${filtered}" ]] || return 1
-        IFS= read -r dns_dom || true
-        if [[ -n "${dns_dom}" ]]; then
-            is_valid_dns_domain "${dns_dom}" || return 1
-        fi
-        while IFS= read -r up_entry; do
-            [[ -n "${up_entry}" ]] || continue
-            _validate_dns_upstream_entry "${up_entry}" || return 1
-        done
-    } <<<"${jq_out}"
-
-    printf '%s\n' "${filtered}"
+    jq -e -r -s \
+        --arg own "${own_pub}" \
+        --argjson net_int "${net_int}" \
+        --argjson host_size "${host_size}" \
+        "${_P2P_JQ_VALIDATE_SNAPSHOT}" <<<"${raw_json}" 2>/dev/null || return 1
 }
 
 _p2p_write_sync_state() {
