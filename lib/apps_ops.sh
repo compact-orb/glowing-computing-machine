@@ -26,14 +26,9 @@ declare -a _GCM_APP_RESTART_PIDS=()
 
 _app_restart_batch_cleanup() {
     ((${#_GCM_APP_RESTART_PIDS[@]} > 0)) || return 0
-    local p
-    for p in "${_GCM_APP_RESTART_PIDS[@]}"; do
-        kill -TERM "${p}" 2>/dev/null || true
-    done
-    for p in "${_GCM_APP_RESTART_PIDS[@]}"; do
-        wait "${p}" 2>/dev/null || true
-    done
+    local -a _arbc_pids=("${_GCM_APP_RESTART_PIDS[@]}")
     _GCM_APP_RESTART_PIDS=()
+    gcm_terminate_pids "${_arbc_pids[@]}"
 }
 
 _app_restart_check_state() {
@@ -85,12 +80,7 @@ _app_restart_reap_pid() {
     wait "${done_pid}" || rc=$?
     local app_n="${_arp_map[${done_pid}]:-}"
     unset "_arp_map[${done_pid}]"
-    local -a next_pids=()
-    local p
-    for p in "${_arp_pids[@]}"; do
-        [[ "${p}" == "${done_pid}" ]] || next_pids+=("${p}")
-    done
-    _arp_pids=("${next_pids[@]}")
+    gcm_pid_list_remove "$1" "${done_pid}"
     _GCM_APP_RESTART_PIDS=("${_arp_pids[@]}")
     if ((rc != 0)) && [[ -n "${app_n}" ]]; then
         log_warn "Failed to restart app '${app_n}' (rc=${rc})."

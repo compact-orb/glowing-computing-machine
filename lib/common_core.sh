@@ -144,6 +144,69 @@ gcm_interruptible_sleep() {
     return "${_is_rc}"
 }
 
+# SIGTERM sent to a backgrounded Bash subshell does not terminate its
+# foreground external child processes (e.g., curl or sleep) because Bash
+# defers traps during synchronous external commands. gcm_terminate_pids
+# signals parents before descendants to prevent subshells from spawning new
+# children during cleanup.
+gcm_collect_descendants() {
+    local -n _gcd_out="${1:?missing out array}"
+    shift
+    local -a _gcd_queue=("$@")
+    local -A _gcd_seen=()
+    local _gcd_cur _gcd_f _gcd_line _gcd_child
+    local -a _gcd_kids=()
+    while ((${#_gcd_queue[@]} > 0)); do
+        _gcd_cur="${_gcd_queue[0]}"
+        _gcd_queue=("${_gcd_queue[@]:1}")
+        [[ "${_gcd_cur}" =~ ^[0-9]+$ ]] || continue
+        for _gcd_f in /proc/"${_gcd_cur}"/task/*/children; do
+            [[ -r "${_gcd_f}" ]] || continue
+            _gcd_line=""
+            IFS= read -r _gcd_line 2>/dev/null <"${_gcd_f}" || true
+            [[ -n "${_gcd_line}" ]] || continue
+            _gcd_kids=()
+            IFS=' ' read -r -a _gcd_kids <<<"${_gcd_line}" || true
+            for _gcd_child in "${_gcd_kids[@]}"; do
+                [[ "${_gcd_child}" =~ ^[0-9]+$ ]] || continue
+                [[ -z "${_gcd_seen["${_gcd_child}"]:-}" ]] || continue
+                _gcd_seen["${_gcd_child}"]=1
+                _gcd_out+=("${_gcd_child}")
+                _gcd_queue+=("${_gcd_child}")
+            done
+        done
+    done
+}
+
+gcm_terminate_pids() {
+    (($# > 0)) || return 0
+    local -a _gtp_desc=()
+    gcm_collect_descendants _gtp_desc "$@"
+    local _gtp_p
+    for _gtp_p in "$@"; do
+        [[ "${_gtp_p}" =~ ^[0-9]+$ ]] || continue
+        kill -TERM "${_gtp_p}" 2>/dev/null || true
+    done
+    for _gtp_p in "${_gtp_desc[@]}"; do
+        kill -TERM "${_gtp_p}" 2>/dev/null || true
+    done
+    for _gtp_p in "$@"; do
+        [[ "${_gtp_p}" =~ ^[0-9]+$ ]] || continue
+        wait "${_gtp_p}" 2>/dev/null || true
+    done
+}
+
+gcm_pid_list_remove() {
+    local -n _gpr_list="${1:?missing list var}"
+    local _gpr_done="${2:?missing pid}"
+    local -a _gpr_next=()
+    local _gpr_p
+    for _gpr_p in "${_gpr_list[@]}"; do
+        [[ "${_gpr_p}" == "${_gpr_done}" ]] || _gpr_next+=("${_gpr_p}")
+    done
+    _gpr_list=("${_gpr_next[@]}")
+}
+
 gcm_run_rollback_step() {
     local step="${1:?missing rollback step name}"
     shift

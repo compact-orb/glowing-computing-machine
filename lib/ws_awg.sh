@@ -318,7 +318,7 @@ _ws_prefetch_tunnel_cleanup() {
     ((${#_GCM_WS_PREFETCH_PIDS[@]} > 0)) || return 0
     local -a _wpt_pids=("${_GCM_WS_PREFETCH_PIDS[@]}")
     _GCM_WS_PREFETCH_PIDS=()
-    _ws_terminate_pids "${_wpt_pids[@]}"
+    gcm_terminate_pids "${_wpt_pids[@]}"
 }
 
 ws_prefetch_tunnel_api() {
@@ -370,16 +370,16 @@ ws_prefetch_tunnel_api() {
     fi
 
     wait "${inv_pid}" || inv_rc=$?
-    _ws_pid_list_remove _GCM_WS_PREFETCH_PIDS "${inv_pid}"
+    gcm_pid_list_remove _GCM_WS_PREFETCH_PIDS "${inv_pid}"
     wait "${init_pid}" || init_rc=$?
-    _ws_pid_list_remove _GCM_WS_PREFETCH_PIDS "${init_pid}"
+    gcm_pid_list_remove _GCM_WS_PREFETCH_PIDS "${init_pid}"
     if [[ -n "${awg_pid}" ]]; then
         wait "${awg_pid}" || awg_rc=$?
-        _ws_pid_list_remove _GCM_WS_PREFETCH_PIDS "${awg_pid}"
+        gcm_pid_list_remove _GCM_WS_PREFETCH_PIDS "${awg_pid}"
     fi
     if [[ -n "${extra_pid}" ]]; then
         wait "${extra_pid}" || extra_rc=$?
-        _ws_pid_list_remove _GCM_WS_PREFETCH_PIDS "${extra_pid}"
+        gcm_pid_list_remove _GCM_WS_PREFETCH_PIDS "${extra_pid}"
     fi
 
     _GCM_WS_PREFETCH_PIDS=()

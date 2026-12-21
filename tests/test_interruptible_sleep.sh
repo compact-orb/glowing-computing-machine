@@ -385,4 +385,95 @@ if grep -q "gcm_disarm_trap" "${fg_bal_err_log}"; then
     exit 1
 fi
 
+# 7. SIGTERM during gcm_cmd_connect --foreground --delta when
+#    _reconcile_delta_impl runs a synchronous foreground external sleep
+#    (no exec, no gcm_interruptible_sleep) terminates both subshell and child
+#    promptly and runs outer teardown.
+fg_ext_events="${tmp_dir}/fg_ext_events.log"
+fg_ext_delta_pid_f="${tmp_dir}/fg_ext_delta.pid"
+fg_ext_sleep_pid_f="${tmp_dir}/fg_ext_sleep.pid"
+fg_ext_lock="${tmp_dir}/fg_ext_reconcile.lock"
+fg_ext_err="${tmp_dir}/fg_ext_err.log"
+rm -f "${fg_ext_events}" "${fg_ext_delta_pid_f}" "${fg_ext_sleep_pid_f}" \
+    "${fg_ext_lock}" "${fg_ext_err}"
+
+fg_ext_script='
+set -euo pipefail
+IFS=$'\''\n\t'\''
+export GCM_STRICT_TRAPS=1
+export GCM_DRY_RUN=0
+source "${REPO_ROOT}/lib/reconciler.sh"
+gcm_init_traps
+gcm_interruptible_sleep() {
+    [[ "${1:-}" == "45" ]] && return 0
+    return 0
+}
+require_root() { :; }
+require_commands() { :; }
+_reconcile_init_impl() {
+    printf '\''init\n'\'' >>"${EVENT_LOG}"
+}
+_reconcile_delta_impl() {
+    local -n _r="$1" _p="$2"
+    _r=("app1")
+    _p=("198.51.100.1")
+    gcm_push_trap "printf '\''delta_cleanup\n'\'' >>\"\${EVENT_LOG}\""
+    printf '\''delta_enter\n'\'' >>"${EVENT_LOG}"
+    printf '\''%s\n'\'' "${BASHPID}" >"${DELTA_PID_FILE}.tmp"
+    mv -f "${DELTA_PID_FILE}.tmp" "${DELTA_PID_FILE}"
+    sleep 30
+}
+_app_restart_batch() {
+    printf '\''app_restart_batch\n'\'' >>"${EVENT_LOG}"
+}
+_p2p_sync_endpoint_deferred() {
+    printf '\''p2p_sync_endpoint_deferred\n'\'' >>"${EVENT_LOG}"
+}
+_teardown_system_impl() {
+    printf '\''teardown_start\n'\'' >>"${EVENT_LOG}"
+}
+gcm_cmd_connect --foreground
+'
+
+PATH="${stub_bin}:${PATH}" \
+    REPO_ROOT="${REPO_ROOT}" \
+    GCM_RECONCILE_LOCK="${fg_ext_lock}" \
+    EVENT_LOG="${fg_ext_events}" \
+    DELTA_PID_FILE="${fg_ext_delta_pid_f}" \
+    SLEEP_PID_FILE="${fg_ext_sleep_pid_f}" \
+    bash -c "${fg_ext_script}" >/dev/null 2>"${fg_ext_err}" &
+fg_ext_proc="$!"
+
+_wait_for_file "${fg_ext_delta_pid_f}"
+_wait_for_file "${fg_ext_sleep_pid_f}"
+fg_ext_delta_pid="$(<"${fg_ext_delta_pid_f}")"
+fg_ext_sleep_pid="$(<"${fg_ext_sleep_pid_f}")"
+
+fg_ext_start_ms="$(_now_ms)"
+kill -TERM "${fg_ext_proc}"
+fg_ext_rc=0
+wait "${fg_ext_proc}" || fg_ext_rc=$?
+fg_ext_end_ms="$(_now_ms)"
+fg_ext_elapsed_ms=$((fg_ext_end_ms - fg_ext_start_ms))
+
+_assert_eq "143" "${fg_ext_rc}" "fg_delta_ext_sigterm exit code"
+if ((fg_ext_elapsed_ms >= 2000)); then
+    printf 'FAIL [fg_delta_ext_sigterm]: delayed %dms (expected <2000ms)\n' \
+        "${fg_ext_elapsed_ms}" >&2
+    exit 1
+fi
+_assert_pid_dead "${fg_ext_delta_pid}" "fg_delta_ext_sigterm subshell"
+_assert_pid_dead "${fg_ext_sleep_pid}" "fg_delta_ext_sigterm sleep child"
+
+fg_ext_expected=$'init\ndelta_enter\ndelta_cleanup\nteardown_start'
+fg_ext_actual="$(<"${fg_ext_events}")"
+_assert_eq "${fg_ext_expected}" "${fg_ext_actual}" \
+    "fg_delta_ext_sigterm runs delta_cleanup before teardown_start"
+
+if grep -q "gcm_disarm_trap" "${fg_ext_err}"; then
+    printf 'FAIL [fg_delta_ext_sigterm]: unexpected trap warning:\n%s\n' \
+        "$(<"${fg_ext_err}")" >&2
+    exit 1
+fi
+
 printf 'All test_interruptible_sleep.sh tests passed.\n'
