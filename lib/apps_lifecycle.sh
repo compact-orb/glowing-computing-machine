@@ -227,6 +227,8 @@ _app_up_configure_net() {
 _app_up_commit() {
     local cfg_dir="$1" name="$2" ns="$3" slot="$4" vp_if="$5"
     local pending_file="$6" state_json="$7" is_restart="$8" out_aborted="$9"
+    # Abort a watchdog restart if `gcm app down` removed the state file while
+    # apps.lock was released, so the restart does not revive a stopped app.
     if ((is_restart == 1)) &&
         [[ ! -r "${GCM_APPS_RUN_DIR}/${name}.json" ]]; then
         printf -v "${out_aborted}" '1'
@@ -316,6 +318,8 @@ _app_up() {
         "${slot}" "${vp_if}" "${pending_file}" "${state_json}" "${is_restart}" \
         restart_aborted
     _app_up_finish_traps "${tmp_dir}" "${tmp_trap}" "${app_trap}"
+    # Bail out if _app_up_commit saw `gcm app down` stop the app while
+    # apps.lock was released, preventing a watchdog restart from reviving it.
     if ((restart_aborted == 1)); then
         log_info "App '${name}' stopped during restart; cleaned up."
         return 0

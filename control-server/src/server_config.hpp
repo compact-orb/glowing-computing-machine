@@ -4,6 +4,7 @@
 #include <optional>
 #include <string_view>
 
+#include "config_defaults.hpp"
 #include "crypto.hpp"
 #include "json_codec.hpp"
 
@@ -23,14 +24,14 @@ struct ServerConfig {
     bool verify_bootstrap_secret(std::string_view candidate) const;
 
     DnsPolicy dns;
-    int p2p_port = 0;
-    std::size_t max_sse_clients = 128;
-    std::size_t max_sse_queue_bytes = 256 * 1024;
-    int ping_interval_sec = 20;
-    int sse_max_age_sec = 0;
-    int http_write_timeout_ms = 15000;
-    double rate_limit_rps = 10.0;
-    double rate_limit_burst = 30.0;
+    int p2p_port = kDefaultP2pPort;
+    std::size_t max_sse_clients = kDefaultMaxSseClients;
+    std::size_t max_sse_queue_bytes = kDefaultMaxSseQueueBytes;
+    int ping_interval_sec = kDefaultPingIntervalSec;
+    int sse_max_age_sec = kDefaultSseMaxAgeSec;
+    int http_write_timeout_ms = kDefaultHttpWriteTimeoutMs;
+    double rate_limit_rps = kDefaultRateLimitRps;
+    double rate_limit_burst = kDefaultRateLimitBurst;
 };
 
 } // namespace gcm

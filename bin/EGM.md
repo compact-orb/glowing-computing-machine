@@ -18,15 +18,15 @@ Provides the sole user and systemd CLI entrypoint (`bin/gcm`) for `glowing-compu
   - `presets`: lazily sources `windscribe_api` and lists live Windscribe AmneziaWG `UnblockParams/amneziawg` presets (plus effective merged config when `WS_PROTOCOL=amneziawg`); short-circuits cleanly on `--dry-run`.
   - `doctor`, `status`: lazily source `status_doctor` and call `gcm_cmd_<subcmd>` (note: both call `require_root` unless `--dry-run` is active).
   - `locations [-l|--location <filter>] [-p|--p2p]` (`bin/gcm:_cmd_locations`): lazily sources `windscribe_api` for read-only Windscribe server list lookup via `ws_list_locations` (`awk`, `curl`, `jq`).
-  - `login [-f|--force-init] [-u|--username <user>]` (`bin/gcm:_cmd_login`): lazily sources `windscribe_api` for interactive Windscribe authentication, staged WireGuard key generation, and `WgConfigs/init` via `ws_login_interactive`, acquiring `reconcile.lock -> state.lock` only for the final atomic commit (`curl`, `jq`, `openssl`, `base64`, `wg`).
-  - `logout [-p|--purge-keys]` (`bin/gcm:_cmd_logout`): lazily sources `windscribe_api` for Windscribe session revocation and `auth.env` (plus `wg_inet.*` with `-p`) cleanup via `ws_logout_session` under `reconcile.lock -> state.lock` (`curl`, `jq`).
+  - `login [-f|--force-init] [-u|--username <user>]` (`bin/gcm:_cmd_login`): lazily sources `windscribe_api` and delegates CLI parsing, root/command checks, and interactive Windscribe authentication, staged WireGuard key generation, and `WgConfigs/init` to `ws_cmd_login` (in `lib/ws_auth.sh`, which calls `ws_login_interactive` and acquires `reconcile.lock -> state.lock` only for the final atomic commit; requires `curl`, `jq`, `openssl`, `base64`, `wg`).
+  - `logout [-p|--purge-keys]` (`bin/gcm:_cmd_logout`): lazily sources `windscribe_api` and delegates CLI parsing, root/command checks, locking (`reconcile.lock -> state.lock`), Windscribe session revocation, and `auth.env` (plus `wg_inet.*` with `-p`) cleanup to `ws_cmd_logout` (in `lib/ws_auth.sh`, which calls `ws_logout_session`; requires `curl`, `jq`).
   - `help`: prints `_GCM_SUBCOMMANDS_HELP` via `cli_show_help`.
 
 ## Invariants
 - Strict bash execution (`set -euo pipefail`, `IFS=$'\n\t'`) with `GCM_LIB_DIR` locked `readonly` after resolution.
 - Inherited `GCM_DRY_RUN` and `GCM_VERBOSE` env vars are ignored (reset to `0`) so dry-run and debug modes require explicit CLI flags.
 - `cli_parse --stop-on-positional` halts global option parsing at the first subcommand token; missing subcommand prints help to `stderr` and exits `2`.
-- Inline handlers (`locations`, `login`, `logout`) and `status`/`doctor` enforce `require_root` unless `--dry-run` is active.
+- Inline handlers (`locations`, `presets`, `login`, `logout`) and `status`/`doctor` enforce `require_root` unless `--dry-run` is active.
 - Subcommand argument lists pass through verbatim after stripping only global flags.
 - Canonical lock ordering across login/logout (`bin/gcm`, `p2p_lifecycle.sh`) acquires `reconcile.lock` before `state.lock`, preventing AB-BA lock inversions with `gcm-reconcile.service`.
 
@@ -34,6 +34,7 @@ Provides the sole user and systemd CLI entrypoint (`bin/gcm`) for `glowing-compu
 - `gcm login` acquires `reconcile.lock -> state.lock`, queries Windscribe HTTPS API, and writes root-owned `auth.env`, `wg_inet.key`, `wg_inet.pub`, and `wg_inet.psk` under `${GCM_CONFIG_DIR}`.
 - `gcm logout` acquires `reconcile.lock -> state.lock`, invokes `DELETE /Session`, and unlinks `auth.env` (and `wg_inet.*` when `--purge-keys` is passed).
 - `gcm locations` sends read-only HTTPS GET requests to Windscribe inventory endpoints.
+- `gcm presets` queries Windscribe `UnblockParams/amneziawg` via `ws_list_awg_presets` (`lib/ws_awg.sh`) and writes `${GCM_STATE_DIR}/awg_presets.json` (`0600`) under `${GCM_STATE_DIR}/awg_presets.lock`.
 
 ### Extension Boundaries
 - New subcommands belong in `_GCM_SUBCOMMANDS_HELP` and `main`'s `case` dispatch; place substantive logic in a lazy `lib/*.sh` module rather than `bin/gcm` so `gcm-sync.service`'s minimal module footprint stays small and unit tests can source modules directly.
