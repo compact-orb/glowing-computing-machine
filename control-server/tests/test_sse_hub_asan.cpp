@@ -229,9 +229,10 @@ void test_zero_client_mutation_skip() {
         gcm::stream_protocol::socket server_sock(ioc);
         gcm::stream_protocol::socket client_sock(ioc);
         gcm::asio::local::connect_pair(server_sock, client_sock);
+        auto router = gcm::HttpRouter::create(ioc.get_executor(), fx.store, hub,
+                                              cfg, limiter);
         auto sess = std::make_shared<gcm::HttpSession>(
-            std::move(server_sock), ioc.get_executor(), fx.store, hub, cfg,
-            limiter);
+            std::move(server_sock), hub, cfg, std::move(router));
         sess->start();
         gcm::asio::write(client_sock, gcm::asio::buffer(ep_req2));
         poll_until_idle(ioc);
@@ -395,9 +396,10 @@ void test_sse_ping_skips_db_and_hub_evicts_tokens() {
         gcm::stream_protocol::socket server_sock(ioc);
         gcm::stream_protocol::socket client_sock(ioc);
         gcm::asio::local::connect_pair(server_sock, client_sock);
+        auto router = gcm::HttpRouter::create(ioc.get_executor(), fx.store, hub,
+                                              cfg, limiter);
         auto sess = std::make_shared<gcm::HttpSession>(
-            std::move(server_sock), ioc.get_executor(), fx.store, hub, cfg,
-            limiter);
+            std::move(server_sock), hub, cfg, std::move(router));
         sess->start();
         gcm::asio::write(client_sock, gcm::asio::buffer(rot_req));
         poll_until_idle(ioc);
@@ -774,9 +776,10 @@ void test_multithreaded_thread_pool_teardown_and_mid_sync_shutdown() {
         gcm::stream_protocol::socket server_sock(ioc);
         gcm::stream_protocol::socket client_sock(ioc);
         gcm::asio::local::connect_pair(server_sock, client_sock);
+        auto router = gcm::HttpRouter::create(db_pool.get_executor(), fx.store,
+                                              *hub, cfg, limiter);
         auto sess = std::make_shared<gcm::HttpSession>(
-            std::move(server_sock), db_pool.get_executor(), fx.store, *hub, cfg,
-            limiter);
+            std::move(server_sock), *hub, cfg, std::move(router));
         sess->start();
         const std::string req =
             "GET /v1/events HTTP/1.1\r\n"

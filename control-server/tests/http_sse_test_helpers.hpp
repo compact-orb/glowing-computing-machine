@@ -121,8 +121,10 @@ inline std::string run_http_request_raw(gcm::asio::io_context &ioc,
     gcm::stream_protocol::socket client_sock(ioc);
     gcm::asio::local::connect_pair(server_sock, client_sock);
 
+    auto router =
+        gcm::HttpRouter::create(ioc.get_executor(), store, hub, cfg, limiter);
     auto sess = std::make_shared<gcm::HttpSession>(
-        std::move(server_sock), ioc.get_executor(), store, hub, cfg, limiter);
+        std::move(server_sock), hub, cfg, std::move(router));
     sess->start();
 
     gcm::asio::write(client_sock, gcm::asio::buffer(raw_req));
@@ -150,8 +152,10 @@ inline std::pair<gcm::stream_protocol::socket, std::string> open_sse_client(
     gcm::stream_protocol::socket client_sock(ioc);
     gcm::asio::local::connect_pair(server_sock, client_sock);
 
+    auto router =
+        gcm::HttpRouter::create(ioc.get_executor(), store, hub, cfg, limiter);
     auto sess = std::make_shared<gcm::HttpSession>(
-        std::move(server_sock), ioc.get_executor(), store, hub, cfg, limiter);
+        std::move(server_sock), hub, cfg, std::move(router));
     sess->start();
 
     std::string req =

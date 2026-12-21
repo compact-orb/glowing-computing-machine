@@ -13,7 +13,15 @@ constexpr std::size_t kMaxSseStreamsPerDevice = 2;
 
 } // namespace
 
-SseUpgrader::SseUpgrader(asio::any_io_executor db_exec, Store &store,
+std::shared_ptr<SseUpgrader> SseUpgrader::create(asio::any_io_executor db_exec,
+                                                 Store &store, SseHub &hub,
+                                                 const ServerConfig &cfg,
+                                                 KeyedRateLimiter &limiter) {
+    return std::make_shared<SseUpgrader>(PassKey{}, std::move(db_exec), store,
+                                         hub, cfg, limiter);
+}
+
+SseUpgrader::SseUpgrader(PassKey, asio::any_io_executor db_exec, Store &store,
                          SseHub &hub, const ServerConfig &cfg,
                          KeyedRateLimiter &limiter)
     : db_exec_(std::move(db_exec)),
@@ -87,15 +95,20 @@ void SseUpgrader::retry_sse_snapshot(AuthResult auth,
     dispatch_db_work(
         db_exec_, std::move(io_exec), hub_, /*check_hub_stopped=*/true,
         std::move(is_cancelled),
-        [this, auth = std::move(auth)]() mutable -> RetryOutcome {
+        [weak_self = weak_from_this(),
+         auth = std::move(auth)]() mutable -> RetryOutcome {
             RetryOutcome out;
+            auto self = weak_self.lock();
+            if (!self) {
+                return out;
+            }
             out.auth = std::move(auth);
-            out.snap = store_.get_snapshot(false);
+            out.snap = self->store_.get_snapshot(false);
             if (!out.snap.has_value()) {
                 out.err = make_db_error("Failed to read snapshot");
             } else {
-                auto active = store_.is_token_active(out.auth.device_id,
-                                                     out.auth.token_hash);
+                auto active = self->store_.is_token_active(out.auth.device_id,
+                                                           out.auth.token_hash);
                 if (!active.has_value()) {
                     out.err = make_db_error("Failed to verify bearer token");
                 } else if (!*active) {
@@ -104,14 +117,19 @@ void SseUpgrader::retry_sse_snapshot(AuthResult auth,
             }
             return out;
         },
-        [this, last_event_id, req_id, respond = std::move(respond),
+        [weak_self = weak_from_this(), last_event_id, req_id,
+         respond = std::move(respond),
          handoff = std::move(handoff)](RetryOutcome out) mutable {
+            auto self = weak_self.lock();
+            if (!self) {
+                return;
+            }
             if (out.err.has_value()) {
                 emit_http_error(respond, *out.err, req_id, false);
                 return;
             }
-            upgrade_to_sse(out.auth, out.snap->revision, out.snap,
-                           last_event_id, req_id, respond, handoff);
+            self->upgrade_to_sse(out.auth, out.snap->revision, out.snap,
+                                 last_event_id, req_id, respond, handoff);
         });
 }
 
@@ -147,10 +165,15 @@ void SseUpgrader::handle_events(const http::request<http::string_body> &req,
         [](Store &store, std::string_view token) {
             return store.authenticate_token_with_revision(token);
         },
-        [this, last_event_id, bad_last_event_id, cached_rev,
-         keep_alive](AuthResult &auth, std::optional<HttpError> &err,
-                     bool &err_keep_alive) -> EventsDbOutcome {
+        [weak_self = weak_from_this(), last_event_id, bad_last_event_id,
+         cached_rev, keep_alive](AuthResult &auth,
+                                 std::optional<HttpError> &err,
+                                 bool &err_keep_alive) -> EventsDbOutcome {
             EventsDbOutcome out;
+            auto self = weak_self.lock();
+            if (!self) {
+                return out;
+            }
             if (bad_last_event_id) {
                 err = HttpError{http::status::bad_request, "bad_request",
                                 "Invalid Last-Event-ID header"};
@@ -166,7 +189,7 @@ void SseUpgrader::handle_events(const http::request<http::string_body> &req,
                     cached_rev.has_value() &&
                     *cached_rev == out.initial_revision;
                 if (need_frame && !cache_hit_expected) {
-                    out.snap = store_.get_snapshot(false);
+                    out.snap = self->store_.get_snapshot(false);
                     if (!out.snap.has_value()) {
                         err = make_db_error("Failed to read snapshot");
                     } else {
@@ -176,17 +199,24 @@ void SseUpgrader::handle_events(const http::request<http::string_body> &req,
             }
             return out;
         },
-        [this, last_event_id, req_id, io_exec, is_cancelled, respond,
-         handoff = std::move(handoff)](AuthResult auth,
-                                       EventsDbOutcome outcome) mutable {
+        [weak_self = weak_from_this(), last_event_id, req_id, io_exec,
+         is_cancelled, respond, handoff = std::move(handoff)](
+            AuthResult auth, EventsDbOutcome outcome) mutable {
+            auto self = weak_self.lock();
+            if (!self) {
+                return;
+            }
             // A concurrent update can advance or evict the cached frame
             // between db_exec_ and io_exec; retry with a fresh snapshot.
-            if (upgrade_to_sse(auth, outcome.initial_revision, outcome.snap,
-                               last_event_id, req_id, respond, handoff) ==
+            if (self->upgrade_to_sse(auth, outcome.initial_revision,
+                                     outcome.snap, last_event_id, req_id,
+                                     respond, handoff) ==
                 SseUpgradeStatus::kCacheMiss) {
-                retry_sse_snapshot(std::move(auth), last_event_id, req_id,
-                                   std::move(io_exec), std::move(is_cancelled),
-                                   std::move(respond), std::move(handoff));
+                self->retry_sse_snapshot(std::move(auth), last_event_id, req_id,
+                                         std::move(io_exec),
+                                         std::move(is_cancelled),
+                                         std::move(respond),
+                                         std::move(handoff));
             }
         });
 }

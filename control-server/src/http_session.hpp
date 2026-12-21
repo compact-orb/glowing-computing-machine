@@ -14,18 +14,15 @@
 
 #include "http_parsing.hpp"
 #include "http_router.hpp"
-#include "rate_limiter.hpp"
 #include "server_config.hpp"
 #include "sse_hub.hpp"
-#include "store.hpp"
 
 namespace gcm {
 
 class HttpSession : public std::enable_shared_from_this<HttpSession> {
 public:
-    HttpSession(stream_protocol::socket socket, asio::any_io_executor db_exec,
-                Store &store, SseHub &hub, const ServerConfig &cfg,
-                KeyedRateLimiter &limiter,
+    HttpSession(stream_protocol::socket socket, SseHub &hub,
+                const ServerConfig &cfg, std::shared_ptr<HttpRouter> router,
                 std::shared_ptr<std::size_t> active_sessions = {});
     ~HttpSession();
 
@@ -53,7 +50,7 @@ private:
     stream_protocol::socket socket_;
     SseHub &hub_;
     const ServerConfig &cfg_;
-    HttpRouter router_;
+    std::shared_ptr<HttpRouter> router_;
     asio::steady_timer io_timer_;
     std::uint64_t io_gen_ = 0;
     std::shared_ptr<std::size_t> active_sessions_;
