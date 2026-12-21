@@ -26,9 +26,10 @@ CORE_OBJS := $(CORE_SRCS:.cpp=.o)
 CORE_SAN_OBJS := $(CORE_SRCS:.cpp=.asan.o)
 SRCS := src/main.cpp $(CORE_SRCS) src/server_config.cpp src/http_parsing.cpp \
 	src/sse_hub.cpp src/http_session.cpp
-HEADERS := src/crypto.hpp src/validators.hpp src/json_codec.hpp src/store.hpp \
-	src/server_config.hpp src/http_parsing.hpp src/sse_hub.hpp \
-	src/http_session.hpp src/rate_limiter.hpp
+HEADERS := src/crypto.hpp src/validators.hpp src/json_codec.hpp \
+	src/sqlite_wrappers.hpp src/store.hpp src/server_config.hpp \
+	src/http_parsing.hpp src/sse_hub.hpp src/http_session.hpp \
+	src/rate_limiter.hpp
 OBJS := $(SRCS:.cpp=.o)
 SAN_OBJS := $(SRCS:.cpp=.asan.o)
 

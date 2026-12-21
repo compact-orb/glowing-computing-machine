@@ -1247,6 +1247,116 @@ void test_db_error_sanitization_and_stderr_logging() {
     ::rmdir(tmp_dir.c_str());
 }
 
+void test_read_and_auth_db_error_stderr_logging() {
+    // 1. Unopened store emits db_error logs for read and auth paths.
+    {
+        gcm::Store unopened;
+        const std::string secret_tok = "super-secret-unopened-token";
+        const std::string tok_hash = gcm::sha256_hex(secret_tok);
+
+        std::ostringstream captured_err;
+        std::streambuf *orig_cerr = std::cerr.rdbuf(captured_err.rdbuf());
+
+        CHECK(!unopened.current_revision().has_value());
+        CHECK(!unopened.get_snapshot().has_value());
+        CHECK(!unopened.is_token_active("dev-x", tok_hash).has_value());
+        auto auth = unopened.authenticate_token(secret_tok);
+        CHECK(!auth.ok && auth.db_error);
+
+        std::cerr.rdbuf(orig_cerr);
+        const std::string logs = captured_err.str();
+        CHECK(logs.find("db_error op=read_revision_locked "
+                        "detail=Store not open") != std::string::npos);
+        CHECK(logs.find("db_error op=get_snapshot detail=Store not open") !=
+              std::string::npos);
+        CHECK(logs.find("db_error op=is_token_active detail=Store not open") !=
+              std::string::npos);
+        CHECK(logs.find("db_error op=authenticate_token_row "
+                        "detail=Store not open") != std::string::npos);
+        CHECK(logs.find(secret_tok) == std::string::npos);
+    }
+
+    // 2. Live store under WAL read-lock contention and missing-table failure.
+    char dir_tmpl[] = "/tmp/gcm-store-readerr-XXXXXX";
+    char *dir_ptr = ::mkdtemp(dir_tmpl);
+    CHECK(dir_ptr != nullptr);
+    std::string tmp_dir(dir_ptr);
+    std::string db_path = tmp_dir + "/control.db";
+    cleanup_db(db_path);
+
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.246.0/29", &subnet, &err));
+
+    {
+        gcm::Store store;
+        CHECK(store.open(db_path, subnet, &err, 20));
+        auto reg = store.register_device(
+            "dev-read-err", make_wg_pubkey(41), std::string("203.0.113.60"),
+            51820, gcm::EndpointMode::kDirect);
+        CHECK(reg.ok);
+        const std::string tok = reg.bearer_token;
+        const std::string tok_hash = gcm::sha256_hex(tok);
+
+        int shm_fd = ::open((db_path + "-shm").c_str(), O_RDWR);
+        CHECK(shm_fd >= 0);
+        struct flock fl{};
+        fl.l_type = F_WRLCK;
+        fl.l_whence = SEEK_SET;
+        fl.l_start = 123;
+        fl.l_len = 5;
+        fl.l_pid = 0;
+        CHECK(::fcntl(shm_fd, F_OFD_SETLK, &fl) == 0);
+
+        std::ostringstream lock_err;
+        std::streambuf *orig_cerr = std::cerr.rdbuf(lock_err.rdbuf());
+
+        CHECK(!store.current_revision().has_value());
+        CHECK(!store.get_snapshot().has_value());
+        CHECK(!store.is_token_active("dev-read-err", tok_hash).has_value());
+        auto auth = store.authenticate_token(tok);
+        CHECK(!auth.ok && auth.db_error);
+
+        std::cerr.rdbuf(orig_cerr);
+        ::close(shm_fd);
+
+        const std::string lock_logs = lock_err.str();
+        auto has_lock_err = [&](const char *op) {
+            const std::string prefix =
+                std::string("db_error op=") + op + " detail=";
+            return lock_logs.find(prefix + "locking protocol") !=
+                       std::string::npos ||
+                   lock_logs.find(prefix + "database is locked") !=
+                       std::string::npos;
+        };
+        CHECK(has_lock_err("read_revision_locked"));
+        CHECK(has_lock_err("is_token_active"));
+        CHECK(has_lock_err("authenticate_token_row"));
+        CHECK(lock_logs.find(tok) == std::string::npos);
+
+        // Drop devices table on a separate connection so read_revision_locked
+        // succeeds and fetch_active_peers_locked fails inside get_snapshot.
+        sqlite3 *breaker = nullptr;
+        CHECK(sqlite3_open(db_path.c_str(), &breaker) == SQLITE_OK);
+        CHECK(sqlite3_exec(breaker, "DROP TABLE devices;", nullptr, nullptr,
+                           nullptr) == SQLITE_OK);
+        sqlite3_close(breaker);
+
+        std::ostringstream peers_err;
+        orig_cerr = std::cerr.rdbuf(peers_err.rdbuf());
+        CHECK(!store.get_snapshot().has_value());
+        std::cerr.rdbuf(orig_cerr);
+
+        const std::string peers_logs = peers_err.str();
+        CHECK(peers_logs.find("db_error op=fetch_active_peers_locked "
+                              "detail=no such table: devices") !=
+              std::string::npos);
+    }
+
+    cleanup_db(db_path);
+    ::rmdir(tmp_dir.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -1257,6 +1367,7 @@ int main() {
     test_authenticate_token_with_revision();
     test_authenticate_token_db_error_vs_invalid();
     test_db_error_sanitization_and_stderr_logging();
+    test_read_and_auth_db_error_stderr_logging();
     std::cout << "All test_store_asan checks passed.\n";
     return 0;
 }
