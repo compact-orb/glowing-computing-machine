@@ -154,7 +154,7 @@ main() {
         register | unregister)
             _load_module "windscribe_api"
             _load_module "p2p_lifecycle"
-            _load_module "apps_pf"
+            _load_module "apps_nft"
             gcm_cmd_p2p "$@"
             ;;
         *)
