@@ -13,7 +13,7 @@ Provides the sole user and systemd CLI entrypoint (`bin/gcm`) for `glowing-compu
   - Prefers sibling `../lib/common.sh` when running from a source checkout, else uses `@LIBDIR@` substituted at install time by root `Makefile`.
   - Eagerly sources `common.sh` and `config.sh`, then arms `EXIT`/`INT`/`TERM` trap stack handling (`gcm_init_traps`).
   - `connect`, `disconnect`, `reconcile` (`--delta`, `--inet-only`, `--init`, `--boot-lock`), and `switch`: lazily source `windscribe_api` and `netns_wg` (which in turn loads `apps_pf` so `--delta` reconciles active app namespaces and MTUs) and call `gcm_cmd_<subcmd>`.
-  - `app`: lazily sources `windscribe_api` and `netns_wg` (which transitively loads `apps_pf` via `lib/netns_wg.sh`), then calls `gcm_cmd_app`.
+  - `app`: lazily sources `apps_pf` directly (which transitively loads `apps_state`, `apps_nft`, `apps_lifecycle`, `apps_ops`, `ws_provision`, `wg_link`, `routing_fw`, and `windscribe_api`), then calls `gcm_cmd_app`.
   - `p2p`: dispatches `sync` directly to lazy `p2p_sync` (`_p2p_cmd_sync`, keeping `gcm-sync.service` to `common.sh`, `config.sh`, and `p2p_sync.sh`), while mutating actions (`login`, `logout`, `register`, `unregister [--local-only]`, `rotate-port`, `refresh-endpoint`) lazily load `p2p_lifecycle` plus only the host/API modules they require (loading `apps_nft` instead of `apps_pf` for `register`/`unregister`) and call `gcm_cmd_p2p`.
   - `presets`: lazily sources `windscribe_api` and lists live Windscribe AmneziaWG `UnblockParams/amneziawg` presets (plus effective merged config when `WS_PROTOCOL=amneziawg`); short-circuits cleanly on `--dry-run`.
   - `doctor`, `status`: lazily source `status_doctor` and call `gcm_cmd_<subcmd>` (note: both call `require_root` unless `--dry-run` is active).

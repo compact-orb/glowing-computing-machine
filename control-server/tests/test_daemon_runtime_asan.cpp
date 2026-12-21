@@ -1,12 +1,19 @@
 #include "daemon_runtime.hpp"
+#include "http_sse_test_helpers.hpp"
+#include "store_test_helpers.hpp"
 #include "test_common.hpp"
 
+#include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <future>
 #include <iostream>
+#include <optional>
+#include <poll.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -20,6 +27,12 @@
 
 namespace {
 
+using gcm::test::StoreFixture;
+using gcm::test::make_cfg;
+using gcm::test::make_wg_pubkey;
+using gcm::test::parse_http_response;
+using gcm::test::poll_until_idle;
+
 struct TempWorkspace {
     gcm::test::TempDir tmp{"gcm-runtime-test"};
     const std::string &dir = tmp.path;
@@ -30,6 +43,34 @@ struct TempWorkspace {
                            const std::string &content) const {
         return tmp.write_file(name, content);
     }
+};
+
+struct ScopedEnvVar {
+    std::string name;
+    std::optional<std::string> prev;
+
+    ScopedEnvVar(std::string env_name, const std::optional<std::string> &val)
+        : name(std::move(env_name)) {
+        if (const char *cur = std::getenv(name.c_str())) {
+            prev = std::string(cur);
+        }
+        if (val.has_value()) {
+            CHECK(::setenv(name.c_str(), val->c_str(), 1) == 0);
+        } else {
+            CHECK(::unsetenv(name.c_str()) == 0);
+        }
+    }
+
+    ~ScopedEnvVar() {
+        if (prev.has_value()) {
+            (void)::setenv(name.c_str(), prev->c_str(), 1);
+        } else {
+            (void)::unsetenv(name.c_str());
+        }
+    }
+
+    ScopedEnvVar(const ScopedEnvVar &) = delete;
+    ScopedEnvVar &operator=(const ScopedEnvVar &) = delete;
 };
 
 int count_open_fds() {
@@ -46,25 +87,156 @@ int count_open_fds() {
     return count;
 }
 
-gcm::ServerConfig make_cfg() {
-    gcm::ServerConfig cfg;
-    cfg.control_secret.assign("ctrl-secret-runtime");
-    cfg.bootstrap_secret.assign("boot-secret-runtime");
-    CHECK(cfg.prepare_secret_digests());
-    cfg.max_sse_clients = 32;
-    cfg.max_sse_queue_bytes = 64 * 1024;
-    cfg.ping_interval_sec = 0;
-    cfg.sse_max_age_sec = 0;
-    cfg.rate_limit_rps = 0.0;
-    cfg.rate_limit_burst = 100.0;
-    return cfg;
+std::string recv_dgram_with_timeout(int fd, int timeout_ms) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            return {};
+        }
+        int rem_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+                .count());
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        int pr = ::poll(&pfd, 1, rem_ms);
+        if (pr < 0 && errno == EINTR) {
+            continue;
+        }
+        CHECK(pr > 0);
+        char buf[128]{};
+        ssize_t n = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        CHECK(n > 0);
+        return std::string(buf, static_cast<std::size_t>(n));
+    }
 }
 
-void pump_ioc(gcm::asio::io_context &ioc, int max_iters = 50) {
-    for (int i = 0; i < max_iters; ++i) {
-        if (ioc.poll() == 0) {
+std::string send_unix_http_request(const std::string &sock_path,
+                                   const std::string &req) {
+    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(fd >= 0);
+
+    struct sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    CHECK(sock_path.size() < sizeof(addr.sun_path));
+    std::memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
+    while (::connect(fd, reinterpret_cast<const struct sockaddr *>(&addr),
+                     sizeof(addr)) != 0) {
+        CHECK(errno == EINTR);
+    }
+
+    std::size_t off = 0;
+    while (off < req.size()) {
+        ssize_t n = ::send(fd, req.data() + off, req.size() - off, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        CHECK(n > 0);
+        off += static_cast<std::size_t>(n);
+    }
+
+    std::string resp;
+    char buf[4096];
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (;;) {
+        auto now = std::chrono::steady_clock::now();
+        CHECK(now < deadline);
+        int rem_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+                .count());
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        int pr = ::poll(&pfd, 1, rem_ms);
+        if (pr < 0 && errno == EINTR) {
+            continue;
+        }
+        CHECK(pr > 0);
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n == 0 || (n < 0 && errno == ECONNRESET)) {
             break;
         }
+        CHECK(n > 0);
+        resp.append(buf, static_cast<std::size_t>(n));
+    }
+    CHECK(::close(fd) == 0);
+    return resp;
+}
+
+bool read_fd_until_contains(int fd, std::string *buf, const std::string &needle,
+                            int timeout_ms) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    char tmp[4096];
+    while (buf->find(needle) == std::string::npos) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            return false;
+        }
+        int rem_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+                .count());
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        int pr = ::poll(&pfd, 1, rem_ms);
+        if (pr < 0 && errno == EINTR) {
+            continue;
+        }
+        if (pr <= 0) {
+            return false;
+        }
+        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            return false;
+        }
+        buf->append(tmp, static_cast<std::size_t>(n));
+    }
+    return true;
+}
+
+bool wait_for_fd_eof(int fd, int timeout_ms) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    char tmp[256];
+    for (;;) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            return false;
+        }
+        int rem_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+                .count());
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        int pr = ::poll(&pfd, 1, rem_ms);
+        if (pr < 0 && errno == EINTR) {
+            continue;
+        }
+        if (pr <= 0) {
+            return false;
+        }
+        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n == 0 || (n < 0 && errno == ECONNRESET)) {
+            return true;
+        }
+        CHECK(n > 0);
     }
 }
 
@@ -106,25 +278,23 @@ void test_bind_unix_socket_permissions_and_cleanup() {
 }
 
 void test_listener_request_and_clean_shutdown() {
-    TempWorkspace ws;
     const int base_fds = count_open_fds();
+    std::string sock_path;
 
     {
-        gcm::SubnetRange subnet{};
+        StoreFixture fx("gcm-runtime-req");
+        sock_path = fx.dir() + "/control.sock";
+
+        gcm::ServerConfig cfg =
+            make_cfg("ctrl-secret-runtime", "boot-secret-runtime");
+        gcm::DaemonRuntime runtime(fx.store, cfg);
         std::string err;
-        CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
-
-        gcm::Store store;
-        CHECK(store.open(ws.db_path, subnet, &err, 5000, true));
-
-        gcm::ServerConfig cfg = make_cfg();
-        gcm::DaemonRuntime runtime(store, cfg);
-        CHECK(runtime.start(ws.sock_path, &err));
+        CHECK(runtime.start(sock_path, &err));
 
         // Connect a client over the Unix socket and send a request missing
         // X-Control-Secret; expect 403 forbidden.
         gcm::stream_protocol::socket client(runtime.io_context());
-        client.connect(gcm::stream_protocol::endpoint(ws.sock_path));
+        client.connect(gcm::stream_protocol::endpoint(sock_path));
         const std::string req =
             "GET /v1/events HTTP/1.1\r\n"
             "Host: localhost\r\n"
@@ -156,33 +326,31 @@ void test_listener_request_and_clean_shutdown() {
     }
 
     struct stat st{};
-    CHECK(::stat(ws.sock_path.c_str(), &st) != 0);
+    CHECK(::stat(sock_path.c_str(), &st) != 0);
     CHECK(count_open_fds() == base_fds);
 }
 
 void test_listener_session_cap(std::size_t cap) {
-    TempWorkspace ws;
     const int base_fds = count_open_fds();
+    std::string sock_path;
 
     {
-        gcm::SubnetRange subnet{};
+        StoreFixture fx("gcm-runtime-cap");
+        sock_path = fx.dir() + "/control.sock";
+
+        gcm::ServerConfig cfg =
+            make_cfg("ctrl-secret-runtime", "boot-secret-runtime");
+        gcm::DaemonRuntime runtime(fx.store, cfg, cap);
         std::string err;
-        CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
-
-        gcm::Store store;
-        CHECK(store.open(ws.db_path, subnet, &err, 5000, true));
-
-        gcm::ServerConfig cfg = make_cfg();
-        gcm::DaemonRuntime runtime(store, cfg, cap);
-        CHECK(runtime.start(ws.sock_path, &err));
+        CHECK(runtime.start(sock_path, &err));
 
         std::vector<gcm::stream_protocol::socket> clients;
         clients.reserve(cap);
         for (std::size_t i = 0; i < cap; ++i) {
             gcm::stream_protocol::socket c(runtime.io_context());
-            c.connect(gcm::stream_protocol::endpoint(ws.sock_path));
+            c.connect(gcm::stream_protocol::endpoint(sock_path));
             clients.push_back(std::move(c));
-            pump_ioc(runtime.io_context());
+            poll_until_idle(runtime.io_context());
         }
         for (int i = 0;
              i < 100 && runtime.listener()->active_session_count() < cap; ++i) {
@@ -193,8 +361,8 @@ void test_listener_session_cap(std::size_t cap) {
 
         // One extra connection beyond the cap must be closed immediately.
         gcm::stream_protocol::socket extra(runtime.io_context());
-        extra.connect(gcm::stream_protocol::endpoint(ws.sock_path));
-        pump_ioc(runtime.io_context());
+        extra.connect(gcm::stream_protocol::endpoint(sock_path));
+        poll_until_idle(runtime.io_context());
 
         extra.non_blocking(true);
         char byte = 0;
@@ -227,7 +395,7 @@ void test_listener_session_cap(std::size_t cap) {
     }
 
     struct stat st{};
-    CHECK(::stat(ws.sock_path.c_str(), &st) != 0);
+    CHECK(::stat(sock_path.c_str(), &st) != 0);
     CHECK(count_open_fds() == base_fds);
 }
 
@@ -507,6 +675,176 @@ void test_sd_notify_state() {
     CHECK(count_open_fds() == base_fds);
 }
 
+void test_run_daemon_sighup_and_sigterm() {
+    const int base_fds = count_open_fds();
+    std::string sock_path;
+
+    {
+        StoreFixture fx("gcm-run-daemon");
+        sock_path = fx.dir() + "/control.sock";
+        const std::string notify_path = fx.dir() + "/notify.sock";
+
+        auto write_secret = [&](const std::string &name,
+                                const std::string &val) {
+            std::string full = fx.dir() + "/" + name;
+            std::ofstream ofs(full, std::ios::binary | std::ios::trunc);
+            CHECK(ofs.is_open());
+            ofs << val << "\n";
+            ofs.close();
+            CHECK(ofs.good());
+            return full;
+        };
+
+        gcm::CliOptions opts;
+        opts.db_path = fx.db_path();
+        opts.socket_path = sock_path;
+        opts.control_secret_file = write_secret("control.secret", "ctrl-v1");
+        opts.bootstrap_secret_file =
+            write_secret("bootstrap.secret", "boot-v1");
+
+        gcm::ServerConfig cfg = make_cfg();
+        std::string err;
+        CHECK(gcm::load_secrets(opts, &cfg, &err));
+
+        // Bind failure path returns 1 without leaving a socket behind.
+        {
+            gcm::CliOptions bad_opts = opts;
+            bad_opts.socket_path = fx.dir() + "/missing-dir/control.sock";
+            CHECK(gcm::run_daemon(bad_opts, fx.store, cfg) == 1);
+        }
+
+        // Bind NOTIFY_SOCKET datagram receiver for deterministic readiness.
+        int notify_fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        CHECK(notify_fd >= 0);
+        struct sockaddr_un naddr{};
+        naddr.sun_family = AF_UNIX;
+        CHECK(notify_path.size() < sizeof(naddr.sun_path));
+        std::memcpy(naddr.sun_path, notify_path.c_str(),
+                    notify_path.size() + 1);
+        const socklen_t nlen = static_cast<socklen_t>(
+            offsetof(struct sockaddr_un, sun_path) + notify_path.size() + 1);
+        CHECK(::bind(notify_fd,
+                     reinterpret_cast<const struct sockaddr *>(&naddr),
+                     nlen) == 0);
+
+        ScopedEnvVar guard_notify("NOTIFY_SOCKET", notify_path);
+        ScopedEnvVar guard_cred("CREDENTIALS_DIRECTORY", std::nullopt);
+
+        int daemon_rc = -1;
+        std::thread daemon_thread([&]() {
+            daemon_rc = gcm::run_daemon(opts, fx.store, cfg);
+        });
+
+        // Wait deterministically until signal handlers and listener are armed.
+        CHECK(recv_dgram_with_timeout(notify_fd, 5000) == "READY=1");
+
+        // Register dev-1 over Unix socket using v1 secrets.
+        auto make_reg_req = [&](const std::string &ctrl,
+                                const std::string &boot,
+                                const std::string &dev_id,
+                                const std::string &pk) {
+            std::string body =
+                R"({"device_id":")" + dev_id + R"(","wg_p2p_pubkey":")" + pk +
+                R"("})";
+            return "POST /v1/register HTTP/1.1\r\n"
+                   "Host: localhost\r\n"
+                   "Connection: close\r\n"
+                   "X-Control-Secret: " + ctrl + "\r\n"
+                   "Authorization: Bearer " + boot + "\r\n"
+                   "Content-Type: application/json\r\n"
+                   "Content-Length: " + std::to_string(body.size()) +
+                   "\r\n\r\n" + body;
+        };
+
+        auto reg1 = parse_http_response(send_unix_http_request(
+            sock_path,
+            make_reg_req("ctrl-v1", "boot-v1", "dev-1", make_wg_pubkey(301))));
+        CHECK(reg1.status == 200);
+        const std::string tok1 = reg1.json_body["bearer_token"];
+        CHECK(!tok1.empty());
+
+        // Open a live SSE stream for dev-1.
+        int sse_fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        CHECK(sse_fd >= 0);
+        struct sockaddr_un saddr{};
+        saddr.sun_family = AF_UNIX;
+        CHECK(sock_path.size() < sizeof(saddr.sun_path));
+        std::memcpy(saddr.sun_path, sock_path.c_str(), sock_path.size() + 1);
+        while (::connect(sse_fd,
+                         reinterpret_cast<const struct sockaddr *>(&saddr),
+                         sizeof(saddr)) != 0) {
+            CHECK(errno == EINTR);
+        }
+        const std::string sse_req =
+            "GET /v1/events HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "X-Control-Secret: ctrl-v1\r\n"
+            "Authorization: Bearer " + tok1 + "\r\n\r\n";
+        std::size_t off = 0;
+        while (off < sse_req.size()) {
+            ssize_t n = ::send(sse_fd, sse_req.data() + off,
+                               sse_req.size() - off, MSG_NOSIGNAL);
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            CHECK(n > 0);
+            off += static_cast<std::size_t>(n);
+        }
+        std::string sse_buf;
+        CHECK(read_fd_until_contains(sse_fd, &sse_buf, "event: snapshot\n",
+                                     5000));
+        CHECK(sse_buf.find("HTTP/1.1 200 OK\r\n") == 0);
+
+        // Rotate secrets on disk and perform an out-of-process DB mutation via
+        // a separate Store connection, then signal SIGHUP.
+        write_secret("control.secret", "ctrl-v2");
+        write_secret("bootstrap.secret", "boot-v2");
+        {
+            gcm::Store ext_store;
+            CHECK(ext_store.open(fx.db_path(), fx.subnet, &err));
+            auto ext_reg = ext_store.register_device(
+                "dev-ext", make_wg_pubkey(302), std::string("198.51.100.90"),
+                51820);
+            CHECK(ext_reg.ok);
+        }
+
+        CHECK(::kill(::getpid(), SIGHUP) == 0);
+
+        // SIGHUP triggers hub.sync_from_db(), pushing dev-ext to the SSE stream.
+        CHECK(read_fd_until_contains(sse_fd, &sse_buf, "dev-ext", 5000));
+
+        // SIGHUP also reloaded secrets: v1 is rejected, v2 succeeds.
+        auto old_sec_resp = parse_http_response(send_unix_http_request(
+            sock_path,
+            make_reg_req("ctrl-v1", "boot-v2", "dev-2", make_wg_pubkey(303))));
+        CHECK(old_sec_resp.status == 403);
+
+        auto new_sec_resp = parse_http_response(send_unix_http_request(
+            sock_path,
+            make_reg_req("ctrl-v2", "boot-v2", "dev-2", make_wg_pubkey(303))));
+        CHECK(new_sec_resp.status == 200);
+
+        // Signal SIGTERM: daemon notifies STOPPING=1, closes SSE stream, drains
+        // db_pool + io_context in two phases, and unlinks the Unix socket.
+        CHECK(::kill(::getpid(), SIGTERM) == 0);
+        CHECK(recv_dgram_with_timeout(notify_fd, 5000) == "STOPPING=1");
+        CHECK(wait_for_fd_eof(sse_fd, 5000));
+
+        daemon_thread.join();
+        CHECK(daemon_rc == 0);
+        CHECK(cfg.verify_control_secret("ctrl-v2"));
+        CHECK(cfg.verify_bootstrap_secret("boot-v2"));
+
+        struct stat st{};
+        CHECK(::stat(sock_path.c_str(), &st) != 0);
+
+        CHECK(::close(sse_fd) == 0);
+        CHECK(::close(notify_fd) == 0);
+    }
+
+    CHECK(count_open_fds() == base_fds);
+}
+
 } // namespace
 
 int main() {
@@ -525,6 +863,7 @@ int main() {
     test_sd_notify_state();
     test_daemon_runtime_exception_unwinding_and_mid_sync_teardown();
     test_listener_weak_from_this_destroyed_before_accept_callback();
+    test_run_daemon_sighup_and_sigterm();
     std::cout << "test_daemon_runtime_asan: ALL PASSED\n";
     return 0;
 }
