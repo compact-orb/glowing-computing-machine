@@ -54,6 +54,9 @@ void HttpSession::close() {
 }
 
 void HttpSession::arm_io_timer(std::chrono::milliseconds timeout) {
+    // Bump io_gen_ so any already-queued expired timer callback delivered
+    // with !ec after cancellation or keep-alive reuse cannot close an active
+    // session.
     const std::uint64_t gen = ++io_gen_;
     io_timer_.expires_after(timeout);
     io_timer_.async_wait(
@@ -71,6 +74,7 @@ void HttpSession::arm_io_timer(std::chrono::milliseconds timeout) {
 }
 
 void HttpSession::cancel_io_timer() {
+    // Invalidate any queued !ec timer completion that raced with cancel().
     ++io_gen_;
     io_timer_.cancel();
 }

@@ -7,6 +7,8 @@ readonly _GCM_COMMON_CORE_LOADED=1
 declare -a _GCM_TRAP_ORDER=()
 declare -gA _GCM_TRAP_CMDS=()
 declare -gA _GCM_TRAP_IDX=()
+# Keyed by lock path only (never BASHPID): synchronous subshells inherit
+# parent-held locks and would deadlock if they re-acquired flock.
 declare -gA _GCM_HELD_LOCKS=()
 _GCM_TRAP_SEQ=0
 _GCM_TRAP_OWNER_PID=""
@@ -483,6 +485,8 @@ with_flock() {
         "$@"
         return $?
     fi
+    # Short-circuit by lock path (not BASHPID) so synchronous subshells
+    # waiting on a parent-held lock do not deadlock on flock.
     if [[ -n "${_GCM_HELD_LOCKS[${_wf_lock_file}]:-}" ]]; then
         "$@"
         return $?

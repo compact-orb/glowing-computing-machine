@@ -670,6 +670,9 @@ gcm_cmd_connect() {
         while true; do
             gcm_interruptible_sleep 45
             local rc=0
+            # Run delta in a backgrounded subshell with `wait "$!" || rc=$?`
+            # so Bash preserves set -e inside it, and reset inherited parent
+            # traps via gcm_init_traps.
             (
                 gcm_init_traps
                 gcm_cmd_reconcile --delta
