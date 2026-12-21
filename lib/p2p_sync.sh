@@ -264,7 +264,7 @@ _p2p_backoff_sleep() {
     local frac=$((wait_ms % 1000))
     local dur
     printf -v dur '%d.%03d' "${whole}" "${frac}"
-    sleep "${dur}"
+    gcm_interruptible_sleep "${dur}"
 }
 
 _p2p_sync_load_config() {

@@ -185,6 +185,24 @@ gcm_disarm_trap() {
     return 0
 }
 
+gcm_interruptible_sleep() {
+    local _is_dur="${1:?missing sleep duration}"
+    local _is_pid="" _is_trap="" _is_rc=0
+    sleep -- "${_is_dur}" &
+    _is_pid="$!"
+    [[ "${_is_pid}" =~ ^[0-9]+$ ]] || die "Invalid sleep PID '${_is_pid}'."
+    local _is_cleanup="kill ${_is_pid} 2>/dev/null || true; "
+    _is_cleanup+="wait ${_is_pid} 2>/dev/null || true"
+    gcm_push_trap "${_is_cleanup}" _is_trap
+    wait "${_is_pid}" || _is_rc=$?
+    if ((_is_rc != 0)); then
+        kill "${_is_pid}" 2>/dev/null || true
+        wait "${_is_pid}" 2>/dev/null || true
+    fi
+    gcm_disarm_trap "${_is_trap}"
+    return "${_is_rc}"
+}
+
 gcm_run_rollback_step() {
     local step="${1:?missing rollback step name}"
     shift
