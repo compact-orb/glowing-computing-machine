@@ -1334,12 +1334,13 @@ if (ws_select_node "valid-sess-hash" "NO_SUCH_LOC" 1 0 "" \
     die "Expected missing match to fail"
 fi
 [[ ! -s "${reg_out}" ]] || die "Expected out_file to be empty on no match"
-[[ "$(<"${reg_err}")" == *"No eligible Windscribe WireGuard server"* &&
-    "$(<"${reg_err}")" == *"--location"* &&
-    "$(<"${reg_err}")" == *"WS_LOCATION"* &&
-    "$(<"${reg_err}")" == *"WS_P2P_LOCATION"* &&
-    "$(<"${reg_err}")" == *"apps.d/<name>.conf"* ]] ||
-    die "Unexpected no-match error: $(<"${reg_err}")"
+reg_err_txt="$(<"${reg_err}")"
+[[ "${reg_err_txt}" == *"No eligible Windscribe WireGuard server"* ]] &&
+    [[ "${reg_err_txt}" == *"--location"* ]] &&
+    [[ "${reg_err_txt}" == *"WS_LOCATION"* ]] &&
+    [[ "${reg_err_txt}" == *"WS_P2P_LOCATION"* ]] &&
+    [[ "${reg_err_txt}" == *"apps.d/<name>.conf"* ]] ||
+    die "Unexpected no-match error: ${reg_err_txt}"
 
 # Strict dc_id type rejection when only string/null dc_id servers exist.
 create_directory "${reg_dir}/inv_str"
