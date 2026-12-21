@@ -457,13 +457,20 @@ _assert_eq "No active app namespaces." "$(_app_status)" \
 
 # === Test 7: _app_up cleanup trap on handshake failure ===
 MOCK_HS_FAIL=1
+hs_err_f="${tmp_dir}/hs_err.txt"
 rc=0
 (
     gcm_init_traps
     _app_up "torrent"
-) 2>/dev/null &
+) 2>"${hs_err_f}" &
 wait "$!" || rc=$?
 _assert_eq 1 "${rc}" "app_up fails on handshake timeout"
+hs_err_body="$(<"${hs_err_f}")"
+_assert_contains "${hs_err_body}" \
+    "Timed out after 1s waiting for ws-pf handshake for app 'torrent';" \
+    "app_up handshake timeout includes wait duration and app name"
+_assert_contains "${hs_err_body}" "HANDSHAKE_WAIT_SEC" \
+    "app_up handshake timeout includes remediation guidance"
 if [[ -e "${apps_dir}/torrent.pending" ||
     -e "${apps_dir}/torrent.json" ||
     -e "${netns_etc}/ns_app_torrent" ]]; then

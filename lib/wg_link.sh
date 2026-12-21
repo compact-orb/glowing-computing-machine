@@ -652,3 +652,17 @@ wg_wait_handshake() {
         sleep 0.2
     done
 }
+
+wg_wait_handshake_or_die() {
+    local iface="${1:?missing iface}"
+    local wait_sec="${2:-15}"
+    local netns_name="${3:-}"
+    local expected_peer="${4:-}"
+    local link_kind="${5:-}"
+    local ctx="${6:-${iface} handshake}"
+    if ! wg_wait_handshake "${iface}" "${wait_sec}" "${netns_name}" \
+        "${expected_peer}" "${link_kind}"; then
+        die "Timed out after ${wait_sec}s waiting for ${ctx};" \
+            "check connectivity or HANDSHAKE_WAIT_SEC."
+    fi
+}
