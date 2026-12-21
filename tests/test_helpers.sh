@@ -4,6 +4,9 @@
 [[ -n "${_GCM_TEST_HELPERS_LOADED:-}" ]] && return 0
 readonly _GCM_TEST_HELPERS_LOADED=1
 
+# Isolate tests from any outer systemd runner (e.g. GitHub Actions).
+unset INVOCATION_ID
+
 if [[ -z "${REPO_ROOT:-}" ]]; then
     _gcm_th_self="$(realpath "${BASH_SOURCE[0]}")"
     REPO_ROOT="${_gcm_th_self%/*/*}"
