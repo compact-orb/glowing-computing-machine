@@ -191,21 +191,24 @@ dns_require_resolved() {
     require_commands resolvectl systemctl
     systemctl is-active --quiet systemd-resolved.service 2>/dev/null ||
         die "systemd-resolved.service is inactive; enable it before gcm."
+    local rc_path="${GCM_RESOLV_CONF:-/etc/resolv.conf}"
     if ! grep -Eq '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.53\b' \
-        /etc/resolv.conf 2>/dev/null; then
-        die "/etc/resolv.conf must point to 127.0.0.53" \
+        "${rc_path}" 2>/dev/null; then
+        die "${rc_path} must point to 127.0.0.53" \
             "(systemd-resolved stub)."
     fi
 }
 
 _unbound_wait_listen() {
+    local max_tries="${GCM_UNBOUND_WAIT_TRIES:-30}"
+    local interval="${GCM_UNBOUND_WAIT_INTERVAL:-0.1}"
     local i
-    for ((i = 0; i < 30; i++)); do
+    for ((i = 0; i < max_tries; i++)); do
         if ss --listening --numeric --udp 2>/dev/null |
             grep -F "${GCM_UNBOUND_ADDR}:53" >/dev/null; then
             return 0
         fi
-        sleep 0.1
+        sleep "${interval}"
     done
     return 1
 }
