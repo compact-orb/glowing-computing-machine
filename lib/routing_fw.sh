@@ -17,33 +17,23 @@ if [[ -z "${GCM_LIB_DIR:-}" ]]; then
     fi
     unset _gcm_self
 fi
+if [[ -z "${_GCM_NET_EXEC_LOADED:-}" ]]; then
+    # shellcheck source=../lib/net_exec.sh
+    source "${GCM_LIB_DIR}/net_exec.sh"
+fi
 if [[ -z "${_GCM_UNBOUND_DNS_LOADED:-}" ]]; then
     # shellcheck source=../lib/unbound_dns.sh
     source "${GCM_LIB_DIR}/unbound_dns.sh"
 fi
-if [[ -z "${_GCM_WS_API_LOADED:-}" ]]; then
-    # shellcheck source=../lib/windscribe_api.sh
-    source "${GCM_LIB_DIR}/windscribe_api.sh"
+if [[ -z "${_GCM_WS_HTTP_LOADED:-}" ]]; then
+    # shellcheck source=../lib/ws_http.sh
+    source "${GCM_LIB_DIR}/ws_http.sh"
 fi
 
 readonly GCM_NFT_TABLE="inet gcm"
-readonly GCM_APP_IF_PREFIX="vp_"
-readonly GCM_APP_SUBNET="169.254.240.0/22"
-# shellcheck disable=SC2034
-readonly GCM_APP_SUBNET_PREFIX="169.254.240"
 # Rule priorities: 50=DNS/10.255.255/24, 100-101=P2P, 200=main non-default,
 # 300-301=excludes, 500-501=fwmark bypass, 600=catchall.
 readonly -a GCM_RULE_PREFS=(50 100 101 200 300 301 500 501 600)
-
-_run_ip() {
-    log_debug "ip $*"
-    ip "$@"
-}
-
-_run_nft() {
-    log_debug "nft $*"
-    nft "$@"
-}
 
 _api_host_and_port() {
     local url

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -16,10 +17,26 @@
 
 namespace gcm {
 
-class HttpRouter {
+class HttpRouter : public std::enable_shared_from_this<HttpRouter> {
+private:
+    struct PassKey {
+        explicit PassKey() = default;
+    };
+
 public:
-    HttpRouter(asio::any_io_executor db_exec, Store &store, SseHub &hub,
-               const ServerConfig &cfg, KeyedRateLimiter &limiter);
+    static std::shared_ptr<HttpRouter> create(asio::any_io_executor db_exec,
+                                              Store &store, SseHub &hub,
+                                              const ServerConfig &cfg,
+                                              KeyedRateLimiter &limiter);
+
+    HttpRouter(PassKey, asio::any_io_executor db_exec, Store &store,
+               SseHub &hub, const ServerConfig &cfg,
+               KeyedRateLimiter &limiter);
+
+    HttpRouter(const HttpRouter &) = delete;
+    HttpRouter &operator=(const HttpRouter &) = delete;
+    HttpRouter(HttpRouter &&) = delete;
+    HttpRouter &operator=(HttpRouter &&) = delete;
 
     void handle_request(const http::request<http::string_body> &req,
                         const std::string &req_id,
@@ -27,7 +44,7 @@ public:
                         HttpResponseSink respond,
                         SseHandoffCallback sse_handoff) const;
 
-    const SseUpgrader &sse_upgrader() const { return sse_upgrader_; }
+    const SseUpgrader &sse_upgrader() const { return *sse_upgrader_; }
 
 private:
     bool require_method(const http::request<http::string_body> &req,
@@ -58,7 +75,7 @@ private:
     SseHub &hub_;
     const ServerConfig &cfg_;
     KeyedRateLimiter &limiter_;
-    SseUpgrader sse_upgrader_;
+    std::shared_ptr<SseUpgrader> sse_upgrader_;
 };
 
 } // namespace gcm

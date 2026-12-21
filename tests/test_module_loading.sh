@@ -38,17 +38,25 @@ _trace_sources() {
     printf '%s\n' "${lines}"
 }
 
-# === Test 1: Zero redundant source calls across facades and gcm app ===
-_trace_sources "lib/status_doctor.sh" 33 \
-    env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/status_doctor.sh'" \
-    >/dev/null
-_trace_sources "lib/netns_wg.sh" 32 \
+# === Test 1: Zero redundant source calls and module isolation ===
+status_sources="$(
+    _trace_sources "lib/status_doctor.sh" 14 \
+        env -u GCM_LIB_DIR bash -x -c \
+        "source '${REPO_ROOT}/lib/status_doctor.sh'"
+)"
+for forbidden in apps_ p2p_ reconciler.sh reconcile_state.sh \
+    wg_recover.sh ws_auth.sh netns_wg.sh; do
+    _assert_not_contains "${status_sources}" "${forbidden}" \
+        "status_doctor.sh does not source ${forbidden}"
+done
+
+_trace_sources "lib/netns_wg.sh" 33 \
     env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/netns_wg.sh'" \
     >/dev/null
-_trace_sources "lib/apps_pf.sh" 23 \
+_trace_sources "lib/apps_pf.sh" 22 \
     env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/apps_pf.sh'" \
     >/dev/null
-_trace_sources "lib/p2p_control.sh" 22 \
+_trace_sources "lib/p2p_control.sh" 19 \
     env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/p2p_control.sh'" \
     >/dev/null
 _trace_sources "lib/windscribe_api.sh" 7 \
@@ -56,8 +64,56 @@ _trace_sources "lib/windscribe_api.sh" 7 \
     "source '${REPO_ROOT}/lib/windscribe_api.sh'" \
     >/dev/null
 
+apps_state_sources="$(
+    _trace_sources "lib/apps_state.sh" 10 \
+        env -u GCM_LIB_DIR bash -x -c \
+        "source '${REPO_ROOT}/lib/apps_state.sh'"
+)"
+_assert_contains "${apps_state_sources}" "net_exec.sh" \
+    "apps_state.sh sources net_exec.sh"
+for forbidden in routing_fw.sh unbound_dns.sh ws_http.sh; do
+    _assert_not_contains "${apps_state_sources}" "${forbidden}" \
+        "apps_state.sh does not source ${forbidden}"
+done
+
+wg_link_sources="$(
+    _trace_sources "lib/wg_link.sh" 2 \
+        env -u GCM_LIB_DIR bash -x -c \
+        "source '${REPO_ROOT}/lib/wg_link.sh'"
+)"
+_assert_contains "${wg_link_sources}" "net_exec.sh" \
+    "wg_link.sh sources net_exec.sh"
+for forbidden in routing_fw.sh unbound_dns.sh ws_http.sh; do
+    _assert_not_contains "${wg_link_sources}" "${forbidden}" \
+        "wg_link.sh does not source ${forbidden}"
+done
+
+reconciler_sources="$(
+    _trace_sources "lib/reconciler.sh" 25 \
+        env -u GCM_LIB_DIR bash -x -c \
+        "source '${REPO_ROOT}/lib/reconciler.sh'"
+)"
+_assert_not_contains "${reconciler_sources}" "p2p_control.sh" \
+    "reconciler.sh does not source p2p_control.sh"
+
+p2p_ep_sources="$(
+    _trace_sources "lib/p2p_endpoint.sh" 16 \
+        env -u GCM_LIB_DIR bash -x -c \
+        "source '${REPO_ROOT}/lib/p2p_endpoint.sh'"
+)"
+_assert_not_contains "${p2p_ep_sources}" "windscribe_api.sh" \
+    "p2p_endpoint.sh does not source windscribe_api.sh"
+
+p2p_lc_sources="$(
+    _trace_sources "lib/p2p_lifecycle.sh" 18 \
+        env -u GCM_LIB_DIR bash -x -c \
+        "source '${REPO_ROOT}/lib/p2p_lifecycle.sh'"
+)"
+_assert_not_contains "${p2p_lc_sources}" "windscribe_api.sh" \
+    "p2p_lifecycle.sh does not source windscribe_api.sh"
+
 app_sources="$(
-    _trace_sources "bin/gcm app --help" 23 \
+    _trace_sources "bin/gcm app --help" 22 \
         env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" app --help
 )"
 _assert_contains "${app_sources}" "apps_pf.sh" \
@@ -66,6 +122,28 @@ _assert_not_contains "${app_sources}" "netns_wg.sh" \
     "gcm app does not source netns_wg.sh"
 _assert_not_contains "${app_sources}" "reconciler.sh" \
     "gcm app does not source reconciler.sh"
+_assert_not_contains "${app_sources}" "routing_fw.sh" \
+    "gcm app does not source routing_fw.sh"
+
+_trace_sources "bin/gcm status --help" 14 \
+    env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" status --help \
+    >/dev/null
+_trace_sources "bin/gcm doctor --help" 14 \
+    env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" doctor --help \
+    >/dev/null
+p2p_rot_sources="$(
+    _trace_sources "bin/gcm p2p rotate-port --help" 18 \
+        env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" \
+        p2p rotate-port --help
+)"
+_assert_not_contains "${p2p_rot_sources}" "windscribe_api.sh" \
+    "gcm p2p rotate-port does not source windscribe_api.sh"
+_trace_sources "bin/gcm p2p register --help" 20 \
+    env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" p2p register --help \
+    >/dev/null
+_trace_sources "bin/gcm reconcile --help" 33 \
+    env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" reconcile --help \
+    >/dev/null
 
 # === Test 2: Fast path skips realpath on absolute non-symlink paths ===
 _count_realpath_calls() {

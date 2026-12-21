@@ -17,9 +17,9 @@ if [[ -z "${GCM_LIB_DIR:-}" ]]; then
     fi
     unset _gcm_self
 fi
-if [[ -z "${_GCM_ROUTING_FW_LOADED:-}" ]]; then
-    # shellcheck source=../lib/routing_fw.sh
-    source "${GCM_LIB_DIR}/routing_fw.sh"
+if [[ -z "${_GCM_NET_EXEC_LOADED:-}" ]]; then
+    # shellcheck source=../lib/net_exec.sh
+    source "${GCM_LIB_DIR}/net_exec.sh"
 fi
 
 # shellcheck disable=SC2034

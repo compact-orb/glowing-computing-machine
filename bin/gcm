@@ -96,6 +96,13 @@ _cmd_logout() {
 
 _load_module() {
     local module="${1:?missing module}"
+    local guard="_GCM_${module^^}_LOADED"
+    if [[ "${module}" == "windscribe_api" ]]; then
+        guard="_GCM_WS_API_LOADED"
+    fi
+    if [[ -n "${!guard:-}" ]]; then
+        return 0
+    fi
     local path="${GCM_LIB_DIR}/${module}.sh"
     if [[ ! -r "${path}" ]]; then
         die "Required module '${path}' not found; check GCM_LIB_DIR."
@@ -134,7 +141,6 @@ main() {
         gcm_cmd_app "$@"
         ;;
     connect | disconnect | reconcile | switch)
-        _load_module "windscribe_api"
         _load_module "netns_wg"
         "gcm_cmd_${subcmd}" "$@"
         ;;
@@ -153,19 +159,7 @@ main() {
             _load_module "p2p_sync"
             _p2p_cmd_sync "$@"
             ;;
-        login | logout)
-            _load_module "windscribe_api"
-            _load_module "p2p_lifecycle"
-            gcm_cmd_p2p "$@"
-            ;;
-        rotate-port | refresh-endpoint)
-            _load_module "windscribe_api"
-            _load_module "p2p_lifecycle"
-            _load_module "p2p_endpoint"
-            gcm_cmd_p2p "$@"
-            ;;
         register | unregister)
-            _load_module "windscribe_api"
             _load_module "p2p_lifecycle"
             _load_module "apps_nft"
             gcm_cmd_p2p "$@"
