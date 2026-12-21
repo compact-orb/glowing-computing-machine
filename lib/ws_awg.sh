@@ -96,40 +96,21 @@ _ws_fa_fail() {
     return 1
 }
 
-_ws_fetch_awg_params_work() {
-    local _fa_tok="$1"
-    local _fa_out="$2"
-    local _fa_errvar="$3"
-    local _fa_tmp="$4"
-    local _fa_raw="${_fa_tmp}/awg_raw.json"
-    local _fa_rc=0 _fa_hc=""
-
-    _fa_hc="$(ws_http_call GET "UnblockParams/amneziawg" "${_fa_tok}" \
-        "${_fa_raw}" \
-        --data-urlencode "amneziawg_version=${WS_AWG_VER}")" || _fa_rc=$?
-    if ((_fa_rc != 0)); then
-        _ws_fa_fail "${_fa_errvar}" "curl exit ${_fa_rc}, HTTP ${_fa_hc:-000}"
-        return 1
+_ws_awg_normalize_params_json() {
+    local _np_raw="${1:?missing raw json}"
+    local _np_out="${2:?missing output file}"
+    local _np_errvar="${3:-}"
+    local _np_tmp="${4:-}"
+    local _np_parsed="" _np_own_parsed=0
+    if [[ -n "${_np_tmp}" ]]; then
+        _np_parsed="${_np_tmp}/parsed.json"
+    else
+        _np_parsed="${_np_out}.parsed.tmp"
+        _np_own_parsed=1
     fi
 
-    local _fa_ec
-    _fa_ec="$(_ws_extract_err_field "${_fa_raw}" \
-        '.errorCode // 0' 'parse_err')"
-    if [[ "${_fa_ec}" == "parse_err" ]]; then
-        _ws_fa_fail "${_fa_errvar}" "invalid JSON (HTTP ${_fa_hc:-000})"
-        return 1
-    fi
-    if [[ "${_fa_ec}" != "0" ]]; then
-        local _fa_em
-        _fa_em="$(_ws_extract_err_field "${_fa_raw}" \
-            '.errorMessage // "error"' 'error')"
-        _ws_fa_fail "${_fa_errvar}" "API error ${_fa_ec}: ${_fa_em}"
-        return 1
-    fi
-
-    local _fa_now
-    printf -v _fa_now '%(%s)T' -1
-    local _fa_parsed="${_fa_tmp}/parsed.json"
+    local _np_now
+    printf -v _np_now '%(%s)T' -1
     if ! jq '
         def valid_ascii:
             . == "" or (
@@ -192,40 +173,79 @@ _ws_fetch_awg_params_work() {
                 ]
             end
         )
-    ' "${_fa_raw}" >"${_fa_parsed}" 2>/dev/null; then
-        _ws_fa_fail "${_fa_errvar}" "no valid AmneziaWG presets returned"
+    ' "${_np_raw}" >"${_np_parsed}" 2>/dev/null; then
+        ((_np_own_parsed == 1)) && force_remove "${_np_parsed}"
+        _ws_fa_fail "${_np_errvar}" "no valid AmneziaWG presets returned"
         return 1
     fi
 
-    local _fa_count=0 _fa_warn
+    local _np_count=0 _np_warn
     {
-        IFS= read -r _fa_count || _fa_count=0
-        while IFS= read -r _fa_warn; do
-            if [[ -n "${_fa_warn}" ]]; then
-                log_warn "${_fa_warn}"
+        IFS= read -r _np_count || _np_count=0
+        while IFS= read -r _np_warn; do
+            if [[ -n "${_np_warn}" ]]; then
+                log_warn "${_np_warn}"
             fi
         done
-    } < <(jq -r '(.params | length), .warnings[]' "${_fa_parsed}" \
+    } < <(jq -r '(.params | length), .warnings[]' "${_np_parsed}" \
         2>/dev/null || true)
 
-    if ! [[ "${_fa_count}" =~ ^[0-9]+$ ]] || ((_fa_count < 1)); then
-        _ws_fa_fail "${_fa_errvar}" "no valid AmneziaWG presets returned"
+    if ! [[ "${_np_count}" =~ ^[0-9]+$ ]] || ((_np_count < 1)); then
+        ((_np_own_parsed == 1)) && force_remove "${_np_parsed}"
+        _ws_fa_fail "${_np_errvar}" "no valid AmneziaWG presets returned"
         return 1
     fi
 
     if ! jq \
         --arg ver "${WS_AWG_VER}" \
-        --argjson ts "${_fa_now}" \
+        --argjson ts "${_np_now}" \
         '{awg_version: $ver, fetched_at: $ts, params: .params}' \
-        "${_fa_parsed}" >"${_fa_out}"; then
-        _ws_fa_fail "${_fa_errvar}" "failed to write normalized presets"
+        "${_np_parsed}" >"${_np_out}"; then
+        ((_np_own_parsed == 1)) && force_remove "${_np_parsed}"
+        _ws_fa_fail "${_np_errvar}" "failed to write normalized presets"
+        return 1
+    fi
+    ((_np_own_parsed == 1)) && force_remove "${_np_parsed}"
+
+    if [[ -n "${_np_errvar}" ]]; then
+        printf -v "${_np_errvar}" '%s' ""
+    fi
+    return 0
+}
+
+_ws_fetch_awg_params_work() {
+    local _fa_tok="$1"
+    local _fa_out="$2"
+    local _fa_errvar="$3"
+    local _fa_tmp="$4"
+    local _fa_raw="${_fa_tmp}/awg_raw.json"
+    local _fa_rc=0 _fa_hc=""
+
+    _fa_hc="$(ws_http_call GET "UnblockParams/amneziawg" "${_fa_tok}" \
+        "${_fa_raw}" \
+        --data-urlencode "amneziawg_version=${WS_AWG_VER}")" || _fa_rc=$?
+    if ((_fa_rc != 0)); then
+        _ws_fa_fail "${_fa_errvar}" "curl exit ${_fa_rc}, HTTP ${_fa_hc:-000}"
         return 1
     fi
 
-    if [[ -n "${_fa_errvar}" ]]; then
-        printf -v "${_fa_errvar}" '%s' ""
+    local _fa_ec
+    _fa_ec="$(_ws_extract_err_field "${_fa_raw}" \
+        '.errorCode // 0' 'parse_err')"
+    if [[ "${_fa_ec}" == "parse_err" ]]; then
+        _ws_fa_fail "${_fa_errvar}" "invalid JSON (HTTP ${_fa_hc:-000})"
+        return 1
     fi
-    return 0
+    if [[ "${_fa_ec}" != "0" ]]; then
+        local _fa_em
+        _fa_em="$(_ws_extract_err_field "${_fa_raw}" \
+            '.errorMessage // "error"' 'error')"
+        _ws_fa_fail "${_fa_errvar}" "API error ${_fa_ec}: ${_fa_em}"
+        return 1
+    fi
+
+    _ws_awg_normalize_params_json "${_fa_raw}" "${_fa_out}" \
+        "${_fa_errvar}" "${_fa_tmp}"
 }
 
 ws_fetch_awg_params() {
@@ -378,6 +398,174 @@ _ws_awg_load_presets_locked() {
     return 0
 }
 
+_ws_awg_select_preset_map() {
+    local _sp_presets="${1:?missing presets file}"
+    local _sp_use_sel="${2:?missing use_sel}"
+    local _sp_sel="${3:-}"
+    local _sp_hint="${4:-}"
+    local -n _sp_out="${5:?missing out map}"
+
+    local _sp_filter='
+        (.params) as $ps |
+        (if $use_sel == "1" then
+            [$ps[] | select(.id == $sel)][0] //
+            [$ps[] | select(.title == $sel)][0] //
+            [$ps[] | select((.title | ascii_downcase) ==
+                ($sel | ascii_downcase))][0] //
+            null
+         else
+            (if $hint != "" then [$ps[] | select(.id == $hint)][0]
+             else null end)
+            // $ps[0] // null
+         end) as $chosen |
+        if $chosen == null then
+            {__not_found: "1"}
+        else
+            {
+                id: ($chosen.id // ""),
+                title: ($chosen.title // ""),
+                jc: ($chosen.jc // 0),
+                jmin: ($chosen.jmin // 0),
+                jmax: ($chosen.jmax // 0),
+                s1: ($chosen.s1 // 0),
+                s2: ($chosen.s2 // 0),
+                s3: ($chosen.s3 // 0),
+                s4: ($chosen.s4 // 0),
+                h1: ($chosen.h1 // ""),
+                h2: ($chosen.h2 // ""),
+                h3: ($chosen.h3 // ""),
+                h4: ($chosen.h4 // ""),
+                i1: ($chosen.i1 // ""),
+                i2: ($chosen.i2 // ""),
+                i3: ($chosen.i3 // ""),
+                i4: ($chosen.i4 // ""),
+                i5: ($chosen.i5 // "")
+            } | map_values(
+                tostring |
+                if contains("\u0000") then
+                    error("NUL byte in AWG field")
+                else . end
+            )
+        end
+    '
+    if ! jq_read_kv_map _sp_out "${_sp_filter}" \
+        --arg use_sel "${_sp_use_sel}" \
+        --arg sel "${_sp_sel}" \
+        --arg hint "${_sp_hint}" \
+        "${_sp_presets}"; then
+        die "Failed to parse AmneziaWG preset data."
+    fi
+    if [[ -n "${_sp_out[__not_found]:-}" ]]; then
+        if ((_sp_use_sel == 1)); then
+            local _sp_avail
+            _sp_avail="$(
+                jq -r '.params | map("\(.id): \(.title)") | join(", ")' \
+                    "${_sp_presets}"
+            )"
+            die "Unknown WS_AWG_PRESET '${_sp_sel}'. Available: ${_sp_avail}"
+        fi
+        die "No AmneziaWG preset available."
+    fi
+}
+
+_ws_awg_apply_env_overrides() {
+    local -n _ov_p="${1:?missing preset map}"
+    local -n _ov_keys="${2:?missing overrides array}"
+    _ov_keys=()
+
+    if [[ -n "${WS_AWG_JC:-}" ]]; then
+        _ov_p[jc]="${WS_AWG_JC}"
+        _ov_keys+=("WS_AWG_JC")
+    fi
+    if [[ -n "${WS_AWG_JMIN:-}" ]]; then
+        _ov_p[jmin]="${WS_AWG_JMIN}"
+        _ov_keys+=("WS_AWG_JMIN")
+    fi
+    if [[ -n "${WS_AWG_JMAX:-}" ]]; then
+        _ov_p[jmax]="${WS_AWG_JMAX}"
+        _ov_keys+=("WS_AWG_JMAX")
+    fi
+    local _ov_idx _ov_k
+    for _ov_idx in 1 2 3 4 5; do
+        _ov_k="WS_AWG_I${_ov_idx}"
+        if [[ -n "${!_ov_k:-}" ]]; then
+            _ov_p["i${_ov_idx}"]="${!_ov_k}"
+            _ov_keys+=("${_ov_k}")
+        fi
+    done
+}
+
+_ws_awg_validate_merged_preset() {
+    local -n _vp_p="${1:?missing preset map}"
+
+    config_validate_awg_params 1 "AWG " \
+        "${_vp_p[jc]:-}" "${_vp_p[jmin]:-}" "${_vp_p[jmax]:-}" \
+        "${_vp_p[i1]:-}" "${_vp_p[i2]:-}" "${_vp_p[i3]:-}" \
+        "${_vp_p[i4]:-}" "${_vp_p[i5]:-}"
+    local _vp_k _vp_v
+    for _vp_k in s1 s2 s3 s4; do
+        _vp_v="${_vp_p[${_vp_k}]:-}"
+        [[ "${_vp_v}" =~ ^[0-9]+$ ]] &&
+            ((10#${_vp_v} >= 0 && 10#${_vp_v} <= 1132)) ||
+            die "Invalid AWG ${_vp_k^^} '${_vp_v}' (expected 0..1132)."
+    done
+    for _vp_k in h1 h2 h3 h4; do
+        _vp_v="${_vp_p[${_vp_k}]:-}"
+        if [[ -n "${_vp_v}" ]] && ! _ws_is_valid_awg_h "${_vp_v}"; then
+            die "Invalid AWG ${_vp_k^^} '${_vp_v}' (expected uint32 or range)."
+        fi
+    done
+    local _vp_str="${_vp_p[h1]:-}${_vp_p[h2]:-}${_vp_p[h3]:-}${_vp_p[h4]:-}"
+    _vp_str+="${_vp_p[i1]:-}${_vp_p[i2]:-}${_vp_p[i3]:-}${_vp_p[i4]:-}"
+    _vp_str+="${_vp_p[i5]:-}"
+    if ((10#${_vp_p[jc]} == 0 && 10#${_vp_p[jmin]} == 0 && \
+        10#${_vp_p[jmax]} == 0 && 10#${_vp_p[s1]} == 0 && \
+        10#${_vp_p[s2]} == 0 && 10#${_vp_p[s3]} == 0 && \
+        10#${_vp_p[s4]} == 0)) && [[ -z "${_vp_str}" ]]; then
+        die "Merged AmneziaWG preset has no active obfuscation parameters."
+    fi
+}
+
+_ws_awg_write_resolved_json() {
+    local -n _wr_p="${1:?missing preset map}"
+    local -n _wr_keys="${2:?missing overrides array}"
+    local _wr_src="${3:-}"
+    local _wr_err="${4:-}"
+    local _wr_out="${5:?missing out json}"
+
+    local _wr_hash
+    _wr_hash="$(config_awg_fingerprint)"
+    jq --null-input \
+        --arg id "${_wr_p[id]:-}" \
+        --arg title "${_wr_p[title]:-}" \
+        --arg source "${_wr_src}" \
+        --arg fetch_error "${_wr_err}" \
+        --arg ver "${WS_AWG_VER}" \
+        --argjson jc "$((10#${_wr_p[jc]}))" \
+        --argjson jmin "$((10#${_wr_p[jmin]}))" \
+        --argjson jmax "$((10#${_wr_p[jmax]}))" \
+        --argjson s1 "$((10#${_wr_p[s1]}))" \
+        --argjson s2 "$((10#${_wr_p[s2]}))" \
+        --argjson s3 "$((10#${_wr_p[s3]}))" \
+        --argjson s4 "$((10#${_wr_p[s4]}))" \
+        --arg h1 "${_wr_p[h1]:-}" --arg h2 "${_wr_p[h2]:-}" \
+        --arg h3 "${_wr_p[h3]:-}" --arg h4 "${_wr_p[h4]:-}" \
+        --arg i1 "${_wr_p[i1]:-}" --arg i2 "${_wr_p[i2]:-}" \
+        --arg i3 "${_wr_p[i3]:-}" --arg i4 "${_wr_p[i4]:-}" \
+        --arg i5 "${_wr_p[i5]:-}" \
+        --arg config_hash "${_wr_hash}" \
+        '{
+            id: $id, title: $title, source: $source,
+            fetch_error: $fetch_error, awg_version: $ver,
+            jc: $jc, jmin: $jmin, jmax: $jmax,
+            s1: $s1, s2: $s2, s3: $s3, s4: $s4,
+            h1: $h1, h2: $h2, h3: $h3, h4: $h4,
+            i1: $i1, i2: $i2, i3: $i3, i4: $i4, i5: $i5,
+            overrides: $ARGS.positional, config_hash: $config_hash
+        }' --args "${_wr_keys[@]}" >"${_wr_out}"
+    set_permissions 0600 "${_wr_out}"
+}
+
 ws_resolve_awg_preset() {
     local sess_tok="${1:?missing session hash}"
     local state_dir="${2:?missing state dir}"
@@ -415,154 +603,17 @@ ws_resolve_awg_preset() {
             "static fallback."
     fi
 
-    local fields_f="${tmp_dir}/fields.nul"
-    jq -j \
-        --arg use_sel "${use_sel}" \
-        --arg sel "${preset_sel}" \
-        --arg hint "${config_id_hint}" '
-        (.params) as $ps |
-        (if $use_sel == "1" then
-            [$ps[] | select(.id == $sel)][0] //
-            [$ps[] | select(.title == $sel)][0] //
-            [$ps[] | select((.title | ascii_downcase) ==
-                ($sel | ascii_downcase))][0] //
-            empty
-         else
-            (if $hint != "" then [$ps[] | select(.id == $hint)][0]
-             else null end)
-            // $ps[0] // empty
-         end) |
-        [
-            (.id // ""),
-            (.title // ""),
-            (.jc // 0),
-            (.jmin // 0),
-            (.jmax // 0),
-            (.s1 // 0),
-            (.s2 // 0),
-            (.s3 // 0),
-            (.s4 // 0),
-            (.h1 // ""),
-            (.h2 // ""),
-            (.h3 // ""),
-            (.h4 // ""),
-            (.i1 // ""),
-            (.i2 // ""),
-            (.i3 // ""),
-            (.i4 // ""),
-            (.i5 // "")
-        ] | map(
-            tostring |
-            if contains("\u0000") then
-                error("NUL byte in AWG field")
-            else . end
-        ) | .[] | . + "\u0000"
-    ' "${presets_f}" >"${fields_f}" ||
-        die "Failed to parse AmneziaWG preset data."
-    if [[ ! -s "${fields_f}" ]]; then
-        if ((use_sel == 1)); then
-            local avail
-            avail="$(jq -r '.params | map("\(.id): \(.title)") | join(", ")' \
-                "${presets_f}")"
-            die "Unknown WS_AWG_PRESET '${preset_sel}'. Available: ${avail}"
-        fi
-        die "No AmneziaWG preset available."
-    fi
-
+    # shellcheck disable=SC2034
+    local -A preset=()
+    # shellcheck disable=SC2034
     local -a ovr_keys=()
-    local jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5 pid ptitle
-    {
-        IFS= read -r -d '' pid &&
-            IFS= read -r -d '' ptitle &&
-            IFS= read -r -d '' jc &&
-            IFS= read -r -d '' jmin &&
-            IFS= read -r -d '' jmax &&
-            IFS= read -r -d '' s1 &&
-            IFS= read -r -d '' s2 &&
-            IFS= read -r -d '' s3 &&
-            IFS= read -r -d '' s4 &&
-            IFS= read -r -d '' h1 &&
-            IFS= read -r -d '' h2 &&
-            IFS= read -r -d '' h3 &&
-            IFS= read -r -d '' h4 &&
-            IFS= read -r -d '' i1 &&
-            IFS= read -r -d '' i2 &&
-            IFS= read -r -d '' i3 &&
-            IFS= read -r -d '' i4 &&
-            IFS= read -r -d '' i5
-    } <"${fields_f}" || die "Failed to read AmneziaWG preset fields."
+    _ws_awg_select_preset_map "${presets_f}" "${use_sel}" \
+        "${preset_sel}" "${config_id_hint}" preset
+    _ws_awg_apply_env_overrides preset ovr_keys
+    _ws_awg_validate_merged_preset preset
+    _ws_awg_write_resolved_json preset ovr_keys \
+        "${source}" "${fetch_err}" "${out_json}"
 
-    if [[ -n "${WS_AWG_JC:-}" ]]; then
-        jc="${WS_AWG_JC}"
-        ovr_keys+=("WS_AWG_JC")
-    fi
-    if [[ -n "${WS_AWG_JMIN:-}" ]]; then
-        jmin="${WS_AWG_JMIN}"
-        ovr_keys+=("WS_AWG_JMIN")
-    fi
-    if [[ -n "${WS_AWG_JMAX:-}" ]]; then
-        jmax="${WS_AWG_JMAX}"
-        ovr_keys+=("WS_AWG_JMAX")
-    fi
-    local _idx _ok
-    for _idx in 1 2 3 4 5; do
-        _ok="WS_AWG_I${_idx}"
-        if [[ -n "${!_ok:-}" ]]; then
-            printf -v "i${_idx}" '%s' "${!_ok}"
-            ovr_keys+=("${_ok}")
-        fi
-    done
-
-    config_validate_awg_params 1 "AWG " \
-        "${jc}" "${jmin}" "${jmax}" \
-        "${i1}" "${i2}" "${i3}" "${i4}" "${i5}"
-    local _sk _sv
-    for _sk in s1 s2 s3 s4; do
-        _sv="${!_sk}"
-        [[ "${_sv}" =~ ^[0-9]+$ ]] && ((10#${_sv} >= 0 && 10#${_sv} <= 1132)) ||
-            die "Invalid AWG ${_sk^^} '${_sv}' (expected 0..1132)."
-    done
-    for _sk in h1 h2 h3 h4; do
-        _sv="${!_sk}"
-        if [[ -n "${_sv}" ]] && ! _ws_is_valid_awg_h "${_sv}"; then
-            die "Invalid AWG ${_sk^^} '${_sv}' (expected uint32 or range)."
-        fi
-    done
-    if ((10#${jc} == 0 && 10#${jmin} == 0 && 10#${jmax} == 0 && \
-        10#${s1} == 0 && 10#${s2} == 0 && 10#${s3} == 0 && 10#${s4} == 0)) &&
-            [[ -z "${h1}${h2}${h3}${h4}${i1}${i2}${i3}${i4}${i5}" ]]; then
-        die "Merged AmneziaWG preset has no active obfuscation parameters."
-    fi
-
-    local cfg_hash
-    cfg_hash="$(config_awg_fingerprint)"
-    jq --null-input \
-        --arg id "${pid}" \
-        --arg title "${ptitle}" \
-        --arg source "${source}" \
-        --arg fetch_error "${fetch_err}" \
-        --arg ver "${WS_AWG_VER}" \
-        --argjson jc "$((10#${jc}))" \
-        --argjson jmin "$((10#${jmin}))" \
-        --argjson jmax "$((10#${jmax}))" \
-        --argjson s1 "$((10#${s1}))" \
-        --argjson s2 "$((10#${s2}))" \
-        --argjson s3 "$((10#${s3}))" \
-        --argjson s4 "$((10#${s4}))" \
-        --arg h1 "${h1}" --arg h2 "${h2}" --arg h3 "${h3}" --arg h4 "${h4}" \
-        --arg i1 "${i1}" --arg i2 "${i2}" --arg i3 "${i3}" --arg i4 "${i4}" \
-        --arg i5 "${i5}" \
-        --arg config_hash "${cfg_hash}" \
-        '{
-            id: $id, title: $title, source: $source,
-            fetch_error: $fetch_error, awg_version: $ver,
-            jc: $jc, jmin: $jmin, jmax: $jmax,
-            s1: $s1, s2: $s2, s3: $s3, s4: $s4,
-            h1: $h1, h2: $h2, h3: $h3, h4: $h4,
-            i1: $i1, i2: $i2, i3: $i3, i4: $i4, i5: $i5,
-            overrides: $ARGS.positional, config_hash: $config_hash
-        }' --args "${ovr_keys[@]}" >"${out_json}"
-    set_permissions 0600 "${out_json}"
     force_remove "${tmp_dir}"
     gcm_disarm_trap "${tmp_trap}"
 }

@@ -252,6 +252,103 @@ _awg_summary_json() {
     }' "${awg_json}" 2>/dev/null || printf 'null\n'
 }
 
+_awg_load_and_validate_params() {
+    local _al_iface="${1:?missing iface}"
+    local _al_priv_f="${2:?missing priv key file}"
+    local _al_psk_f="${3:?missing psk file}"
+    local _al_json="${4:-}"
+    local -n _al_priv="${5:?missing priv outvar}"
+    local -n _al_psk="${6:?missing psk outvar}"
+    local -n _al_awg="${7:?missing awg map}"
+
+    [[ -n "${_al_json}" && -r "${_al_json}" ]] ||
+        die "Missing resolved AmneziaWG preset JSON for ${_al_iface}."
+    [[ -r "${_al_priv_f}" && -r "${_al_psk_f}" ]] ||
+        die "Missing WireGuard key/psk files for ${_al_iface}."
+
+    _al_priv="$(<"${_al_priv_f}")"
+    _al_priv="${_al_priv//[$'\r\n ']/}"
+    _al_psk="$(<"${_al_psk_f}")"
+    _al_psk="${_al_psk//[$'\r\n ']/}"
+    is_valid_b64_key "${_al_priv}" ||
+        die "Invalid private key for ${_al_iface}."
+    is_valid_b64_key "${_al_psk}" ||
+        die "Invalid preshared key for ${_al_iface}."
+
+    local _al_filter
+    _al_filter='{
+        jc: (.jc // 0), jmin: (.jmin // 0), jmax: (.jmax // 0),
+        s1: (.s1 // 0), s2: (.s2 // 0), s3: (.s3 // 0), s4: (.s4 // 0),
+        h1: (.h1 // ""), h2: (.h2 // ""), h3: (.h3 // ""), h4: (.h4 // ""),
+        i1: (.i1 // ""), i2: (.i2 // ""), i3: (.i3 // ""), i4: (.i4 // ""),
+        i5: (.i5 // "")
+    } | map_values(
+        tostring |
+        if contains("\u0000") then
+            error("NUL byte in AWG field")
+        else . end
+    )'
+    if ! jq_read_kv_map _al_awg "${_al_filter}" "${_al_json}"; then
+        die "Failed to parse AmneziaWG preset JSON for ${_al_iface}."
+    fi
+
+    local _al_k _al_v
+    for _al_k in h1 h2 h3 h4 i1 i2 i3 i4 i5; do
+        _al_v="${_al_awg[${_al_k}]:-}"
+        if [[ -n "${_al_v}" ]] &&
+            ! is_printable_single_line_ascii "${_al_v}" 4096; then
+            die "Non-printable AmneziaWG field ${_al_k^^} for ${_al_iface}."
+        fi
+    done
+}
+
+_awg_write_conf_file() {
+    local _awc_conf="${1:?missing conf file}"
+    local _awc_priv="${2:?missing priv key}"
+    local _awc_mark="${3:?missing fwmark}"
+    local _awc_peer="${4:?missing peer key}"
+    local _awc_psk="${5:?missing psk}"
+    local _awc_ip="${6:?missing ep ip}"
+    local _awc_port="${7:?missing ep port}"
+    local _awc_allowed="${8:?missing allowed ips}"
+    local -n _awc_awg="${9:?missing awg map}"
+
+    local _awc_rc=0
+    (
+        gcm_init_traps
+        umask 077
+        {
+            printf '[Interface]\n'
+            printf 'PrivateKey = %s\n' "${_awc_priv}"
+            printf 'FwMark = %s\n' "${_awc_mark}"
+            _awg_emit_kv_if_set "Jc" "${_awc_awg[jc]:-}"
+            _awg_emit_kv_if_set "Jmin" "${_awc_awg[jmin]:-}"
+            _awg_emit_kv_if_set "Jmax" "${_awc_awg[jmax]:-}"
+            _awg_emit_kv_if_set "S1" "${_awc_awg[s1]:-}"
+            _awg_emit_kv_if_set "S2" "${_awc_awg[s2]:-}"
+            _awg_emit_kv_if_set "S3" "${_awc_awg[s3]:-}"
+            _awg_emit_kv_if_set "S4" "${_awc_awg[s4]:-}"
+            _awg_emit_kv_if_set "H1" "${_awc_awg[h1]:-}"
+            _awg_emit_kv_if_set "H2" "${_awc_awg[h2]:-}"
+            _awg_emit_kv_if_set "H3" "${_awc_awg[h3]:-}"
+            _awg_emit_kv_if_set "H4" "${_awc_awg[h4]:-}"
+            _awg_emit_kv_if_set "I1" "${_awc_awg[i1]:-}"
+            _awg_emit_kv_if_set "I2" "${_awc_awg[i2]:-}"
+            _awg_emit_kv_if_set "I3" "${_awc_awg[i3]:-}"
+            _awg_emit_kv_if_set "I4" "${_awc_awg[i4]:-}"
+            _awg_emit_kv_if_set "I5" "${_awc_awg[i5]:-}"
+            printf '\n[Peer]\n'
+            printf 'PublicKey = %s\n' "${_awc_peer}"
+            printf 'PresharedKey = %s\n' "${_awc_psk}"
+            printf 'Endpoint = %s:%s\n' "${_awc_ip}" "${_awc_port}"
+            printf 'AllowedIPs = %s\n' "${_awc_allowed}"
+            printf 'PersistentKeepalive = 25\n'
+        } >"${_awc_conf}"
+    ) &
+    wait "$!" || _awc_rc=$?
+    return "${_awc_rc}"
+}
+
 _apply_outer_wg_link() {
     local iface="${1:?missing iface}"
     local kind="${2:?missing kind}"
@@ -276,83 +373,19 @@ _apply_outer_wg_link() {
         return 0
     fi
 
-    [[ -n "${awg_json}" && -r "${awg_json}" ]] ||
-        die "Missing resolved AmneziaWG preset JSON for ${iface}."
-    [[ -r "${priv_key_file}" && -r "${psk_file}" ]] ||
-        die "Missing WireGuard key/psk files for ${iface}."
-
     # Validate & extract all fields BEFORE creating temp dir so early
     # errors never leak secret files when invoked inside $(...).
-    local priv_key psk_val
-    priv_key="$(<"${priv_key_file}")"
-    priv_key="${priv_key//[$'\r\n ']/}"
-    psk_val="$(<"${psk_file}")"
-    psk_val="${psk_val//[$'\r\n ']/}"
-    is_valid_b64_key "${priv_key}" || die "Invalid private key for ${iface}."
-    is_valid_b64_key "${psk_val}" || die "Invalid preshared key for ${iface}."
-
+    local priv_key="" psk_val=""
+    # shellcheck disable=SC2034
     local -A awg=()
-    local awg_filter
-    awg_filter='{
-        jc: (.jc // 0), jmin: (.jmin // 0), jmax: (.jmax // 0),
-        s1: (.s1 // 0), s2: (.s2 // 0), s3: (.s3 // 0), s4: (.s4 // 0),
-        h1: (.h1 // ""), h2: (.h2 // ""), h3: (.h3 // ""), h4: (.h4 // ""),
-        i1: (.i1 // ""), i2: (.i2 // ""), i3: (.i3 // ""), i4: (.i4 // ""),
-        i5: (.i5 // "")
-    } | map_values(
-        tostring |
-        if contains("\u0000") then
-            error("NUL byte in AWG field")
-        else . end
-    )'
-    if ! jq_read_kv_map awg "${awg_filter}" "${awg_json}"; then
-        die "Failed to parse AmneziaWG preset JSON for ${iface}."
-    fi
-
-    local fk fv
-    for fk in h1 h2 h3 h4 i1 i2 i3 i4 i5; do
-        fv="${awg[${fk}]:-}"
-        if [[ -n "${fv}" ]] &&
-            ! is_printable_single_line_ascii "${fv}" 4096; then
-            die "Non-printable AmneziaWG field ${fk^^} for ${iface}."
-        fi
-    done
+    _awg_load_and_validate_params "${iface}" "${priv_key_file}" \
+        "${psk_file}" "${awg_json}" priv_key psk_val awg
 
     local tmp_dir tmp_trap="" conf_f rc=0
     gcm_mktemp_dir tmp_dir tmp_trap
     conf_f="${tmp_dir}/${iface}.awg.conf"
-    (
-        gcm_init_traps
-        umask 077
-        {
-            printf '[Interface]\n'
-            printf 'PrivateKey = %s\n' "${priv_key}"
-            printf 'FwMark = %s\n' "${fwmark}"
-            _awg_emit_kv_if_set "Jc" "${awg[jc]:-}"
-            _awg_emit_kv_if_set "Jmin" "${awg[jmin]:-}"
-            _awg_emit_kv_if_set "Jmax" "${awg[jmax]:-}"
-            _awg_emit_kv_if_set "S1" "${awg[s1]:-}"
-            _awg_emit_kv_if_set "S2" "${awg[s2]:-}"
-            _awg_emit_kv_if_set "S3" "${awg[s3]:-}"
-            _awg_emit_kv_if_set "S4" "${awg[s4]:-}"
-            _awg_emit_kv_if_set "H1" "${awg[h1]:-}"
-            _awg_emit_kv_if_set "H2" "${awg[h2]:-}"
-            _awg_emit_kv_if_set "H3" "${awg[h3]:-}"
-            _awg_emit_kv_if_set "H4" "${awg[h4]:-}"
-            _awg_emit_kv_if_set "I1" "${awg[i1]:-}"
-            _awg_emit_kv_if_set "I2" "${awg[i2]:-}"
-            _awg_emit_kv_if_set "I3" "${awg[i3]:-}"
-            _awg_emit_kv_if_set "I4" "${awg[i4]:-}"
-            _awg_emit_kv_if_set "I5" "${awg[i5]:-}"
-            printf '\n[Peer]\n'
-            printf 'PublicKey = %s\n' "${peer_key}"
-            printf 'PresharedKey = %s\n' "${psk_val}"
-            printf 'Endpoint = %s:%s\n' "${ep_ip}" "${ep_port}"
-            printf 'AllowedIPs = %s\n' "${allowed_ips}"
-            printf 'PersistentKeepalive = 25\n'
-        } >"${conf_f}"
-    ) &
-    wait "$!" || rc=$?
+    _awg_write_conf_file "${conf_f}" "${priv_key}" "${fwmark}" "${peer_key}" \
+        "${psk_val}" "${ep_ip}" "${ep_port}" "${allowed_ips}" awg || rc=$?
     if ((rc == 0)); then
         _run_wg_kind amneziawg setconf "${iface}" "${conf_f}" || rc=$?
     fi

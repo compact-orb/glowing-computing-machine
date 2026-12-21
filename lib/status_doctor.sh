@@ -361,6 +361,144 @@ _doctor_check_awg_kind() {
     return 0
 }
 
+_doctor_check_awg_runtime() {
+    local -n _doc_st="${1:?missing status map}"
+    local rc=0
+    if [[ "${_doc_st[ws_protocol]}" == "amneziawg" &&
+        "${_doc_st[p2p_mode]}" != "direct_wan" ]]; then
+        [[ "${_doc_st[awg_module_loaded]}" == "true" ]] || {
+            log_error "WS_PROTOCOL=amneziawg but amneziawg kernel module" \
+                "is not loaded."
+            rc=1
+        }
+        command -v awg >/dev/null 2>&1 || {
+            log_error "WS_PROTOCOL=amneziawg but 'awg' CLI is missing."
+            rc=1
+        }
+    fi
+    return "${rc}"
+}
+
+_doctor_check_full_tunnel() {
+    local -n _doc_st="${1:?missing status map}"
+    local rc=0
+    [[ "${_doc_st[ws_inet_up]}" == "true" ]] || {
+        log_error "ws-inet is down; run 'gcm connect' or" \
+            "'gcm reconcile --init'."
+        rc=1
+    }
+    _doctor_check_awg_kind "ws-inet" "${_doc_st[ws_protocol]}" \
+        "${_doc_st[ws_inet_up]}" "${_doc_st[ws_inet_kind]}" || rc=1
+    _doctor_check_awg_kind "ws-p2p" "${_doc_st[ws_protocol]}" \
+        "${_doc_st[ws_p2p_up]}" "${_doc_st[ws_p2p_kind]}" || rc=1
+    [[ "${_doc_st[fw_table_present]}" == "true" ]] || {
+        log_error "nftables table 'inet gcm' is absent;" \
+            "run 'gcm reconcile --init'."
+        rc=1
+    }
+    ((${_doc_st[fw_api_ips_count]:-0} == 0)) || {
+        log_error "nftables api_ips bootstrap set is non-empty" \
+            "(${_doc_st[fw_api_ips_count]}); run 'gcm reconcile --init'" \
+            "to flush."
+        rc=1
+    }
+    ((${_doc_st[fw_rule_count]:-0} >= 4)) || {
+        log_error "Missing gcm policy routing rules" \
+            "(${_doc_st[fw_rule_count]}); run 'gcm reconcile --init'."
+        rc=1
+    }
+    [[ "${_doc_st[fw_has_pref600]}" == "true" ]] || {
+        log_error "Catch-all policy rule pref 600 is absent;" \
+            "run 'gcm reconcile --init'."
+        rc=1
+    }
+    return "${rc}"
+}
+
+_doctor_check_p2p_only() {
+    local -n _doc_st="${1:?missing status map}"
+    local rc=0
+    [[ "${_doc_st[wg_p2p_up]}" == "true" ]] || {
+        log_error "wg-p2p is down in ${_doc_st[p2p_mode]} mode; run" \
+            "'gcm reconcile --init'."
+        rc=1
+    }
+    if [[ "${_doc_st[p2p_mode]}" == "direct_wan" ]]; then
+        [[ "${_doc_st[ws_inet_up]}" == "false" ]] || {
+            log_error "ws-inet should not exist in direct_wan mode."
+            rc=1
+        }
+        [[ "${_doc_st[ws_p2p_up]}" == "false" ]] || {
+            log_error "ws-p2p should not exist in direct_wan mode."
+            rc=1
+        }
+        local d_port="${_doc_st[direct_port]:-0}"
+        ((d_port >= 1024 && d_port <= 65535)) || {
+            log_error "Invalid direct-WAN listen port (${d_port})."
+            rc=1
+        }
+        if [[ "${_doc_st[wg_p2p_up]}" == "true" ]]; then
+            local live_port="${_doc_st[wg_p2p_port]:-0}"
+            ((live_port == d_port)) || {
+                log_error "wg-p2p listen_port (${live_port}) != p2p_port" \
+                    "(${d_port})."
+                rc=1
+            }
+        fi
+        [[ -n "${_doc_st[direct_endpoint]}" ]] ||
+            log_warn "Direct-WAN endpoint cache is empty; run" \
+                "'gcm p2p refresh-endpoint'."
+    elif [[ "${_doc_st[p2p_mode]}" == "ws_p2p_only" ]]; then
+        [[ "${_doc_st[ws_p2p_up]}" == "true" ]] || {
+            log_error "ws-p2p is down while WS_P2P_ENABLED=1; run" \
+                "'gcm reconcile --init'."
+            rc=1
+        }
+        _doctor_check_awg_kind "ws-p2p" "${_doc_st[ws_protocol]}" \
+            "${_doc_st[ws_p2p_up]}" "${_doc_st[ws_p2p_kind]}" || rc=1
+    fi
+    ((${_doc_st[fw_rule_count]:-0} >= 2)) || {
+        log_error "Missing P2P policy routing rules" \
+            "(${_doc_st[fw_rule_count]}); run 'gcm reconcile --init'."
+        rc=1
+    }
+    return "${rc}"
+}
+
+_doctor_check_sync_and_dns() {
+    local -n _doc_st="${1:?missing status map}"
+    local rc=0
+    if [[ "${_doc_st[sync_status]}" == "auth_error" ]]; then
+        log_error "gcm-sync reports auth_error" \
+            "(HTTP ${_doc_st[sync_http_code]});" \
+            "device token rejected or removed."
+        rc=1
+    elif [[ "${_doc_st[sync_status]}" == "backoff" ]]; then
+        log_warn "gcm-sync is in backoff (HTTP ${_doc_st[sync_http_code]})."
+    fi
+    if ((${GCM_SKIP_RESOLVECTL:-0} == 0)) &&
+        command -v resolvectl >/dev/null 2>&1; then
+        [[ -n "${_doc_st[dns_ws_inet]}" ]] || {
+            log_error "Active gcm interface has no DNS server configured in" \
+                "systemd-resolved; run 'gcm reconcile --init'."
+            rc=1
+        }
+    fi
+    if [[ "${_doc_st[dns_stub_ok]}" != "true" ]]; then
+        if ((${GCM_SKIP_RESOLVECTL:-0} == 0)) &&
+            command -v systemctl >/dev/null 2>&1 &&
+            systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+            log_error "/etc/resolv.conf does not use 127.0.0.53 stub while" \
+                "systemd-resolved is active."
+            rc=1
+        else
+            log_warn "/etc/resolv.conf does not reference systemd-resolved" \
+                "stub 127.0.0.53; check systemd-resolved."
+        fi
+    fi
+    return "${rc}"
+}
+
 gcm_cmd_doctor() {
     cli_reset
     cli_set_help "Usage: gcm doctor [options]"
@@ -399,123 +537,14 @@ gcm_cmd_doctor() {
         return 1
     fi
 
-    if [[ "${st[ws_protocol]}" == "amneziawg" &&
-        "${st[p2p_mode]}" != "direct_wan" ]]; then
-        [[ "${st[awg_module_loaded]}" == "true" ]] || {
-            log_error "WS_PROTOCOL=amneziawg but amneziawg kernel module" \
-                "is not loaded."
-            rc=1
-        }
-        command -v awg >/dev/null 2>&1 || {
-            log_error "WS_PROTOCOL=amneziawg but 'awg' CLI is missing."
-            rc=1
-        }
-    fi
-
+    _doctor_check_awg_runtime st || rc=1
     if [[ "${st[ws_inet_enabled]}" == "true" ]]; then
-        [[ "${st[ws_inet_up]}" == "true" ]] || {
-            log_error "ws-inet is down; run 'gcm connect' or" \
-                "'gcm reconcile --init'."
-            rc=1
-        }
-        _doctor_check_awg_kind "ws-inet" "${st[ws_protocol]}" \
-            "${st[ws_inet_up]}" "${st[ws_inet_kind]}" || rc=1
-        _doctor_check_awg_kind "ws-p2p" "${st[ws_protocol]}" \
-            "${st[ws_p2p_up]}" "${st[ws_p2p_kind]}" || rc=1
-        [[ "${st[fw_table_present]}" == "true" ]] || {
-            log_error "nftables table 'inet gcm' is absent;" \
-                "run 'gcm reconcile --init'."
-            rc=1
-        }
-        ((${st[fw_api_ips_count]:-0} == 0)) || {
-            log_error "nftables api_ips bootstrap set is non-empty" \
-                "(${st[fw_api_ips_count]}); run 'gcm reconcile --init'" \
-                "to flush."
-            rc=1
-        }
-        ((${st[fw_rule_count]:-0} >= 4)) || {
-            log_error "Missing gcm policy routing rules" \
-                "(${st[fw_rule_count]}); run 'gcm reconcile --init'."
-            rc=1
-        }
-        [[ "${st[fw_has_pref600]}" == "true" ]] || {
-            log_error "Catch-all policy rule pref 600 is absent;" \
-                "run 'gcm reconcile --init'."
-            rc=1
-        }
+        _doctor_check_full_tunnel st || rc=1
     else
-        [[ "${st[wg_p2p_up]}" == "true" ]] || {
-            log_error "wg-p2p is down in ${st[p2p_mode]} mode; run" \
-                "'gcm reconcile --init'."
-            rc=1
-        }
-        if [[ "${st[p2p_mode]}" == "direct_wan" ]]; then
-            [[ "${st[ws_inet_up]}" == "false" ]] || {
-                log_error "ws-inet should not exist in direct_wan mode."
-                rc=1
-            }
-            [[ "${st[ws_p2p_up]}" == "false" ]] || {
-                log_error "ws-p2p should not exist in direct_wan mode."
-                rc=1
-            }
-            local d_port="${st[direct_port]:-0}"
-            ((d_port >= 1024 && d_port <= 65535)) || {
-                log_error "Invalid direct-WAN listen port (${d_port})."
-                rc=1
-            }
-            if [[ "${st[wg_p2p_up]}" == "true" ]]; then
-                local live_port="${st[wg_p2p_port]:-0}"
-                ((live_port == d_port)) || {
-                    log_error "wg-p2p listen_port (${live_port}) != p2p_port" \
-                        "(${d_port})."
-                    rc=1
-                }
-            fi
-            [[ -n "${st[direct_endpoint]}" ]] ||
-                log_warn "Direct-WAN endpoint cache is empty; run" \
-                    "'gcm p2p refresh-endpoint'."
-        elif [[ "${st[p2p_mode]}" == "ws_p2p_only" ]]; then
-            [[ "${st[ws_p2p_up]}" == "true" ]] || {
-                log_error "ws-p2p is down while WS_P2P_ENABLED=1; run" \
-                    "'gcm reconcile --init'."
-                rc=1
-            }
-            _doctor_check_awg_kind "ws-p2p" "${st[ws_protocol]}" \
-                "${st[ws_p2p_up]}" "${st[ws_p2p_kind]}" || rc=1
-        fi
-        ((${st[fw_rule_count]:-0} >= 2)) || {
-            log_error "Missing P2P policy routing rules" \
-                "(${st[fw_rule_count]}); run 'gcm reconcile --init'."
-            rc=1
-        }
+        _doctor_check_p2p_only st || rc=1
     fi
-    if [[ "${st[sync_status]}" == "auth_error" ]]; then
-        log_error "gcm-sync reports auth_error (HTTP ${st[sync_http_code]});" \
-            "device token rejected or removed."
-        rc=1
-    elif [[ "${st[sync_status]}" == "backoff" ]]; then
-        log_warn "gcm-sync is in backoff (HTTP ${st[sync_http_code]})."
-    fi
-    if ((${GCM_SKIP_RESOLVECTL:-0} == 0)) &&
-        command -v resolvectl >/dev/null 2>&1; then
-        [[ -n "${st[dns_ws_inet]}" ]] || {
-            log_error "Active gcm interface has no DNS server configured in" \
-                "systemd-resolved; run 'gcm reconcile --init'."
-            rc=1
-        }
-    fi
-    if [[ "${st[dns_stub_ok]}" != "true" ]]; then
-        if ((${GCM_SKIP_RESOLVECTL:-0} == 0)) &&
-            command -v systemctl >/dev/null 2>&1 &&
-            systemctl is-active --quiet systemd-resolved 2>/dev/null; then
-            log_error "/etc/resolv.conf does not use 127.0.0.53 stub while" \
-                "systemd-resolved is active."
-            rc=1
-        else
-            log_warn "/etc/resolv.conf does not reference systemd-resolved" \
-                "stub 127.0.0.53; check systemd-resolved."
-        fi
-    fi
+    _doctor_check_sync_and_dns st || rc=1
+
     _print_status_human "${payload}"
     return "${rc}"
 }

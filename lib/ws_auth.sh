@@ -72,66 +72,59 @@ _ws_login_commit() {
     create_directory "${state_dir}"
 }
 
-ws_login_interactive() {
-    local config_dir="${1:?missing config dir}"
-    local state_dir="${2:?missing state dir}"
-    local username="${3:-}"
-    local force_init="${4:-0}"
-    shift 4 2>/dev/null || shift $#
-    local -a commit_locks=("$@")
-    local login_cmd
-    login_cmd="$(_ws_login_cmd_for_dir "${config_dir}")"
+_ws_request_auth_token() {
+    local _at_user="${1:?missing username}"
+    local _at_file="${2:?missing auth file}"
+    local -n _at_tok="${3:?missing token outvar}"
+    local -n _at_cap="${4:?missing captcha outvar}"
+    _at_tok=""
+    _at_cap=""
 
-    if [[ -z "${username}" ]]; then
-        _ws_tty_prompt "Windscribe username: " 0 username
-    fi
-    [[ -n "${username}" ]] || die "Username cannot be empty."
-    if ((GCM_DRY_RUN == 1)); then
-        log_info "Dry-run: would authenticate '${username}' into" \
-            "${config_dir}."
-        return 0
-    fi
-    local password=""
-    _ws_tty_prompt "Windscribe password: " 1 password
-    [[ -n "${password}" ]] || die "Password cannot be empty."
+    local rc=0 hc=""
+    hc="$(ws_http_call POST "AuthToken/login" "0" "${_at_file}" \
+        --data-urlencode "username=${_at_user}" \
+        --data-urlencode "captcha_type=ascii")" || rc=$?
+    ((rc == 0)) ||
+        die "AuthToken/login failed (curl exit ${rc}, HTTP ${hc:-000})."
 
-    local tmp_dir tmp_trap=""
-    gcm_mktemp_dir tmp_dir tmp_trap
-    local auth_f="${tmp_dir}/auth_token.json"
-    local sess_f="${tmp_dir}/session.json"
+    local ec
+    ec="$(_ws_extract_err_field "${_at_file}" '.errorCode // 0' 'parse_err')"
+    [[ "${ec}" != "parse_err" ]] ||
+        die "AuthToken/login returned non-JSON HTTP ${hc:-000}."
+    if [[ "${ec}" == "502" ]]; then
+        die "Windscribe rejected username (502); verify your username."
+    elif [[ "${ec}" == "707" ]]; then
+        die "Windscribe rate limit reached (707); retry later."
+    elif [[ "${ec}" != "0" ]]; then
+        local msg
+        msg="$(_ws_extract_err_field "${_at_file}" \
+            '.errorMessage // "unknown error"' 'unknown error')"
+        die "AuthToken/login failed (${ec}): ${msg}"
+    fi
+
+    _at_tok="$(jq -r '.data.token // empty' "${_at_file}")"
+    [[ -n "${_at_tok}" ]] || die "AuthToken/login returned empty token."
+    local ascii_b64=""
+    ascii_b64="$(jq -r '.data.captcha.ascii_art // empty' "${_at_file}")"
+    if [[ -n "${ascii_b64}" ]]; then
+        printf '%s' "${ascii_b64}" | base64 --decode | strip_ansi >&2
+        printf '\n' >&2
+        _ws_tty_prompt "CAPTCHA solution: " 0 _at_cap
+    fi
+}
+
+_ws_session_login_loop() {
+    local username="${1:?missing username}"
+    local password="${2:?missing password}"
+    local auth_f="${3:?missing auth file}"
+    local sess_f="${4:?missing session file}"
+    local login_cmd="${5:?missing login cmd}"
+
     local two_fa="" tries_708=0
     while true; do
-        local rc=0 hc=""
-        hc="$(ws_http_call POST "AuthToken/login" "0" "${auth_f}" \
-            --data-urlencode "username=${username}" \
-            --data-urlencode "captcha_type=ascii")" || rc=$?
-        ((rc == 0)) ||
-            die "AuthToken/login failed (curl exit ${rc}, HTTP ${hc:-000})."
-
-        local ec
-        ec="$(_ws_extract_err_field "${auth_f}" '.errorCode // 0' 'parse_err')"
-        [[ "${ec}" != "parse_err" ]] ||
-            die "AuthToken/login returned non-JSON HTTP ${hc:-000}."
-        if [[ "${ec}" == "502" ]]; then
-            die "Windscribe rejected username (502); verify your username."
-        elif [[ "${ec}" == "707" ]]; then
-            die "Windscribe rate limit reached (707); retry later."
-        elif [[ "${ec}" != "0" ]]; then
-            local msg
-            msg="$(_ws_extract_err_field "${auth_f}" \
-                '.errorMessage // "unknown error"' 'unknown error')"
-            die "AuthToken/login failed (${ec}): ${msg}"
-        fi
-
-        local sec_token ascii_b64 captcha_sol=""
-        sec_token="$(jq -r '.data.token // empty' "${auth_f}")"
-        [[ -n "${sec_token}" ]] || die "AuthToken/login returned empty token."
-        ascii_b64="$(jq -r '.data.captcha.ascii_art // empty' "${auth_f}")"
-        if [[ -n "${ascii_b64}" ]]; then
-            printf '%s' "${ascii_b64}" | base64 --decode | strip_ansi >&2
-            printf '\n' >&2
-            _ws_tty_prompt "CAPTCHA solution: " 0 captcha_sol
-        fi
+        local sec_token="" captcha_sol=""
+        _ws_request_auth_token "${username}" "${auth_f}" \
+            sec_token captcha_sol
 
         local sec_sig
         sec_sig="$(printf '%s%s' "${sec_token}" "${WS_SIG_TOKEN}" |
@@ -156,7 +149,7 @@ ws_login_interactive() {
             params+=(--secret-urlencode "2fa_code=${two_fa}")
         fi
 
-        rc=0
+        local rc=0 hc="" ec=""
         hc="$(ws_http_call POST "Session" "0" "${sess_f}" "${params[@]}")" ||
             rc=$?
         ((rc == 0)) ||
@@ -197,7 +190,15 @@ ws_login_interactive() {
             '.errorMessage // "login failed"' 'login failed')"
         die "Session login failed (${ec}): ${msg}"
     done
-    unset password
+}
+
+_ws_stage_login_artifacts() {
+    local config_dir="${1:?missing config dir}"
+    local tmp_dir="${2:?missing tmp dir}"
+    local stage_dir="${3:?missing stage dir}"
+    local sess_f="${4:?missing session file}"
+    local force_init="${5:-0}"
+    local login_cmd="${6:?missing login cmd}"
 
     config_load_auth "${config_dir}"
     SESSION_AUTH_HASH="$(jq -r '.data.session_auth_hash // empty' "${sess_f}")"
@@ -208,7 +209,6 @@ ws_login_interactive() {
         die "Invalid is_premium value from Windscribe Session."
     config_ensure_device_ids
 
-    local stage_dir="${tmp_dir}/stage"
     local pub="" psk=""
     stage_wg_keypair "${config_dir}/wg_inet.key" \
         "${config_dir}/wg_inet.pub" "${stage_dir}" "0644" pub
@@ -220,6 +220,42 @@ ws_login_interactive() {
         die "Invalid PresharedKey from WgConfigs/init."
     write_file_atomic "${stage_dir}/wg_inet.psk" "0600" "${psk}"$'\n'
     config_write_auth_env "${stage_dir}"
+}
+
+ws_login_interactive() {
+    local config_dir="${1:?missing config dir}"
+    local state_dir="${2:?missing state dir}"
+    local username="${3:-}"
+    local force_init="${4:-0}"
+    shift 4 2>/dev/null || shift $#
+    local -a commit_locks=("$@")
+    local login_cmd
+    login_cmd="$(_ws_login_cmd_for_dir "${config_dir}")"
+
+    if [[ -z "${username}" ]]; then
+        _ws_tty_prompt "Windscribe username: " 0 username
+    fi
+    [[ -n "${username}" ]] || die "Username cannot be empty."
+    if ((GCM_DRY_RUN == 1)); then
+        log_info "Dry-run: would authenticate '${username}' into" \
+            "${config_dir}."
+        return 0
+    fi
+    local password=""
+    _ws_tty_prompt "Windscribe password: " 1 password
+    [[ -n "${password}" ]] || die "Password cannot be empty."
+
+    local tmp_dir tmp_trap=""
+    gcm_mktemp_dir tmp_dir tmp_trap
+    local auth_f="${tmp_dir}/auth_token.json"
+    local sess_f="${tmp_dir}/session.json"
+    _ws_session_login_loop "${username}" "${password}" "${auth_f}" \
+        "${sess_f}" "${login_cmd}"
+    unset password
+
+    local stage_dir="${tmp_dir}/stage"
+    _ws_stage_login_artifacts "${config_dir}" "${tmp_dir}" "${stage_dir}" \
+        "${sess_f}" "${force_init}" "${login_cmd}"
 
     _ws_run_with_locks "${commit_locks[@]}" -- \
         _ws_login_commit "${config_dir}" "${state_dir}" "${stage_dir}"
