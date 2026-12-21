@@ -672,6 +672,9 @@ gcm_cmd_connect() {
         while true; do
             gcm_interruptible_sleep 45
             local rc=0 delta_pid="" delta_trap="" delta_cleanup=""
+            # Run delta in a backgrounded subshell and wait on delta_pid so
+            # Bash preserves set -e inside it; gcm_init_traps resets inherited
+            # parent traps while the parent LIFO trap reaps delta_pid on exit.
             (
                 gcm_init_traps
                 gcm_cmd_reconcile --delta
