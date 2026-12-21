@@ -44,6 +44,14 @@ fi
 
 readonly GCM_RECONCILE_LOCK="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
 readonly -a _GCM_RECONCILE_FP_DOMAINS=(wg_peers dns_guard dns_apply apps_nft)
+_GCM_RECONCILE_P2P_INIT_PID=""
+
+_reconcile_p2p_init_cleanup() {
+    [[ -n "${_GCM_RECONCILE_P2P_INIT_PID}" ]] || return 0
+    local _rpic_pid="${_GCM_RECONCILE_P2P_INIT_PID}"
+    _GCM_RECONCILE_P2P_INIT_PID=""
+    _ws_terminate_pids "${_rpic_pid}"
+}
 
 # Fetch and configure ws-inet device using shared ws_provision helpers.
 _reconcile_provision_ws_inet() {
@@ -212,11 +220,14 @@ _reconcile_init_impl() {
     )
     _recover_begin api_ips "${state_dir}" rec_req
 
-    local init_p2p="" p2p_init_pid="" awg_json="" awg_s4=0 cfg_hash
+    local init_p2p="" p2p_init_pid="" p2p_init_trap=""
+    local awg_json="" awg_s4=0 cfg_hash
     cfg_hash="$(config_awg_fingerprint)"
     [[ "${WS_PROTOCOL:-wireguard}" == "amneziawg" ]] && _awg_preflight
     if ((WS_P2P_ENABLED == 1)); then
         init_p2p="${tmp_dir}/init_p2p.json"
+        _GCM_RECONCILE_P2P_INIT_PID=""
+        gcm_push_trap "_reconcile_p2p_init_cleanup" p2p_init_trap
         (
             gcm_init_traps
             local p2p_cfg="${cfg_dir}/p2p"
@@ -231,11 +242,16 @@ _reconcile_init_impl() {
                 0 "${init_p2p}" "gcm p2p login"
         ) &
         p2p_init_pid=$!
+        _GCM_RECONCILE_P2P_INIT_PID="${p2p_init_pid}"
     fi
 
     local -A inet_dev=()
     _reconcile_provision_ws_inet inet_dev awg_json "${cfg_dir}" "${state_dir}" \
         "${tmp_dir}" inet_auth "${p2p_init_pid}"
+    if [[ -n "${p2p_init_trap}" ]]; then
+        _GCM_RECONCILE_P2P_INIT_PID=""
+        gcm_disarm_trap "${p2p_init_trap}"
+    fi
     if [[ -n "${awg_json}" && -r "${awg_json}" ]]; then
         awg_s4="$(jq -r '.s4 // 0' "${awg_json}")"
     fi
