@@ -6,6 +6,7 @@ LOCALSTATEDIR ?= /var
 NM_CONFDIR ?= $(SYSCONFDIR)/NetworkManager/conf.d
 NM_DISPATCHERDIR ?= /usr/lib/NetworkManager/dispatcher.d
 PREFIX ?= /usr/local
+REQUIRE_ALL_TESTS ?= 0
 SYSCONFDIR ?= /etc
 SYSCTL_CONFDIR ?= $(SYSCONFDIR)/sysctl.d
 SYSTEMD_RUNTIME_DIR ?= /run/systemd/system
@@ -64,6 +65,10 @@ test:
 		rc=0; \
 		"$$t" || rc=$$?; \
 		if [ "$$rc" -eq 77 ]; then \
+			if [ "$(REQUIRE_ALL_TESTS)" = "1" ]; then \
+				echo "ERROR: test skipped (exit 77): $$t" >&2; \
+				exit 1; \
+			fi; \
 			echo "SKIP (exit 77): $$t"; \
 		elif [ "$$rc" -ne 0 ]; then \
 			exit "$$rc"; \
