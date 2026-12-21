@@ -41,7 +41,11 @@ private:
     void handle_read_error(const beast::error_code &ec,
                            const std::string &req_id,
                            bool ignore_partial_message);
-    void handle_request(http::request<http::string_body> req);
+    void handle_request(http::request<http::string_body> req,
+                        const std::string &req_id);
+    bool require_method(const http::request<http::string_body> &req,
+                        http::verb expected, const std::string &req_id,
+                        bool keep_alive);
     void handle_register(const http::request<http::string_body> &req,
                          const std::string &req_id, bool keep_alive);
     void handle_endpoint(const http::request<http::string_body> &req,
@@ -57,6 +61,9 @@ private:
                                     const std::optional<Snapshot> &snap,
                                     std::optional<std::int64_t> last_event_id,
                                     const std::string &req_id);
+    void retry_sse_snapshot(AuthResult auth,
+                            std::optional<std::int64_t> last_event_id,
+                            const std::string &req_id);
     template <typename AuthFn, typename DbFn, typename IoFn>
     void dispatch_authenticated_db(const http::request<http::string_body> &req,
                                    const std::string &req_id,
@@ -68,6 +75,9 @@ private:
     void send_json(http::status status, const nlohmann::json &body,
                    const std::string &req_id, bool keep_alive,
                    bool cleanse_body = false);
+    void send_payload_too_large(const std::string &req_id);
+    void send_error(const HttpError &err, const std::string &req_id,
+                    bool keep_alive);
     void send_error(http::status status, const std::string &code,
                     const std::string &msg, const std::string &req_id,
                     bool keep_alive);

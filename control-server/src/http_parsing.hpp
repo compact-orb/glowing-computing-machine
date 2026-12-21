@@ -62,7 +62,15 @@ struct ParsedEndpointPayload {
     std::optional<int> port;
 };
 
+struct ParsedOptionalDeviceBody {
+    std::optional<nlohmann::json> json;
+    std::optional<std::string> device_id;
+};
+
 std::optional<nlohmann::json> parse_json_bounded(std::string_view body);
+std::optional<HttpError> parse_optional_device_id_body(
+    std::string_view body, bool allow_empty_body,
+    ParsedOptionalDeviceBody *out);
 std::string_view to_sv(beast::string_view sv);
 std::string_view strip_query(std::string_view target);
 

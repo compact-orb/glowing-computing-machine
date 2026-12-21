@@ -36,6 +36,30 @@ std::optional<nlohmann::json> parse_json_bounded(std::string_view body) {
     return j;
 }
 
+std::optional<HttpError> parse_optional_device_id_body(
+    std::string_view body, bool allow_empty_body,
+    ParsedOptionalDeviceBody *out) {
+    *out = ParsedOptionalDeviceBody{};
+    if (allow_empty_body && body.empty()) {
+        return std::nullopt;
+    }
+    auto parsed = parse_json_bounded(body);
+    if (!parsed.has_value()) {
+        return HttpError{http::status::bad_request, "bad_request",
+                         "Body must be a bounded JSON object"};
+    }
+    const nlohmann::json &j = *parsed;
+    if (j.contains("device_id") && !j["device_id"].is_null()) {
+        if (!j["device_id"].is_string()) {
+            return HttpError{http::status::bad_request, "bad_request",
+                             "device_id must be a string"};
+        }
+        out->device_id = j["device_id"].get<std::string>();
+    }
+    out->json = std::move(*parsed);
+    return std::nullopt;
+}
+
 std::string_view to_sv(beast::string_view sv) {
     return std::string_view(sv.data(), sv.size());
 }

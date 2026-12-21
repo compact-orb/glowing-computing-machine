@@ -136,16 +136,12 @@ bool sha256_raw(std::string_view input, SecretDigest *out) {
     if (out == nullptr) {
         return false;
     }
-    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-    if (!ctx) {
-        return false;
-    }
     unsigned int out_len = 0;
-    bool ok = EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1 &&
-              EVP_DigestUpdate(ctx, input.data(), input.size()) == 1 &&
-              EVP_DigestFinal_ex(ctx, out->mutable_data(), &out_len) == 1 &&
-              out_len == SecretDigest::kSize;
-    EVP_MD_CTX_free(ctx);
+    const void *data = input.empty() ? "" : input.data();
+    const bool ok =
+        EVP_Digest(data, input.size(), out->mutable_data(), &out_len,
+                   EVP_sha256(), nullptr) == 1 &&
+        out_len == SecretDigest::kSize;
     if (!ok) {
         out->clear();
     }
@@ -195,10 +191,7 @@ bool constant_time_equal_prehashed(std::string_view candidate,
         return false;
     }
     SecretDigest digest;
-    unsigned int out_len = 0;
-    if (EVP_Digest(candidate.data(), candidate.size(), digest.mutable_data(),
-                   &out_len, EVP_sha256(), nullptr) != 1 ||
-        out_len != digest.size()) {
+    if (!sha256_raw(candidate, &digest)) {
         return false;
     }
     return CRYPTO_memcmp(digest.data(), expected_digest.data(),

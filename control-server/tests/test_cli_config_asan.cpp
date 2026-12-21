@@ -1,60 +1,16 @@
 #include "cli_config.hpp"
 #include "config_defaults.hpp"
+#include "test_common.hpp"
 
-#include <cstdio>
-#include <cstdlib>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <locale>
 #include <sstream>
 #include <string>
-#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
-#define CHECK(cond)                                                          \
-    do {                                                                     \
-        if (!(cond)) {                                                       \
-            std::cerr << __FILE__ << ":" << __LINE__                         \
-                      << ": CHECK failed: " << #cond << "\n";                \
-            std::abort();                                                    \
-        }                                                                    \
-    } while (0)
-
 namespace {
-
-struct TempDir {
-    std::string path;
-
-    TempDir() {
-        char tmpl[] = "/tmp/gcm-cli-config-test-XXXXXX";
-        char *ptr = ::mkdtemp(tmpl);
-        CHECK(ptr != nullptr);
-        path = ptr;
-    }
-
-    ~TempDir() {
-        for (const auto &f : files) {
-            std::remove(f.c_str());
-        }
-        ::rmdir(path.c_str());
-    }
-
-    std::string write_file(const std::string &name,
-                           const std::string &content) {
-        std::string full = path + "/" + name;
-        std::ofstream ofs(full, std::ios::binary | std::ios::trunc);
-        CHECK(ofs.is_open());
-        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
-        ofs.close();
-        CHECK(ofs.good());
-        files.push_back(full);
-        return full;
-    }
-
-    std::vector<std::string> files;
-};
 
 gcm::EnvLookup make_env(const std::unordered_map<std::string, std::string> &m) {
     return [m](const char *name) -> const char * {
@@ -447,7 +403,7 @@ void test_env_defaults_and_override() {
 }
 
 void test_secret_reading_and_loading() {
-    TempDir tmp;
+    gcm::test::TempDir tmp("gcm-cli-config-test");
     gcm::SecretString out;
     std::string err;
 

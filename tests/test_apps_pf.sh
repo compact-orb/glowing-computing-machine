@@ -2,59 +2,33 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
-REPO_ROOT="${_gcm_self%/*/*}"
-unset _gcm_self
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
+# shellcheck source=./test_stubs.sh
+source "${REPO_ROOT}/tests/test_stubs.sh"
 
-missing_tools=()
-for cmd in jq openssl; do
-    if ! command -v "${cmd}" >/dev/null 2>&1; then
-        missing_tools+=("${cmd}")
-    fi
-done
-if ((${#missing_tools[@]} > 0)); then
-    printf 'SKIP: test_apps_pf.sh requires: %s\n' \
-        "${missing_tools[*]}" >&2
-    exit 77
-fi
+test_require_tools jq openssl
 
-# shellcheck source=../lib/common.sh
-source "${REPO_ROOT}/lib/common.sh"
-gcm_init_traps
+tmp_dir="" stub_bin="" cfg_dir="" run_dir="" mock_state="" call_log=""
+test_init_sandbox
 
-tmp_dir=""
-gcm_mktemp_dir tmp_dir
-
-stub_bin="${tmp_dir}/bin"
-cfg_dir="${tmp_dir}/etc-gcm"
-state_dir="${tmp_dir}/var-gcm"
-run_dir="${tmp_dir}/run-gcm"
 apps_dir="${run_dir}/apps"
 netns_run="${tmp_dir}/run-netns"
 netns_etc="${tmp_dir}/etc-netns"
-mock_state="${tmp_dir}/mock-state"
-call_log="${tmp_dir}/calls.log"
 nft_root_batch="${tmp_dir}/nft_root.batch"
 nft_ns_batch="${tmp_dir}/nft_ns.batch"
 
-create_directory "${stub_bin}" "${cfg_dir}/apps.d" "${state_dir}" \
-    "${run_dir}" "${apps_dir}" "${netns_run}" "${netns_etc}" "${mock_state}"
+create_directory "${cfg_dir}/apps.d" "${apps_dir}" "${netns_run}" \
+    "${netns_etc}"
 
-export GCM_CONFIG_DIR="${cfg_dir}"
-export GCM_STATE_DIR="${state_dir}"
-export GCM_RUN_DIR="${run_dir}"
 export GCM_APPS_RUN_DIR="${apps_dir}"
 export GCM_APPS_LOCK="${run_dir}/apps.lock"
 export GCM_NETNS_RUN_DIR="${netns_run}"
 export GCM_NETNS_ETC_DIR="${netns_etc}"
-export GCM_DRY_RUN=0
-export GCM_FORCE_REFRESH=0
-export MOCK_CALL_LOG="${call_log}"
-export MOCK_STATE_DIR="${mock_state}"
 export MOCK_NFT_ROOT="${nft_root_batch}"
 export MOCK_NFT_NS="${nft_ns_batch}"
 
-cat >"${stub_bin}/ip" <<'EOF'
+stub_write ip <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 printf 'ip %s\n' "$*" >>"${MOCK_CALL_LOG}"
@@ -90,27 +64,9 @@ esac
 exit 0
 EOF
 
-cat >"${stub_bin}/nft" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == "list" && "${2:-}" == "table" ]]; then
-    [[ -f "${MOCK_STATE_DIR}/nft_apps_table" ]]
-    exit $?
-elif [[ "${1:-}" == "delete" && "${2:-}" == "table" ]]; then
-    printf 'nft delete %s\n' "$3" >>"${MOCK_CALL_LOG}"
-    rm -f "${MOCK_STATE_DIR}/nft_apps_table"
-    exit 0
-elif [[ "${1:-}" == "-f" && "${2:-}" == "-" ]]; then
-    cat >"${MOCK_NFT_ROOT}"
-    : >"${MOCK_STATE_DIR}/nft_apps_table"
-    printf 'nft -f -\n' >>"${MOCK_CALL_LOG}"
-    exit 0
-fi
-printf 'nft %s\n' "$*" >>"${MOCK_CALL_LOG}"
-exit 0
-EOF
+stub_nft apps
 
-cat >"${stub_bin}/nsenter" <<'EOF'
+stub_write nsenter <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 net_arg="${1:-}"
@@ -160,29 +116,7 @@ esac
 exit 0
 EOF
 
-cat >"${stub_bin}/sysctl" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-printf 'sysctl %s\n' "$*" >>"${MOCK_CALL_LOG}"
-exit 0
-EOF
-
-cat >"${stub_bin}/wg" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-printf 'wg %s\n' "$*" >>"${MOCK_CALL_LOG}"
-exit 0
-EOF
-
-cat >"${stub_bin}/curl" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-printf 'curl %s\n' "$*" >>"${MOCK_CALL_LOG}"
-exit 0
-EOF
-
-chmod 0755 "${stub_bin}/ip" "${stub_bin}/nft" "${stub_bin}/nsenter" \
-    "${stub_bin}/sysctl" "${stub_bin}/wg" "${stub_bin}/curl"
+stub_noop_log sysctl wg curl
 export PATH="${stub_bin}:${PATH}"
 
 # shellcheck source=../lib/config.sh
@@ -191,35 +125,6 @@ source "${REPO_ROOT}/lib/config.sh"
 source "${REPO_ROOT}/lib/windscribe_api.sh"
 # shellcheck source=../lib/netns_wg.sh
 source "${REPO_ROOT}/lib/netns_wg.sh"
-
-_assert_eq() {
-    local expected="$1" actual="$2" label="$3"
-    if [[ "${expected}" != "${actual}" ]]; then
-        printf 'FAIL [%s]: expected=%q actual=%q\n' \
-            "${label}" "${expected}" "${actual}" >&2
-        exit 1
-    fi
-}
-
-_assert_contains() {
-    local haystack="$1" needle="$2" label="$3"
-    if [[ "${haystack}" != *"${needle}"* ]]; then
-        printf 'FAIL [%s]: missing %q\n' "${label}" "${needle}" >&2
-        exit 1
-    fi
-}
-
-_assert_not_contains() {
-    local haystack="$1" needle="$2" label="$3"
-    if [[ "${haystack}" == *"${needle}"* ]]; then
-        printf 'FAIL [%s]: unexpected %q\n' "${label}" "${needle}" >&2
-        exit 1
-    fi
-}
-
-_reset_log() {
-    : >"${call_log}"
-}
 
 # Non-root override for unit tests
 require_root() { return 0; }
