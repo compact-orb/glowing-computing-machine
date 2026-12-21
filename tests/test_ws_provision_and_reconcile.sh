@@ -642,16 +642,20 @@ EOF
     _assert_eq "1" "$(grep -cFx "start gcm-sync.service" "${sc_log}")" \
         "gcm_cmd_connect still starts gcm-sync.service after warning"
 
-    # 8b) _reconcile_delta_full_tunnel warns when gcm-tunnel.service fails to
-    # queue, preserves systemctl stderr, returns 0, and skips _reconcile_init.
-    _wg_link_exists() { return 1; }
+    # 8b) _reconcile_delta_impl warns when gcm-tunnel.service fails to queue
+    # on failed state, preserves systemctl stderr, returns 0, and skips init.
+    export GCM_STATE_DIR="${state_dir}"
+    _reconcile_delta_full_tunnel() {
+        printf 'dispatch_full_tunnel\n' >>"${sc_log}"
+    }
     _reconcile_init_impl() {
         printf 'init_called\n' >>"${sc_log}"
     }
     systemctl() {
         local IFS=' '
         printf '%s\n' "$*" >>"${sc_log}"
-        if [[ "$1" == "is-failed" ]]; then
+        if [[ "$1" == "show" ]]; then
+            printf 'failed\n'
             return 0
         fi
         if [[ "$*" == "start --no-block gcm-tunnel.service" ]]; then
@@ -663,24 +667,188 @@ EOF
 
     : >"${sc_log}"
     rc=0
-    INVOCATION_ID="test-inv" _reconcile_delta_full_tunnel "${cfg_dir}" \
-        "${state_dir}" "wireguard" "hash1" "reinit" "sync" 0 \
+    INVOCATION_ID="test-inv" _reconcile_delta_impl "reinit" "sync" \
         >/dev/null 2>"${err_f}" || rc=$?
     _assert_eq "0" "${rc}" \
-        "_reconcile_delta_full_tunnel returns 0 on start error"
+        "_reconcile_delta_impl returns 0 on failed-recovery start error"
     err_txt="$(<"${err_f}")"
     [[ "${err_txt}" == *"WARNING:"* &&
         "${err_txt}" == *"gcm-tunnel.service"* &&
         "${err_txt}" == *"systemctl status gcm-tunnel.service"* ]] || {
-        printf 'FAIL [delta full_tunnel warning]: %s\n' "${err_txt}" >&2
+        printf 'FAIL [delta failed warning]: %s\n' "${err_txt}" >&2
         exit 1
     }
     [[ "${err_txt}" == *"mock-tunnel-start-error"* ]] || {
-        printf 'FAIL [delta full_tunnel stderr]: %s\n' "${err_txt}" >&2
+        printf 'FAIL [delta failed stderr]: %s\n' "${err_txt}" >&2
         exit 1
     }
+    _assert_eq "0" "$(grep -cFx "dispatch_full_tunnel" "${sc_log}")" \
+        "_reconcile_delta_impl does not dispatch on failed state"
     _assert_eq "0" "$(grep -cFx "init_called" "${sc_log}")" \
-        "_reconcile_delta_full_tunnel does not fall through to init"
+        "_reconcile_delta_impl does not fall through to init"
+
+    # 8c) gcm_cmd_disconnect stops watchdog and resume units alongside timer
+    # and sync before disabling gcm-tunnel.service.
+    systemctl() {
+        local IFS=' '
+        printf '%s\n' "$*" >>"${sc_log}"
+        return 0
+    }
+    : >"${sc_log}"
+    gcm_cmd_disconnect >/dev/null 2>&1
+    want_stop="stop gcm-reconcile-watchdog.timer gcm-watchdog.service"
+    want_stop+=" gcm-resume.service gcm-sync.service"
+    _assert_eq "1" "$(grep -cFx "${want_stop}" "${sc_log}")" \
+        "gcm_cmd_disconnect stops timer, watchdog, resume, and sync"
+    _assert_eq "1" "$(
+        grep -cFx "disable --now gcm-tunnel.service" "${sc_log}"
+    )" "gcm_cmd_disconnect disables and stops gcm-tunnel.service"
+    _assert_eq "1" "$(
+        grep -cFx "stop gcm-boot-killswitch.service" "${sc_log}"
+    )" "gcm_cmd_disconnect stops gcm-boot-killswitch.service"
+)
+
+# === Test 9: Centralized systemd state gate in _reconcile_delta_impl ===
+(
+    # shellcheck source=../lib/common.sh
+    source "${REPO_ROOT}/lib/common.sh"
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/windscribe_api.sh
+    source "${REPO_ROOT}/lib/windscribe_api.sh"
+    # shellcheck source=../lib/reconciler.sh
+    source "${REPO_ROOT}/lib/reconciler.sh"
+
+    gcm_init_traps
+    tmp_dir=""
+    gcm_mktemp_dir tmp_dir
+    cfg_dir="${tmp_dir}/cfg"
+    state_dir="${tmp_dir}/state"
+    create_directory "${cfg_dir}" "${state_dir}"
+
+    export GCM_CONFIG_DIR="${cfg_dir}"
+    export GCM_STATE_DIR="${state_dir}"
+    export GCM_DRY_RUN=0
+
+    sc_log="${tmp_dir}/sc.log"
+    ops_log="${tmp_dir}/ops.log"
+    out_f="${tmp_dir}/out.log"
+    err_f="${tmp_dir}/err.log"
+    mock_state="active"
+
+    systemctl() {
+        local IFS=' '
+        printf '%s\n' "$*" >>"${sc_log}"
+        if [[ "$1" == "show" ]]; then
+            printf '%s\n' "${mock_state}"
+            return 0
+        fi
+        return 0
+    }
+    _reconcile_delta_full_tunnel() {
+        printf 'dispatch:full_tunnel\n' >>"${ops_log}"
+    }
+    _reconcile_delta_ws_p2p_only() {
+        printf 'dispatch:ws_p2p_only\n' >>"${ops_log}"
+    }
+    _reconcile_delta_direct_wan() {
+        printf 'dispatch:direct_wan\n' >>"${ops_log}"
+    }
+
+    for mode in full_tunnel ws_p2p_only direct_wan; do
+        case "${mode}" in
+        full_tunnel)
+            cat >"${cfg_dir}/config.env" <<'EOF'
+WS_INET_ENABLED=1
+WS_P2P_ENABLED=0
+P2P_DIRECT_WAN=0
+EOF
+            ;;
+        ws_p2p_only)
+            cat >"${cfg_dir}/config.env" <<'EOF'
+WS_INET_ENABLED=0
+WS_P2P_ENABLED=1
+P2P_DIRECT_WAN=0
+EOF
+            ;;
+        direct_wan)
+            cat >"${cfg_dir}/config.env" <<'EOF'
+WS_INET_ENABLED=0
+WS_P2P_ENABLED=0
+P2P_DIRECT_WAN=1
+EOF
+            ;;
+        esac
+
+        # active -> dispatches to mode handler without queuing start
+        mock_state="active"
+        : >"${sc_log}"
+        : >"${ops_log}"
+        INVOCATION_ID="test-inv" _reconcile_delta_impl "reinit" "sync" \
+            >"${out_f}" 2>"${err_f}"
+        _assert_eq "1" "$(
+            grep -cFx \
+                "show --property=ActiveState --value gcm-tunnel.service" \
+                "${sc_log}"
+        )" "${mode} active queries ActiveState"
+        _assert_eq "0" "$(
+            grep -cFx "start --no-block gcm-tunnel.service" "${sc_log}"
+        )" "${mode} active does not queue tunnel start"
+        _assert_eq "1" "$(
+            grep -cFx "dispatch:${mode}" "${ops_log}"
+        )" "${mode} active dispatches delta handler"
+
+        # failed -> queues non-blocking start, skips dispatch, returns 0
+        mock_state="failed"
+        : >"${sc_log}"
+        : >"${ops_log}"
+        rc=0
+        INVOCATION_ID="test-inv" _reconcile_delta_impl "reinit" "sync" \
+            >"${out_f}" 2>"${err_f}" || rc=$?
+        _assert_eq "0" "${rc}" "${mode} failed returns 0"
+        _assert_eq "1" "$(
+            grep -cFx "start --no-block gcm-tunnel.service" "${sc_log}"
+        )" "${mode} failed queues non-blocking tunnel start"
+        _assert_eq "0" "$(grep -c '^dispatch:' "${ops_log}")" \
+            "${mode} failed skips delta dispatch"
+
+        # deactivating, inactive, activating -> skip with info log, return 0
+        for st in deactivating inactive activating; do
+            mock_state="${st}"
+            : >"${sc_log}"
+            : >"${ops_log}"
+            rc=0
+            INVOCATION_ID="test-inv" _reconcile_delta_impl "reinit" "sync" \
+                >"${out_f}" 2>"${err_f}" || rc=$?
+            _assert_eq "0" "${rc}" "${mode} ${st} returns 0"
+            _assert_eq "0" "$(
+                grep -cFx "start --no-block gcm-tunnel.service" "${sc_log}"
+            )" "${mode} ${st} does not queue tunnel start"
+            _assert_eq "0" "$(grep -c '^dispatch:' "${ops_log}")" \
+                "${mode} ${st} skips delta dispatch"
+            out_txt="$(<"${out_f}")"
+            [[ "${out_txt}" == *"Skipping delta reconcile:"* &&
+                "${out_txt}" == *"${st}"* ]] || {
+                printf 'FAIL [%s %s info log]: %s\n' \
+                    "${mode}" "${st}" "${out_txt}" >&2
+                exit 1
+            }
+        done
+
+        # foreground mode (INVOCATION_ID unset) -> bypasses gate completely
+        mock_state="inactive"
+        : >"${sc_log}"
+        : >"${ops_log}"
+        (
+            unset INVOCATION_ID
+            _reconcile_delta_impl "reinit" "sync" >"${out_f}" 2>"${err_f}"
+        )
+        _assert_eq "0" "$(grep -c '^show ' "${sc_log}")" \
+            "${mode} foreground bypasses systemctl show"
+        _assert_eq "1" "$(
+            grep -cFx "dispatch:${mode}" "${ops_log}"
+        )" "${mode} foreground dispatches delta handler"
+    done
 )
 
 printf 'PASS: ws_provision and reconciler helper unit tests verified.\n'

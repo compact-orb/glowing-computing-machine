@@ -473,14 +473,6 @@ _reconcile_delta_full_tunnel() {
     local restart_var="$5" sync_var="$6" force_ep="$7"
 
     if ! _wg_link_exists "${GCM_IF_INET}"; then
-        if [[ -n "${INVOCATION_ID:-}" ]] &&
-            command -v systemctl >/dev/null 2>&1 &&
-            systemctl is-failed --quiet gcm-tunnel.service 2>/dev/null; then
-            systemctl start --no-block gcm-tunnel.service ||
-                log_warn "Failed to queue gcm-tunnel.service recovery;" \
-                    "check 'systemctl status gcm-tunnel.service'."
-            return 0
-        fi
         _reconcile_init_impl
         return 0
     fi
@@ -561,6 +553,29 @@ _reconcile_delta_impl() {
     if ((GCM_DRY_RUN == 1)); then
         log_info "Dry-run: would reconcile --delta"
         return 0
+    fi
+
+    if [[ -n "${INVOCATION_ID:-}" ]] &&
+        command -v systemctl >/dev/null 2>&1; then
+        local tunnel_state=""
+        tunnel_state="$(
+            systemctl show --property=ActiveState --value \
+                gcm-tunnel.service 2>/dev/null || true
+        )"
+        case "${tunnel_state}" in
+        active) ;;
+        failed)
+            systemctl start --no-block gcm-tunnel.service ||
+                log_warn "Failed to queue gcm-tunnel.service recovery;" \
+                    "check 'systemctl status gcm-tunnel.service'."
+            return 0
+            ;;
+        *)
+            log_info "Skipping delta reconcile: gcm-tunnel.service is" \
+                "${tunnel_state:-unknown}."
+            return 0
+            ;;
+        esac
     fi
 
     local force_ep="${GCM_FORCE_REFRESH:-0}" rt_mode want_proto want_hash
@@ -740,8 +755,8 @@ gcm_cmd_disconnect() {
             log_info "Dry-run: would disable and stop gcm-tunnel.service"
             return 0
         }
-        systemctl stop gcm-reconcile-watchdog.timer gcm-sync.service \
-            2>/dev/null || true
+        systemctl stop gcm-reconcile-watchdog.timer gcm-watchdog.service \
+            gcm-resume.service gcm-sync.service 2>/dev/null || true
         systemctl disable --now gcm-tunnel.service
         systemctl stop gcm-boot-killswitch.service 2>/dev/null || true
     fi
