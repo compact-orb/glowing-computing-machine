@@ -423,101 +423,176 @@ _p2p_sync_apply_snapshot() {
     fi
 }
 
+readonly _P2P_AWK_SSE_FRAME='
+function parse_http_code(    line, parts, code) {
+    code = 0
+    while ((getline line < hdr_file) > 0) {
+        sub(/\r$/, "", line)
+        if (substr(line, 1, 5) == "HTTP/") {
+            split(line, parts, " ")
+            if (parts[2] ~ /^[0-9]+$/) {
+                code = parts[2] + 0
+            } else {
+                code = 0
+            }
+        }
+    }
+    close(hdr_file)
+    return code
+}
+BEGIN {
+    got_ok = 0
+    http_code = 0
+    err_body = ""
+    err_max = 4096
+    ev_id = ""
+    ev_name = ""
+    ev_data = ""
+    ev_len = 0
+    seq = 0
+}
+{
+    if (length($0) > max_line) {
+        print "OVERFLOW_LINE"
+        fflush()
+        exit 0
+    }
+    line = $0
+    sub(/\r$/, "", line)
+    if (!got_ok) {
+        if (http_code < 200) {
+            http_code = parse_http_code()
+        }
+        if (http_code == 200) {
+            got_ok = 1
+            print "OK"
+            fflush()
+        } else if (http_code != 0) {
+            if (length(err_body) < err_max) {
+                rem = err_max - length(err_body)
+                err_body = err_body substr(line, 1, rem)
+            }
+            next
+        }
+    }
+    if (line == "") {
+        if (ev_data != "" && (ev_name == "snapshot" || ev_name == "")) {
+            seq++
+            ev_path = tmp_dir "/ev." seq ".json"
+            printf "%s", ev_data > ev_path
+            close(ev_path)
+            print "EVENT " seq
+            fflush()
+        }
+        ev_id = ""
+        ev_name = ""
+        ev_data = ""
+        ev_len = 0
+        next
+    }
+    if (substr(line, 1, 1) == ":") {
+        next
+    } else if (substr(line, 1, 3) == "id:") {
+        ev_id = substr(line, 4)
+        if (substr(ev_id, 1, 1) == " ") {
+            ev_id = substr(ev_id, 2)
+        }
+    } else if (substr(line, 1, 6) == "event:") {
+        ev_name = substr(line, 7)
+        if (substr(ev_name, 1, 1) == " ") {
+            ev_name = substr(ev_name, 2)
+        }
+    } else if (substr(line, 1, 5) == "data:") {
+        chunk = substr(line, 6)
+        if (substr(chunk, 1, 1) == " ") {
+            chunk = substr(chunk, 2)
+        }
+        add_len = length(chunk)
+        if (ev_data != "") {
+            add_len++
+        }
+        if (ev_len + add_len > max_bytes) {
+            print "OVERFLOW_EVENT"
+            fflush()
+            exit 0
+        }
+        if (ev_data != "") {
+            ev_data = ev_data "\n" chunk
+        } else {
+            ev_data = chunk
+        }
+        ev_len += add_len
+    }
+}
+END {
+    if (err_body != "") {
+        err_path = tmp_dir "/err.body"
+        printf "%s", err_body > err_path
+        close(err_path)
+    }
+}
+'
+
 _p2p_sync_consume_stream() {
     local _cs_fd="${1:?missing sse fd}"
     local _cs_hdr="${2:?missing header file}"
     local _cs_req_id="${3:?missing req id}"
-    local _cs_pid="${4:?missing curl pid}"
+    local _cs_pid="${4:?missing pipe pid}"
     local _cs_pub="${5:?missing pubkey}"
     local _cs_subnet="${6:?missing p2p subnet}"
     local _cs_state_dir="${7:?missing state dir}"
     local _cs_run_dir="${8:?missing run dir}"
     local _cs_max_bytes="${9:?missing max sse bytes}"
-    local -n _cs_last_rev="${10}"
-    local -n _cs_delay_sec="${11}"
-    local -n _cs_err_body="${12}"
+    local _cs_tmp_dir="${10:?missing tmp dir}"
+    local -n _cs_last_rev="${11}"
+    local -n _cs_delay_sec="${12}"
+    local -n _cs_err_body="${13}"
 
-    # Allow +16 bytes for the SSE field prefix (e.g. "data: ") and CR.
     local _cs_max_line=$((_cs_max_bytes + 16))
-    # Read +1 byte as a truncation sentinel for the > _cs_max_line check.
-    local _cs_read_limit=$((_cs_max_line + 1))
-
-    local _cs_ev_id="" _cs_ev_name="" _cs_ev_data="" _cs_line="" _cs_got_ok=0
-    local _cs_ev_len=0 _cs_prev_delay="${_cs_delay_sec}"
+    # shellcheck disable=SC2034
+    local _cs_ev_id="" _cs_ev_name="" _cs_ev_len=0
+    local _cs_ev_data="" _cs_ctrl="" _cs_prev_delay="${_cs_delay_sec}"
     local _cs_srv_rid="${_cs_req_id}"
     _cs_err_body=""
 
-    while IFS= read -r -n "${_cs_read_limit}" _cs_line <&"${_cs_fd}" ||
-        [[ -n "${_cs_line}" ]]; do
-        if ((${#_cs_line} > _cs_max_line)); then
+    while IFS= read -r _cs_ctrl <&"${_cs_fd}"; do
+        if [[ "${_cs_ctrl}" == "OK" ]]; then
+            _p2p_parse_req_id "${_cs_hdr}" "${_cs_req_id}" _cs_srv_rid
+            _cs_delay_sec=2
+            _p2p_write_sync_state "${_cs_run_dir}" "${_cs_last_rev}" \
+                "ok" 200 "${_cs_srv_rid}"
+        elif [[ "${_cs_ctrl}" == EVENT\ * ]]; then
+            local _cs_seq="${_cs_ctrl#EVENT }"
+            if [[ "${_cs_seq}" =~ ^[0-9]+$ ]]; then
+                local _cs_ev_file="${_cs_tmp_dir}/ev.${_cs_seq}.json"
+                if [[ -r "${_cs_ev_file}" ]]; then
+                    _cs_ev_data="$(<"${_cs_ev_file}")"
+                    rm -f -- "${_cs_ev_file}"
+                    _p2p_sync_apply_snapshot "${_cs_ev_data}" "${_cs_pub}" \
+                        "${_cs_subnet}" "${_cs_state_dir}" "${_cs_run_dir}" \
+                        "${_cs_srv_rid}" _cs_last_rev _cs_delay_sec \
+                        _cs_prev_delay
+                    _cs_ev_data=""
+                fi
+            fi
+        elif [[ "${_cs_ctrl}" == "OVERFLOW_LINE" ]]; then
             _p2p_sync_reset_overflow "line" "${_cs_max_line}" \
                 "${_cs_srv_rid}" "${_cs_pid}" "${_cs_prev_delay}" \
                 _cs_ev_id _cs_ev_name _cs_ev_data _cs_ev_len _cs_delay_sec
             break
-        fi
-        _cs_line="${_cs_line%$'\r'}"
-        if ((_cs_got_ok == 0)); then
-            local _cs_hc
-            _p2p_parse_http_code "${_cs_hdr}" _cs_hc
-            if [[ "${_cs_hc}" == "200" ]]; then
-                _cs_got_ok=1
-                _p2p_parse_req_id "${_cs_hdr}" "${_cs_req_id}" _cs_srv_rid
-                _cs_delay_sec=2
-                _p2p_write_sync_state "${_cs_run_dir}" "${_cs_last_rev}" \
-                    "ok" 200 "${_cs_srv_rid}"
-            elif [[ "${_cs_hc}" != "0" ]]; then
-                if ((${#_cs_err_body} < 4096)); then
-                    local _cs_rem=$((4096 - ${#_cs_err_body}))
-                    _cs_err_body+="${_cs_line:0:${_cs_rem}}"
-                fi
-                continue
-            fi
-        fi
-
-        if [[ -z "${_cs_line}" ]]; then
-            if [[ -n "${_cs_ev_data}" ]] &&
-                [[ "${_cs_ev_name}" == "snapshot" ||
-                    -z "${_cs_ev_name}" ]]; then
-                _p2p_sync_apply_snapshot "${_cs_ev_data}" "${_cs_pub}" \
-                    "${_cs_subnet}" "${_cs_state_dir}" "${_cs_run_dir}" \
-                    "${_cs_srv_rid}" _cs_last_rev _cs_delay_sec _cs_prev_delay
-            fi
-            _cs_ev_id=""
-            _cs_ev_name=""
-            _cs_ev_data=""
-            _cs_ev_len=0
-            continue
-        fi
-
-        if [[ "${_cs_line}" == :* ]]; then
-            continue
-        elif [[ "${_cs_line}" == id:* ]]; then
-            _cs_ev_id="${_cs_line#id:}"
-            _cs_ev_id="${_cs_ev_id# }"
-        elif [[ "${_cs_line}" == event:* ]]; then
-            _cs_ev_name="${_cs_line#event:}"
-            _cs_ev_name="${_cs_ev_name# }"
-        elif [[ "${_cs_line}" == data:* ]]; then
-            local _cs_chunk="${_cs_line#data:}"
-            _cs_chunk="${_cs_chunk# }"
-            local _cs_add_len=${#_cs_chunk}
-            if [[ -n "${_cs_ev_data}" ]]; then
-                _cs_add_len=$((_cs_add_len + 1))
-            fi
-            if ((_cs_ev_len + _cs_add_len > _cs_max_bytes)); then
-                _p2p_sync_reset_overflow "event" "${_cs_max_bytes}" \
-                    "${_cs_srv_rid}" "${_cs_pid}" "${_cs_prev_delay}" \
-                    _cs_ev_id _cs_ev_name _cs_ev_data _cs_ev_len _cs_delay_sec
-                break
-            fi
-            if [[ -n "${_cs_ev_data}" ]]; then
-                _cs_ev_data+=$'\n'"${_cs_chunk}"
-            else
-                _cs_ev_data="${_cs_chunk}"
-            fi
-            _cs_ev_len=$((_cs_ev_len + _cs_add_len))
+        elif [[ "${_cs_ctrl}" == "OVERFLOW_EVENT" ]]; then
+            _p2p_sync_reset_overflow "event" "${_cs_max_bytes}" \
+                "${_cs_srv_rid}" "${_cs_pid}" "${_cs_prev_delay}" \
+                _cs_ev_id _cs_ev_name _cs_ev_data _cs_ev_len _cs_delay_sec
+            break
         fi
     done
+
+    local _cs_err_file="${_cs_tmp_dir}/err.body"
+    if [[ -r "${_cs_err_file}" ]]; then
+        _cs_err_body="$(<"${_cs_err_file}")"
+        rm -f -- "${_cs_err_file}"
+    fi
 }
 
 _p2p_sync_handle_disconnect() {
@@ -569,6 +644,17 @@ p2p_sync_loop() {
 
     local delay_sec=2
     local max_sse_bytes=262144
+    local max_sse_line=$((max_sse_bytes + 16))
+    local fold_width=$((max_sse_line + 1))
+    local awk_bin="awk"
+    local -a awk_opts=()
+    if [[ "$(awk -W version 2>&1 || true)" == mawk* ]]; then
+        if command -v gawk >/dev/null 2>&1; then
+            awk_bin="gawk"
+        else
+            awk_opts=(-W interactive)
+        fi
+    fi
     local -a base_cfg=()
     curl_append_config_entry base_cfg url "${events_url}"
     curl_append_config_entry base_cfg header \
@@ -580,12 +666,15 @@ p2p_sync_loop() {
     curl_common_args extra_args "${events_url}"
 
     while true; do
-        local tmp_dir tmp_trap="" curl_trap="" fifo hdr_file req_id
+        local tmp_dir tmp_trap="" pipe_trap="" fifo raw_fifo fold_fifo
+        local hdr_file req_id
         gcm_mktemp_dir tmp_dir tmp_trap
         fifo="${tmp_dir}/sse.fifo"
+        raw_fifo="${tmp_dir}/raw.fifo"
+        fold_fifo="${tmp_dir}/fold.fifo"
         hdr_file="${tmp_dir}/sse.hdr"
         generate_uuid req_id
-        mkfifo --mode=0600 "${fifo}"
+        mkfifo --mode=0600 "${fifo}" "${raw_fifo}" "${fold_fifo}"
 
         local -a curl_cfg=("${base_cfg[@]}")
         curl_append_config_entry curl_cfg header "X-Request-Id: ${req_id}"
@@ -594,29 +683,63 @@ p2p_sync_loop() {
                 "Last-Event-ID: ${last_rev}"
         fi
 
-        local curl_pid=""
-        curl \
-            --config <(printf '%s\n' "${curl_cfg[@]}") \
-            "${extra_args[@]}" \
-            --connect-timeout 15 \
-            --dump-header "${hdr_file}" \
-            --no-buffer \
-            --show-error \
-            --silent \
-            --speed-limit 1 \
-            --speed-time 45 >"${fifo}" &
-        curl_pid="$!"
-        [[ "${curl_pid}" =~ ^[0-9]+$ ]] || die "Invalid curl PID '${curl_pid}'."
-        gcm_push_trap "kill ${curl_pid} 2>/dev/null || true" curl_trap
+        local pipe_pid=""
+        (
+            _p_curl=""
+            _p_fold=""
+            _p_awk=""
+            _p_stop() {
+                local _pid
+                for _pid in "${_p_curl}" "${_p_fold}" "${_p_awk}"; do
+                    [[ -n "${_pid}" ]] && kill "${_pid}" 2>/dev/null || true
+                done
+            }
+            trap '_p_stop; wait 2>/dev/null || true; exit 143' TERM
+            trap '_p_stop; wait 2>/dev/null || true; exit 130' INT
+            trap '_p_stop' EXIT
+
+            curl \
+                --config <(printf '%s\n' "${curl_cfg[@]}") \
+                "${extra_args[@]}" \
+                --connect-timeout 15 \
+                --dump-header "${hdr_file}" \
+                --no-buffer \
+                --show-error \
+                --silent \
+                --speed-limit 1 \
+                --speed-time 45 >"${raw_fifo}" &
+            _p_curl="$!"
+            LC_ALL=C stdbuf -oL fold -b -w "${fold_width}" \
+                <"${raw_fifo}" >"${fold_fifo}" &
+            _p_fold="$!"
+            LC_ALL=C "${awk_bin}" "${awk_opts[@]}" \
+                -v hdr_file="${hdr_file}" \
+                -v tmp_dir="${tmp_dir}" \
+                -v max_bytes="${max_sse_bytes}" \
+                -v max_line="${max_sse_line}" \
+                "${_P2P_AWK_SSE_FRAME}" <"${fold_fifo}" >"${fifo}" &
+            _p_awk="$!"
+
+            wait "${_p_awk}" 2>/dev/null || true
+            _p_stop
+            wait "${_p_curl}" "${_p_fold}" 2>/dev/null || true
+        ) &
+        pipe_pid="$!"
+        [[ "${pipe_pid}" =~ ^[0-9]+$ ]] ||
+            die "Invalid SSE pipeline PID '${pipe_pid}'."
+        local pipe_cleanup="kill ${pipe_pid} 2>/dev/null || true; "
+        pipe_cleanup+="wait ${pipe_pid} 2>/dev/null || true"
+        gcm_push_trap "${pipe_cleanup}" pipe_trap
 
         local sse_fd err_body=""
         exec {sse_fd}<"${fifo}"
         _p2p_sync_consume_stream "${sse_fd}" "${hdr_file}" "${req_id}" \
-            "${curl_pid}" "${own_pub}" "${P2P_SUBNET}" "${state_dir}" \
-            "${run_dir}" "${max_sse_bytes}" last_rev delay_sec err_body
+            "${pipe_pid}" "${own_pub}" "${P2P_SUBNET}" "${state_dir}" \
+            "${run_dir}" "${max_sse_bytes}" "${tmp_dir}" \
+            last_rev delay_sec err_body
         exec {sse_fd}<&-
-        wait "${curl_pid}" 2>/dev/null || true
-        gcm_disarm_trap "${curl_trap}"
+        wait "${pipe_pid}" 2>/dev/null || true
+        gcm_disarm_trap "${pipe_trap}"
 
         local disc_rc=0
         _p2p_sync_handle_disconnect "${hdr_file}" "${req_id}" "${run_dir}" \
@@ -636,6 +759,6 @@ _p2p_cmd_sync() {
     cli_reset
     cli_set_help "Usage: gcm p2p sync [options]"
     cli_parse "$@"
-    require_commands curl jq openssl
+    require_commands awk curl fold jq openssl stdbuf
     p2p_sync_loop "${GCM_CONFIG_DIR}"
 }
