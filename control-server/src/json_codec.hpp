@@ -8,6 +8,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "config_defaults.hpp"
+
 namespace gcm {
 
 struct PeerRecord {
@@ -19,11 +21,9 @@ struct PeerRecord {
 };
 
 struct DnsPolicy {
-    std::string domain = "gcm.internal";
-    std::vector<std::string> upstreams = {
-        "1.1.1.1@853#cloudflare-dns.com",
-        "9.9.9.9@853#dns.quad9.net",
-    };
+    std::string domain{kDefaultDnsDomain};
+    std::vector<std::string> upstreams{kDefaultDnsUpstreams.begin(),
+                                       kDefaultDnsUpstreams.end()};
 };
 
 struct Snapshot {

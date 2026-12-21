@@ -1,9 +1,12 @@
 #include "cli_config.hpp"
+#include "config_defaults.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <unistd.h>
@@ -162,6 +165,76 @@ void test_help_and_usage() {
     CHECK(usage.find("--rate-limit-rps") != std::string::npos);
     CHECK(usage.find("--rate-limit-burst") != std::string::npos);
     CHECK(usage.find("CREDENTIALS_DIRECTORY") != std::string::npos);
+
+    // Usage text must match shared default constants.
+    auto fmt_one_dec = [](double v) {
+        std::ostringstream s;
+        s.imbue(std::locale::classic());
+        s << std::fixed << std::setprecision(1) << v;
+        return s.str();
+    };
+    CHECK(usage.find("(default: " + std::string(gcm::kDefaultDbPath) + ")") !=
+          std::string::npos);
+    CHECK(usage.find("(default: " + std::string(gcm::kDefaultDnsDomain) +
+                     ")") != std::string::npos);
+    for (const auto &up : gcm::kDefaultDnsUpstreams) {
+        CHECK(usage.find(std::string(up)) != std::string::npos);
+    }
+    CHECK(usage.find("(default: " +
+                     std::to_string(gcm::kDefaultMaxSseClients) + ")") !=
+          std::string::npos);
+    CHECK(usage.find("(default: " +
+                     std::to_string(gcm::kDefaultMaxSseQueueBytes) + ")") !=
+          std::string::npos);
+    CHECK(usage.find("(0=off, default: " +
+                     std::to_string(gcm::kDefaultP2pPort) + ")") !=
+          std::string::npos);
+    CHECK(usage.find("(0=off, default: " +
+                     std::to_string(gcm::kDefaultPingIntervalSec) + ")") !=
+          std::string::npos);
+    CHECK(usage.find("(default: " + fmt_one_dec(gcm::kDefaultRateLimitBurst) +
+                     ")") != std::string::npos);
+    CHECK(usage.find("(0=off, default: " +
+                     fmt_one_dec(gcm::kDefaultRateLimitRps) + ")") !=
+          std::string::npos);
+    CHECK(usage.find("(default: " + std::string(gcm::kDefaultSocketPath) +
+                     ")") != std::string::npos);
+    CHECK(usage.find("(0=off, default: " +
+                     std::to_string(gcm::kDefaultSseMaxAgeSec) + ")") !=
+          std::string::npos);
+    CHECK(usage.find("(default: " + std::string(gcm::kDefaultSubnetCidr) +
+                     ")") != std::string::npos);
+    CHECK(usage.find(std::string(gcm::kDefaultSecretDir) +
+                     "/{bootstrap,control}.secret") != std::string::npos);
+
+    // Struct defaults must match shared constants.
+    gcm::CliOptions default_opts;
+    CHECK(default_opts.db_path == gcm::kDefaultDbPath);
+    CHECK(default_opts.dns_domain == gcm::kDefaultDnsDomain);
+    CHECK(default_opts.max_sse_clients == gcm::kDefaultMaxSseClients);
+    CHECK(default_opts.max_sse_queue_bytes == gcm::kDefaultMaxSseQueueBytes);
+    CHECK(default_opts.p2p_port == gcm::kDefaultP2pPort);
+    CHECK(default_opts.ping_interval_sec == gcm::kDefaultPingIntervalSec);
+    CHECK(default_opts.rate_limit_burst == gcm::kDefaultRateLimitBurst);
+    CHECK(default_opts.rate_limit_rps == gcm::kDefaultRateLimitRps);
+    CHECK(default_opts.socket_path == gcm::kDefaultSocketPath);
+    CHECK(default_opts.sse_max_age_sec == gcm::kDefaultSseMaxAgeSec);
+    CHECK(default_opts.subnet_cidr == gcm::kDefaultSubnetCidr);
+
+    gcm::ServerConfig default_cfg;
+    CHECK(default_cfg.dns.domain == gcm::kDefaultDnsDomain);
+    CHECK(default_cfg.dns.upstreams.size() == gcm::kDefaultDnsUpstreams.size());
+    for (std::size_t i = 0; i < gcm::kDefaultDnsUpstreams.size(); ++i) {
+        CHECK(default_cfg.dns.upstreams[i] == gcm::kDefaultDnsUpstreams[i]);
+    }
+    CHECK(default_cfg.p2p_port == gcm::kDefaultP2pPort);
+    CHECK(default_cfg.max_sse_clients == gcm::kDefaultMaxSseClients);
+    CHECK(default_cfg.max_sse_queue_bytes == gcm::kDefaultMaxSseQueueBytes);
+    CHECK(default_cfg.ping_interval_sec == gcm::kDefaultPingIntervalSec);
+    CHECK(default_cfg.sse_max_age_sec == gcm::kDefaultSseMaxAgeSec);
+    CHECK(default_cfg.http_write_timeout_ms == gcm::kDefaultHttpWriteTimeoutMs);
+    CHECK(default_cfg.rate_limit_rps == gcm::kDefaultRateLimitRps);
+    CHECK(default_cfg.rate_limit_burst == gcm::kDefaultRateLimitBurst);
 }
 
 void test_flag_parsing_and_bounds() {
@@ -242,6 +315,28 @@ void test_flag_parsing_and_bounds() {
         {{"--rate-limit-rps", "-0.1"}, "Invalid --rate-limit-rps (min 0)"},
         {{"--rate-limit-burst", "0.9"}, "Invalid --rate-limit-burst (min 1)"},
         {{"--dns-upstream", ",,,"}, "Empty DNS upstream list"},
+        // Empty --flag= and space-separated empty arguments must be rejected.
+        {{"--socket="}, "Missing value for --socket"},
+        {{"--socket", ""}, "Missing value for --socket"},
+        {{"--db="}, "Missing value for --db"},
+        {{"--db", ""}, "Missing value for --db"},
+        {{"--subnet="}, "Missing value for --subnet"},
+        {{"--subnet", ""}, "Missing value for --subnet"},
+        {{"--remove="}, "Missing value for --remove"},
+        {{"--remove", ""}, "Missing value for --remove"},
+        {{"--dns-domain="}, "Missing value for --dns-domain"},
+        {{"--dns-upstream="}, "Missing value for --dns-upstream"},
+        {{"--p2p-port="}, "Missing value for --p2p-port"},
+        {{"--max-sse-clients="}, "Missing value for --max-sse-clients"},
+        // Invalid --subnet inputs must fail during parse_args.
+        {{"--subnet", "not-a-cidr"},
+         "Invalid --subnet: Subnet must be in IPv4 CIDR notation"},
+        {{"--subnet=10.0.0.0/24"},
+         "Invalid --subnet: Subnet must fall inside 198.18.0.0/15"},
+        {{"--subnet", "198.19.240.1/24"},
+         "Invalid --subnet: Subnet address has host bits set"},
+        {{"--subnet=198.19.240.0/30"},
+         "Invalid --subnet: Subnet prefix must be /15../29"},
     };
     for (const auto &bc : bad_cases) {
         gcm::CliOptions opts;
@@ -298,6 +393,38 @@ void test_env_defaults_and_override() {
         CHECK(!gcm::load_env_defaults(
             &bad_opts, &bad_err, make_env({{"DNS_UPSTREAMS", "not-valid"}})));
         CHECK(bad_err.find("Invalid DNS upstream") != std::string::npos);
+    }
+    {
+        gcm::CliOptions bad_opts;
+        std::string bad_err;
+        CHECK(!gcm::load_env_defaults(
+            &bad_opts, &bad_err, make_env({{"SUBNET", "10.0.0.0/24"}})));
+        CHECK(bad_err ==
+              "Invalid SUBNET: Subnet must fall inside 198.18.0.0/15");
+        CHECK(bad_opts.subnet_cidr == gcm::kDefaultSubnetCidr);
+    }
+    {
+        gcm::CliOptions bad_opts;
+        std::string bad_err;
+        CHECK(!gcm::load_env_defaults(
+            &bad_opts, &bad_err, make_env({{"SUBNET", "not-a-cidr"}})));
+        CHECK(bad_err ==
+              "Invalid SUBNET: Subnet must be in IPv4 CIDR notation");
+    }
+    // Empty env values are ignored and leave defaults intact.
+    {
+        gcm::CliOptions empty_env_opts;
+        std::string empty_env_err;
+        CHECK(gcm::load_env_defaults(
+            &empty_env_opts, &empty_env_err,
+            make_env({{"DNS_DOMAIN", ""},
+                      {"DNS_UPSTREAMS", ""},
+                      {"P2P_PORT", ""},
+                      {"SUBNET", ""}})));
+        CHECK(empty_env_opts.dns_domain == gcm::kDefaultDnsDomain);
+        CHECK(empty_env_opts.dns_upstreams.empty());
+        CHECK(empty_env_opts.p2p_port == gcm::kDefaultP2pPort);
+        CHECK(empty_env_opts.subnet_cidr == gcm::kDefaultSubnetCidr);
     }
 
     // resolve_secret_paths with and without CREDENTIALS_DIRECTORY.

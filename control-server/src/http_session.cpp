@@ -11,7 +11,6 @@ namespace {
 
 constexpr std::size_t kMaxRequestBodyBytes = 64 * 1024;
 constexpr int kHttpReadTimeoutSec = 15;
-constexpr int kDefaultHttpWriteTimeoutMs = 15000;
 constexpr const char *kInternalDbErrorMessage = "Internal database error";
 // Allow one active SSE stream plus one overlapping reconnect per device.
 constexpr std::size_t kMaxSseStreamsPerDevice = 2;
