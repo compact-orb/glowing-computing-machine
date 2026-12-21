@@ -1,0 +1,224 @@
+#include "daemon_runtime.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <iostream>
+#include <openssl/crypto.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+
+namespace gcm {
+
+Listener::Listener(asio::io_context &ioc, asio::any_io_executor db_exec,
+                   stream_protocol::acceptor acceptor, Store &store,
+                   SseHub &hub, const ServerConfig &cfg,
+                   KeyedRateLimiter &limiter, std::size_t max_sessions)
+    : db_exec_(std::move(db_exec)),
+      acceptor_(std::move(acceptor)),
+      store_(store),
+      hub_(hub),
+      cfg_(cfg),
+      limiter_(limiter),
+      retry_timer_(ioc),
+      active_sessions_(std::make_shared<std::size_t>(0)),
+      max_sessions_(max_sessions) {}
+
+void Listener::start() { do_accept(); }
+
+void Listener::stop() {
+    stopping_ = true;
+    retry_timer_.cancel();
+    beast::error_code ec;
+    acceptor_.close(ec);
+    for (const auto &wp : sessions_) {
+        if (auto s = wp.lock()) {
+            s->close();
+        }
+    }
+    sessions_.clear();
+}
+
+void Listener::do_accept() {
+    if (stopping_ || !acceptor_.is_open()) {
+        return;
+    }
+    acceptor_.async_accept(
+        [this](const beast::error_code &ec, stream_protocol::socket sock) {
+            if (ec == asio::error::operation_aborted || stopping_) {
+                return;
+            }
+            if (ec) {
+                std::cerr << "Accept error: " << ec.message() << "\n";
+                retry_timer_.expires_after(std::chrono::milliseconds(50));
+                retry_timer_.async_wait(
+                    [this](const beast::error_code &tec) {
+                        if (!tec && !stopping_) {
+                            do_accept();
+                        }
+                    });
+                return;
+            }
+            if (*active_sessions_ >= max_sessions_) {
+                beast::error_code sec;
+                sock.close(sec);
+            } else {
+                sessions_.erase(
+                    std::remove_if(sessions_.begin(), sessions_.end(),
+                                   [](const auto &wp) {
+                                       return wp.expired();
+                                   }),
+                    sessions_.end());
+                auto sess = std::make_shared<HttpSession>(
+                    std::move(sock), db_exec_, store_, hub_, cfg_, limiter_,
+                    active_sessions_);
+                sessions_.push_back(sess);
+                sess->start();
+            }
+            do_accept();
+        });
+}
+
+bool bind_unix_socket(asio::io_context &ioc, const std::string &socket_path,
+                      stream_protocol::acceptor *acceptor_out,
+                      std::string *err) {
+    if (::unlink(socket_path.c_str()) != 0 && errno != ENOENT) {
+        *err = "Cannot unlink existing socket " + socket_path + ": " +
+               std::strerror(errno);
+        return false;
+    }
+
+    stream_protocol::acceptor acceptor(ioc);
+    beast::error_code bec;
+    stream_protocol::endpoint ep(socket_path);
+    acceptor.open(ep.protocol(), bec);
+    if (bec) {
+        *err = "Socket open error: " + bec.message();
+        return false;
+    }
+    ::umask(0027);
+    acceptor.bind(ep, bec);
+    if (bec) {
+        ::umask(0077);
+        *err = "Socket bind error (" + socket_path + "): " + bec.message();
+        return false;
+    }
+    if (::chmod(socket_path.c_str(), 0660) != 0) {
+        ::umask(0077);
+        *err = std::string("Socket chmod error: ") + std::strerror(errno);
+        ::unlink(socket_path.c_str());
+        return false;
+    }
+    ::umask(0077);
+    acceptor.listen(asio::socket_base::max_listen_connections, bec);
+    if (bec) {
+        *err = "Socket listen error: " + bec.message();
+        ::unlink(socket_path.c_str());
+        return false;
+    }
+    *acceptor_out = std::move(acceptor);
+    return true;
+}
+
+bool reload_secrets_from_disk(const CliOptions &opts, ServerConfig *cfg,
+                              std::ostream &log_os,
+                              const EnvLookup &env_lookup) {
+    const char *cred_dir =
+        env_lookup ? env_lookup("CREDENTIALS_DIRECTORY")
+                   : std::getenv("CREDENTIALS_DIRECTORY");
+    if (cred_dir != nullptr && cred_dir[0] != '\0') {
+        log_os << "SIGHUP: systemd CREDENTIALS_DIRECTORY is active;"
+               << " restart gcm-control.service to reload secrets\n";
+        return false;
+    }
+
+    ServerConfig next_cfg;
+    std::string reload_err;
+    if (!load_secrets(opts, &next_cfg, &reload_err)) {
+        log_os << "SIGHUP secret reload failed (keeping prior): "
+               << reload_err << "\n";
+        return false;
+    }
+
+    if (!cfg->control_secret.empty()) {
+        OPENSSL_cleanse(cfg->control_secret.data(), cfg->control_secret.size());
+    }
+    if (!cfg->bootstrap_secret.empty()) {
+        OPENSSL_cleanse(cfg->bootstrap_secret.data(),
+                        cfg->bootstrap_secret.size());
+    }
+    if (cfg->control_secret_digest.has_value()) {
+        OPENSSL_cleanse(cfg->control_secret_digest->data(),
+                        cfg->control_secret_digest->size());
+    }
+    if (cfg->bootstrap_secret_digest.has_value()) {
+        OPENSSL_cleanse(cfg->bootstrap_secret_digest->data(),
+                        cfg->bootstrap_secret_digest->size());
+    }
+    cfg->control_secret = std::move(next_cfg.control_secret);
+    cfg->bootstrap_secret = std::move(next_cfg.bootstrap_secret);
+    cfg->control_secret_digest = next_cfg.control_secret_digest;
+    cfg->bootstrap_secret_digest = next_cfg.bootstrap_secret_digest;
+    log_os << "Reloaded secrets on SIGHUP\n";
+    return true;
+}
+
+int run_daemon(const CliOptions &opts, Store &store, ServerConfig &cfg) {
+    asio::io_context ioc(1);
+    asio::thread_pool db_pool(1);
+    asio::signal_set sighup_sig(ioc, SIGHUP);
+    asio::signal_set stop_sig(ioc, SIGINT, SIGTERM);
+
+    stream_protocol::acceptor acceptor(ioc);
+    std::string err;
+    if (!bind_unix_socket(ioc, opts.socket_path, &acceptor, &err)) {
+        std::cerr << err << "\n";
+        return 1;
+    }
+
+    KeyedRateLimiter limiter(cfg.rate_limit_rps, cfg.rate_limit_burst);
+    SseHub hub(ioc, db_pool.get_executor(), store, cfg);
+    Listener listener(ioc, db_pool.get_executor(), std::move(acceptor), store,
+                      hub, cfg, limiter);
+    listener.start();
+
+    std::function<void()> arm_sighup;
+    arm_sighup = [&]() {
+        sighup_sig.async_wait([&](const beast::error_code &ec, int sig) {
+            (void)sig;
+            if (ec) {
+                return;
+            }
+            reload_secrets_from_disk(opts, &cfg, std::cerr);
+            hub.sync_from_db();
+            arm_sighup();
+        });
+    };
+    arm_sighup();
+
+    stop_sig.async_wait([&](const beast::error_code &ec, int sig) {
+        (void)sig;
+        if (ec) {
+            return;
+        }
+        listener.stop();
+        hub.stop_all();
+        sighup_sig.cancel();
+    });
+
+    // After the first run exits, join db_pool so no worker can post more
+    // work, then restart and run ioc again to drain final DB callbacks.
+    ioc.run();
+    db_pool.join();
+    ioc.restart();
+    ioc.run();
+    ::unlink(opts.socket_path.c_str());
+    return 0;
+}
+
+} // namespace gcm
