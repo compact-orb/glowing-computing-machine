@@ -33,6 +33,10 @@ if [[ -z "${_GCM_WG_LINK_LOADED:-}" ]]; then
     # shellcheck source=../lib/wg_link.sh
     source "${GCM_LIB_DIR}/wg_link.sh"
 fi
+if [[ -z "${_GCM_P2P_API_LOADED:-}" ]]; then
+    # shellcheck source=../lib/p2p_api.sh
+    source "${GCM_LIB_DIR}/p2p_api.sh"
+fi
 
 readonly GCM_P2P_SYNC_LOCK="${GCM_P2P_SYNC_LOCK:-/run/gcm/p2p_sync.lock}"
 
@@ -131,6 +135,36 @@ _p2p_mark_refresh_pending() {
     fi
 }
 
+_p2p_resolve_epf_exit_ip() {
+    local _rei_state_dir="$1"
+    local _rei_ep_port="$2"
+    local _rei_prev_ep="$3"
+    local _rei_force="$4"
+    local _rei_marker="$5"
+    local _rei_out_var="$6"
+
+    local _rei_ip=""
+    _rei_ip="$(_p2p_detect_exit_ip "${_rei_state_dir}")" || _rei_ip=""
+    if ! _p2p_is_valid_unicast_ipv4 "${_rei_ip}"; then
+        log_warn "Unable to detect P2P tunnel exit IP via Windscribe" \
+            "MyIp; will retry."
+        if ((_rei_force == 1)); then
+            _p2p_mark_refresh_pending "${_rei_state_dir}" "${_rei_marker}"
+        fi
+        return 1
+    fi
+    if ! _wg_link_exists "${GCM_IF_P2P}"; then
+        force_remove "${_rei_marker}"
+        return 2
+    fi
+    if ((_rei_force == 0)) &&
+        [[ "${_rei_ip}:${_rei_ep_port}" == "${_rei_prev_ep}" ]]; then
+        force_remove "${_rei_marker}"
+        return 2
+    fi
+    printf -v "${_rei_out_var}" '%s' "${_rei_ip}"
+}
+
 _p2p_sync_endpoint() {
     local cfg_dir="$1"
     local state_dir="$2"
@@ -175,24 +209,11 @@ _p2p_sync_endpoint() {
 
     local exit_ip="" published_ip=""
     if [[ "${ep_mode}" == "epf" ]]; then
-        exit_ip="$(_p2p_detect_exit_ip "${state_dir}")" || exit_ip=""
-        if ! _p2p_is_valid_unicast_ipv4 "${exit_ip}"; then
-            log_warn "Unable to detect P2P tunnel exit IP via Windscribe" \
-                "MyIp; will retry."
-            if ((effective_force == 1)); then
-                _p2p_mark_refresh_pending "${state_dir}" "${refresh_marker}"
-            fi
-            return 1
-        fi
-        if ! _wg_link_exists "${GCM_IF_P2P}"; then
-            force_remove "${refresh_marker}"
-            return 0
-        fi
-        if ((effective_force == 0)) &&
-            [[ "${exit_ip}:${ep_port}" == "${prev_ep}" ]]; then
-            force_remove "${refresh_marker}"
-            return 0
-        fi
+        local epf_rc=0
+        _p2p_resolve_epf_exit_ip "${state_dir}" "${ep_port}" "${prev_ep}" \
+            "${effective_force}" "${refresh_marker}" exit_ip || epf_rc=$?
+        ((epf_rc == 2)) && return 0
+        ((epf_rc == 0)) || return 1
         published_ip="${exit_ip}"
     fi
 

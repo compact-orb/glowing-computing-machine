@@ -39,16 +39,16 @@ _trace_sources() {
 }
 
 # === Test 1: Zero redundant source calls across facades and gcm app ===
-_trace_sources "lib/status_doctor.sh" 32 \
+_trace_sources "lib/status_doctor.sh" 33 \
     env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/status_doctor.sh'" \
     >/dev/null
-_trace_sources "lib/netns_wg.sh" 31 \
+_trace_sources "lib/netns_wg.sh" 32 \
     env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/netns_wg.sh'" \
     >/dev/null
 _trace_sources "lib/apps_pf.sh" 23 \
     env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/apps_pf.sh'" \
     >/dev/null
-_trace_sources "lib/p2p_control.sh" 21 \
+_trace_sources "lib/p2p_control.sh" 22 \
     env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/p2p_control.sh'" \
     >/dev/null
 _trace_sources "lib/windscribe_api.sh" 7 \
