@@ -14,9 +14,6 @@
 
 namespace gcm {
 
-inline constexpr const char *kInternalDbErrorMessage =
-    "Internal database error";
-
 inline void log_db_error(std::string_view op, std::string_view detail) {
     std::cerr << "db_error op=" << op << " detail=" << detail << "\n";
 }

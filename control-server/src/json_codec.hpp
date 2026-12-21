@@ -33,6 +33,7 @@ struct Snapshot {
 };
 
 nlohmann::json peer_to_json(const PeerRecord &p);
+nlohmann::json peers_to_json(const std::vector<PeerRecord> &peers);
 nlohmann::json dns_policy_to_json(const DnsPolicy &dns);
 nlohmann::json snapshot_to_json(const Snapshot &s,
                                 const DnsPolicy *dns = nullptr,
