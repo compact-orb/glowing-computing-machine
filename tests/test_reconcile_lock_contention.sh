@@ -1438,4 +1438,41 @@ _assert_eq $'hold_start\nhold_end\nfb_pub' "$(<"${fb_ord}")" \
     "_reconcile_queue_p2p_sync fallback waited on GCM_P2P_SYNC_LOCK"
 printf 'PASS: _reconcile_queue_p2p_sync fallback serializes on sync lock.\n'
 
+# 24. Lock path defaults derive from GCM_RUN_DIR when lock env vars are unset.
+rd_cfg="${tmp_dir}/rd_cfg"
+rd_st="${tmp_dir}/rd_st"
+rd_run="${tmp_dir}/rd_run"
+_setup_p2p_delta_env "${rd_cfg}" "${rd_st}" "${rd_run}"
+
+env -u GCM_RECONCILE_LOCK -u GCM_APPS_LOCK -u GCM_P2P_SYNC_LOCK \
+    bash -c '
+    set -euo pipefail
+    IFS=$'\''\n\t'\''
+    repo="$1"
+    export GCM_CONFIG_DIR="$2" GCM_STATE_DIR="$3" GCM_RUN_DIR="$4"
+    export GCM_APPS_RUN_DIR="$4/apps" GCM_DRY_RUN=0
+    source "${repo}/lib/common.sh"
+    source "${repo}/lib/config.sh"
+    source "${repo}/lib/reconciler.sh"
+    [[ "${GCM_RECONCILE_LOCK}" == "${GCM_RUN_DIR}/reconcile.lock" ]]
+    [[ "${GCM_P2P_SYNC_LOCK}" == "${GCM_RUN_DIR}/p2p_sync.lock" ]]
+    config_load "${GCM_CONFIG_DIR}"
+    _reconcile_delta_sync_wg_p2p() {
+        local -n _r="$7"
+        _r=0
+    }
+    _app_reconcile_active() { return 0; }
+    _wg_link_exists() { return 0; }
+    fw_resolve_api_ips() { printf "203.0.113.10\n"; }
+    ws_myip() { printf "198.51.100.77\n"; }
+    p2p_publish_endpoint() { return 0; }
+    _reconcile_delta_p2p_and_apps "ws_p2p_only" "${GCM_CONFIG_DIR}" \
+        "${GCM_STATE_DIR}" "" "" 0 "" "" 0 ""
+    _reconcile_queue_p2p_sync "" "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
+        "${GCM_RUN_DIR}/peers.json" 1
+' _ "${REPO_ROOT}" "${rd_cfg}" "${rd_st}" "${rd_run}" >/dev/null 2>&1
+[[ -e "${rd_run}/apps.lock" && -e "${rd_run}/p2p_sync.lock" ]] ||
+    die "expected apps.lock and p2p_sync.lock under GCM_RUN_DIR"
+printf 'PASS: lock defaults derive from GCM_RUN_DIR when unset.\n'
+
 printf 'All test_reconcile_lock_contention.sh tests passed.\n'

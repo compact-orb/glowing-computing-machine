@@ -71,7 +71,8 @@ _p2p_sync_apps_root_nft() {
         source "${GCM_LIB_DIR}/apps_nft.sh"
     fi
     if ((use_lock == 1)); then
-        with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" \
+        local apps_lock="${GCM_APPS_LOCK:-${GCM_RUN_DIR:-/run/gcm}/apps.lock}"
+        with_flock "${apps_lock}" \
             _app_sync_root_nft "${cfg_dir}"
     else
         _app_sync_root_nft "${cfg_dir}"
@@ -372,9 +373,10 @@ _p2p_cmd_unregister() {
         return 0
     fi
     require_commands curl jq ip nft openssl flock
-    local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
-    local apps_lock="${GCM_APPS_LOCK:-/run/gcm/apps.lock}"
-    local sync_lock="${GCM_P2P_SYNC_LOCK:-/run/gcm/p2p_sync.lock}"
+    local run_dir="${GCM_RUN_DIR:-/run/gcm}"
+    local rec_lock="${GCM_RECONCILE_LOCK:-${run_dir}/reconcile.lock}"
+    local apps_lock="${GCM_APPS_LOCK:-${run_dir}/apps.lock}"
+    local sync_lock="${GCM_P2P_SYNC_LOCK:-${run_dir}/p2p_sync.lock}"
     with_flock "${rec_lock}" \
         with_flock "${GCM_STATE_DIR}/state.lock" \
         with_flock "${apps_lock}" \
@@ -426,7 +428,8 @@ _p2p_cmd_rotate_port() {
         return 0
     fi
     require_commands curl jq openssl wg ip flock
-    local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
+    local run_dir="${GCM_RUN_DIR:-/run/gcm}"
+    local rec_lock="${GCM_RECONCILE_LOCK:-${run_dir}/reconcile.lock}"
     local -A rot_res=()
     with_flock "${rec_lock}" \
         with_flock "${GCM_STATE_DIR}/state.lock" \

@@ -42,7 +42,8 @@ if [[ -z "${_GCM_RECONCILE_STATE_LOADED:-}" ]]; then
     source "${GCM_LIB_DIR}/reconcile_state.sh"
 fi
 
-readonly GCM_RECONCILE_LOCK="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
+: "${GCM_RECONCILE_LOCK:=${GCM_RUN_DIR:-/run/gcm}/reconcile.lock}"
+readonly GCM_RECONCILE_LOCK
 readonly -a _GCM_RECONCILE_FP_DOMAINS=(wg_peers dns_guard dns_apply apps_nft)
 _GCM_RECONCILE_P2P_INIT_PID=""
 
@@ -445,7 +446,8 @@ _reconcile_delta_p2p_and_apps() {
     if declare -F _app_reconcile_active >/dev/null 2>&1 ||
         { [[ "${mode}" == "full_tunnel" ]] &&
             declare -F _app_sync_root_nft >/dev/null 2>&1; }; then
-        with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" \
+        local apps_lock="${GCM_APPS_LOCK:-${GCM_RUN_DIR:-/run/gcm}/apps.lock}"
+        with_flock "${apps_lock}" \
             _reconcile_delta_apps_locked \
             "${mode}" "${cfg_dir}" "${restart_list_var}"
     fi

@@ -57,7 +57,7 @@ _app_restart_one() {
     local name="$1"
     local st_file="${GCM_APPS_RUN_DIR}/${name}.json"
     local pending_file="${GCM_APPS_RUN_DIR}/${name}.pending"
-    local apps_lock="${GCM_APPS_LOCK:-/run/gcm/apps.lock}"
+    local apps_lock="${GCM_APPS_LOCK:-${GCM_RUN_DIR:-/run/gcm}/apps.lock}"
 
     if ((${GCM_DRY_RUN:-0} == 1)); then
         [[ -r "${st_file}" ]] || return 0
@@ -333,7 +333,8 @@ gcm_cmd_app() {
             return 0
         fi
         (($# == 1)) || die "Usage: gcm app down <name>"
-        with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" _app_down "$1"
+        local apps_lock="${GCM_APPS_LOCK:-${GCM_RUN_DIR:-/run/gcm}/apps.lock}"
+        with_flock "${apps_lock}" _app_down "$1"
         ;;
     login)
         (($# >= 1)) || die \

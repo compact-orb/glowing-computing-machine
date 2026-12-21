@@ -42,7 +42,8 @@ if [[ -z "${_GCM_P2P_API_LOADED:-}" ]]; then
     source "${GCM_LIB_DIR}/p2p_api.sh"
 fi
 
-readonly GCM_P2P_SYNC_LOCK="${GCM_P2P_SYNC_LOCK:-/run/gcm/p2p_sync.lock}"
+: "${GCM_P2P_SYNC_LOCK:=${GCM_RUN_DIR:-/run/gcm}/p2p_sync.lock}"
+readonly GCM_P2P_SYNC_LOCK
 
 _p2p_port_from_peers() {
     local peers_f="${1:-}"
@@ -254,7 +255,8 @@ _p2p_sync_endpoint_deferred() {
 
     ((GCM_DRY_RUN == 1)) && return 0
 
-    local sync_lock="${GCM_P2P_SYNC_LOCK:-/run/gcm/p2p_sync.lock}"
+    local run_dir="${GCM_RUN_DIR:-/run/gcm}"
+    local sync_lock="${GCM_P2P_SYNC_LOCK:-${run_dir}/p2p_sync.lock}"
     if ((force_refresh == 0)); then
         with_flock --busy-msg \
             "P2P endpoint sync already in progress; skipping." \
