@@ -2,45 +2,12 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
-REPO_ROOT="${_gcm_self%/*/*}"
-unset _gcm_self
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 
-# shellcheck source=../lib/common.sh
-source "${REPO_ROOT}/lib/common.sh"
-gcm_init_traps
-
-tmp_dir=""
-gcm_mktemp_dir tmp_dir
+test_init_sandbox
 
 MAKE_BIN="$(command -v make)"
-
-_assert_eq() {
-    local expected="$1" actual="$2" label="$3"
-    if [[ "${expected}" != "${actual}" ]]; then
-        printf 'FAIL [%s]: expected=%q actual=%q\n' \
-            "${label}" "${expected}" "${actual}" >&2
-        exit 1
-    fi
-}
-
-_assert_contains() {
-    local haystack="$1" needle="$2" label="$3"
-    if [[ "${haystack}" != *"${needle}"* ]]; then
-        printf 'FAIL [%s]: missing substring %q in %q\n' \
-            "${label}" "${needle}" "${haystack}" >&2
-        exit 1
-    fi
-}
-
-_assert_not_contains() {
-    local haystack="$1" needle="$2" label="$3"
-    if [[ "${haystack}" == *"${needle}"* ]]; then
-        printf 'FAIL [%s]: unexpected substring %q\n' \
-            "${label}" "${needle}" >&2
-        exit 1
-    fi
-}
 
 _assert_mode() {
     local path="$1" expected="$2" label="$3"
@@ -122,6 +89,10 @@ done
 _assert_mode "${destdir}${libdir}/p2p_sync.sh" "644" "lib/p2p_sync.sh"
 _assert_mode "${destdir}${libdir}/p2p_lifecycle.sh" "644" \
     "lib/p2p_lifecycle.sh"
+_assert_missing "${destdir}${libdir}/test_helpers.sh" \
+    "test_helpers.sh not installed into LIBDIR"
+_assert_missing "${destdir}${libdir}/test_stubs.sh" \
+    "test_stubs.sh not installed into LIBDIR"
 _assert_mode "${destdir}${sysctl_confdir}/90-gcm.conf" "644" "sysctl conf"
 _assert_mode \
     "${destdir}${nm_confdir}/90-glowing-computing-machine.conf" \

@@ -2,120 +2,29 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
-REPO_ROOT="${_gcm_self%/*/*}"
-unset _gcm_self
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
+# shellcheck source=./test_stubs.sh
+source "${REPO_ROOT}/tests/test_stubs.sh"
 
-missing_tools=()
-for cmd in jq openssl; do
-    if ! command -v "${cmd}" >/dev/null 2>&1; then
-        missing_tools+=("${cmd}")
-    fi
-done
-if ((${#missing_tools[@]} > 0)); then
-    printf 'SKIP: test_unbound_dns.sh requires: %s\n' \
-        "${missing_tools[*]}" >&2
-    exit 77
-fi
+test_require_tools jq openssl
 
-# shellcheck source=../lib/common.sh
-source "${REPO_ROOT}/lib/common.sh"
-gcm_init_traps
+test_init_sandbox
 
-tmp_dir=""
-gcm_mktemp_dir tmp_dir
-
-stub_bin="${tmp_dir}/bin"
-cfg_dir="${tmp_dir}/etc-gcm"
-run_dir="${tmp_dir}/run-gcm"
 sync_run="${tmp_dir}/run-sync"
 sync_state="${tmp_dir}/state-sync"
-mock_state="${tmp_dir}/mock-state"
-call_log="${tmp_dir}/calls.log"
-create_directory "${stub_bin}" "${cfg_dir}" "${run_dir}" \
-    "${sync_run}" "${sync_state}" "${mock_state}"
+create_directory "${sync_run}" "${sync_state}"
 
-export GCM_CONFIG_DIR="${cfg_dir}"
-export GCM_RUN_DIR="${run_dir}"
 export GCM_UNBOUND_CONF="${run_dir}/unbound.conf"
 export GCM_UPLINK_LINKS_FILE="${run_dir}/uplink_dns_links"
-export GCM_DRY_RUN=0
 export GCM_SKIP_RESOLVECTL=0
-export GCM_FORCE_REFRESH=0
-export MOCK_CALL_LOG="${call_log}"
-export MOCK_STATE_DIR="${mock_state}"
 
-cat >"${stub_bin}/systemctl" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-printf 'systemctl %s\n' "$*" >>"${MOCK_CALL_LOG}"
-case "${1:-}" in
-is-active)
-    unit="${3:-${2:-}}"
-    [[ -f "${MOCK_STATE_DIR}/active_${unit}" ]]
-    exit $?
-    ;;
-show)
-    if [[ "${2:-}" == "--property=InvocationID" &&
-        "${3:-}" == "--value" ]]; then
-        if [[ -f "${MOCK_STATE_DIR}/resolved_invocation_fail" ]]; then
-            exit 1
-        fi
-        if [[ -f "${MOCK_STATE_DIR}/resolved_invocation_id" ]]; then
-            cat "${MOCK_STATE_DIR}/resolved_invocation_id"
-        else
-            printf 'inv-default-1\n'
-        fi
-        exit 0
-    fi
-    ;;
-start | reload-or-restart)
-    unit="${2:-}"
-    : >"${MOCK_STATE_DIR}/active_${unit}"
-    exit 0
-    ;;
-esac
-exit 0
-EOF
+stub_systemctl
+stub_noop_log resolvectl
+stub_ss
+stub_unbound_checkconf
 
-cat >"${stub_bin}/resolvectl" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-printf 'resolvectl %s\n' "$*" >>"${MOCK_CALL_LOG}"
-exit 0
-EOF
-
-cat >"${stub_bin}/ss" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-count=0
-if [[ -f "${MOCK_STATE_DIR}/ss_count" ]]; then
-    count="$(<"${MOCK_STATE_DIR}/ss_count")"
-fi
-count=$((count + 1))
-printf '%s\n' "${count}" >"${MOCK_STATE_DIR}/ss_count"
-printf 'ss %d\n' "${count}" >>"${MOCK_CALL_LOG}"
-mode="match"
-if [[ -f "${MOCK_STATE_DIR}/ss_mode" ]]; then
-    mode="$(<"${MOCK_STATE_DIR}/ss_mode")"
-fi
-case "${mode}" in
-match)
-    printf 'UNCONN 0 0 127.0.53.1:53 0.0.0.0:*\n'
-    ;;
-retry2)
-    if ((count >= 2)); then
-        printf 'UNCONN 0 0 127.0.53.1:53 0.0.0.0:*\n'
-    fi
-    ;;
-never)
-    printf 'UNCONN 0 0 127.0.0.53:53 0.0.0.0:*\n'
-    ;;
-esac
-exit 0
-EOF
-
-cat >"${stub_bin}/ip" <<'EOF'
+stub_write ip <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "${1:-}" == "-o" && "${2:-}" == "link" ]]; then
@@ -126,53 +35,12 @@ fi
 exit 0
 EOF
 
-cat >"${stub_bin}/unbound-checkconf" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-printf 'unbound-checkconf %s\n' "$*" >>"${MOCK_CALL_LOG}"
-if [[ -f "${MOCK_STATE_DIR}/checkconf_fail" ]]; then
-    exit 1
-fi
-exit 0
-EOF
-
-chmod 0755 "${stub_bin}/systemctl" "${stub_bin}/resolvectl" \
-    "${stub_bin}/ss" "${stub_bin}/ip" "${stub_bin}/unbound-checkconf"
 export PATH="${stub_bin}:${PATH}"
 
 # shellcheck source=../lib/config.sh
 source "${REPO_ROOT}/lib/config.sh"
 # shellcheck source=../lib/unbound_dns.sh
 source "${REPO_ROOT}/lib/unbound_dns.sh"
-
-_assert_eq() {
-    local expected="$1" actual="$2" label="$3"
-    if [[ "${expected}" != "${actual}" ]]; then
-        printf 'FAIL [%s]: expected=%q actual=%q\n' \
-            "${label}" "${expected}" "${actual}" >&2
-        exit 1
-    fi
-}
-
-_assert_contains() {
-    local haystack="$1" needle="$2" label="$3"
-    if [[ "${haystack}" != *"${needle}"* ]]; then
-        printf 'FAIL [%s]: missing %q\n' "${label}" "${needle}" >&2
-        exit 1
-    fi
-}
-
-_assert_not_contains() {
-    local haystack="$1" needle="$2" label="$3"
-    if [[ "${haystack}" == *"${needle}"* ]]; then
-        printf 'FAIL [%s]: unexpected %q\n' "${label}" "${needle}" >&2
-        exit 1
-    fi
-}
-
-_reset_log() {
-    : >"${call_log}"
-}
 
 # === Test 1: find_peers_json honors GCM_SYNC_RUN_DIR / GCM_SYNC_STATE_DIR ===
 GCM_SYNC_RUN_DIR="${sync_run}" GCM_SYNC_STATE_DIR="${sync_state}"

@@ -2,27 +2,17 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
-REPO_ROOT="${_gcm_self%/*/*}"
-unset _gcm_self
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
+# shellcheck source=./test_stubs.sh
+source "${REPO_ROOT}/tests/test_stubs.sh"
 
-# shellcheck source=../lib/common.sh
-source "${REPO_ROOT}/lib/common.sh"
-gcm_init_traps
-
-tmp_dir=""
-gcm_mktemp_dir tmp_dir
-
-stub_bin="${tmp_dir}/bin"
-mock_state="${tmp_dir}/state"
-call_log="${tmp_dir}/ip_calls.log"
-create_directory "${stub_bin}" "${mock_state}"
+test_init_sandbox
 
 export MOCK_IP_LOG="${call_log}"
 export MOCK_IP_STATE="${mock_state}"
-export GCM_DRY_RUN=0
 
-cat >"${stub_bin}/ip" <<'EOF'
+stub_write ip <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -103,20 +93,10 @@ fi
 exit 1
 EOF
 
-chmod 0755 "${stub_bin}/ip"
 export PATH="${stub_bin}:${PATH}"
 
 # shellcheck source=../lib/routing_fw.sh
 source "${REPO_ROOT}/lib/routing_fw.sh"
-
-_assert_eq() {
-    local expected="$1" actual="$2" label="$3"
-    if [[ "${expected}" != "${actual}" ]]; then
-        printf 'FAIL [%s]: expected=%s actual=%s\n' \
-            "${label}" "${expected}" "${actual}" >&2
-        exit 1
-    fi
-}
 
 _assert_le() {
     local bound="$1" actual="$2" label="$3"

@@ -2,9 +2,11 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
-REPO_ROOT="${_gcm_self%/*/*}"
-unset _gcm_self
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
+
+test_require_tools awk base64 curl flock jq openssl python3
+
 # shellcheck source=../lib/common.sh
 source "${REPO_ROOT}/lib/common.sh"
 # shellcheck source=../lib/config.sh
@@ -17,29 +19,6 @@ source "${REPO_ROOT}/lib/routing_fw.sh"
 source "${REPO_ROOT}/lib/apps_pf.sh"
 
 gcm_init_traps
-
-missing_tools=()
-for cmd in awk base64 curl flock jq openssl python3; do
-    if ! command -v "${cmd}" >/dev/null 2>&1; then
-        missing_tools+=("${cmd}")
-    fi
-done
-if ((${#missing_tools[@]} > 0)); then
-    printf 'SKIP: unit_hashed_cidr.sh requires: %s\n' \
-        "${missing_tools[*]}" >&2
-    exit 77
-fi
-
-_assert_eq() {
-    local expected="$1"
-    local actual="$2"
-    local label="$3"
-    if [[ "${expected}" != "${actual}" ]]; then
-        printf 'FAIL [%s]: expected=%q actual=%q\n' \
-            "${label}" "${expected}" "${actual}" >&2
-        exit 1
-    fi
-}
 
 _assert_fails() {
     local label="$1"

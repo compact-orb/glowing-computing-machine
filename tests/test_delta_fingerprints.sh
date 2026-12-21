@@ -2,171 +2,41 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
-REPO_ROOT="${_gcm_self%/*/*}"
-unset _gcm_self
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
+# shellcheck source=./test_stubs.sh
+source "${REPO_ROOT}/tests/test_stubs.sh"
 
-missing_tools=()
-for cmd in jq openssl python3; do
-    if ! command -v "${cmd}" >/dev/null 2>&1; then
-        missing_tools+=("${cmd}")
-    fi
-done
-if ((${#missing_tools[@]} > 0)); then
-    printf 'SKIP: test_delta_fingerprints.sh requires: %s\n' \
-        "${missing_tools[*]}" >&2
-    exit 77
-fi
+test_require_tools jq openssl python3
 
 REAL_JQ="$(command -v jq)"
 REAL_REALPATH="$(command -v realpath)"
 REAL_CMP="$(command -v cmp)"
 REAL_AWK="$(command -v awk)"
 
-# shellcheck source=../lib/common.sh
-source "${REPO_ROOT}/lib/common.sh"
-gcm_init_traps
+test_init_sandbox
 
-tmp_dir=""
-gcm_mktemp_dir tmp_dir
-
-stub_bin="${tmp_dir}/bin"
-cfg_dir="${tmp_dir}/etc-gcm"
-state_dir="${tmp_dir}/var-gcm"
-run_dir="${tmp_dir}/run-gcm"
 apps_dir="${run_dir}/apps"
-call_log="${tmp_dir}/calls.log"
-state_mock="${tmp_dir}/mock-state"
-create_directory "${stub_bin}" "${cfg_dir}" "${state_dir}" \
-    "${run_dir}" "${apps_dir}" "${state_mock}"
+state_mock="${mock_state}"
+create_directory "${apps_dir}"
 
-export GCM_CONFIG_DIR="${cfg_dir}"
-export GCM_STATE_DIR="${state_dir}"
-export GCM_RUN_DIR="${run_dir}"
 export GCM_APPS_RUN_DIR="${apps_dir}"
 export GCM_RECONCILE_LOCK="${run_dir}/reconcile.lock"
 export GCM_APPS_LOCK="${run_dir}/apps.lock"
 export GCM_UNBOUND_CONF="${run_dir}/unbound.conf"
 export GCM_UPLINK_LINKS_FILE="${run_dir}/uplink_dns_links"
-export GCM_DRY_RUN=0
-export GCM_FORCE_REFRESH=0
-export MOCK_CALL_LOG="${call_log}"
-export MOCK_STATE_DIR="${state_mock}"
 export REAL_JQ REAL_REALPATH REAL_CMP REAL_AWK
 
-cat >"${stub_bin}/wg" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-printf 'wg %s\n' "$*" >>"${MOCK_CALL_LOG}"
-case "${1:-}" in
-pubkey)
-    printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n'
-    ;;
-show)
-    case "${3:-}" in
-    peers)
-        if [[ -f "${MOCK_STATE_DIR}/wg_peers_live" ]]; then
-            cat "${MOCK_STATE_DIR}/wg_peers_live"
-        fi
-        ;;
-    latest-handshakes)
-        if [[ -f "${MOCK_STATE_DIR}/wg_hs_seq" ]]; then
-            idx=0
-            if [[ -f "${MOCK_STATE_DIR}/wg_hs_idx" ]]; then
-                idx="$(<"${MOCK_STATE_DIR}/wg_hs_idx")"
-            fi
-            idx=$((idx + 1))
-            printf '%s\n' "${idx}" >"${MOCK_STATE_DIR}/wg_hs_idx"
-            line="$(sed -n "${idx}p" "${MOCK_STATE_DIR}/wg_hs_seq")"
-            if [[ -n "${line}" ]]; then
-                printf '%b\n' "${line}"
-            fi
-        else
-            now="$(date +%s)"
-            printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\t%s\n' \
-                "$((now - 5))"
-        fi
-        ;;
-    esac
-    ;;
-setconf | syncconf)
-    printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\n' \
-        >"${MOCK_STATE_DIR}/wg_peers_live"
-    ;;
-esac
-EOF
+stub_wg
+stub_nft reconcile
+stub_noop_log resolvectl sysctl sync
+stub_systemctl unbound
+stub_ss --no-log
+stub_unbound_checkconf --no-log
+stub_passthrough_log cmp "${REAL_CMP}"
+stub_passthrough_log awk "${REAL_AWK}"
 
-cat >"${stub_bin}/nft" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == "list" && "${2:-}" == "table" ]]; then
-    tbl="${3:-}"
-    if [[ "${tbl}" == "inet gcm" ]]; then
-        [[ -f "${MOCK_STATE_DIR}/nft_gcm" ]]
-        exit $?
-    elif [[ "${tbl}" == "inet gcm_apps" ]]; then
-        [[ -f "${MOCK_STATE_DIR}/nft_gcm_apps" ]]
-        exit $?
-    fi
-    exit 1
-elif [[ "${1:-}" == "delete" && "${2:-}" == "table" ]]; then
-    tbl="${3:-}"
-    printf 'nft delete %s\n' "${tbl}" >>"${MOCK_CALL_LOG}"
-    [[ "${tbl}" == "inet gcm" ]] && rm -f "${MOCK_STATE_DIR}/nft_gcm"
-    [[ "${tbl}" == "inet gcm_apps" ]] &&
-        rm -f "${MOCK_STATE_DIR}/nft_gcm_apps"
-    exit 0
-elif [[ "${1:-}" == "-f" && "${2:-}" == "-" ]]; then
-    body="$(cat)"
-    if [[ "${body}" == *"flush chain inet gcm dns_guard"* ]]; then
-        printf 'nft_dns_guard_flush\n' >>"${MOCK_CALL_LOG}"
-        : >"${MOCK_STATE_DIR}/nft_gcm"
-    elif [[ "${body}" == *"inet gcm_apps"* ]]; then
-        printf 'nft_apps_flush\n' >>"${MOCK_CALL_LOG}"
-        printf '%s\n' "${body}" >"${MOCK_STATE_DIR}/nft_apps_last"
-        : >"${MOCK_STATE_DIR}/nft_gcm_apps"
-    else
-        printf 'nft_other\n' >>"${MOCK_CALL_LOG}"
-    fi
-    exit 0
-fi
-printf 'nft %s\n' "$*" >>"${MOCK_CALL_LOG}"
-EOF
-
-cat >"${stub_bin}/resolvectl" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-printf 'resolvectl %s\n' "$*" >>"${MOCK_CALL_LOG}"
-EOF
-
-cat >"${stub_bin}/systemctl" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == "is-active" ]]; then
-    [[ -f "${MOCK_STATE_DIR}/unbound_active" ]]
-    exit $?
-fi
-if [[ "${1:-}" == "show" && "${2:-}" == "--property=InvocationID" &&
-    "${3:-}" == "--value" ]]; then
-    if [[ -f "${MOCK_STATE_DIR}/resolved_invocation_fail" ]]; then
-        exit 1
-    fi
-    if [[ -f "${MOCK_STATE_DIR}/resolved_invocation_id" ]]; then
-        cat "${MOCK_STATE_DIR}/resolved_invocation_id"
-    else
-        printf 'inv-default-1\n'
-    fi
-    exit 0
-fi
-printf 'systemctl %s\n' "$*" >>"${MOCK_CALL_LOG}"
-if [[ "${1:-}" == "start" || "${1:-}" == "reload-or-restart" ]]; then
-    : >"${MOCK_STATE_DIR}/unbound_active"
-elif [[ "${1:-}" == "stop" ]]; then
-    rm -f "${MOCK_STATE_DIR}/unbound_active"
-fi
-EOF
-
-cat >"${stub_bin}/ip" <<'EOF'
+stub_write ip <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "${1:-}" == "-o" && "${2:-}" == "link" && "${3:-}" == "show" ]]; then
@@ -262,7 +132,7 @@ fi
 printf 'ip %s\n' "$*" >>"${MOCK_CALL_LOG}"
 EOF
 
-cat >"${stub_bin}/nsenter" <<'EOF'
+stub_write nsenter <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 while (($# > 0)); do
@@ -275,44 +145,7 @@ done
 exec "$@"
 EOF
 
-cat >"${stub_bin}/ss" <<'EOF'
-#!/usr/bin/env bash
-printf 'UNCONN 0 0 127.0.53.1:53 0.0.0.0:*\n'
-EOF
-
-cat >"${stub_bin}/sysctl" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-printf 'sysctl %s\n' "$*" >>"${MOCK_CALL_LOG}"
-exit 0
-EOF
-
-cat >"${stub_bin}/cmp" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-printf 'cmp %s\n' "$*" >>"${MOCK_CALL_LOG}"
-exec "${REAL_CMP}" "$@"
-EOF
-
-cat >"${stub_bin}/awk" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-printf 'awk %s\n' "$*" >>"${MOCK_CALL_LOG}"
-exec "${REAL_AWK}" "$@"
-EOF
-
-cat >"${stub_bin}/unbound-checkconf" <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-
-cat >"${stub_bin}/sync" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-printf 'sync %s\n' "$*" >>"${MOCK_CALL_LOG}"
-EOF
-
-cat >"${stub_bin}/jq" <<'EOF'
+stub_write jq <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 is_app_call=0
@@ -339,22 +172,12 @@ fi
 exec "${REAL_JQ}" "$@"
 EOF
 
-chmod 0755 "${stub_bin}/"*
 export PATH="${stub_bin}:${PATH}"
 
 # shellcheck source=../lib/config.sh
 source "${REPO_ROOT}/lib/config.sh"
 # shellcheck source=../lib/netns_wg.sh
 source "${REPO_ROOT}/lib/netns_wg.sh"
-
-_assert_eq() {
-    local expected="$1" actual="$2" label="$3"
-    if [[ "${expected}" != "${actual}" ]]; then
-        printf 'FAIL [%s]: expected=%s actual=%s\n' \
-            "${label}" "${expected}" "${actual}" >&2
-        exit 1
-    fi
-}
 
 _assert_gt() {
     local threshold="$1" actual="$2" label="$3"
@@ -372,10 +195,6 @@ _count_calls() {
         return 0
     fi
     grep -cE "${pattern}" "${call_log}" || true
-}
-
-_reset_log() {
-    : >"${call_log}"
 }
 
 # === Test 1: write_file_atomic skips sync under /run, keeps sync elsewhere ===

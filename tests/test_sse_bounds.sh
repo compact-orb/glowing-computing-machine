@@ -2,61 +2,26 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
-REPO_ROOT="${_gcm_self%/*/*}"
-unset _gcm_self
-# shellcheck source=../lib/common.sh
-source "${REPO_ROOT}/lib/common.sh"
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 
-gcm_init_traps
+test_require_tools curl jq openssl python3
 
-missing_tools=()
-for cmd in curl jq openssl python3; do
-    if ! command -v "${cmd}" >/dev/null 2>&1; then
-        missing_tools+=("${cmd}")
-    fi
-done
-if ((${#missing_tools[@]} > 0)); then
-    printf 'SKIP: test_sse_bounds.sh requires: %s\n' \
-        "${missing_tools[*]}" >&2
-    exit 77
-fi
+test_init_sandbox
 
-tmp_dir=""
-gcm_mktemp_dir tmp_dir
+# shellcheck disable=SC2034
 mock_pid=""
 sync_pid=""
-
-_cleanup_procs() {
-    if [[ -n "${sync_pid}" ]]; then
-        kill "${sync_pid}" 2>/dev/null || true
-        wait "${sync_pid}" 2>/dev/null || true
-    fi
-    if [[ -n "${mock_pid}" ]]; then
-        kill "${mock_pid}" 2>/dev/null || true
-        wait "${mock_pid}" 2>/dev/null || true
-    fi
-}
 gcm_push_trap "_cleanup_procs"
-
-_assert_eq() {
-    local expected="$1" actual="$2" label="$3"
-    if [[ "${expected}" != "${actual}" ]]; then
-        printf 'FAIL [%s]: expected=%s actual=%s\n' \
-            "${label}" "${expected}" "${actual}" >&2
-        exit 1
-    fi
-}
 
 _read_vmhwm_kb() {
     local pid="$1"
     awk '/^VmHWM:/ { print $2 }' "/proc/${pid}/status" 2>/dev/null || printf '0'
 }
 
-cfg_dir="${tmp_dir}/etc-gcm"
 sync_state="${tmp_dir}/var-sync"
 sync_run="${tmp_dir}/run-sync"
-create_directory "${cfg_dir}" "${sync_state}" "${sync_run}"
+create_directory "${sync_state}" "${sync_run}"
 set_permissions 0750 "${cfg_dir}" "${sync_state}" "${sync_run}"
 
 own_pub="$(openssl rand -base64 32)"

@@ -2,87 +2,30 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
-REPO_ROOT="${_gcm_self%/*/*}"
-unset _gcm_self
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
+# shellcheck source=./test_stubs.sh
+source "${REPO_ROOT}/tests/test_stubs.sh"
 
-# shellcheck source=../lib/common.sh
-source "${REPO_ROOT}/lib/common.sh"
-gcm_init_traps
+test_require_tools jq
 
-real_jq="$(command -v jq || true)"
-if [[ -z "${real_jq}" ]]; then
-    printf 'SKIP: test_status_doctor_jq.sh requires: jq\n' >&2
-    exit 77
-fi
+real_jq="$(command -v jq)"
 
-tmp_dir=""
-gcm_mktemp_dir tmp_dir
+test_init_sandbox
 
-stub_bin="${tmp_dir}/bin"
 jq_log="${tmp_dir}/jq_calls.log"
-create_directory "${stub_bin}"
-
-export REAL_JQ="${real_jq}"
 export MOCK_JQ_LOG="${jq_log}"
 export GCM_DRY_RUN=1
 export GCM_SKIP_RESOLVECTL=0
-export GCM_CONFIG_DIR="${tmp_dir}/cfg"
-export GCM_STATE_DIR="${tmp_dir}/state"
-create_directory "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}"
 
-cat >"${stub_bin}/jq" <<'EOF'
-#!/usr/bin/env bash
-printf 'jq\n' >>"${MOCK_JQ_LOG}"
-exec "${REAL_JQ}" "$@"
-EOF
-
-cat >"${stub_bin}/ip" <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-
-cat >"${stub_bin}/nft" <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-
-cat >"${stub_bin}/resolvectl" <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-
-cat >"${stub_bin}/awg" <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-
-chmod 0755 "${stub_bin}/jq" "${stub_bin}/ip" "${stub_bin}/nft" \
-    "${stub_bin}/resolvectl" "${stub_bin}/awg"
+stub_passthrough_log jq "${real_jq}" MOCK_JQ_LOG name
+stub_noop ip nft resolvectl awg
 export PATH="${stub_bin}:${PATH}"
 
 # shellcheck source=../lib/config.sh
 source "${REPO_ROOT}/lib/config.sh"
 # shellcheck source=../lib/status_doctor.sh
 source "${REPO_ROOT}/lib/status_doctor.sh"
-
-_assert_eq() {
-    local expected="$1" actual="$2" label="$3"
-    if [[ "${expected}" != "${actual}" ]]; then
-        printf 'FAIL [%s]: expected=%s actual=%s\n' \
-            "${label}" "${expected}" "${actual}" >&2
-        exit 1
-    fi
-}
-
-_assert_contains() {
-    local haystack="$1" needle="$2" label="$3"
-    if [[ "${haystack}" != *"${needle}"* ]]; then
-        printf 'FAIL [%s]: missing substring %q\n' \
-            "${label}" "${needle}" >&2
-        exit 1
-    fi
-}
 
 _reset_jq_count() {
     : >"${jq_log}"

@@ -2,23 +2,17 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-_gcm_self="$(realpath "${BASH_SOURCE[0]}")"
-REPO_ROOT="${_gcm_self%/*/*}"
-unset _gcm_self
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 
-# shellcheck source=../lib/common.sh
-source "${REPO_ROOT}/lib/common.sh"
+test_init_sandbox
+
 # shellcheck source=../lib/config.sh
 source "${REPO_ROOT}/lib/config.sh"
 # shellcheck source=../lib/netns_wg.sh
 source "${REPO_ROOT}/lib/netns_wg.sh"
 # shellcheck source=../lib/windscribe_api.sh
 source "${REPO_ROOT}/lib/windscribe_api.sh"
-
-gcm_init_traps
-
-tmp_dir=""
-gcm_mktemp_dir tmp_dir
 
 fork_flag="${tmp_dir}/fork_detected"
 PARENT_PID="${BASHPID}"
@@ -36,15 +30,6 @@ ipv4_host_mask() {
     fi
     _HM_CALLS=$((_HM_CALLS + 1))
     _orig_ipv4_host_mask "$@"
-}
-
-_assert_eq() {
-    local expected="$1" actual="$2" label="$3"
-    if [[ "${expected}" != "${actual}" ]]; then
-        printf 'FAIL [%s]: expected=%s actual=%s\n' \
-            "${label}" "${expected}" "${actual}" >&2
-        exit 1
-    fi
 }
 
 _assert_no_fork() {
