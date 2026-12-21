@@ -222,8 +222,7 @@ EOF
 # shellcheck disable=SC2034
 P2P_SUBNET="198.18.0.0/16"
 _reset_log
-_app_apply_ns_nft "ns_app_web" "0x51811" 1 "169.254.240.5" \
-    "169.254.240.6" "8080,8443" "100.64.0.2"
+_app_apply_ns_nft "ns_app_web" 1 "169.254.240.5" "8080,8443" "100.64.0.2"
 ns_nft_body="$(<"${nft_ns_batch}")"
 log_body="$(<"${call_log}")"
 _assert_contains "${log_body}" "nsenter ${netns_run}/ns_app_web nft -f -" \
@@ -240,8 +239,7 @@ _assert_contains "${ns_nft_body}" \
     'ip saddr 169.254.240.5 tcp dport { 8080,8443 } counter accept' \
     "apply_ns_nft allows local ports"
 
-_app_apply_ns_nft "ns_app_web" "0x51811" 0 "169.254.240.5" \
-    "169.254.240.6" "" "100.64.0.2"
+_app_apply_ns_nft "ns_app_web" 0 "169.254.240.5" "" "100.64.0.2"
 ns_nft_body="$(<"${nft_ns_batch}")"
 _assert_not_contains "${ns_nft_body}" "ip saddr 198.18.0.0/16" \
     "apply_ns_nft omits p2p rule when allow_p2p=0"
