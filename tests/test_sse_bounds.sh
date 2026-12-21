@@ -180,6 +180,7 @@ exec {burst_fd}<&-
 wait "${burst_pid}" 2>/dev/null || true
 
 _assert_eq "14" "${burst_rev}" "burst test processed all back-to-back events"
+_assert_eq "2" "${burst_delay}" "burst test resets delay to 2 on HTTP 200"
 _assert_eq "14" "$(jq -r '.revision' "${burst_run}/peers.json")" \
     "burst test persisted final snapshot rev=14"
 _assert_eq "198.51.100.14" \
@@ -209,7 +210,9 @@ mkfifo --mode=0600 "${ovf_raw}" "${ovf_fold}" "${ovf_fifo}"
     _p_stop() {
         local _p
         for _p in "${_p_src}" "${_p_fold}" "${_p_awk}"; do
-            [[ -n "${_p}" ]] && kill "${_p}" 2>/dev/null || true
+            if [[ -n "${_p}" ]]; then
+                kill "${_p}" 2>/dev/null || true
+            fi
         done
     }
     trap '_p_stop; wait 2>/dev/null || true; exit 143' TERM
@@ -248,6 +251,7 @@ _p2p_sync_consume_stream "${ovf_fd}" "${ovf_hdr}" "req-ovf-line" \
 exec {ovf_fd}<&-
 wait "${ovf_pipe_pid}" 2>/dev/null || true
 
+_assert_eq "0" "${ovf_rev}" "newline-free overflow leaves last_rev unchanged"
 _assert_eq "16" "${ovf_delay}" "newline-free overflow restores prev delay"
 grep -Fq "SSE line exceeded 262160 bytes (id=req-ovf-line)" "${ovf_log}" ||
     die "Expected newline-free line cap warning: $(<"${ovf_log}")"

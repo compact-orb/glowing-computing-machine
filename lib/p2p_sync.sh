@@ -423,6 +423,14 @@ _p2p_sync_apply_snapshot() {
     fi
 }
 
+readonly _P2P_JQ_CHUNK_MAWK='
+. as $s | ($s | length) as $n |
+if $n <= 1000 then "E" + $s
+else range(0; $n; 1000) as $i |
+    (if $i + 1000 < $n then "C" else "E" end) + $s[$i:$i+1000]
+end
+'
+
 readonly _P2P_AWK_SSE_FRAME='
 function parse_http_code(    line, parts, code) {
     code = 0
@@ -450,14 +458,30 @@ BEGIN {
     ev_data = ""
     ev_len = 0
     seq = 0
+    raw_line = ""
 }
 {
-    if (length($0) > max_line) {
+    if (chunked) {
+        tag = substr($0, 1, 1)
+        raw_line = raw_line substr($0, 2)
+        if (tag == "C") {
+            if (length(raw_line) > max_line) {
+                print "OVERFLOW_LINE"
+                fflush()
+                exit 0
+            }
+            next
+        }
+        line = raw_line
+        raw_line = ""
+    } else {
+        line = $0
+    }
+    if (length(line) > max_line) {
         print "OVERFLOW_LINE"
         fflush()
         exit 0
     }
-    line = $0
     sub(/\r$/, "", line)
     if (!got_ok) {
         if (http_code < 200) {
@@ -647,12 +671,14 @@ p2p_sync_loop() {
     local max_sse_line=$((max_sse_bytes + 16))
     local fold_width=$((max_sse_line + 1))
     local awk_bin="awk"
+    local awk_chunked=0
     local -a awk_opts=()
     if [[ "$(awk -W version 2>&1 || true)" == mawk* ]]; then
         if command -v gawk >/dev/null 2>&1; then
             awk_bin="gawk"
         else
             awk_opts=(-W interactive)
+            awk_chunked=1
         fi
     fi
     local -a base_cfg=()
@@ -667,7 +693,7 @@ p2p_sync_loop() {
 
     while true; do
         local tmp_dir tmp_trap="" pipe_trap="" fifo raw_fifo fold_fifo
-        local hdr_file req_id
+        local chunk_fifo="" hdr_file req_id
         gcm_mktemp_dir tmp_dir tmp_trap
         fifo="${tmp_dir}/sse.fifo"
         raw_fifo="${tmp_dir}/raw.fifo"
@@ -675,6 +701,10 @@ p2p_sync_loop() {
         hdr_file="${tmp_dir}/sse.hdr"
         generate_uuid req_id
         mkfifo --mode=0600 "${fifo}" "${raw_fifo}" "${fold_fifo}"
+        if ((awk_chunked == 1)); then
+            chunk_fifo="${tmp_dir}/chunk.fifo"
+            mkfifo --mode=0600 "${chunk_fifo}"
+        fi
 
         local -a curl_cfg=("${base_cfg[@]}")
         curl_append_config_entry curl_cfg header "X-Request-Id: ${req_id}"
@@ -687,11 +717,15 @@ p2p_sync_loop() {
         (
             _p_curl=""
             _p_fold=""
+            _p_jq=""
             _p_awk=""
             _p_stop() {
                 local _pid
-                for _pid in "${_p_curl}" "${_p_fold}" "${_p_awk}"; do
-                    [[ -n "${_pid}" ]] && kill "${_pid}" 2>/dev/null || true
+                for _pid in "${_p_curl}" "${_p_fold}" "${_p_jq}" \
+                    "${_p_awk}"; do
+                    if [[ -n "${_pid}" ]]; then
+                        kill "${_pid}" 2>/dev/null || true
+                    fi
                 done
             }
             trap '_p_stop; wait 2>/dev/null || true; exit 143' TERM
@@ -712,17 +746,29 @@ p2p_sync_loop() {
             LC_ALL=C stdbuf -oL fold -b -w "${fold_width}" \
                 <"${raw_fifo}" >"${fold_fifo}" &
             _p_fold="$!"
+            _p_awk_in="${fold_fifo}"
+            if ((awk_chunked == 1)); then
+                jq -R -r --unbuffered "${_P2P_JQ_CHUNK_MAWK}" \
+                    <"${fold_fifo}" >"${chunk_fifo}" &
+                _p_jq="$!"
+                _p_awk_in="${chunk_fifo}"
+            fi
             LC_ALL=C "${awk_bin}" "${awk_opts[@]}" \
+                -v chunked="${awk_chunked}" \
                 -v hdr_file="${hdr_file}" \
                 -v tmp_dir="${tmp_dir}" \
                 -v max_bytes="${max_sse_bytes}" \
                 -v max_line="${max_sse_line}" \
-                "${_P2P_AWK_SSE_FRAME}" <"${fold_fifo}" >"${fifo}" &
+                "${_P2P_AWK_SSE_FRAME}" <"${_p_awk_in}" >"${fifo}" &
             _p_awk="$!"
 
             wait "${_p_awk}" 2>/dev/null || true
             _p_stop
-            wait "${_p_curl}" "${_p_fold}" 2>/dev/null || true
+            _waits=("${_p_curl}" "${_p_fold}")
+            if [[ -n "${_p_jq}" ]]; then
+                _waits+=("${_p_jq}")
+            fi
+            wait "${_waits[@]}" 2>/dev/null || true
         ) &
         pipe_pid="$!"
         [[ "${pipe_pid}" =~ ^[0-9]+$ ]] ||
