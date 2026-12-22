@@ -155,11 +155,19 @@ if [[ "$(awk -W version 2>&1 || true)" == mawk* ]]; then
         sse_awk_chunked=1
     fi
 fi
+sse_fold_bin="fold"
+if command -v gnufold >/dev/null 2>&1; then
+    sse_fold_bin="gnufold"
+fi
+sse_stdbuf_bin="stdbuf"
+if command -v gnustdbuf >/dev/null 2>&1; then
+    sse_stdbuf_bin="gnustdbuf"
+fi
 
 _sse_run_framer() {
     local _rf_hdr="$1" _rf_work="$2"
     if ((sse_awk_chunked == 1)); then
-        LC_ALL=C stdbuf -oL fold -b -w 262161 |
+        LC_ALL=C "${sse_stdbuf_bin}" -oL "${sse_fold_bin}" -b -w 262161 |
             jq -R -r --unbuffered "${_P2P_JQ_CHUNK_MAWK}" |
             LC_ALL=C "${sse_awk_bin}" "${sse_awk_opts[@]}" \
                 -v chunked=1 \
@@ -169,7 +177,7 @@ _sse_run_framer() {
                 -v max_line=262160 \
                 "${_P2P_AWK_SSE_FRAME}"
     else
-        LC_ALL=C stdbuf -oL fold -b -w 262161 |
+        LC_ALL=C "${sse_stdbuf_bin}" -oL "${sse_fold_bin}" -b -w 262161 |
             LC_ALL=C "${sse_awk_bin}" "${sse_awk_opts[@]}" \
                 -v chunked=0 \
                 -v hdr_file="${_rf_hdr}" \
@@ -380,11 +388,13 @@ PY
             source "$1"
             hdr="$2"; work="$3"; st="$4"; rn="$5"; sse_in="$6"; pub="$7"
             awk_bin="$8"; awk_chunked="$9"
+            stdbuf_bin="${10}"; fold_bin="${11}"
             fifo="${work}/sse.fifo"
             mkfifo --mode=0600 "${fifo}"
             (
                 if ((awk_chunked == 1)); then
-                    LC_ALL=C stdbuf -oL fold -b -w 262161 <"${sse_in}" |
+                    LC_ALL=C "${stdbuf_bin}" -oL "${fold_bin}" -b -w 262161 \
+                        <"${sse_in}" |
                         jq -R -r --unbuffered "${_P2P_JQ_CHUNK_MAWK}" |
                         LC_ALL=C "${awk_bin}" -W interactive \
                             -v chunked=1 \
@@ -394,7 +404,8 @@ PY
                             -v max_line=262160 \
                             "${_P2P_AWK_SSE_FRAME}"
                 else
-                    LC_ALL=C stdbuf -oL fold -b -w 262161 <"${sse_in}" |
+                    LC_ALL=C "${stdbuf_bin}" -oL "${fold_bin}" -b -w 262161 \
+                        <"${sse_in}" |
                         LC_ALL=C "${awk_bin}" \
                             -v chunked=0 \
                             -v hdr_file="${hdr}" \
@@ -415,7 +426,8 @@ PY
             [[ "${last_rev}" == "42" ]]
         ' _ "${REPO_ROOT}/lib/p2p_sync.sh" "${st_hdr}" "${st_work}" \
         "${st_state}" "${st_run}" "${st_sse}" "${own_pub}" \
-        "${sse_awk_bin}" "${sse_awk_chunked}"; then
+        "${sse_awk_bin}" "${sse_awk_chunked}" \
+        "${sse_stdbuf_bin}" "${sse_fold_bin}"; then
         st_out="$(cat "${st_log}" 2>/dev/null || true)"
         die "strace 200-peer SSE framing check failed: ${st_out}"
     fi

@@ -670,6 +670,14 @@ p2p_sync_loop() {
     local max_sse_bytes=262144
     local max_sse_line=$((max_sse_bytes + 16))
     local fold_width=$((max_sse_line + 1))
+    local fold_bin="fold"
+    if command -v gnufold >/dev/null 2>&1; then
+        fold_bin="gnufold"
+    fi
+    local stdbuf_bin="stdbuf"
+    if command -v gnustdbuf >/dev/null 2>&1; then
+        stdbuf_bin="gnustdbuf"
+    fi
     local awk_bin="awk"
     local awk_chunked=0
     local -a awk_opts=()
@@ -719,7 +727,8 @@ p2p_sync_loop() {
                     --silent \
                     --speed-limit 1 \
                     --speed-time 45 |
-                    LC_ALL=C stdbuf -oL fold -b -w "${fold_width}" |
+                    LC_ALL=C "${stdbuf_bin}" -oL "${fold_bin}" -b \
+                        -w "${fold_width}" |
                     jq -R -r --unbuffered "${_P2P_JQ_CHUNK_MAWK}" |
                     LC_ALL=C "${awk_bin}" "${awk_opts[@]}" \
                         -v chunked=1 \
@@ -739,7 +748,8 @@ p2p_sync_loop() {
                     --silent \
                     --speed-limit 1 \
                     --speed-time 45 |
-                    LC_ALL=C stdbuf -oL fold -b -w "${fold_width}" |
+                    LC_ALL=C "${stdbuf_bin}" -oL "${fold_bin}" -b \
+                        -w "${fold_width}" |
                     LC_ALL=C "${awk_bin}" "${awk_opts[@]}" \
                         -v chunked=0 \
                         -v hdr_file="${hdr_file}" \
