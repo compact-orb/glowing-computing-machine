@@ -1438,41 +1438,180 @@ _assert_eq $'hold_start\nhold_end\nfb_pub' "$(<"${fb_ord}")" \
     "_reconcile_queue_p2p_sync fallback waited on GCM_P2P_SYNC_LOCK"
 printf 'PASS: _reconcile_queue_p2p_sync fallback serializes on sync lock.\n'
 
-# 24. Lock path defaults derive from GCM_RUN_DIR when lock env vars are unset.
+# 24. Lock and runtime path defaults derive from GCM_RUN_DIR across modules
+#     when individual override env vars are unset.
 rd_cfg="${tmp_dir}/rd_cfg"
 rd_st="${tmp_dir}/rd_st"
 rd_run="${tmp_dir}/rd_run"
+rd_log="${tmp_dir}/rd_locks.log"
 _setup_p2p_delta_env "${rd_cfg}" "${rd_st}" "${rd_run}"
 
 env -u GCM_RECONCILE_LOCK -u GCM_APPS_LOCK -u GCM_P2P_SYNC_LOCK \
+    -u GCM_APPS_RUN_DIR -u GCM_UNBOUND_CONF \
     bash -c '
     set -euo pipefail
     IFS=$'\''\n\t'\''
     repo="$1"
     export GCM_CONFIG_DIR="$2" GCM_STATE_DIR="$3" GCM_RUN_DIR="$4"
-    export GCM_APPS_RUN_DIR="$4/apps" GCM_DRY_RUN=0
+    export GCM_DRY_RUN=0
+    export GCM_NETNS_RUN_DIR="$4/netns" GCM_NETNS_ETC_DIR="$4/etc_netns"
+    lock_log="$5"
     source "${repo}/lib/common.sh"
     source "${repo}/lib/config.sh"
     source "${repo}/lib/reconciler.sh"
+    source "${repo}/lib/apps_pf.sh"
+    source "${repo}/lib/p2p_lifecycle.sh"
     [[ "${GCM_RECONCILE_LOCK}" == "${GCM_RUN_DIR}/reconcile.lock" ]]
     [[ "${GCM_P2P_SYNC_LOCK}" == "${GCM_RUN_DIR}/p2p_sync.lock" ]]
+    [[ "${GCM_APPS_RUN_DIR}" == "${GCM_RUN_DIR}/apps" ]]
+    [[ "${GCM_UNBOUND_CONF}" == "${GCM_RUN_DIR}/unbound.conf" ]]
     config_load "${GCM_CONFIG_DIR}"
     _reconcile_delta_sync_wg_p2p() {
         local -n _r="$7"
         _r=0
     }
+    fw_sync_dns_guard() { return 0; }
+    dns_apply() { return 0; }
     _app_reconcile_active() { return 0; }
+    _app_sync_root_nft() {
+        printf "sync_nft\n" >>"${lock_log}"
+    }
     _wg_link_exists() { return 0; }
     fw_resolve_api_ips() { printf "203.0.113.10\n"; }
     ws_myip() { printf "198.51.100.77\n"; }
     p2p_publish_endpoint() { return 0; }
-    _reconcile_delta_p2p_and_apps "ws_p2p_only" "${GCM_CONFIG_DIR}" \
+    create_directory "${GCM_RUN_DIR}/apps"
+    printf "{}\n" >"${GCM_RUN_DIR}/apps/demo.json"
+    printf "server:\n" >"${GCM_RUN_DIR}/unbound.conf"
+
+    # reconciler.sh + p2p_endpoint.sh
+    _reconcile_delta_p2p_and_apps "full_tunnel" "${GCM_CONFIG_DIR}" \
         "${GCM_STATE_DIR}" "" "" 0 "" "" 0 ""
     _reconcile_queue_p2p_sync "" "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
         "${GCM_RUN_DIR}/peers.json" 1
-' _ "${REPO_ROOT}" "${rd_cfg}" "${rd_st}" "${rd_run}" >/dev/null 2>&1
-[[ -e "${rd_run}/apps.lock" && -e "${rd_run}/p2p_sync.lock" ]] ||
-    die "expected apps.lock and p2p_sync.lock under GCM_RUN_DIR"
-printf 'PASS: lock defaults derive from GCM_RUN_DIR when unset.\n'
+
+    # p2p_lifecycle.sh: _p2p_sync_apps_root_nft + unregister + rotate-port
+    _p2p_sync_apps_root_nft "${GCM_CONFIG_DIR}" 1
+    require_root() { return 0; }
+    require_commands() { return 0; }
+    _p2p_unregister_impl() {
+        local u_conf=""
+        gcm_unbound_conf_path u_conf
+        force_remove "${u_conf}"
+    }
+    _p2p_cmd_unregister --local-only
+    [[ ! -e "${GCM_RUN_DIR}/unbound.conf" ]]
+    _p2p_rotate_port_local() {
+        local -n _out="$3"
+        _out=([new_port]="51821" [old_port]="51820" [p2p_up]="0")
+    }
+    _p2p_cmd_rotate_port
+
+    # apps_ops.sh + apps_lifecycle.sh (re-entrant _app_teardown_ns)
+    _run_ip() { return 0; }
+    _ns_exists() { return 1; }
+    printf "{\"name\":\"demo\"}\n" >"${GCM_RUN_DIR}/apps/demo.pending"
+    gcm_cmd_app down demo
+    [[ ! -e "${GCM_RUN_DIR}/apps/demo.pending" ]]
+    [[ ! -e "${GCM_RUN_DIR}/apps/demo.json" ]]
+' _ "${REPO_ROOT}" "${rd_cfg}" "${rd_st}" "${rd_run}" "${rd_log}" \
+    >/dev/null 2>&1
+[[ -e "${rd_run}/reconcile.lock" && -e "${rd_run}/apps.lock" &&
+    -e "${rd_run}/p2p_sync.lock" ]] ||
+    die "expected reconcile/apps/p2p_sync locks under GCM_RUN_DIR"
+_assert_eq "3" "$(grep -c '^sync_nft$' "${rd_log}")" \
+    "reconciler, p2p_lifecycle, and apps_ops synced apps under GCM_RUN_DIR"
+
+# Verify ws_auth.sh locks under GCM_RUN_DIR without sourcing reconciler.sh.
+rd_ws_run="${tmp_dir}/rd_ws_run"
+rd_ws_cfg="${tmp_dir}/rd_ws_cfg"
+rd_ws_st="${tmp_dir}/rd_ws_st"
+create_directory "${rd_ws_cfg}" "${rd_ws_st}" "${rd_ws_run}"
+env -u GCM_RECONCILE_LOCK -u GCM_APPS_LOCK -u GCM_P2P_SYNC_LOCK \
+    -u GCM_APPS_RUN_DIR -u GCM_UNBOUND_CONF \
+    bash -c '
+    set -euo pipefail
+    IFS=$'\''\n\t'\''
+    repo="$1"
+    export GCM_RUN_DIR="$2" GCM_DRY_RUN=0
+    cfg_d="$3" st_d="$4"
+    source "${repo}/lib/common.sh"
+    source "${repo}/lib/ws_auth.sh"
+    [[ -z "${_GCM_RECONCILE_LOADED:-}" ]]
+    require_root() { return 0; }
+    require_commands() { return 0; }
+    ws_login_interactive() {
+        [[ "$5" == "${GCM_RUN_DIR}/reconcile.lock" ]]
+    }
+    ws_logout_session() {
+        [[ -n "${_GCM_HELD_LOCKS[${GCM_RUN_DIR}/reconcile.lock]:-}" ]]
+    }
+    ws_cmd_login "usage" "desc" "${cfg_d}" "${st_d}" "${st_d}" "none"
+    ws_cmd_logout "usage" "desc" "${cfg_d}" "${st_d}"
+' _ "${REPO_ROOT}" "${rd_ws_run}" "${rd_ws_cfg}" "${rd_ws_st}" >/dev/null 2>&1
+[[ -e "${rd_ws_run}/reconcile.lock" ]] ||
+    die "ws_cmd_logout did not lock reconcile.lock under GCM_RUN_DIR"
+
+# Verify concurrent _app_up and _reconcile_delta_p2p_and_apps serialize on
+# ${GCM_RUN_DIR}/apps.lock when only GCM_RUN_DIR is set.
+rd_ser_run="${tmp_dir}/rd_ser_run"
+rd_ser_ord="${tmp_dir}/rd_ser.ord"
+rd_ser_rdy="${tmp_dir}/rd_ser.rdy"
+create_directory "${rd_ser_run}/apps"
+: >"${rd_ser_ord}"
+(
+    env -u GCM_APPS_LOCK -u GCM_APPS_RUN_DIR \
+        bash -c '
+        set -euo pipefail
+        IFS=$'\''\n\t'\''
+        repo="$1"
+        export GCM_RUN_DIR="$2" GCM_DRY_RUN=0
+        ord="$3" rdy="$4"
+        source "${repo}/lib/common.sh"
+        source "${repo}/lib/apps_lifecycle.sh"
+        apps_lock=""
+        gcm_apps_lock_path apps_lock
+        _hold() {
+            printf "app_hold_start\n" >>"${ord}"
+            : >"${rdy}"
+            sleep 0.4
+            printf "app_hold_end\n" >>"${ord}"
+        }
+        with_flock "${apps_lock}" _hold
+    ' _ "${REPO_ROOT}" "${rd_ser_run}" "${rd_ser_ord}" "${rd_ser_rdy}"
+) &
+p_rd_hold="$!"
+for ((_i = 0; _i < 50; _i++)); do
+    [[ -e "${rd_ser_rdy}" ]] && break
+    sleep 0.05
+done
+[[ -e "${rd_ser_rdy}" ]] || die "rd_ser holder did not acquire apps.lock"
+
+env -u GCM_RECONCILE_LOCK -u GCM_APPS_LOCK -u GCM_P2P_SYNC_LOCK \
+    -u GCM_APPS_RUN_DIR -u GCM_UNBOUND_CONF \
+    bash -c '
+    set -euo pipefail
+    IFS=$'\''\n\t'\''
+    repo="$1"
+    export GCM_CONFIG_DIR="$2" GCM_STATE_DIR="$3" GCM_RUN_DIR="$4"
+    export GCM_DRY_RUN=0
+    ord="$5"
+    source "${repo}/lib/common.sh"
+    source "${repo}/lib/config.sh"
+    source "${repo}/lib/reconciler.sh"
+    config_load "${GCM_CONFIG_DIR}"
+    _reconcile_delta_sync_wg_p2p() {
+        local -n _r="$7"
+        _r=0
+    }
+    _app_reconcile_active() { printf "delta_apps\n" >>"${ord}"; }
+    _reconcile_delta_p2p_and_apps "ws_p2p_only" "${GCM_CONFIG_DIR}" \
+        "${GCM_STATE_DIR}" "" "" 0 "" "" 0 ""
+' _ "${REPO_ROOT}" "${rd_cfg}" "${rd_st}" "${rd_ser_run}" "${rd_ser_ord}" \
+    >/dev/null 2>&1
+wait "${p_rd_hold}"
+_assert_eq $'app_hold_start\napp_hold_end\ndelta_apps' "$(<"${rd_ser_ord}")" \
+    "apps_lifecycle and reconciler serialize on GCM_RUN_DIR/apps.lock"
+printf 'PASS: lock and runtime defaults derive from GCM_RUN_DIR.\n'
 
 printf 'All test_reconcile_lock_contention.sh tests passed.\n'

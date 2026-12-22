@@ -51,6 +51,15 @@ for raw_path in sys.argv[1:]:
             "# gcm-lint: long-line"
         ):
             errors.append(f"{p}:{idx}: line length {len(line)} > 80")
+        if (
+            p.parent.name in {"lib", "bin"}
+            and not line.lstrip().startswith("#")
+            and re.search(r"/run/gcm/[^\s'\"{}]*\.lock\b", line)
+        ):
+            errors.append(
+                f"{p}:{idx}: hardcoded /run/gcm/*.lock fallback; "
+                "use gcm_*_lock_path resolver"
+            )
 
     # Join backslash continuations for command flag order checks.
     logical = []
