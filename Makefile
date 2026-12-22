@@ -32,7 +32,10 @@ SHELL_TESTS := \
 	./tests/test_netns_wg_validation.sh \
 	./tests/test_p2p_lazy_dispatch.sh \
 	./tests/test_sse_bounds.sh \
-	./tests/test_lock_contention.sh \
+	./tests/test_auth_register_locks.sh \
+	./tests/test_app_up_locks.sh \
+	./tests/test_worker_cleanup_locks.sh \
+	./tests/test_logout_unregister_locks.sh \
 	./tests/test_reconcile_app_restart_locks.sh \
 	./tests/test_reconcile_p2p_sync_locks.sh \
 	./tests/test_reconcile_app_down_locks.sh \

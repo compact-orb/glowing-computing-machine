@@ -161,7 +161,7 @@ sqlite3 /var/lib/gcm-control/control.db ".backup '/var/backups/gcm-control.db'"
 
 ## Configuration Reference
 
-- `/etc/gcm/config.env` (`0640`): `ALLOW_LAN_BYPASS`, `HANDSHAKE_*`, `MARK_INET`, `MARK_P2P`, `P2P_DIRECT_WAN`, `P2P_SUBNET`, `TABLE_*`, `WS_AWG_I1..I5`, `WS_AWG_JC`, `WS_AWG_JMAX`, `WS_AWG_JMIN`, `WS_AWG_PRESET`, `WS_INET_ENABLED`, `WS_LOCATION`, `WS_P2P_ENABLED`, `WS_P2P_LOCATION`, `WS_PORT`, `WS_PROTOCOL` (`WS_LOCATION` / `WS_P2P_LOCATION` match `HOST`, `PING_IP`, `WG_IP`, `NICK`, `CITY`, `IATA`, or `CC`; internal DNS domain, DoT upstreams, and P2P listen port are pushed by `gcm-control`).
+- `/etc/gcm/config.env` (`0640`): `ALLOW_LAN_BYPASS`, `HANDSHAKE_STALE_SEC`, `HANDSHAKE_WAIT_SEC`, `MARK_INET`, `MARK_P2P`, `P2P_DIRECT_WAN`, `P2P_SUBNET`, `TABLE_INET`, `TABLE_P2P`, `WS_AWG_I1..I5`, `WS_AWG_JC`, `WS_AWG_JMAX`, `WS_AWG_JMIN`, `WS_AWG_PRESET`, `WS_INET_ENABLED`, `WS_LOCATION`, `WS_P2P_ENABLED`, `WS_P2P_LOCATION`, `WS_PORT`, `WS_PROTOCOL` (`WS_LOCATION` / `WS_P2P_LOCATION` match `HOST`, `PING_IP`, `WG_IP`, `NICK`, `CITY`, `IATA`, or `CC`; internal DNS domain, DoT upstreams, and P2P listen port are pushed by `gcm-control`).
 - `/etc/gcm/bootstrap.secret` and `/etc/gcm/control.secret` (`0600`): fixed client secret paths required by `gcm p2p register` / `gcm p2p sync` (copy from control server's `/etc/gcm-control/`).
 - `/etc/gcm/excludes.cidr` (`0640`): IPv4/IPv6 CIDRs routed through `main` (`pref 300/301`).
 - `/etc/gcm/apps.d/<name>.conf` (`0640`): `APP_SLOT`, `APP_ALLOW_P2P`, `APP_LOCAL_PORTS`, `WS_LOCATION`, `WS_PORT` (`WS_PROTOCOL` and `WS_AWG_*` are global-only).
