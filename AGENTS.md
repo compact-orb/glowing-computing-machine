@@ -86,6 +86,7 @@ Sibling checkouts may exist alongside this repo at `../<repo>`:
   ./tests/test_kv_map_and_p2p_sync.sh
   ./tests/test_interruptible_sleep.sh
   ./tests/test_module_loading.sh
+  ./tests/test_validate_jq_parity.sh
   ```
 - Full Linux test suite (requires `shellcheck`, `shfmt`, `g++`/`clang++`, `nlohmann-json`, SQLite, OpenSSL, and Boost):
   ```bash
