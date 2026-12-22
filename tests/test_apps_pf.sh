@@ -746,9 +746,16 @@ fi
 # Mismatched-token _app_up_cleanup must leave live namespace/state intact.
 (
     # shellcheck disable=SC2034
-    _GCM_APP_UP_CTX=([cfg_dir]="${cfg_dir}" [committed]=0 [name]="torrent"
-        [ns]="ns_app_torrent" [pending]="${apps_dir}/torrent.pending"
-        [restart]=0 [slot]="2" [token]="stale-tok")
+    declare -gA _GCM_APP_UP_CTX=(
+        [cfg_dir]="${cfg_dir}"
+        [committed]=0
+        [name]="torrent"
+        [ns]="ns_app_torrent"
+        [pending]="${apps_dir}/torrent.pending"
+        [restart]=0
+        [slot]="2"
+        [token]="stale-tok"
+    )
     _app_up_cleanup
 )
 if [[ ! -e "${apps_dir}/torrent.json" ||
