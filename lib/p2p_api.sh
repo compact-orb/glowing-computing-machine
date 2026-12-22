@@ -536,24 +536,20 @@ _p2p_register_parse_response() {
 }
 
 _p2p_unregister_remote() {
-    local cfg_dir="${1:?missing config dir}"
+    local control_url="${1:?missing control url}"
     local dev_label="${2:?missing device label}"
+    local ctrl_sec="${3:?missing control secret}"
+    local bearer_tok="${4:?missing bearer token}"
+    local runtime_mode="${5:-full_tunnel}"
 
-    if [[ -z "${CONTROL_URL}" || ! -r "${cfg_dir}/p2p.token" ]]; then
-        die "Missing CONTROL_URL or p2p.token;" \
-            "re-run with '--local-only' for offline cleanup."
-    fi
-    local ctrl_sec bearer_tok
-    _p2p_read_secret_file "${cfg_dir}/control.secret" ctrl_sec
-    _p2p_read_secret_file "${cfg_dir}/p2p.token" bearer_tok
     # shellcheck disable=SC2034
     local GCM_CURL_FORCE_IPV4=0
-    if [[ "$(gcm_runtime_mode)" == "direct_wan" ]]; then
+    if [[ "${runtime_mode}" == "direct_wan" ]]; then
         # shellcheck disable=SC2034
         GCM_CURL_FORCE_IPV4=1
     fi
 
-    local url="${CONTROL_URL%/}/v1/unregister"
+    local url="${control_url%/}/v1/unregister"
     local -A res=()
     if ! _p2p_post_json res "${url}" "${ctrl_sec}" "${bearer_tok}" '{}'; then
         die "POST ${url} failed; local credentials preserved." \

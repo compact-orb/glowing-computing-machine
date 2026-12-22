@@ -56,14 +56,18 @@ _app_login() {
 }
 
 _app_logout_impl() {
-    local name="$1" purge_keys="$2"
+    local name="$1" purge_keys="$2" tok_out="${3:-}"
     if [[ -e "${GCM_APPS_RUN_DIR}/${name}.json" ]] ||
         [[ -e "${GCM_APPS_RUN_DIR}/${name}.pending" ]] ||
         _ns_exists "ns_app_${name}"; then
         die "App '${name}' is still active; run 'gcm app down ${name}' first."
     fi
-    ws_logout_session "${GCM_CONFIG_DIR:-/etc/gcm}/apps.d/${name}" \
-        "${purge_keys}"
+    local captured_tok=""
+    _ws_logout_local_cleanup "${GCM_CONFIG_DIR:-/etc/gcm}/apps.d/${name}" \
+        "${purge_keys}" captured_tok
+    if [[ -n "${tok_out}" ]]; then
+        printf -v "${tok_out}" '%s' "${captured_tok}"
+    fi
 }
 
 _app_logout() {
@@ -86,10 +90,14 @@ _app_logout() {
         return 0
     fi
     require_commands curl jq nsenter
+    local app_dir="${GCM_CONFIG_DIR:-/etc/gcm}/apps.d/${name}"
+    local session_hash=""
     with_flock "${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}" \
         with_flock "${GCM_STATE_DIR:-/var/lib/gcm}/state.lock" \
         with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" \
-        _app_logout_impl "${name}" "${purge_keys}"
+        _app_logout_impl "${name}" "${purge_keys}" session_hash
+    _ws_logout_revoke_remote "${session_hash}"
+    log_info "Windscribe session cleared from ${app_dir}."
 }
 
 declare -gA _GCM_APP_UP_CTX=()

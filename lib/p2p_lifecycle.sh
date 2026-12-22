@@ -338,24 +338,91 @@ _p2p_unregister_local_teardown() {
     log_info "Cleaned local P2P state: ${cleaned[*]}"
 }
 
-_p2p_unregister_impl() {
-    local cfg_dir="$1"
-    local state_dir="$2"
-    local local_only="$3"
+_p2p_unregister_snapshot() {
+    local cfg_dir="${1:?missing config dir}"
+    local -n _pus_out="${2:?missing snapshot assoc var}"
+    _pus_out=()
 
     config_load "${cfg_dir}"
     config_load_p2p "${cfg_dir}"
     local dev_label="${P2P_DEVICE_ID:-<device_id>}"
+    if [[ -z "${CONTROL_URL}" || ! -r "${cfg_dir}/p2p.token" ]]; then
+        die "Missing CONTROL_URL or p2p.token;" \
+            "re-run with '--local-only' for offline cleanup."
+    fi
+    local ctrl_sec="" bearer_tok=""
+    _p2p_read_secret_file "${cfg_dir}/control.secret" ctrl_sec
+    _p2p_read_secret_file "${cfg_dir}/p2p.token" bearer_tok
 
-    if ((local_only == 0)); then
-        _p2p_unregister_remote "${cfg_dir}" "${dev_label}"
+    _pus_out["control_url"]="${CONTROL_URL}"
+    _pus_out["dev_label"]="${dev_label}"
+    _pus_out["ctrl_sec"]="${ctrl_sec}"
+    _pus_out["bearer_tok"]="${bearer_tok}"
+    _pus_out["runtime_mode"]="$(gcm_runtime_mode)"
+}
+
+_p2p_unregister_local_phase() {
+    local cfg_dir="${1:?missing config dir}"
+    local state_dir="${2:?missing state dir}"
+    local expected_tok="${3:-}"
+
+    config_load "${cfg_dir}"
+    config_load_p2p "${cfg_dir}"
+    if [[ -n "${expected_tok}" ]]; then
+        if [[ -e "${cfg_dir}/p2p.token" ]]; then
+            local current_tok=""
+            if [[ -r "${cfg_dir}/p2p.token" ]]; then
+                current_tok="$(<"${cfg_dir}/p2p.token")"
+                while [[ "${current_tok}" == *$'\r' ||
+                    "${current_tok}" == *$'\n' ]]; do
+                    current_tok="${current_tok%?}"
+                done
+            fi
+            if [[ "${current_tok}" != "${expected_tok}" ]]; then
+                die "P2P token changed during unregister (concurrent" \
+                    "registration); aborting local teardown."
+            fi
+        fi
     else
+        local dev_label="${P2P_DEVICE_ID:-<device_id>}"
         log_warn "Local-only unregister: remove '${dev_label}' on the" \
             "control server via 'sudo -u gcm-control gcm-control --db" \
             "/var/lib/gcm-control/control.db --remove ${dev_label}'."
     fi
-
     _p2p_unregister_local_teardown "${cfg_dir}" "${state_dir}"
+}
+
+_p2p_unregister_impl() {
+    local cfg_dir="$1"
+    local state_dir="$2"
+    local local_only="$3"
+    local rec_lock="${4:-}"
+    local st_lock="${5:-}"
+    local apps_lock="${6:-}"
+    local sync_lock="${7:-}"
+
+    local expected_tok=""
+    if ((local_only == 0)); then
+        local -A snap=()
+        local -a snap_locks=()
+        [[ -n "${st_lock}" ]] && snap_locks+=("${st_lock}")
+        [[ -n "${sync_lock}" ]] && snap_locks+=("${sync_lock}")
+        _ws_run_with_locks "${snap_locks[@]}" -- \
+            _p2p_unregister_snapshot "${cfg_dir}" snap
+        _p2p_unregister_remote "${snap["control_url"]}" \
+            "${snap["dev_label"]}" "${snap["ctrl_sec"]}" \
+            "${snap["bearer_tok"]}" "${snap["runtime_mode"]}"
+        expected_tok="${snap["bearer_tok"]}"
+    fi
+
+    local -a teardown_locks=()
+    [[ -n "${rec_lock}" ]] && teardown_locks+=("${rec_lock}")
+    [[ -n "${st_lock}" ]] && teardown_locks+=("${st_lock}")
+    [[ -n "${apps_lock}" ]] && teardown_locks+=("${apps_lock}")
+    [[ -n "${sync_lock}" ]] && teardown_locks+=("${sync_lock}")
+    _ws_run_with_locks "${teardown_locks[@]}" -- \
+        _p2p_unregister_local_phase "${cfg_dir}" "${state_dir}" \
+        "${expected_tok}"
 }
 
 _p2p_cmd_unregister() {
@@ -377,12 +444,9 @@ _p2p_cmd_unregister() {
     local rec_lock="${GCM_RECONCILE_LOCK:-${run_dir}/reconcile.lock}"
     local apps_lock="${GCM_APPS_LOCK:-${run_dir}/apps.lock}"
     local sync_lock="${GCM_P2P_SYNC_LOCK:-${run_dir}/p2p_sync.lock}"
-    with_flock "${rec_lock}" \
-        with_flock "${GCM_STATE_DIR}/state.lock" \
-        with_flock "${apps_lock}" \
-        with_flock "${sync_lock}" \
-        _p2p_unregister_impl "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
-        "${local_only}"
+    _p2p_unregister_impl "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
+        "${local_only}" "${rec_lock}" "${GCM_STATE_DIR}/state.lock" \
+        "${apps_lock}" "${sync_lock}"
 }
 
 _p2p_rotate_port_local() {
