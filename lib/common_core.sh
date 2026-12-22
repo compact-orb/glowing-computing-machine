@@ -14,6 +14,42 @@ _GCM_TRAP_SEQ=0
 _GCM_TRAP_OWNER_PID=""
 : "${GCM_RUN_DIR:=/run/gcm}"
 
+# === Runtime & Lock Path Resolvers ===
+
+_gcm_resolve_run_path() {
+    local _grp_override="${1:-}"
+    local _grp_subpath="${2:?missing subpath}"
+    local _grp_out_var="${3:-}"
+    local _grp_val="${_grp_override:-${GCM_RUN_DIR:-/run/gcm}/${_grp_subpath}}"
+    if [[ -n "${_grp_out_var}" ]]; then
+        local -n _grp_out="${_grp_out_var}"
+        # shellcheck disable=SC2034
+        _grp_out="${_grp_val}"
+    else
+        printf '%s\n' "${_grp_val}"
+    fi
+}
+
+gcm_apps_lock_path() {
+    _gcm_resolve_run_path "${GCM_APPS_LOCK:-}" "apps.lock" "${1:-}"
+}
+
+gcm_reconcile_lock_path() {
+    _gcm_resolve_run_path "${GCM_RECONCILE_LOCK:-}" "reconcile.lock" "${1:-}"
+}
+
+gcm_p2p_sync_lock_path() {
+    _gcm_resolve_run_path "${GCM_P2P_SYNC_LOCK:-}" "p2p_sync.lock" "${1:-}"
+}
+
+gcm_apps_run_dir_path() {
+    _gcm_resolve_run_path "${GCM_APPS_RUN_DIR:-}" "apps" "${1:-}"
+}
+
+gcm_unbound_conf_path() {
+    _gcm_resolve_run_path "${GCM_UNBOUND_CONF:-}" "unbound.conf" "${1:-}"
+}
+
 # === Logging ===
 
 log_info() {

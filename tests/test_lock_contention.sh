@@ -579,4 +579,112 @@ flock --nonblock "${ri_lock}" true ||
     die "reconcile.lock remained locked after _reconcile_init_impl error"
 printf 'PASS: early error in _reconcile_init_impl terminates p2p_init_pid.\n'
 
+# 25. Overriding GCM_RUN_DIR with GCM_APPS_LOCK/GCM_RECONCILE_LOCK unset routes
+#     all apps_lifecycle.sh and ws_auth.sh locks under GCM_RUN_DIR, preserves
+#     with_flock re-entrancy, and lets gcm_cmd_app down remove <name>.pending.
+rd_lc_cfg="${tmp_dir}/rd_lc_cfg"
+rd_lc_st="${tmp_dir}/rd_lc_st"
+rd_lc_run="${tmp_dir}/rd_lc_run"
+rd_lc_log="${tmp_dir}/rd_lc_locks.log"
+create_directory "${rd_lc_cfg}/apps.d/demo" "${rd_lc_st}" "${rd_lc_run}/apps"
+_setup_app_env "${rd_lc_cfg}" "demo" 1 "8081"
+: >"${rd_lc_log}"
+
+env -u GCM_APPS_LOCK -u GCM_RECONCILE_LOCK -u GCM_APPS_RUN_DIR \
+    bash -c '
+    set -euo pipefail
+    IFS=$'\''\n\t'\''
+    repo="$1" cfg_d="$2" st_d="$3" run_d="$4" log_f="$5"
+    export GCM_CONFIG_DIR="${cfg_d}" GCM_STATE_DIR="${st_d}"
+    export GCM_RUN_DIR="${run_d}" GCM_DRY_RUN=0
+    export GCM_NETNS_RUN_DIR="${run_d}/netns"
+    export GCM_NETNS_ETC_DIR="${run_d}/etc_netns"
+
+    source "${repo}/lib/common.sh"
+    source "${repo}/lib/config.sh"
+    source "${repo}/lib/ws_auth.sh"
+    source "${repo}/lib/apps_pf.sh"
+    gcm_init_traps
+
+    require_root() { return 0; }
+    require_commands() { return 0; }
+    _run_ip() { return 0; }
+    _ns_exists() { return 1; }
+    _app_sync_root_nft() { return 0; }
+
+    # Wrap with_flock to verify every lock path resolves under GCM_RUN_DIR
+    # and never touches /run/gcm/*.lock.
+    _orig_wf="$(declare -f with_flock)"
+    eval "${_orig_wf/with_flock/_real_with_flock}"
+    with_flock() {
+        local _p="$1"
+        if [[ "${_p}" != "${GCM_RUN_DIR}/"* &&
+            "${_p}" != "${GCM_STATE_DIR}/"* ]]; then
+            die "unexpected lock path outside GCM_RUN_DIR: ${_p}"
+        fi
+        printf "%s\n" "${_p}" >>"${log_f}"
+        _real_with_flock "$@"
+    }
+
+    # 1-2) ws_auth.sh: ws_cmd_login & ws_cmd_logout (without reconciler.sh).
+    ws_login_interactive() {
+        printf "login:%s\n" "$5" >>"${log_f}"
+    }
+    ws_logout_session() {
+        printf "logout:%s\n" \
+            "${_GCM_HELD_LOCKS[${GCM_RUN_DIR}/reconcile.lock]:-0}" >>"${log_f}"
+    }
+    ws_cmd_login "u" "d" "${cfg_d}" "${st_d}" "${st_d}" "none"
+    ws_cmd_logout "u" "d" "${cfg_d}" "${st_d}"
+
+    # 3) _app_login
+    _app_login demo
+
+    # 4) _app_logout
+    _app_logout demo
+
+    # 5) gcm_cmd_app down -> _app_down -> _app_teardown_ns re-entrancy +
+    #    <name>.pending cleanup.
+    printf "{\"name\":\"demo\"}\n" >"${GCM_APPS_RUN_DIR}/demo.json"
+    printf "{\"name\":\"demo\"}\n" >"${GCM_APPS_RUN_DIR}/demo.pending"
+    gcm_cmd_app down demo
+    [[ ! -e "${GCM_APPS_RUN_DIR}/demo.pending" ]] ||
+        die "gcm_cmd_app down left demo.pending behind"
+    [[ ! -e "${GCM_APPS_RUN_DIR}/demo.json" ]] ||
+        die "gcm_cmd_app down left demo.json behind"
+
+    # 6) _app_up_cleanup
+    printf "{\"name\":\"demo\"}\n" >"${GCM_APPS_RUN_DIR}/demo.pending"
+    _GCM_APP_UP_CTX=([cfg_dir]="${cfg_d}" [committed]=0 [name]="demo"
+        [ns]="ns_app_demo" [pending]="${GCM_APPS_RUN_DIR}/demo.pending"
+        [restart]=0 [slot]="1")
+    _app_up_cleanup
+    [[ ! -e "${GCM_APPS_RUN_DIR}/demo.pending" ]] ||
+        die "_app_up_cleanup left demo.pending behind"
+
+    # 7) _app_up (mocked provisioning/network)
+    ws_provision_fetch_tunnel() { return 0; }
+    ws_provision_parse_tunnel() {
+        local -n _p="$1"
+        _p=([dns]="10.255.255.1" [ep_ip]="198.51.100.1" [ep_port]="443"
+            [ip_v4]="100.64.0.2/32" [outer_mtu]="1420" [peer_key]="pk"
+            [psk]="psk")
+    }
+    _app_up_configure_net() { return 0; }
+    _app_up demo
+    [[ -r "${GCM_APPS_RUN_DIR}/demo.json" ]]
+    [[ ! -e "${GCM_APPS_RUN_DIR}/demo.pending" ]]
+' _ "${REPO_ROOT}" "${rd_lc_cfg}" "${rd_lc_st}" "${rd_lc_run}" "${rd_lc_log}" \
+    >/dev/null 2>&1
+
+grep -q "^login:${rd_lc_run}/reconcile.lock$" "${rd_lc_log}" ||
+    die "ws_cmd_login did not pass GCM_RUN_DIR/reconcile.lock"
+grep -q "^logout:1$" "${rd_lc_log}" ||
+    die "ws_cmd_logout did not hold GCM_RUN_DIR/reconcile.lock"
+grep -q "^login:${rd_lc_run}/apps.lock$" "${rd_lc_log}" ||
+    die "_app_login did not pass GCM_RUN_DIR/apps.lock"
+[[ -e "${rd_lc_run}/reconcile.lock" && -e "${rd_lc_run}/apps.lock" ]] ||
+    die "expected reconcile.lock and apps.lock under GCM_RUN_DIR"
+printf 'PASS: GCM_RUN_DIR routes app/auth locks and cleans .pending.\n'
+
 printf 'All test_lock_contention.sh tests passed.\n'
