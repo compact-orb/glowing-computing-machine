@@ -72,7 +72,10 @@ Sibling checkouts may exist alongside this repo at `../<repo>`:
   ./tests/test_p2p_lazy_dispatch.sh
   ./tests/test_sse_bounds.sh
   ./tests/test_lock_contention.sh
-  ./tests/test_reconcile_lock_contention.sh
+  ./tests/test_reconcile_app_restart_locks.sh
+  ./tests/test_reconcile_p2p_sync_locks.sh
+  ./tests/test_reconcile_app_down_locks.sh
+  ./tests/test_reconcile_p2p_cli_locks.sh
   ./tests/test_app_restart_batch.sh
   ./tests/test_common_core.sh
   ./tests/test_rule_del_batch.sh
