@@ -343,6 +343,9 @@ _p2p_sync_apply_snapshot() {
     fi
 }
 
+# mawk -W interactive caps interactive input buffer size and cannot safely
+# read long SSE lines directly. Split each line into 1000-byte C (continue)
+# and E (end) records so _P2P_AWK_SSE_FRAME can reassemble them incrementally.
 readonly _P2P_JQ_CHUNK_MAWK='
 . as $s | ($s | length) as $n |
 if $n <= 1000 then "E" + $s
@@ -574,6 +577,8 @@ _p2p_sse_detect_awk() {
     local _da_opts=""
     local _da_chunked=0
 
+    # Prefer gawk when awk is mawk; otherwise fall back to mawk -W interactive
+    # with 1000-byte chunking (or force chunked mode when _da_force=1).
     if ((_da_force == 1)); then
         _da_chunked=1
         if command -v mawk >/dev/null 2>&1; then
@@ -625,6 +630,10 @@ _p2p_sse_run_pipeline() {
     if [[ -n "${_sp_awk_opts_str}" ]]; then
         IFS=' ' read -r -a _sp_awk_opts <<<"${_sp_awk_opts_str}"
     fi
+    # Bound SSE memory: _sp_max_line adds +16 bytes of headroom for SSE field
+    # prefixes (e.g. "data: ") and CR, and _sp_fold_width adds +1 as an
+    # overflow sentinel so oversized lines wrap at _sp_max_line + 1 bytes and
+    # trigger OVERFLOW_LINE in awk.
     local _sp_max_line=$((_sp_max_bytes + 16))
     local _sp_fold_width=$((_sp_max_line + 1))
     # Prefer GNU coreutils where co-installed: Rust uutils fold (Ubuntu 26.04+)
@@ -642,6 +651,11 @@ _p2p_sse_run_pipeline() {
 
     local _sp_pid=""
     (
+        # Bounded streaming pipeline: LC_ALL=C stdbuf -oL fold caps each
+        # line at _sp_fold_width (_sp_max_line + 1) bytes so oversized lines
+        # trip OVERFLOW_LINE without unbounded buffering. When falling back
+        # to mawk -W interactive (_sp_chunked=1), jq splits lines into
+        # 1000-byte C/E records before _P2P_AWK_SSE_FRAME frames events.
         if ((_sp_chunked == 1)); then
             "${_sp_src_cmd[@]}" |
                 LC_ALL=C "${_sp_stdbuf_bin}" -oL \

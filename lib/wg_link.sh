@@ -485,6 +485,12 @@ wg_compute_inner_mtu() {
     printf '%d\n' "${mtu}"
 }
 
+# Prepended with _GCM_JQ_VALIDATE_DEFS (lib/validate.sh) at invocation to share
+# parse_subnet, valid_b64_key, parse_ipv4, ipv4_int, is_unicast, and valid_port
+# predicates. Those predicates use Oniguruma \A/\z anchors (not ^/$) so
+# embedded newlines cannot inject WireGuard config lines, and parse_subnet uses
+# pow(2; 32 - $pref) with floor for CIDR math (IEEE-754 doubles are exact for
+# 32-bit integers).
 readonly _WG_JQ_RENDER_PEERS='
 ($subnet | parse_subnet) as $sub |
 select($sub != null) |
@@ -569,6 +575,9 @@ wg_apply_peers() {
 
     local target_has_peers=0
     if [[ -n "${peers_json_file}" && -r "${peers_json_file}" ]]; then
+        # jq -r -e exits 0 only if at least one non-null/non-false peer block
+        # is emitted; use that exit status to set target_has_peers so we run
+        # wg syncconf when both current and target have peers, else setconf.
         if jq -r -e \
             --arg own_pub "${own_pub}" \
             --arg subnet "${P2P_SUBNET:-}" \

@@ -167,6 +167,9 @@ _unbound_render_conf() {
     fi
 
     if [[ -n "${peers_f}" && -r "${peers_f}" ]]; then
+        # Uses _GCM_JQ_VALIDATE_DEFS (lib/validate.sh) for valid_hostname_label
+        # and parse_ipv4; their Oniguruma \A/\z anchors (not ^/$) prevent
+        # newline injection into unbound.conf local-data directives.
         jq -r --arg dom "${domain}" "${_GCM_JQ_VALIDATE_DEFS}"'
             objects | .peers | arrays[] | objects |
             .device_id as $h |
