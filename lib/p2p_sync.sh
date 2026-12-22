@@ -82,84 +82,14 @@ _p2p_parse_req_id() {
     printf -v "${_pq_out}" '%s' "${_pq_rid:-${_pq_fb}}"
 }
 
-# DNS/IPv6 helpers mirror lib/validate.sh (is_valid_dns_domain,
-# ipv6_expand_bytes, is_valid_port) and lib/config.sh
-# (_validate_dns_upstream_entry); keep in sync when DNS rules change.
-readonly _P2P_JQ_VALIDATE_SNAPSHOT='
-    def parse_ipv4:
-        if (type == "string") and test(
-            "\\A(0|[1-9][0-9]{0,2})(\\.(0|[1-9][0-9]{0,2})){3}\\z"
-        ) then
-            (split(".") | map(tonumber)) as $o |
-            if ($o | all(. <= 255)) then $o else null end
-        else null end;
-    def ipv4_int:
-        (.[0] * 16777216) + (.[1] * 65536) + (.[2] * 256) + .[3];
-    def is_unicast:
-        .[0] != 0 and .[0] != 127 and .[0] < 224 and
-        ((.[0] == 169 and .[1] == 254) | not);
-    def valid_port:
-        if type == "number" then
-            (floor == .) and . >= 1 and . <= 65535
-        elif type == "string" then
-            test("\\A[0-9]+\\z") and
-            (sub("\\A0+"; "") |
-                length > 0 and length <= 5 and
-                (tonumber | . >= 1 and . <= 65535))
-        else false end;
-    def valid_dns_domain:
-        (type == "string") and
-        (length >= 1 and length <= 253) and
-        test(
-            "\\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?" +
-            "(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\\z"
-        ) and
-        (. != "local") and (endswith(".local") | not);
-    def valid_ipv6:
-        (type == "string") and (length > 0) and
-        (contains(":::") | not) and (contains(".") | not) and
-        (split("::") as $parts |
-            if ($parts | length) == 1 then
-                ($parts[0] | split(":")) as $g |
-                ($g | length) == 8 and
-                all($g[]; test("\\A[0-9a-fA-F]{1,4}\\z"))
-            elif ($parts | length) == 2 then
-                (if $parts[0] == "" then []
-                    else ($parts[0] | split(":")) end) as $lp |
-                (if $parts[1] == "" then []
-                    else ($parts[1] | split(":")) end) as $rp |
-                (($lp | length) + ($rp | length) <= 7) and
-                all($lp[]; test("\\A[0-9a-fA-F]{1,4}\\z")) and
-                all($rp[]; test("\\A[0-9a-fA-F]{1,4}\\z"))
-            else false end);
-    def valid_dns_upstream:
-        (type == "string") and (length > 0) and
-        (test("[\\s\"\\\\;]") | not) and
-        (index("#") as $hi |
-            if $hi == null then false
-            else
-                (.[0:$hi]) as $hp |
-                (.[$hi + 1:]) as $sni |
-                ($sni | ascii_downcase | valid_dns_domain) and
-                (($hp | index("@")) as $ai |
-                    if $ai == null then false
-                    else
-                        ($hp[0:$ai] | ltrimstr("[") | rtrimstr("]")) as $ip |
-                        ($hp[$ai + 1:]) as $port |
-                        ($port | valid_port) and
-                        (if ($ip | contains(":")) then ($ip | valid_ipv6)
-                            else (($ip | parse_ipv4) != null) end)
-                    end)
-            end);
+readonly _P2P_JQ_VALIDATE_SNAPSHOT="${_GCM_JQ_VALIDATE_DEFS}"'
     def valid_peer:
         type == "object" and
-        (.device_id | type == "string" and test(
-            "\\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\z"
-        )) and
-        (.wg_p2p_pubkey | type == "string" and test(
-            "\\A[A-Za-z0-9+/]{43}=\\z"
-        )) and
-        ((.assigned_ip | parse_ipv4) as $ai |
+        (.device_id | valid_hostname_label) and
+        (.wg_p2p_pubkey | valid_b64_key) and
+        ((if (.assigned_ip | type) == "string" then
+            (.assigned_ip | rtrimstr("/32"))
+        else null end | parse_ipv4) as $ai |
             $ai != null and
             ((($ai | ipv4_int) / $host_size) | floor) ==
             (($net_int / $host_size) | floor)) and
@@ -180,9 +110,7 @@ readonly _P2P_JQ_VALIDATE_SNAPSHOT='
         (.revision | tostring | test("\\A[0-9]+\\z")) and
         (.p2p_port == null or (
             (.p2p_port | type) == "number" and
-            (.p2p_port | floor) == .p2p_port and
-            .p2p_port >= 1 and
-            .p2p_port <= 65535
+            (.p2p_port | valid_port)
         )) and
         (.dns == null or (
             (.dns | type) == "object" and

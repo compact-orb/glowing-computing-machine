@@ -46,7 +46,8 @@ SHELL_TESTS := \
 	./tests/test_diagnostics_and_lint.sh \
 	./tests/test_kv_map_and_p2p_sync.sh \
 	./tests/test_interruptible_sleep.sh \
-	./tests/test_module_loading.sh
+	./tests/test_module_loading.sh \
+	./tests/test_validate_jq_parity.sh
 SYSTEMD_UNITS := \
 	systemd/gcm-app@.service \
 	systemd/gcm-boot-killswitch.service \

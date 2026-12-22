@@ -195,7 +195,9 @@ test_init_sandbox
     state_dir="${tmp_dir}/state"
     apps_dir="${tmp_dir}/apps"
     create_directory "${cfg_dir}" "${state_dir}" "${apps_dir}"
+    export GCM_RUN_DIR="${tmp_dir}/run"
     export GCM_APPS_RUN_DIR="${apps_dir}"
+    export GCM_APPS_LOCK="${tmp_dir}/apps.lock"
     printf '{"name":"demo"}\n' >"${apps_dir}/demo.json"
 
     trace_log="${tmp_dir}/trace.log"

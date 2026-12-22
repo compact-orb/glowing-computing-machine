@@ -485,40 +485,13 @@ wg_compute_inner_mtu() {
     printf '%d\n' "${mtu}"
 }
 
-# Mirrors ipv4_to_int, is_valid_port, is_valid_b64_key, and is_valid_cidr in
-# lib/validate.sh; keep in sync when validation rules change. Uses Oniguruma
-# \A/\z anchors (not ^/$) so embedded newlines cannot inject WireGuard config
-# lines, and pow(2; 32 - $pref) with floor instead of bitwise CIDR math (jq
-# has no bitwise ops; IEEE-754 doubles represent 32-bit integers exactly).
+# Prepended with _GCM_JQ_VALIDATE_DEFS (lib/validate.sh) at invocation to share
+# parse_subnet, valid_b64_key, parse_ipv4, ipv4_int, is_unicast, and valid_port
+# predicates. Those predicates use Oniguruma \A/\z anchors (not ^/$) so
+# embedded newlines cannot inject WireGuard config lines, and parse_subnet uses
+# pow(2; 32 - $pref) with floor for CIDR math (IEEE-754 doubles are exact for
+# 32-bit integers).
 readonly _WG_JQ_RENDER_PEERS='
-def ipv4_int:
-    if (type == "string") and
-        test("\\A(0|[1-9][0-9]{0,2})(\\.(0|[1-9][0-9]{0,2})){3}\\z") then
-        split(".") | map(tonumber) |
-        if all(.[]; . <= 255) then
-            ((.[0] * 256 + .[1]) * 256 + .[2]) * 256 + .[3]
-        else null end
-    else null end;
-
-def parse_subnet:
-    if (type == "string") and (test("[|\\r\\n]") | not) then
-        (if contains("/") then . else . + "/32" end) |
-        split("/") |
-        if length == 2 and (.[1] | test("\\A[0-9]+\\z")) then
-            (.[0] | ipv4_int) as $ip |
-            (.[1] | try tonumber catch -1) as $pref |
-            if $ip != null and $pref >= 0 and $pref <= 32 then
-                pow(2; 32 - $pref) as $div |
-                {div: $div, net: ($ip / $div | floor)}
-            else null end
-        else null end
-    else null end;
-
-def is_port:
-    (type == "string") and
-    test("\\A[0-9]+\\z") and
-    ((try tonumber catch 0) | . >= 1 and . <= 65535);
-
 ($subnet | parse_subnet) as $sub |
 select($sub != null) |
 objects | .peers | arrays | .[] | objects |
@@ -530,24 +503,28 @@ select(
 .assigned_ip as $aip_raw |
 (if (.endpoint_ip | type) == "string" then .endpoint_ip else "" end)
     as $ep_ip |
-(if (.endpoint_port | type) == "string" or
-    (.endpoint_port | type) == "number" then
-    (.endpoint_port | tostring)
-else "" end) as $ep_port |
-select([$pub, $aip_raw, $ep_ip, $ep_port] |
+.endpoint_port as $ep_port_val |
+(if ($ep_port_val | type) == "string" or
+    ($ep_port_val | type) == "number" then
+    ($ep_port_val | tostring)
+else "" end) as $ep_port_str |
+select([$pub, $aip_raw, $ep_ip, $ep_port_str] |
     any(.[]; test("[|\\r\\n]")) | not) |
-select($pub != "" and $pub != $own_pub and
-    ($pub | test("\\A[A-Za-z0-9+/]{43}=\\z"))) |
-(if ($aip_raw | contains("/")) then $aip_raw else $aip_raw + "/32" end)
-    as $aip |
-($aip | split("/")) as $aip_parts |
-select(($aip_parts | length) == 2 and $aip_parts[1] == "32") |
-($aip_parts[0] | ipv4_int) as $aip_int |
-select($aip_int != null and
-    (($aip_int / $sub.div | floor) == $sub.net)) |
-"\n[Peer]\nPublicKey = \($pub)\nAllowedIPs = \($aip)" +
-(if ($ep_ip | ipv4_int) != null and ($ep_port | is_port) then
-    "\nEndpoint = \($ep_ip):\($ep_port)\nPersistentKeepalive = 25"
+select($pub != $own_pub and ($pub | valid_b64_key)) |
+($aip_raw | rtrimstr("/32")) as $aip_bare |
+($aip_bare | parse_ipv4) as $aip_o |
+select($aip_o != null and
+    ((($aip_o | ipv4_int) / $sub.div | floor) == $sub.net)) |
+($ep_ip | parse_ipv4) as $ep_o |
+"\n[Peer]\nPublicKey = \($pub)\nAllowedIPs = \($aip_bare)/32" +
+(if $ep_o != null and ($ep_o | is_unicast) and
+    ($ep_port_val | valid_port) then
+    (if ($ep_port_val | type) == "number" then
+        ($ep_port_val | floor)
+    else
+        ($ep_port_val | sub("\\A0+"; "") | tonumber)
+    end) as $ep_port_norm |
+    "\nEndpoint = \($ep_ip):\($ep_port_norm)\nPersistentKeepalive = 25"
 else "" end)
 '
 
@@ -604,7 +581,7 @@ wg_apply_peers() {
         if jq -r -e \
             --arg own_pub "${own_pub}" \
             --arg subnet "${P2P_SUBNET:-}" \
-            "${_WG_JQ_RENDER_PEERS}" \
+            "${_GCM_JQ_VALIDATE_DEFS}${_WG_JQ_RENDER_PEERS}" \
             "${peers_json_file}" >>"${cfg_file}" 2>/dev/null; then
             target_has_peers=1
         fi
