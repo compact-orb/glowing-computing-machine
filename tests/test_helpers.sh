@@ -90,22 +90,26 @@ _reset_log() {
 }
 
 _cleanup_procs() {
+    local -a pids=()
     local pid=""
     if (($# > 0)); then
         for pid in "$@"; do
-            if [[ -n "${pid}" ]]; then
-                kill "${pid}" 2>/dev/null || true
-                wait "${pid}" 2>/dev/null || true
-            fi
+            [[ -n "${pid}" ]] && pids+=("${pid}")
         done
+    else
+        # shellcheck disable=SC2154
+        for pid in "${sync_pid:-}" "${mock_pid:-}"; do
+            [[ -n "${pid}" ]] && pids+=("${pid}")
+        done
+    fi
+    ((${#pids[@]} > 0)) || return 0
+    if declare -F gcm_terminate_pids >/dev/null 2>&1; then
+        gcm_terminate_pids "${pids[@]}"
         return 0
     fi
-    # shellcheck disable=SC2154
-    for pid in "${sync_pid:-}" "${mock_pid:-}"; do
-        if [[ -n "${pid}" ]]; then
-            kill "${pid}" 2>/dev/null || true
-            wait "${pid}" 2>/dev/null || true
-        fi
+    for pid in "${pids[@]}"; do
+        kill "${pid}" 2>/dev/null || true
+        wait "${pid}" 2>/dev/null || true
     done
 }
 

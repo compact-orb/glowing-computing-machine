@@ -383,7 +383,7 @@ _p2p_sync_reset_overflow() {
     _ro_ev_data_len=0
     _ro_delay_sec="${_ro_prev_delay}"
     if [[ -n "${_ro_pid}" ]]; then
-        kill "${_ro_pid}" 2>/dev/null || true
+        gcm_terminate_pids "${_ro_pid}"
     fi
 }
 
@@ -670,6 +670,14 @@ p2p_sync_loop() {
     local max_sse_bytes=262144
     local max_sse_line=$((max_sse_bytes + 16))
     local fold_width=$((max_sse_line + 1))
+    local fold_bin="fold"
+    if command -v gnufold >/dev/null 2>&1; then
+        fold_bin="gnufold"
+    fi
+    local stdbuf_bin="stdbuf"
+    if command -v gnustdbuf >/dev/null 2>&1; then
+        stdbuf_bin="gnustdbuf"
+    fi
     local awk_bin="awk"
     local awk_chunked=0
     local -a awk_opts=()
@@ -692,19 +700,12 @@ p2p_sync_loop() {
     curl_common_args extra_args "${events_url}"
 
     while true; do
-        local tmp_dir tmp_trap="" pipe_trap="" fifo raw_fifo fold_fifo
-        local chunk_fifo="" hdr_file req_id
+        local tmp_dir tmp_trap="" pipe_trap="" fifo hdr_file req_id
         gcm_mktemp_dir tmp_dir tmp_trap
         fifo="${tmp_dir}/sse.fifo"
-        raw_fifo="${tmp_dir}/raw.fifo"
-        fold_fifo="${tmp_dir}/fold.fifo"
         hdr_file="${tmp_dir}/sse.hdr"
         generate_uuid req_id
-        mkfifo --mode=0600 "${fifo}" "${raw_fifo}" "${fold_fifo}"
-        if ((awk_chunked == 1)); then
-            chunk_fifo="${tmp_dir}/chunk.fifo"
-            mkfifo --mode=0600 "${chunk_fifo}"
-        fi
+        mkfifo --mode=0600 "${fifo}"
 
         local -a curl_cfg=("${base_cfg[@]}")
         curl_append_config_entry curl_cfg header "X-Request-Id: ${req_id}"
@@ -715,67 +716,53 @@ p2p_sync_loop() {
 
         local pipe_pid=""
         (
-            _p_curl=""
-            _p_fold=""
-            _p_jq=""
-            _p_awk=""
-            _p_stop() {
-                local _pid
-                for _pid in "${_p_curl}" "${_p_fold}" "${_p_jq}" \
-                    "${_p_awk}"; do
-                    if [[ -n "${_pid}" ]]; then
-                        kill "${_pid}" 2>/dev/null || true
-                    fi
-                done
-            }
-            trap '_p_stop; wait 2>/dev/null || true; exit 143' TERM
-            trap '_p_stop; wait 2>/dev/null || true; exit 130' INT
-            trap '_p_stop' EXIT
-
-            curl \
-                --config <(printf '%s\n' "${curl_cfg[@]}") \
-                "${extra_args[@]}" \
-                --connect-timeout 15 \
-                --dump-header "${hdr_file}" \
-                --no-buffer \
-                --show-error \
-                --silent \
-                --speed-limit 1 \
-                --speed-time 45 >"${raw_fifo}" &
-            _p_curl="$!"
-            LC_ALL=C stdbuf -oL fold -b -w "${fold_width}" \
-                <"${raw_fifo}" >"${fold_fifo}" &
-            _p_fold="$!"
-            _p_awk_in="${fold_fifo}"
             if ((awk_chunked == 1)); then
-                jq -R -r --unbuffered "${_P2P_JQ_CHUNK_MAWK}" \
-                    <"${fold_fifo}" >"${chunk_fifo}" &
-                _p_jq="$!"
-                _p_awk_in="${chunk_fifo}"
+                curl \
+                    --config <(printf '%s\n' "${curl_cfg[@]}") \
+                    "${extra_args[@]}" \
+                    --connect-timeout 15 \
+                    --dump-header "${hdr_file}" \
+                    --no-buffer \
+                    --show-error \
+                    --silent \
+                    --speed-limit 1 \
+                    --speed-time 45 |
+                    LC_ALL=C "${stdbuf_bin}" -oL "${fold_bin}" -b \
+                        -w "${fold_width}" |
+                    jq -R -r --unbuffered "${_P2P_JQ_CHUNK_MAWK}" |
+                    LC_ALL=C "${awk_bin}" "${awk_opts[@]}" \
+                        -v chunked=1 \
+                        -v hdr_file="${hdr_file}" \
+                        -v tmp_dir="${tmp_dir}" \
+                        -v max_bytes="${max_sse_bytes}" \
+                        -v max_line="${max_sse_line}" \
+                        "${_P2P_AWK_SSE_FRAME}"
+            else
+                curl \
+                    --config <(printf '%s\n' "${curl_cfg[@]}") \
+                    "${extra_args[@]}" \
+                    --connect-timeout 15 \
+                    --dump-header "${hdr_file}" \
+                    --no-buffer \
+                    --show-error \
+                    --silent \
+                    --speed-limit 1 \
+                    --speed-time 45 |
+                    LC_ALL=C "${stdbuf_bin}" -oL "${fold_bin}" -b \
+                        -w "${fold_width}" |
+                    LC_ALL=C "${awk_bin}" "${awk_opts[@]}" \
+                        -v chunked=0 \
+                        -v hdr_file="${hdr_file}" \
+                        -v tmp_dir="${tmp_dir}" \
+                        -v max_bytes="${max_sse_bytes}" \
+                        -v max_line="${max_sse_line}" \
+                        "${_P2P_AWK_SSE_FRAME}"
             fi
-            LC_ALL=C "${awk_bin}" "${awk_opts[@]}" \
-                -v chunked="${awk_chunked}" \
-                -v hdr_file="${hdr_file}" \
-                -v tmp_dir="${tmp_dir}" \
-                -v max_bytes="${max_sse_bytes}" \
-                -v max_line="${max_sse_line}" \
-                "${_P2P_AWK_SSE_FRAME}" <"${_p_awk_in}" >"${fifo}" &
-            _p_awk="$!"
-
-            wait "${_p_awk}" 2>/dev/null || true
-            _p_stop
-            _waits=("${_p_curl}" "${_p_fold}")
-            if [[ -n "${_p_jq}" ]]; then
-                _waits+=("${_p_jq}")
-            fi
-            wait "${_waits[@]}" 2>/dev/null || true
-        ) &
+        ) >"${fifo}" &
         pipe_pid="$!"
         [[ "${pipe_pid}" =~ ^[0-9]+$ ]] ||
             die "Invalid SSE pipeline PID '${pipe_pid}'."
-        local pipe_cleanup="kill ${pipe_pid} 2>/dev/null || true; "
-        pipe_cleanup+="wait ${pipe_pid} 2>/dev/null || true"
-        gcm_push_trap "${pipe_cleanup}" pipe_trap
+        gcm_push_trap "gcm_terminate_pids ${pipe_pid}" pipe_trap
 
         local sse_fd err_body=""
         exec {sse_fd}<"${fifo}"
@@ -784,7 +771,7 @@ p2p_sync_loop() {
             "${run_dir}" "${max_sse_bytes}" "${tmp_dir}" \
             last_rev delay_sec err_body
         exec {sse_fd}<&-
-        wait "${pipe_pid}" 2>/dev/null || true
+        gcm_terminate_pids "${pipe_pid}"
         gcm_disarm_trap "${pipe_trap}"
 
         local disc_rc=0
