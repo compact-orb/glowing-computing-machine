@@ -83,7 +83,18 @@ _assert_eq "1" "$(jq -r '.peers | length' "${sync_run}/peers.json")" \
 
 # 2) Test bin/gcm p2p CLI surface and register validation unprivileged.
 "${REPO_ROOT}/bin/gcm" p2p login --help >/dev/null
-"${REPO_ROOT}/bin/gcm" p2p register --help >/dev/null
+reg_help_default="$(
+    env -u GCM_CONFIG_DIR "${REPO_ROOT}/bin/gcm" p2p register --help
+)"
+_assert_contains "${reg_help_default}" \
+    "Reads /etc/gcm/{bootstrap,control}.secret (0600)." \
+    "p2p register --help defaults to /etc/gcm"
+reg_help_custom="$(
+    GCM_CONFIG_DIR="${cfg_dir}" "${REPO_ROOT}/bin/gcm" p2p register --help
+)"
+_assert_contains "${reg_help_custom}" \
+    "Reads ${cfg_dir}/{bootstrap,control}.secret (0600)." \
+    "p2p register --help reflects GCM_CONFIG_DIR override"
 GCM_CONFIG_DIR="${cfg_dir}" GCM_STATE_DIR="${state_dir}" \
     "${REPO_ROOT}/bin/gcm" --dry-run p2p register \
     --control-url "${MOCK_URL}" >/dev/null
@@ -92,6 +103,15 @@ if GCM_CONFIG_DIR="${cfg_dir}" GCM_STATE_DIR="${state_dir}" \
     --control-url "${MOCK_URL}" --device-id "Bad_Id" >/dev/null 2>&1; then
     die "Should reject non-DNS-label --device-id"
 fi
+bad_did_rc=0
+bad_did_err="$(
+    GCM_CONFIG_DIR="${cfg_dir}" GCM_STATE_DIR="${state_dir}" \
+        "${REPO_ROOT}/bin/gcm" --dry-run p2p register \
+        --control-url "${MOCK_URL}" --device-id "-bad" 2>&1
+)" || bad_did_rc=$?
+((bad_did_rc != 0)) || die "Should reject leading-hyphen --device-id"
+_assert_contains "${bad_did_err}" "starting and ending with [a-z0-9]." \
+    "p2p register --device-id error mentions start/end [a-z0-9]"
 
 # 3) Test internal p2p_publish_endpoint valid & invalid inputs.
 pub_out="$(p2p_publish_endpoint "${cfg_dir}" "198.51.100.10" "11135" 2>&1)"

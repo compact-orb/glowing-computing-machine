@@ -129,7 +129,7 @@ _p2p_register_validate() {
     fi
     _p2p_is_valid_device_id "${_rv_did}" ||
         die "Invalid --device-id '${_rv_did}'; use 1..63 lowercase" \
-            "[a-z0-9-] characters."
+            "[a-z0-9-], starting and ending with [a-z0-9]."
 
     if ((WS_INET_ENABLED == 1)) &&
         [[ "${GCM_P2P_REQUIRE_INET:-1}" == "1" ]] &&
@@ -259,7 +259,7 @@ _p2p_cmd_register() {
     local control_url="" device_id=""
     cli_reset
     cli_set_help "Usage: gcm p2p register [options]" \
-        "Reads /etc/gcm/{bootstrap,control}.secret (0600)."
+        "Reads ${GCM_CONFIG_DIR:-/etc/gcm}/{bootstrap,control}.secret (0600)."
     cli_define_option "control_url" "-u|--control-url" \
         "Control-plane base URL" 1
     cli_define_option "device_id" "-d|--device-id" \
@@ -315,6 +315,8 @@ _p2p_unregister_local_teardown() {
         if [[ -n "${i_v4}" ]]; then
             local _api_host=""
             IFS='|' read -r _api_host api_port < <(_api_host_and_port)
+            # Intentionally omit trailing api_ips args so @api_ips flushes on
+            # teardown rather than keeping stale control-plane allowlist IPs.
             fw_apply_ruleset "${i_v4}" "${i_v6}" "" "${api_port}"
         elif [[ -n "${i_dns}" ]]; then
             fw_sync_dns_guard "${has_v6}"
@@ -378,6 +380,8 @@ _p2p_unregister_local_phase() {
                     current_tok="${current_tok%?}"
                 done
             fi
+            # Abort local teardown if a concurrent `gcm p2p register` replaced
+            # p2p.token while remote revocation ran unlocked.
             if [[ "${current_tok}" != "${expected_tok}" ]]; then
                 die "P2P token changed during unregister (concurrent" \
                     "registration); aborting local teardown."
@@ -401,6 +405,12 @@ _p2p_unregister_impl() {
     local apps_lock="${6:-}"
     local sync_lock="${7:-}"
 
+    # Three-phase unregister protocol:
+    # 1. Snapshot credentials under state.lock -> p2p_sync.lock.
+    # 2. Run remote POST /v1/unregister unlocked so global locks are never
+    #    held across control-plane HTTPS I/O.
+    # 3. Acquire reconcile.lock -> state.lock -> apps.lock -> p2p_sync.lock
+    #    for token-checked local teardown.
     local expected_tok=""
     if ((local_only == 0)); then
         local -A snap=()

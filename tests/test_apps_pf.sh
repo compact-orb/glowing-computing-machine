@@ -512,8 +512,10 @@ _assert_contains "${login_missing_err}" "${expected_login_usage}" \
     "gcm app login missing name prints usage"
 
 rc=0
-("${REPO_ROOT}/bin/gcm" app login "bad name") >/dev/null 2>&1 || rc=$?
-_assert_eq 1 "${rc}" "gcm app login rejects invalid name"
+bad_name_err="$("${REPO_ROOT}/bin/gcm" app login "-bad" 2>&1)" || rc=$?
+_assert_eq 1 "${rc}" "gcm app login rejects leading-hyphen name"
+_assert_contains "${bad_name_err}" "starting and ending with [a-z0-9]." \
+    "gcm app login invalid name mentions start/end [a-z0-9]"
 
 # === Test 9: _app_load_run_records batch + corrupted-file fallback ===
 lr_dir="${tmp_dir}/load-records"
@@ -738,7 +740,7 @@ done
 
 _app_restart_one "torrent" >"${skip_log}" 2>&1
 _assert_contains "$(<"${skip_log}")" \
-    "App 'torrent' restart already in progress; skipping." \
+    "App 'torrent' startup or restart already in progress; skipping." \
     "_app_restart_one skips cleanly when _app_up holds per-app lock"
 
 : >"${up_release}"
@@ -840,5 +842,213 @@ if [[ -e "${apps_dir}/torrent.json" ||
     -e "${mock_state}/link_vp_2" ]]; then
     die "in-flight initial _app_up revived app or left artifacts after down"
 fi
+
+# === Test 16: concurrent _app_logout (default and -p) vs _app_up ===
+# test_init_sandbox sources lib/cli.sh in a function; re-declare global maps.
+# shellcheck disable=SC2034
+declare -gA _cli_opt_map=() _cli_short_map=() _cli_long_map=() _cli_desc_map=()
+# shellcheck disable=SC2034
+declare -gA _cli_req_map=() _cli_def_map=() _cli_flag_map=()
+torrent_dir="${cfg_dir}/apps.d/torrent"
+saved_auth="$(<"${torrent_dir}/auth.env")"
+saved_key="$(<"${torrent_dir}/wg_inet.key")"
+saved_pub="$(<"${torrent_dir}/wg_inet.pub")"
+
+for lo_mode in "default" "purge"; do
+    fetch_entered="${tmp_dir}/fetch_entered_${lo_mode}"
+    fetch_release="${tmp_dir}/fetch_release_${lo_mode}"
+    lo_err="${tmp_dir}/lo_race_${lo_mode}.err"
+    rm -f "${fetch_entered}" "${fetch_release}" "${lo_err}"
+    printf '%s\n' "${saved_auth}" >"${torrent_dir}/auth.env"
+    printf '%s\n' "${saved_key}" >"${torrent_dir}/wg_inet.key"
+    printf '%s\n' "${saved_pub}" >"${torrent_dir}/wg_inet.pub"
+
+    (
+        gcm_init_traps
+        _orig_fetch="$(declare -f ws_provision_fetch_tunnel)"
+        eval "_real_${_orig_fetch}"
+        ws_provision_fetch_tunnel() {
+            : >"${fetch_entered}"
+            for ((_i = 0; _i < 100; _i++)); do
+                [[ -e "${fetch_release}" ]] && break
+                sleep 0.05
+            done
+            _real_ws_provision_fetch_tunnel "$@"
+        }
+        _app_up "torrent"
+    ) >/dev/null 2>&1 &
+    p_up_race="$!"
+
+    for ((_i = 0; _i < 100; _i++)); do
+        [[ -e "${fetch_entered}" ]] && break
+        sleep 0.05
+    done
+    [[ -e "${fetch_entered}" ]] ||
+        die "_app_up did not enter ws_provision_fetch_tunnel (${lo_mode})"
+
+    (
+        gcm_init_traps
+        _ws_logout_revoke_remote() { return 0; }
+        if [[ "${lo_mode}" == "purge" ]]; then
+            _app_logout "torrent" -p
+        else
+            _app_logout "torrent"
+        fi
+    ) >"${lo_err}" 2>&1 &
+    p_lo_race="$!"
+
+    sleep 0.15
+    if ! kill -0 "${p_lo_race}" 2>/dev/null; then
+        die "Expected _app_logout (${lo_mode}) to block on torrent.lock"
+    fi
+
+    : >"${fetch_release}"
+    wait "${p_up_race}"
+    lo_rc=0
+    wait "${p_lo_race}" || lo_rc=$?
+    _assert_eq 1 "${lo_rc}" "_app_logout (${lo_mode}) fails once app is active"
+    _assert_contains "$(<"${lo_err}")" "App 'torrent' is still active;" \
+        "_app_logout (${lo_mode}) reports active app"
+    [[ -r "${torrent_dir}/auth.env" && -r "${torrent_dir}/wg_inet.key" &&
+        -r "${torrent_dir}/wg_inet.pub" && -r "${torrent_dir}/wg_inet.psk" ]] ||
+        die "_app_logout (${lo_mode}) removed credentials of active app"
+    _app_down "torrent"
+done
+
+# === Test 17: concurrent _app_login commit serialized with _app_up ===
+login_fetch_in="${tmp_dir}/login_fetch_in"
+login_fetch_go="${tmp_dir}/login_fetch_go"
+login_staged="${tmp_dir}/login_staged"
+rm -f "${login_fetch_in}" "${login_fetch_go}" "${login_staged}"
+printf '%s\n' "${saved_auth}" >"${torrent_dir}/auth.env"
+printf '%s\n' "${saved_key}" >"${torrent_dir}/wg_inet.key"
+printf '%s\n' "${saved_pub}" >"${torrent_dir}/wg_inet.pub"
+
+(
+    gcm_init_traps
+    _orig_fetch="$(declare -f ws_provision_fetch_tunnel)"
+    eval "_real_${_orig_fetch}"
+    ws_provision_fetch_tunnel() {
+        : >"${login_fetch_in}"
+        for ((_i = 0; _i < 100; _i++)); do
+            [[ -e "${login_fetch_go}" ]] && break
+            sleep 0.05
+        done
+        _real_ws_provision_fetch_tunnel "$@"
+    }
+    _app_up "torrent"
+) >/dev/null 2>&1 &
+p_up_login="$!"
+
+for ((_i = 0; _i < 100; _i++)); do
+    [[ -e "${login_fetch_in}" ]] && break
+    sleep 0.05
+done
+[[ -e "${login_fetch_in}" ]] ||
+    die "_app_up did not enter ws_provision_fetch_tunnel (login race)"
+
+(
+    gcm_init_traps
+    _ws_session_login_loop() { return 0; }
+    _ws_stage_login_artifacts() {
+        local stg="$3"
+        # shellcheck disable=SC2034
+        WS_IS_PREMIUM=1
+        create_directory "${stg}"
+        printf 'NEW-LOGIN-PSK-VALUE=\n' >"${stg}/wg_inet.psk"
+        cat >"${stg}/auth.env" <<'EOF'
+SESSION_AUTH_HASH=1001:3:1700000000:new-login-hash
+WS_IS_PREMIUM=1
+DEVICE_ID_INET=11111111-2222-3333-4444-555555555555
+EOF
+        : >"${login_staged}"
+    }
+    GCM_FORCE_STDIN=1 _app_login "torrent" -u alice <<<'secretpass'
+) >/dev/null 2>&1 &
+p_login_race="$!"
+
+for ((_i = 0; _i < 100; _i++)); do
+    [[ -e "${login_staged}" ]] && break
+    sleep 0.05
+done
+[[ -e "${login_staged}" ]] || die "_app_login did not reach commit stage"
+sleep 0.15
+if ! kill -0 "${p_login_race}" 2>/dev/null; then
+    die "Expected _app_login commit to block on torrent.lock"
+fi
+
+: >"${login_fetch_go}"
+wait "${p_up_login}"
+wait "${p_login_race}"
+_assert_eq "NEW-LOGIN-PSK-VALUE=" "$(<"${torrent_dir}/wg_inet.psk")" \
+    "_app_up did not clobber newly committed login wg_inet.psk"
+_assert_contains "$(<"${torrent_dir}/auth.env")" "new-login-hash" \
+    "_app_login committed updated auth.env after _app_up released lock"
+_app_down "torrent"
+
+# === Test 18: _app_up_reserve credential drift & missing wg_inet.key ===
+printf '%s\n' "${saved_auth}" >"${torrent_dir}/auth.env"
+printf '%s\n' "${saved_key}" >"${torrent_dir}/wg_inet.key"
+printf '%s\n' "${saved_pub}" >"${torrent_dir}/wg_inet.pub"
+printf 'ORIGINAL-PSK=\n' >"${torrent_dir}/wg_inet.psk"
+
+drift_err="${tmp_dir}/drift.err"
+for drift_case in "rm_auth" "chg_hash" "chg_pub"; do
+    printf '%s\n' "${saved_auth}" >"${torrent_dir}/auth.env"
+    printf '%s\n' "${saved_key}" >"${torrent_dir}/wg_inet.key"
+    printf '%s\n' "${saved_pub}" >"${torrent_dir}/wg_inet.pub"
+    printf 'ORIGINAL-PSK=\n' >"${torrent_dir}/wg_inet.psk"
+    drift_rc=0
+    (
+        gcm_init_traps
+        _orig_fetch="$(declare -f ws_provision_fetch_tunnel)"
+        eval "_real_${_orig_fetch}"
+        ws_provision_fetch_tunnel() {
+            _real_ws_provision_fetch_tunnel "$@"
+            case "${drift_case}" in
+            rm_auth) rm -f "${torrent_dir}/auth.env" ;;
+            chg_hash)
+                printf 'SESSION_AUTH_HASH=1001:3:1700000000:drifted\n' \
+                    >"${torrent_dir}/auth.env"
+                ;;
+            chg_pub)
+                printf 'ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ=\n' \
+                    >"${torrent_dir}/wg_inet.pub"
+                ;;
+            esac
+        }
+        _app_up "torrent"
+    ) >"${drift_err}" 2>&1 &
+    wait "$!" || drift_rc=$?
+    _assert_eq 1 "${drift_rc}" "credential drift (${drift_case}) aborts _app_up"
+    _assert_contains "$(<"${drift_err}")" \
+        "credentials changed or removed during startup;" \
+        "credential drift (${drift_case}) logs retry message"
+    [[ ! -e "${apps_dir}/torrent.pending" ]] ||
+        die "credential drift (${drift_case}) left torrent.pending"
+    _assert_eq "ORIGINAL-PSK=" "$(<"${torrent_dir}/wg_inet.psk")" \
+        "credential drift (${drift_case}) did not overwrite wg_inet.psk"
+done
+
+# Missing wg_inet.key in _app_up_configure_net aborts without writing psk.
+rm -f "${torrent_dir}/wg_inet.key" "${torrent_dir}/wg_inet.psk"
+cfg_net_err="${tmp_dir}/cfg_net.err"
+cfg_net_rc=0
+(
+    # shellcheck disable=SC2034
+    declare -A ncfg=([allow_p2p]=0 [app_dir]="${torrent_dir}"
+        [app_ip]="169.254.240.10" [app_mark]="0x51812" [awg_json]=""
+        [host_ip]="169.254.240.9" [name]="torrent" [ns]="ns_app_torrent"
+        [ports_csv]="9091" [proto]="wireguard" [slot]="2" [vp_if]="vp_2")
+    # shellcheck disable=SC2034
+    declare -A nprov=([dns]="10.255.255.1" [ep_ip]="198.51.100.1"
+        [ep_port]="443" [ip_v4]="100.64.0.2/32" [outer_mtu]="1420"
+        [peer_key]="pk" [psk]="SHOULD-NOT-WRITE=")
+    _app_up_configure_net ncfg nprov
+) >"${cfg_net_err}" 2>&1 &
+wait "$!" || cfg_net_rc=$?
+_assert_eq 1 "${cfg_net_rc}" "_app_up_configure_net fails without wg_inet.key"
+[[ ! -e "${torrent_dir}/wg_inet.psk" ]] ||
+    die "_app_up_configure_net wrote wg_inet.psk when wg_inet.key was missing"
 
 printf 'PASS: apps_pf.sh unit tests verified.\n'

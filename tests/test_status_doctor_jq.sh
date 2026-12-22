@@ -453,4 +453,34 @@ _assert_eq 0 "${st_sync_rc}" "backoff status warns without failing"
 _assert_contains "${st_sync_err}" "gcm-sync is in backoff (HTTP 503)." \
     "sync helper logs backoff warning"
 
+st_ok[sync_status]="ok"
+# shellcheck disable=SC2034
+st_ok[dns_stub_ok]="false"
+custom_rc="${tmp_dir}/custom-resolv.conf"
+dns_custom_err="$(
+    GCM_RESOLV_CONF="${custom_rc}" GCM_SKIP_RESOLVECTL=1 \
+        _doctor_check_sync_and_dns st_ok 2>&1
+)"
+_assert_contains "${dns_custom_err}" \
+    "${custom_rc} does not reference systemd-resolved" \
+    "doctor DNS warn uses GCM_RESOLV_CONF override"
+dns_default_err="$(
+    unset GCM_RESOLV_CONF
+    GCM_SKIP_RESOLVECTL=1 _doctor_check_sync_and_dns st_ok 2>&1
+)"
+_assert_contains "${dns_default_err}" \
+    "/etc/resolv.conf does not reference systemd-resolved" \
+    "doctor DNS warn falls back to /etc/resolv.conf"
+dns_active_rc=0
+dns_active_err="$(
+    systemctl() { return 0; }
+    GCM_RESOLV_CONF="${custom_rc}" GCM_SKIP_RESOLVECTL=0 \
+        _doctor_check_sync_and_dns st_ok 2>&1
+)" || dns_active_rc=$?
+_assert_eq 1 "${dns_active_rc}" \
+    "doctor DNS error returns 1 when resolved active"
+_assert_contains "${dns_active_err}" \
+    "${custom_rc} does not use 127.0.0.53 stub while" \
+    "doctor DNS error uses GCM_RESOLV_CONF override"
+
 printf 'PASS: status_doctor.sh jq consolidation tests verified.\n'
