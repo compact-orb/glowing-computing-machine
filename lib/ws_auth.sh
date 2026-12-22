@@ -377,7 +377,8 @@ ws_cmd_login() {
         create_directory "${cfg_dir}" "${state_dir}"
         set_permissions 0700 "${cfg_dir}" "${state_dir}"
     fi
-    local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
+    local rec_lock=""
+    gcm_reconcile_lock_path rec_lock
     ws_login_interactive "${cfg_dir}" "${state_dir}" "${username}" \
         "${force_init}" "${rec_lock}" "${lock_state_dir}/state.lock"
 }
@@ -397,7 +398,8 @@ ws_cmd_logout() {
 
     ((${GCM_DRY_RUN:-0} == 1)) || require_root
     require_commands curl jq
-    local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
+    local rec_lock=""
+    gcm_reconcile_lock_path rec_lock
     ws_logout_session "${cfg_dir}" "${purge_keys}" \
         "${rec_lock}" "${lock_state_dir}/state.lock"
 }

@@ -51,8 +51,10 @@ _app_login() {
         create_directory "${app_dir}" "${app_state}"
         set_permissions 0700 "${app_dir}" "${app_state}"
     fi
+    local apps_lock=""
+    gcm_apps_lock_path apps_lock
     ws_login_interactive "${app_dir}" "${app_state}" "${username}" \
-        "${force_init}" "${GCM_APPS_LOCK:-/run/gcm/apps.lock}"
+        "${force_init}" "${apps_lock}"
 }
 
 _app_logout_impl() {
@@ -91,10 +93,12 @@ _app_logout() {
     fi
     require_commands curl jq nsenter
     local app_dir="${GCM_CONFIG_DIR:-/etc/gcm}/apps.d/${name}"
-    local session_hash=""
-    with_flock "${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}" \
+    local session_hash="" rec_lock="" apps_lock=""
+    gcm_reconcile_lock_path rec_lock
+    gcm_apps_lock_path apps_lock
+    with_flock "${rec_lock}" \
         with_flock "${GCM_STATE_DIR:-/var/lib/gcm}/state.lock" \
-        with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" \
+        with_flock "${apps_lock}" \
         _app_logout_impl "${name}" "${purge_keys}" session_hash
     _ws_logout_revoke_remote "${session_hash}"
     log_info "Windscribe session cleared from ${app_dir}."
@@ -117,8 +121,11 @@ _app_teardown_ns() {
         force_remove "${GCM_APPS_RUN_DIR}/${name}.json"
     [[ -n "${name}" ]] && force_remove "${GCM_APPS_RUN_DIR}/${name}.resolv.conf"
     [[ -n "${ns}" ]] && force_remove "${GCM_NETNS_ETC_DIR:-/etc/netns}/${ns}"
-    [[ -n "${pending}" ]] && with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" \
-        force_remove "${pending}" || true
+    if [[ -n "${pending}" ]]; then
+        local apps_lock=""
+        gcm_apps_lock_path apps_lock
+        with_flock "${apps_lock}" force_remove "${pending}" || true
+    fi
 }
 
 _app_up_cleanup_restart() {
@@ -150,7 +157,8 @@ _app_up_cleanup() {
         local -n _auc=_GCM_APP_UP_CTX
         local slot="${_auc[slot]:-}" ns="${_auc[ns]:-}" name="${_auc[name]:-}"
         local pending="${_auc[pending]:-}" cfg="${_auc[cfg_dir]:-}" vp_if=""
-        local lock="${GCM_APPS_LOCK:-/run/gcm/apps.lock}"
+        local lock=""
+        gcm_apps_lock_path lock
         if [[ -n "${slot}" ]]; then
             vp_if="${GCM_APP_IF_PREFIX}${slot}"
             _run_ip link del "app_tmp_${slot}" 2>/dev/null || true
@@ -289,7 +297,8 @@ _app_up() {
     config_load_auth "${app_dir}" app_auth
     [[ -n "${app_auth[SESSION_AUTH_HASH]}" && -r "${app_dir}/wg_inet.key" ]] ||
         die "App '${name}' not logged in; run 'gcm app login ${name}'."
-    local ns="ns_app_${name}" apps_lock="${GCM_APPS_LOCK:-/run/gcm/apps.lock}"
+    local ns="ns_app_${name}" apps_lock=""
+    gcm_apps_lock_path apps_lock
     local pending_file="${GCM_APPS_RUN_DIR}/${name}.pending"
     local app_trap="" tmp_dir tmp_trap="" proto="${WS_PROTOCOL:-wireguard}"
     local cfg_hash app_mark host_ip app_ip app_pub=""

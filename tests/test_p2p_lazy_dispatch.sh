@@ -179,6 +179,108 @@ test_init_sandbox
         _p2p_unregister_impl "$2" "$3" 1 >/dev/null 2>&1
         [[ ! -e "$2/p2p.env" ]]
     ' _ "${REPO_ROOT}" "${iso_cfg}" "${iso_st}"
+
+    # Active ws-inet teardown must rebuild the ruleset with zero api_ips
+    # arguments (flushing @api_ips) whether cached api_ips are populated or
+    # empty, and fall back to fw_sync_dns_guard when ws_inet.ipv4 is absent.
+    _run_active_unregister_case() {
+        local case_name="$1"
+        local tjson="$2"
+        local expected_calls="$3"
+        local expected_warn="${4:-}"
+        local case_dir="${lazy_dir}/${case_name}"
+        local case_cfg="${case_dir}/cfg"
+        local case_st="${case_dir}/st"
+        local case_sync_st="${case_dir}/sync-st"
+        local case_sync_run="${case_dir}/sync-run"
+        local case_log="${case_dir}/calls.log"
+        local case_err="${case_dir}/stderr.log"
+
+        create_directory "${case_cfg}" "${case_st}" "${case_sync_st}" \
+            "${case_sync_run}"
+        printf 'P2P_SUBNET=198.19.240.0/24\nWS_P2P_ENABLED=0\n' \
+            >"${case_cfg}/config.env"
+        printf 'P2P_DEVICE_ID=iso-dev\n' >"${case_cfg}/p2p.env"
+        printf '%s\n' "${tjson}" >"${case_st}/tunnels.json"
+        : >"${case_log}"
+
+        env \
+            "GCM_SYNC_STATE_DIR=${case_sync_st}" \
+            "GCM_SYNC_RUN_DIR=${case_sync_run}" \
+            "GCM_UNBOUND_CONF=${case_dir}/unbound.conf" \
+            "GCM_APPS_RUN_DIR=${case_dir}/apps" \
+            bash -euo pipefail -c '
+            source "$1/lib/p2p_lifecycle.sh"
+            log_file="$4"
+            _wg_link_exists() { [[ "$1" == "ws-inet" ]]; }
+            _run_ip() { return 0; }
+            systemctl() { return 1; }
+            _api_host_and_port() { printf "%s\n" "api.example.test|8443"; }
+            rules_install() {
+                printf "rules_install|%s|%s\n" "$1" "$2" >>"${log_file}"
+            }
+            fw_apply_ruleset() {
+                local IFS="|"
+                printf "fw_apply_ruleset|%d|%s\n" "$#" "$*" >>"${log_file}"
+            }
+            fw_sync_dns_guard() {
+                printf "fw_sync_dns_guard|%s\n" "$1" >>"${log_file}"
+            }
+            dns_apply() {
+                printf "dns_apply|%s|%s|%s|%s\n" "$1" "$2" "$3" "$4" \
+                    >>"${log_file}"
+            }
+            _p2p_unregister_impl "$2" "$3" 1
+            [[ ! -e "$2/p2p.env" ]]
+        ' _ "${REPO_ROOT}" "${case_cfg}" "${case_st}" "${case_log}" \
+            >/dev/null 2>"${case_err}"
+
+        local actual_calls=""
+        actual_calls="$(<"${case_log}")"
+        _assert_eq "${expected_calls}" "${actual_calls}" \
+            "active ws-inet unregister (${case_name})"
+        if [[ -n "${expected_warn}" ]]; then
+            local actual_err=""
+            actual_err="$(<"${case_err}")"
+            _assert_contains "${actual_err}" "${expected_warn}" \
+                "active ws-inet unregister warning (${case_name})"
+        fi
+    }
+
+    tjson_populated='{"schema_version":1,"ws_inet":{"ipv4":"100.64.0.2/32",'
+    tjson_populated+='"ipv6":"fd00::2/128","dns":"10.255.255.1"},'
+    tjson_populated+='"api_ips":["198.51.100.10","203.0.113.20"]}'
+
+    tjson_empty='{"schema_version":1,"ws_inet":{"ipv4":"100.64.0.2/32",'
+    tjson_empty+='"ipv6":"","dns":"10.255.255.1"},"api_ips":[]}'
+
+    tjson_missing_v4='{"schema_version":1,"ws_inet":{"ipv4":"","ipv6":"",'
+    tjson_missing_v4+='"dns":"10.255.255.1"},"api_ips":["198.51.100.10"]}'
+
+    _run_active_unregister_case \
+        "active-populated-api-ips" \
+        "${tjson_populated}" \
+        "$(printf '%s\n' \
+            'rules_install|0|1' \
+            'fw_apply_ruleset|4|100.64.0.2/32|fd00::2/128||8443' \
+            'dns_apply|ws-inet|10.255.255.1|1|')"
+
+    _run_active_unregister_case \
+        "active-empty-api-ips" \
+        "${tjson_empty}" \
+        "$(printf '%s\n' \
+            'rules_install|0|0' \
+            'fw_apply_ruleset|4|100.64.0.2/32|||8443' \
+            'dns_apply|ws-inet|10.255.255.1|0|')"
+
+    _run_active_unregister_case \
+        "active-missing-ipv4-fallback" \
+        "${tjson_missing_v4}" \
+        "$(printf '%s\n' \
+            'rules_install|0|0' \
+            'fw_sync_dns_guard|0' \
+            'dns_apply|ws-inet|10.255.255.1|0|')" \
+        "Run 'gcm reconcile' to drop stale wg-p2p firewall rules."
 )
 
 printf 'All test_p2p_lazy_dispatch.sh tests passed.\n'
