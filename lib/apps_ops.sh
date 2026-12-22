@@ -55,6 +55,7 @@ _app_restart_one_locked() {
 
 _app_restart_one() {
     local name="$1"
+    _app_validate_name "${name}"
     local st_file="${GCM_APPS_RUN_DIR}/${name}.json"
     local pending_file="${GCM_APPS_RUN_DIR}/${name}.pending"
     local apps_lock=""
@@ -66,10 +67,10 @@ _app_restart_one() {
         return 0
     fi
 
-    local restart_lock="${GCM_APPS_RUN_DIR}/${name}.restart.lock"
+    local app_lock="${GCM_APPS_RUN_DIR}/${name}.lock"
     with_flock --busy-msg \
         "App '${name}' restart already in progress; skipping." \
-        --nonblock "${restart_lock}" _app_restart_one_locked \
+        --nonblock "${app_lock}" _app_restart_one_locked \
         "${name}" "${st_file}" "${pending_file}" "${apps_lock}"
 }
 

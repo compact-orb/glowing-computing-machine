@@ -114,8 +114,18 @@ _app_check_collision_entry() {
     local src="$1" app_n="$2" target_name="$3" target_slot="$4"
     local prev_slot="$5" prev_ports="$6"
     local -n _used_map="$7"
+    local prev_token="${8:-}" owner_token="${9:-}"
 
-    [[ "${app_n}" == "${target_name}" ]] && return 0
+    if [[ "${app_n}" == "${target_name}" ]]; then
+        if [[ "${src}" == *.pending ]]; then
+            if [[ -n "${owner_token}" &&
+                "${prev_token}" == "${owner_token}" ]]; then
+                return 0
+            fi
+            die "App '${target_name}' start already pending in ${src}"
+        fi
+        return 0
+    fi
     if [[ -n "${prev_slot}" ]] &&
         ((10#${prev_slot} == 10#${target_slot})); then
         die "Duplicate APP_SLOT=${target_slot} in ${src}"
@@ -137,6 +147,7 @@ _app_check_unique_slot() {
     local target_name="$2"
     local target_slot="$3"
     local target_ports="$4"
+    local owner_token="${5:-}"
     local -A used_ports=()
     local p
     if [[ -n "${target_ports}" ]]; then
@@ -170,16 +181,18 @@ _app_check_unique_slot() {
         if ((${#run_files[@]} > 0)); then
             local jq_filter
             jq_filter='[input_filename, (.name // ""),'
-            jq_filter+=' (.vp_if // ""), (.ports // "")] | join("|")'
+            jq_filter+=' (.vp_if // ""), (.ports // ""),'
+            jq_filter+=' (.token // "")] | join("|")'
             local -a run_records=()
             _app_load_run_records run_records "${jq_filter}" "${run_files[@]}"
-            local src vp_if
+            local src vp_if prev_token
             for prev_info in "${run_records[@]}"; do
-                IFS='|' read -r src app_n vp_if prev_ports <<<"${prev_info}"
+                IFS='|' read -r src app_n vp_if prev_ports prev_token \
+                    <<<"${prev_info}"
                 prev_slot="${vp_if#"${GCM_APP_IF_PREFIX}"}"
                 _app_check_collision_entry "${src}" "${app_n}" \
                     "${target_name}" "${target_slot}" "${prev_slot}" \
-                    "${prev_ports}" used_ports
+                    "${prev_ports}" used_ports "${prev_token}" "${owner_token}"
             done
         fi
     fi
