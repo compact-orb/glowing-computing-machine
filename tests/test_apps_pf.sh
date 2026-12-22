@@ -7,7 +7,7 @@ source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 # shellcheck source=./test_stubs.sh
 source "${REPO_ROOT}/tests/test_stubs.sh"
 
-test_require_tools jq openssl
+test_require_tools flock jq openssl
 
 tmp_dir="" stub_bin="" cfg_dir="" run_dir="" mock_state="" call_log=""
 test_init_sandbox
@@ -599,5 +599,242 @@ declare -F _app_restart_check_state >/dev/null ||
     die "_app_restart_check_state must be a top-level function"
 declare -F _app_restart_reap_one >/dev/null ||
     die "_app_restart_reap_one must be a top-level function"
+
+# === Test 13: same-name .pending collision check ===
+printf '{"name":"torrent","vp_if":"vp_2","ports":"9091","token":"tok-1"}\n' \
+    >"${apps_dir}/torrent.pending"
+pend_err="${tmp_dir}/pend_col.err"
+rc=0
+(_app_check_unique_slot "${cfg_dir}" "torrent" 2 "9091") \
+    2>"${pend_err}" || rc=$?
+_assert_eq 1 "${rc}" "same-name .pending rejected without owner token"
+_assert_contains "$(<"${pend_err}")" \
+    "App 'torrent' start already pending in ${apps_dir}/torrent.pending" \
+    "same-name .pending error message"
+rc=0
+(_app_check_unique_slot "${cfg_dir}" "torrent" 2 "9091" "tok-other") \
+    2>"${pend_err}" || rc=$?
+_assert_eq 1 "${rc}" "same-name .pending rejected with mismatched token"
+_app_check_unique_slot "${cfg_dir}" "torrent" 2 "9091" "tok-1"
+rm -f "${apps_dir}/torrent.pending"
+
+# === Test 14: concurrent _app_up vs _app_restart_one serialization ===
+MOCK_HS_FAIL=0
+MOCK_REMOVE_JSON_ON_HS=0
+_app_up "torrent"
+if [[ ! -e "${apps_dir}/torrent.json" ||
+    ! -e "${netns_run}/ns_app_torrent" ||
+    ! -e "${mock_state}/link_vp_2" ||
+    ! -e "${mock_state}/ws_pf_ns_app_torrent" ]]; then
+    printf 'FAIL: test 14 setup missing live torrent state\n' >&2
+    exit 1
+fi
+
+net_active_flag="${tmp_dir}/net_active"
+net_overlap_flag="${tmp_dir}/net_overlap"
+restart_entered="${tmp_dir}/restart_entered"
+restart_release="${tmp_dir}/restart_release"
+rm -f "${net_active_flag}" "${net_overlap_flag}" \
+    "${restart_entered}" "${restart_release}"
+
+_orig_cfg_net="$(declare -f _app_up_configure_net)"
+eval "_real_${_orig_cfg_net}"
+_app_up_configure_net() {
+    if ! (set -o noclobber && : >"${net_active_flag}") 2>/dev/null; then
+        : >"${net_overlap_flag}"
+    fi
+    local _rc=0
+    _real__app_up_configure_net "$@" || _rc=$?
+    rm -f "${net_active_flag}"
+    return "${_rc}"
+}
+
+(
+    gcm_init_traps
+    wg_wait_handshake() {
+        : >"${restart_entered}"
+        for ((_i = 0; _i < 100; _i++)); do
+            [[ -e "${restart_release}" ]] && break
+            sleep 0.05
+        done
+        return 0
+    }
+    _app_restart_one "torrent"
+) >/dev/null 2>&1 &
+p_restart="$!"
+
+for ((_i = 0; _i < 100; _i++)); do
+    [[ -e "${restart_entered}" ]] && break
+    sleep 0.05
+done
+[[ -e "${restart_entered}" ]] ||
+    die "_app_restart_one did not enter wg_wait_handshake"
+
+if flock --nonblock "${apps_dir}/torrent.lock" true; then
+    die "Expected torrent.lock to be held during _app_restart_one"
+fi
+
+# Launch concurrent failing _app_up while _app_restart_one holds torrent.lock.
+(
+    gcm_init_traps
+    ws_provision_fetch_tunnel() {
+        die "simulated api failure"
+    }
+    _app_up "torrent"
+) >/dev/null 2>&1 &
+p_up_fail="$!"
+
+sleep 0.15
+if ! kill -0 "${p_up_fail}" 2>/dev/null; then
+    die "Expected _app_up to block on torrent.lock while restart is active"
+fi
+
+: >"${restart_release}"
+wait "${p_restart}"
+rc_up=0
+wait "${p_up_fail}" || rc_up=$?
+_assert_eq 1 "${rc_up}" "failing _app_up exits non-zero after restart finishes"
+if [[ -e "${net_overlap_flag}" ]]; then
+    die "Concurrent workers entered _app_up_configure_net simultaneously"
+fi
+if [[ ! -e "${apps_dir}/torrent.json" ||
+    ! -e "${netns_run}/ns_app_torrent" ||
+    ! -e "${mock_state}/link_vp_2" ||
+    ! -e "${mock_state}/ws_pf_ns_app_torrent" ]]; then
+    die "Failing _app_up damaged healthy live namespace after restart"
+fi
+if [[ -e "${apps_dir}/torrent.pending" ]]; then
+    die "Unexpected torrent.pending left after serialized restart/up"
+fi
+
+# Reverse direction: _app_restart_one skips cleanly while _app_up holds lock.
+up_entered="${tmp_dir}/up_entered"
+up_release="${tmp_dir}/up_release"
+skip_log="${tmp_dir}/restart_skip.log"
+rm -f "${up_entered}" "${up_release}" "${skip_log}"
+(
+    gcm_init_traps
+    wg_wait_handshake() {
+        : >"${up_entered}"
+        for ((_i = 0; _i < 100; _i++)); do
+            [[ -e "${up_release}" ]] && break
+            sleep 0.05
+        done
+        return 0
+    }
+    _app_up "torrent"
+) >/dev/null 2>&1 &
+p_up_hold="$!"
+
+for ((_i = 0; _i < 100; _i++)); do
+    [[ -e "${up_entered}" ]] && break
+    sleep 0.05
+done
+[[ -e "${up_entered}" ]] || die "_app_up did not enter wg_wait_handshake"
+
+_app_restart_one "torrent" >"${skip_log}" 2>&1
+_assert_contains "$(<"${skip_log}")" \
+    "App 'torrent' restart already in progress; skipping." \
+    "_app_restart_one skips cleanly when _app_up holds per-app lock"
+
+: >"${up_release}"
+wait "${p_up_hold}"
+if [[ -e "${net_overlap_flag}" ]]; then
+    die "Concurrent _app_restart_one overlapped _app_up_configure_net"
+fi
+
+# Mismatched-token _app_up_cleanup must leave live namespace/state intact.
+(
+    # shellcheck disable=SC2034
+    declare -gA _GCM_APP_UP_CTX=(
+        [cfg_dir]="${cfg_dir}"
+        [committed]=0
+        [name]="torrent"
+        [ns]="ns_app_torrent"
+        [pending]="${apps_dir}/torrent.pending"
+        [restart]=0
+        [slot]="2"
+        [token]="stale-tok"
+    )
+    _app_up_cleanup
+)
+if [[ ! -e "${apps_dir}/torrent.json" ||
+    ! -e "${netns_run}/ns_app_torrent" ||
+    ! -e "${mock_state}/link_vp_2" ||
+    ! -e "${mock_state}/ws_pf_ns_app_torrent" ]]; then
+    die "Mismatched-token _app_up_cleanup deleted live namespace or state"
+fi
+
+# Restore original _app_up_configure_net and stop torrent cleanly.
+eval "${_orig_cfg_net}"
+_app_down "torrent"
+
+# === Test 15: gcm app down during initial _app_up (is_restart=0) ===
+init_entered="${tmp_dir}/init_entered"
+init_release="${tmp_dir}/init_release"
+init_out="${tmp_dir}/init_up.out"
+rm -f "${init_entered}" "${init_release}" "${init_out}"
+
+(
+    gcm_init_traps
+    wg_wait_handshake() {
+        : >"${init_entered}"
+        for ((_i = 0; _i < 100; _i++)); do
+            [[ -e "${init_release}" ]] && break
+            sleep 0.05
+        done
+        return 0
+    }
+    _app_up "torrent"
+) >"${init_out}" 2>&1 &
+p_init_up="$!"
+
+for ((_i = 0; _i < 100; _i++)); do
+    [[ -e "${init_entered}" ]] && break
+    sleep 0.05
+done
+[[ -e "${init_entered}" ]] || die "initial _app_up did not enter handshake"
+
+if [[ ! -r "${apps_dir}/torrent.pending" ]]; then
+    die "Expected torrent.pending during initial _app_up"
+fi
+_assert_eq "vp_2" "$(jq -r '.vp_if' "${apps_dir}/torrent.pending")" \
+    "torrent.pending records vp_if"
+if [[ -z "$(jq -r '.token // empty' "${apps_dir}/torrent.pending")" ]]; then
+    die "Expected non-empty invocation token in torrent.pending"
+fi
+if [[ -e "${apps_dir}/torrent.json" ]]; then
+    die "torrent.json should not exist before commit"
+fi
+
+# Run gcm app down while initial _app_up is blocked in handshake.
+_reset_log
+gcm_cmd_app down torrent >/dev/null
+down_log="$(<"${call_log}")"
+_assert_contains "${down_log}" "ip link del app_tmp_2" \
+    "pre-commit app down deletes app_tmp_2 from .pending vp_if"
+_assert_contains "${down_log}" "ip link del vp_2" \
+    "pre-commit app down deletes vp_2 from .pending vp_if"
+_assert_contains "${down_log}" "ip netns del ns_app_torrent" \
+    "pre-commit app down deletes ns_app_torrent"
+if [[ -e "${apps_dir}/torrent.pending" ||
+    -e "${apps_dir}/torrent.json" ||
+    -e "${netns_run}/ns_app_torrent" ||
+    -e "${mock_state}/link_vp_2" ]]; then
+    die "pre-commit app down left pending, json, netns, or vp_2 behind"
+fi
+
+# Release handshake and verify in-flight _app_up aborts commit cleanly.
+: >"${init_release}"
+wait "${p_init_up}"
+_assert_contains "$(<"${init_out}")" \
+    "App 'torrent' stopped during startup; cleaned up." \
+    "in-flight initial _app_up logs startup abort after app down"
+if [[ -e "${apps_dir}/torrent.json" ||
+    -e "${apps_dir}/torrent.pending" ||
+    -e "${netns_run}/ns_app_torrent" ||
+    -e "${mock_state}/link_vp_2" ]]; then
+    die "in-flight initial _app_up revived app or left artifacts after down"
+fi
 
 printf 'PASS: apps_pf.sh unit tests verified.\n'
