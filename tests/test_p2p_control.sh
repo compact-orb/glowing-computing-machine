@@ -572,7 +572,7 @@ if command -v strace >/dev/null 2>&1 &&
                 "${pid}" "${pub}" "198.18.0.0/15" "${work}/st" \
                 "${work}/rn" 262144 "${work}" last_rev delay_sec err_body
             exec {fd}<&-
-            wait "${pid}" 2>/dev/null || true
+            gcm_terminate_pids "${pid}"
             [[ "${last_rev}" == "42" ]]
         ' _ "${REPO_ROOT}/lib/p2p_sync.sh" "${sse_st_hdr}" "${sse_st_dir}" \
         "${sse_st_in}" "${peer_b_pub}"; then
