@@ -699,6 +699,16 @@ _p2p_sse_run_pipeline() {
     fi
     local _sp_max_line=$((_sp_max_bytes + 16))
     local _sp_fold_width=$((_sp_max_line + 1))
+    # Prefer GNU coreutils where co-installed: Rust uutils fold (Ubuntu 26.04+)
+    # ignores LD_PRELOAD libstdbuf.so and buffers newline-free streams to EOF.
+    local _sp_stdbuf_bin="stdbuf"
+    if command -v gnustdbuf >/dev/null 2>&1; then
+        _sp_stdbuf_bin="gnustdbuf"
+    fi
+    local _sp_fold_bin="fold"
+    if command -v gnufold >/dev/null 2>&1; then
+        _sp_fold_bin="gnufold"
+    fi
     local _sp_fifo="${_sp_tmp_dir}/sse.fifo"
     mkfifo --mode=0600 "${_sp_fifo}"
 
@@ -706,7 +716,8 @@ _p2p_sse_run_pipeline() {
     (
         if ((_sp_chunked == 1)); then
             "${_sp_src_cmd[@]}" |
-                LC_ALL=C stdbuf -oL fold -b -w "${_sp_fold_width}" |
+                LC_ALL=C "${_sp_stdbuf_bin}" -oL \
+                    "${_sp_fold_bin}" -b -w "${_sp_fold_width}" |
                 jq -R -r --unbuffered "${_P2P_JQ_CHUNK_MAWK}" |
                 LC_ALL=C "${_sp_awk_bin}" "${_sp_awk_opts[@]}" \
                     -v chunked=1 \
@@ -717,7 +728,8 @@ _p2p_sse_run_pipeline() {
                     "${_P2P_AWK_SSE_FRAME}"
         else
             "${_sp_src_cmd[@]}" |
-                LC_ALL=C stdbuf -oL fold -b -w "${_sp_fold_width}" |
+                LC_ALL=C "${_sp_stdbuf_bin}" -oL \
+                    "${_sp_fold_bin}" -b -w "${_sp_fold_width}" |
                 LC_ALL=C "${_sp_awk_bin}" "${_sp_awk_opts[@]}" \
                     -v chunked=0 \
                     -v hdr_file="${_sp_hdr}" \
