@@ -71,7 +71,8 @@ _p2p_sync_apps_root_nft() {
         source "${GCM_LIB_DIR}/apps_nft.sh"
     fi
     if ((use_lock == 1)); then
-        with_flock "${GCM_APPS_LOCK:-/run/gcm/apps.lock}" \
+        local apps_lock="${GCM_APPS_LOCK:-${GCM_RUN_DIR:-/run/gcm}/apps.lock}"
+        with_flock "${apps_lock}" \
             _app_sync_root_nft "${cfg_dir}"
     else
         _app_sync_root_nft "${cfg_dir}"
@@ -288,6 +289,7 @@ _p2p_unregister_local_teardown() {
         "${cfg_dir}/wg_p2p.key"
         "${cfg_dir}/wg_p2p.pub"
         "${state_dir}/p2p_endpoint"
+        "${state_dir}/p2p_endpoint.refresh"
         "${state_dir}/p2p_port"
         "${state_dir}/p2p_sync_meta.json"
         "${sync_state_dir}/peers.json"
@@ -370,19 +372,23 @@ _p2p_cmd_unregister() {
             "(local_only=${local_only})."
         return 0
     fi
-    require_commands curl jq ip nft openssl
-    local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
-    local apps_lock="${GCM_APPS_LOCK:-/run/gcm/apps.lock}"
+    require_commands curl jq ip nft openssl flock
+    local run_dir="${GCM_RUN_DIR:-/run/gcm}"
+    local rec_lock="${GCM_RECONCILE_LOCK:-${run_dir}/reconcile.lock}"
+    local apps_lock="${GCM_APPS_LOCK:-${run_dir}/apps.lock}"
+    local sync_lock="${GCM_P2P_SYNC_LOCK:-${run_dir}/p2p_sync.lock}"
     with_flock "${rec_lock}" \
         with_flock "${GCM_STATE_DIR}/state.lock" \
         with_flock "${apps_lock}" \
+        with_flock "${sync_lock}" \
         _p2p_unregister_impl "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
         "${local_only}"
 }
 
-_p2p_rotate_port_impl() {
+_p2p_rotate_port_local() {
     local cfg_dir="$1"
     local state_dir="$2"
+    local -n _prpl_out="${3:?missing result map}"
     config_load "${cfg_dir}"
     ((P2P_DIRECT_WAN == 1)) ||
         die "'gcm p2p rotate-port' requires P2P_DIRECT_WAN=1."
@@ -401,18 +407,15 @@ _p2p_rotate_port_impl() {
     fi
     write_file_atomic "${state_dir}/p2p_port" "0600" "${new_port}"$'\n'
     force_remove "${state_dir}/p2p_endpoint"
-    if ((p2p_up == 0)); then
-        log_info "Rotated direct-WAN P2P UDP port: ${old_port} -> ${new_port}" \
-            "(publish deferred until ${GCM_IF_P2P:-wg-p2p} is up)."
-        return 0
+    if ((p2p_up == 1)); then
+        _p2p_mark_refresh_pending "${state_dir}" \
+            "${state_dir}/p2p_endpoint.refresh"
     fi
-    local peers_f=""
-    peers_f="$(find_peers_json || true)"
-    if ! _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 1; then
-        die "Rotated port ${old_port} -> ${new_port}, but endpoint publish" \
-            "failed; run 'gcm p2p refresh-endpoint' to retry."
-    fi
-    log_info "Rotated direct-WAN P2P UDP port: ${old_port} -> ${new_port}"
+    _prpl_out=(
+        ["new_port"]="${new_port}"
+        ["old_port"]="${old_port}"
+        ["p2p_up"]="${p2p_up}"
+    )
 }
 
 _p2p_cmd_rotate_port() {
@@ -424,11 +427,28 @@ _p2p_cmd_rotate_port() {
         log_info "Dry-run: would rotate direct-WAN P2P UDP port."
         return 0
     fi
-    require_commands curl jq openssl wg ip
-    local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
+    require_commands curl jq openssl wg ip flock
+    local run_dir="${GCM_RUN_DIR:-/run/gcm}"
+    local rec_lock="${GCM_RECONCILE_LOCK:-${run_dir}/reconcile.lock}"
+    local -A rot_res=()
     with_flock "${rec_lock}" \
         with_flock "${GCM_STATE_DIR}/state.lock" \
-        _p2p_rotate_port_impl "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}"
+        _p2p_rotate_port_local "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" rot_res
+    local old_port="${rot_res["old_port"]}"
+    local new_port="${rot_res["new_port"]}"
+    if ((rot_res["p2p_up"] == 0)); then
+        log_info "Rotated direct-WAN P2P UDP port: ${old_port} -> ${new_port}" \
+            "(publish deferred until ${GCM_IF_P2P:-wg-p2p} is up)."
+        return 0
+    fi
+    local peers_f=""
+    peers_f="$(find_peers_json || true)"
+    if ! _p2p_sync_endpoint_deferred "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
+        "${peers_f}" 1; then
+        die "Rotated port ${old_port} -> ${new_port}, but endpoint publish" \
+            "failed; run 'gcm p2p refresh-endpoint' to retry."
+    fi
+    log_info "Rotated direct-WAN P2P UDP port: ${old_port} -> ${new_port}"
 }
 
 _p2p_refresh_endpoint_impl() {
@@ -439,7 +459,7 @@ _p2p_refresh_endpoint_impl() {
         die "${GCM_IF_P2P:-wg-p2p} is not up; cannot refresh endpoint."
     local peers_f=""
     peers_f="$(find_peers_json || true)"
-    _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 1
+    _p2p_sync_endpoint_deferred "${cfg_dir}" "${state_dir}" "${peers_f}" 1
 }
 
 _p2p_cmd_refresh_endpoint() {
@@ -451,11 +471,8 @@ _p2p_cmd_refresh_endpoint() {
         log_info "Dry-run: would refresh and publish P2P endpoint."
         return 0
     fi
-    require_commands curl jq ip nft openssl
-    local rec_lock="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
-    with_flock "${rec_lock}" \
-        with_flock "${GCM_STATE_DIR}/state.lock" \
-        _p2p_refresh_endpoint_impl "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}"
+    require_commands curl jq ip nft openssl flock
+    _p2p_refresh_endpoint_impl "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}"
 }
 
 gcm_cmd_p2p() {
