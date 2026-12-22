@@ -63,7 +63,9 @@ _p2p_write_env() {
 _p2p_sync_apps_root_nft() {
     local cfg_dir="$1"
     local use_lock="${2:-0}"
-    compgen -G "${GCM_APPS_RUN_DIR:-/run/gcm/apps}/*.json" >/dev/null ||
+    local apps_run_dir=""
+    gcm_apps_run_dir_path apps_run_dir
+    compgen -G "${apps_run_dir}/*.json" >/dev/null ||
         return 0
     if [[ -z "${_GCM_APPS_NFT_LOADED:-}" ]] &&
         ! declare -F _app_sync_root_nft >/dev/null 2>&1; then
@@ -71,7 +73,8 @@ _p2p_sync_apps_root_nft() {
         source "${GCM_LIB_DIR}/apps_nft.sh"
     fi
     if ((use_lock == 1)); then
-        local apps_lock="${GCM_APPS_LOCK:-${GCM_RUN_DIR:-/run/gcm}/apps.lock}"
+        local apps_lock=""
+        gcm_apps_lock_path apps_lock
         with_flock "${apps_lock}" \
             _app_sync_root_nft "${cfg_dir}"
     else
@@ -331,7 +334,9 @@ _p2p_unregister_local_teardown() {
         if command -v systemctl >/dev/null 2>&1; then
             systemctl stop gcm-unbound.service 2>/dev/null || true
         fi
-        force_remove "${GCM_UNBOUND_CONF:-/run/gcm/unbound.conf}"
+        local unbound_conf=""
+        gcm_unbound_conf_path unbound_conf
+        force_remove "${unbound_conf}"
     fi
     _p2p_sync_apps_root_nft "${cfg_dir}" 0
     local IFS=' '
@@ -373,10 +378,10 @@ _p2p_cmd_unregister() {
         return 0
     fi
     require_commands curl jq ip nft openssl flock
-    local run_dir="${GCM_RUN_DIR:-/run/gcm}"
-    local rec_lock="${GCM_RECONCILE_LOCK:-${run_dir}/reconcile.lock}"
-    local apps_lock="${GCM_APPS_LOCK:-${run_dir}/apps.lock}"
-    local sync_lock="${GCM_P2P_SYNC_LOCK:-${run_dir}/p2p_sync.lock}"
+    local rec_lock="" apps_lock="" sync_lock=""
+    gcm_reconcile_lock_path rec_lock
+    gcm_apps_lock_path apps_lock
+    gcm_p2p_sync_lock_path sync_lock
     with_flock "${rec_lock}" \
         with_flock "${GCM_STATE_DIR}/state.lock" \
         with_flock "${apps_lock}" \
@@ -428,8 +433,8 @@ _p2p_cmd_rotate_port() {
         return 0
     fi
     require_commands curl jq openssl wg ip flock
-    local run_dir="${GCM_RUN_DIR:-/run/gcm}"
-    local rec_lock="${GCM_RECONCILE_LOCK:-${run_dir}/reconcile.lock}"
+    local rec_lock=""
+    gcm_reconcile_lock_path rec_lock
     local -A rot_res=()
     with_flock "${rec_lock}" \
         with_flock "${GCM_STATE_DIR}/state.lock" \

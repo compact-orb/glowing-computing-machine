@@ -30,7 +30,10 @@ if [[ -z "${_GCM_NET_EXEC_LOADED:-}" ]]; then
     source "${GCM_LIB_DIR}/net_exec.sh"
 fi
 
-readonly GCM_APPS_RUN_DIR="${GCM_APPS_RUN_DIR:-/run/gcm/apps}"
+if [[ -z "${GCM_APPS_RUN_DIR:-}" ]]; then
+    gcm_apps_run_dir_path GCM_APPS_RUN_DIR
+fi
+readonly GCM_APPS_RUN_DIR
 
 _run_sysctl() {
     log_debug "sysctl $*"

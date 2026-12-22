@@ -42,7 +42,9 @@ if [[ -z "${_GCM_P2P_API_LOADED:-}" ]]; then
     source "${GCM_LIB_DIR}/p2p_api.sh"
 fi
 
-: "${GCM_P2P_SYNC_LOCK:=${GCM_RUN_DIR:-/run/gcm}/p2p_sync.lock}"
+if [[ -z "${GCM_P2P_SYNC_LOCK:-}" ]]; then
+    gcm_p2p_sync_lock_path GCM_P2P_SYNC_LOCK
+fi
 readonly GCM_P2P_SYNC_LOCK
 
 _p2p_port_from_peers() {
@@ -255,8 +257,8 @@ _p2p_sync_endpoint_deferred() {
 
     ((GCM_DRY_RUN == 1)) && return 0
 
-    local run_dir="${GCM_RUN_DIR:-/run/gcm}"
-    local sync_lock="${GCM_P2P_SYNC_LOCK:-${run_dir}/p2p_sync.lock}"
+    local sync_lock=""
+    gcm_p2p_sync_lock_path sync_lock
     if ((force_refresh == 0)); then
         with_flock --busy-msg \
             "P2P endpoint sync already in progress; skipping." \
@@ -385,7 +387,9 @@ _setup_wg_p2p_overlay() {
 
     wg_apply_peers "${GCM_IF_P2P}" "${cfg_dir}/wg_p2p.key" \
         "${listen_port}" "${p2p_json}"
-    if compgen -G "${GCM_APPS_RUN_DIR:-/run/gcm/apps}/*.json" >/dev/null &&
+    local apps_run_dir=""
+    gcm_apps_run_dir_path apps_run_dir
+    if compgen -G "${apps_run_dir}/*.json" >/dev/null &&
         command -v sysctl >/dev/null 2>&1; then
         sysctl -w "net.ipv4.conf.${GCM_IF_P2P}.forwarding=1" >/dev/null \
             2>&1 || true
