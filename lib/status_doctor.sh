@@ -511,14 +511,15 @@ _doctor_check_sync_and_dns() {
         }
     fi
     if [[ "${_doc_st[dns_stub_ok]}" != "true" ]]; then
+        local rc_path="${GCM_RESOLV_CONF:-/etc/resolv.conf}"
         if ((${GCM_SKIP_RESOLVECTL:-0} == 0)) &&
             command -v systemctl >/dev/null 2>&1 &&
             systemctl is-active --quiet systemd-resolved 2>/dev/null; then
-            log_error "/etc/resolv.conf does not use 127.0.0.53 stub while" \
+            log_error "${rc_path} does not use 127.0.0.53 stub while" \
                 "systemd-resolved is active."
             rc=1
         else
-            log_warn "/etc/resolv.conf does not reference systemd-resolved" \
+            log_warn "${rc_path} does not reference systemd-resolved" \
                 "stub 127.0.0.53; check systemd-resolved."
         fi
     fi

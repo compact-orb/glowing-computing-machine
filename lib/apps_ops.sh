@@ -69,7 +69,7 @@ _app_restart_one() {
 
     local app_lock="${GCM_APPS_RUN_DIR}/${name}.lock"
     with_flock --busy-msg \
-        "App '${name}' restart already in progress; skipping." \
+        "App '${name}' startup or restart already in progress; skipping." \
         --nonblock "${app_lock}" _app_restart_one_locked \
         "${name}" "${st_file}" "${pending_file}" "${apps_lock}"
 }

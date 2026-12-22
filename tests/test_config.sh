@@ -746,10 +746,22 @@ gcm_out="$(
     die "bin/gcm -n login unexpected output: ${gcm_out}"
 gcm_out="$(
     PATH="${dry_run_path}" "${REPO_ROOT}/bin/gcm" -n -c "${dry_cfg}" \
-        -s "${dry_st}" logout -p
+        -s "${dry_st}" logout
 )"
 [[ "${gcm_out}" == *"Dry-run: would remove ${dry_cfg}/auth.env"* ]] ||
     die "bin/gcm -n logout unexpected output: ${gcm_out}"
+[[ "${gcm_out}" != *"wg_inet.key"* && "${gcm_out}" != *"wg_inet.psk"* &&
+    "${gcm_out}" != *"wg_inet.pub"* ]] ||
+    die "bin/gcm -n logout without -p should not list wg_inet keys: ${gcm_out}"
+gcm_out="$(
+    PATH="${dry_run_path}" "${REPO_ROOT}/bin/gcm" -n -c "${dry_cfg}" \
+        -s "${dry_st}" logout -p
+)"
+[[ "${gcm_out}" == *"Dry-run: would remove ${dry_cfg}/auth.env"* &&
+    "${gcm_out}" == *"Dry-run: would remove ${dry_cfg}/wg_inet.key"* &&
+    "${gcm_out}" == *"Dry-run: would remove ${dry_cfg}/wg_inet.psk"* &&
+    "${gcm_out}" == *"Dry-run: would remove ${dry_cfg}/wg_inet.pub"* ]] ||
+    die "bin/gcm -n logout -p unexpected output: ${gcm_out}"
 gcm_out="$(
     PATH="${dry_run_path}" "${REPO_ROOT}/bin/gcm" -n -c "${dry_cfg}" \
         -s "${dry_st}" p2p login -u bob
@@ -760,7 +772,10 @@ gcm_out="$(
     PATH="${dry_run_path}" "${REPO_ROOT}/bin/gcm" -n -c "${dry_cfg}" \
         -s "${dry_st}" p2p logout -p
 )"
-[[ "${gcm_out}" == *"Dry-run: would remove ${dry_cfg}/p2p/auth.env"* ]] ||
-    die "bin/gcm -n p2p logout unexpected output: ${gcm_out}"
+[[ "${gcm_out}" == *"Dry-run: would remove ${dry_cfg}/p2p/auth.env"* &&
+    "${gcm_out}" == *"Dry-run: would remove ${dry_cfg}/p2p/wg_inet.key"* &&
+    "${gcm_out}" == *"Dry-run: would remove ${dry_cfg}/p2p/wg_inet.psk"* &&
+    "${gcm_out}" == *"Dry-run: would remove ${dry_cfg}/p2p/wg_inet.pub"* ]] ||
+    die "bin/gcm -n p2p logout -p unexpected output: ${gcm_out}"
 
 printf 'All test_config.sh tests passed.\n'

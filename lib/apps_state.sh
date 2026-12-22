@@ -55,7 +55,8 @@ _ns_exists() {
 _app_validate_name() {
     local name="${1:-}"
     [[ "${name}" =~ ^[a-z0-9]([a-z0-9_-]{0,30}[a-z0-9])?$ ]] ||
-        die "Invalid app name '${name}'; use 1..32 lowercase [a-z0-9_-]."
+        die "Invalid app name '${name}'; use 1..32 lowercase [a-z0-9_-]," \
+            "starting and ending with [a-z0-9]."
 }
 
 _app_slot_ips() {

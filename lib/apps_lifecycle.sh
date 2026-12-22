@@ -51,10 +51,10 @@ _app_login() {
         create_directory "${app_dir}" "${app_state}"
         set_permissions 0700 "${app_dir}" "${app_state}"
     fi
-    local apps_lock=""
+    local app_lock="${GCM_APPS_RUN_DIR}/${name}.lock" apps_lock=""
     gcm_apps_lock_path apps_lock
     ws_login_interactive "${app_dir}" "${app_state}" "${username}" \
-        "${force_init}" "${apps_lock}"
+        "${force_init}" "${app_lock}" "${apps_lock}"
 }
 
 _app_logout_impl() {
@@ -93,10 +93,14 @@ _app_logout() {
     fi
     require_commands curl jq nsenter
     local app_dir="${GCM_CONFIG_DIR:-/etc/gcm}/apps.d/${name}"
+    local app_lock="${GCM_APPS_RUN_DIR}/${name}.lock"
     local session_hash="" rec_lock="" apps_lock=""
     gcm_reconcile_lock_path rec_lock
     gcm_apps_lock_path apps_lock
-    with_flock "${rec_lock}" \
+    # Clear local credentials under per-app and global locks first so locks
+    # are never held across Windscribe HTTPS revocation I/O.
+    with_flock "${app_lock}" \
+        with_flock "${rec_lock}" \
         with_flock "${GCM_STATE_DIR:-/var/lib/gcm}/state.lock" \
         with_flock "${apps_lock}" \
         _app_logout_impl "${name}" "${purge_keys}" session_hash
@@ -144,6 +148,9 @@ _app_up_cleanup_restart() {
         owns_pending=1
     fi
     if ((owns_pending == 0)); then
+        # When both .json and .pending are gone, a racing `gcm app down`
+        # cleared them rather than a newer `gcm app up` taking over .pending,
+        # so still tear down any residual namespace and links.
         if [[ -n "${name}" && ! -e "${GCM_APPS_RUN_DIR}/${name}.json" &&
             (-z "${pending}" || ! -e "${pending}") ]]; then
             local tmp_if=""
@@ -170,11 +177,16 @@ _app_up_cleanup_initial() {
     if [[ -n "${token}" ]]; then
         _app_pending_token_matches "${pending}" "${token}" && owns_pending=1
     elif [[ -n "${pending}" && -r "${pending}" ]]; then
+        # Treat a tokenless .pending file as owned by this invocation so
+        # legacy or untagged markers are still cleaned up on failure.
         local cur_tok=""
         cur_tok="$(jq -r '.token // empty' "${pending}" 2>/dev/null || true)"
         [[ -z "${cur_tok}" ]] && owns_pending=1
     fi
     if ((owns_pending == 0)); then
+        # If both .json and .pending are absent, a racing `gcm app down`
+        # removed them rather than a newer `gcm app up` taking over .pending,
+        # so tear down any residual namespace and links we already created.
         if [[ -n "${name}" && ! -e "${GCM_APPS_RUN_DIR}/${name}.json" &&
             (-z "${pending}" || ! -e "${pending}") ]]; then
             local tmp_if=""
@@ -232,10 +244,26 @@ _app_up_reserve() {
     local cfg_dir="$1" name="$2" ns="$3" slot="$4" vp_if="$5"
     local ports_csv="$6" pending_file="$7" is_restart="$8" out_aborted="$9"
     local token="${10:?missing pending token}"
+    local app_dir="${11:?missing app dir}"
+    local expected_hash="${12:?missing session hash}"
+    local expected_pub="${13:?missing wg pubkey}"
     if ((is_restart == 1)) &&
         [[ ! -r "${GCM_APPS_RUN_DIR}/${name}.json" ]]; then
         printf -v "${out_aborted}" '1'
         return 0
+    fi
+    local -A cur_auth=()
+    config_load_auth "${app_dir}" cur_auth
+    local cur_pub=""
+    if [[ -r "${app_dir}/wg_inet.pub" ]]; then
+        cur_pub="$(<"${app_dir}/wg_inet.pub")"
+    fi
+    if [[ -z "${cur_auth["SESSION_AUTH_HASH"]:-}" ||
+        "${cur_auth["SESSION_AUTH_HASH"]}" != "${expected_hash}" ||
+        ! -r "${app_dir}/wg_inet.key" ||
+        -z "${cur_pub}" || "${cur_pub}" != "${expected_pub}" ]]; then
+        die "App '${name}' credentials changed or removed during startup;" \
+            "retry 'gcm app up ${name}'."
     fi
     _app_check_unique_slot "${cfg_dir}" "${name}" "${slot}" "${ports_csv}"
     create_directory "${GCM_APPS_RUN_DIR}"
@@ -257,6 +285,9 @@ _app_up_configure_net() {
     local app_dir="${_an[app_dir]}" host_ip="${_an[host_ip]}" vp_mtu=""
     local ns_run="${GCM_NETNS_RUN_DIR:-/run/netns}"
     local ns_etc="${GCM_NETNS_ETC_DIR:-/etc/netns}"
+    [[ -r "${app_dir}/wg_inet.key" ]] ||
+        die "App '${_an["name"]}' missing WireGuard key" \
+            "${app_dir}/wg_inet.key."
     write_file_atomic "${app_dir}/wg_inet.psk" "0600" "${_ap[psk]}"$'\n'
     create_directory "${ns_run}" "${GCM_APPS_RUN_DIR}" "${ns_etc}/${ns}"
     if ! _ns_exists "${ns}"; then
@@ -390,7 +421,8 @@ _app_up_locked() {
     generate_uuid pending_token
     with_flock "${apps_lock}" _app_up_reserve "${cfg_dir}" "${name}" "${ns}" \
         "${slot}" "${vp_if}" "${ports_csv}" "${pending_file}" "${is_restart}" \
-        start_aborted "${pending_token}"
+        start_aborted "${pending_token}" "${app_dir}" \
+        "${app_auth["SESSION_AUTH_HASH"]}" "${app_pub}"
     if ((start_aborted == 1)); then
         _app_up_finish_traps "${tmp_dir}" "${tmp_trap}" "${app_trap}"
         log_info "App '${name}' stopped during restart; aborting restart."

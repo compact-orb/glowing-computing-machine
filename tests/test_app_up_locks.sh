@@ -299,10 +299,14 @@ env -u GCM_APPS_LOCK -u GCM_RECONCILE_LOCK -u GCM_APPS_RUN_DIR \
 
     # 1-2) ws_auth.sh: ws_cmd_login & ws_cmd_logout (without reconciler.sh).
     ws_login_interactive() {
-        printf "login:%s\n" "$5" >>"${log_f}"
+        shift 4
+        local IFS="|"
+        printf "login:%s\n" "$*" >>"${log_f}"
     }
     ws_logout_session() {
-        printf "logout:%s\n" "$3" >>"${log_f}"
+        shift 2
+        local IFS="|"
+        printf "logout:%s\n" "$*" >>"${log_f}"
     }
     ws_cmd_login "u" "d" "${cfg_d}" "${st_d}" "${st_d}" "none"
     ws_cmd_logout "u" "d" "${cfg_d}" "${st_d}"
@@ -347,12 +351,15 @@ env -u GCM_APPS_LOCK -u GCM_RECONCILE_LOCK -u GCM_APPS_RUN_DIR \
 ' _ "${REPO_ROOT}" "${rd_lc_cfg}" "${rd_lc_st}" "${rd_lc_run}" "${rd_lc_log}" \
     >/dev/null 2>&1
 
-grep -q "^login:${rd_lc_run}/reconcile.lock$" "${rd_lc_log}" ||
-    die "ws_cmd_login did not pass GCM_RUN_DIR/reconcile.lock"
-grep -q "^logout:${rd_lc_run}/reconcile.lock$" "${rd_lc_log}" ||
-    die "ws_cmd_logout did not pass GCM_RUN_DIR/reconcile.lock"
-grep -q "^login:${rd_lc_run}/apps.lock$" "${rd_lc_log}" ||
-    die "_app_login did not pass GCM_RUN_DIR/apps.lock"
+grep -q "^login:${rd_lc_run}/reconcile.lock|${rd_lc_st}/state.lock$" \
+    "${rd_lc_log}" ||
+    die "ws_cmd_login did not pass reconcile.lock then state.lock"
+grep -q "^logout:${rd_lc_run}/reconcile.lock|${rd_lc_st}/state.lock$" \
+    "${rd_lc_log}" ||
+    die "ws_cmd_logout did not pass reconcile.lock then state.lock"
+grep -q "^login:${rd_lc_run}/apps/demo.lock|${rd_lc_run}/apps.lock$" \
+    "${rd_lc_log}" ||
+    die "_app_login did not pass demo.lock before apps.lock"
 [[ -e "${rd_lc_run}/reconcile.lock" && -e "${rd_lc_run}/apps.lock" ]] ||
     die "expected reconcile.lock and apps.lock under GCM_RUN_DIR"
 printf 'PASS: GCM_RUN_DIR routes app/auth locks and cleans .pending.\n'

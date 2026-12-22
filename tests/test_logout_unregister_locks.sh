@@ -66,7 +66,7 @@ flock --nonblock "${lo_st_l}" true ||
 wait "${p_lo}"
 printf 'PASS: ws_cmd_logout keeps reconcile/state locks free during HTTP.\n'
 
-# 2. _app_logout holds none of reconcile, state, or apps locks during HTTP.
+# 2. _app_logout holds none of its 4 locks during DELETE Session HTTP.
 alo_cfg="${tmp_dir}/alo_cfg"
 alo_st="${tmp_dir}/alo_st"
 alo_run="${tmp_dir}/alo_run"
@@ -109,6 +109,8 @@ for ((_i = 0; _i < 60; _i++)); do
     sleep 0.05
 done
 [[ -e "${lu_inflight}" ]] || die "_app_logout did not reach DELETE Session"
+flock --nonblock "${alo_run}/box.lock" true ||
+    die "box.lock was held during _app_logout DELETE Session"
 flock --nonblock "${alo_rec_l}" true ||
     die "reconcile.lock was held during _app_logout DELETE Session"
 flock --nonblock "${alo_st_l}" true ||
@@ -149,7 +151,7 @@ wait "$!" || alo_active_rc=$?
 ((alo_active_rc != 0)) || die "Expected _app_logout to fail for active app"
 [[ -e "${alo_cfg}/apps.d/box/auth.env" ]] ||
     die "Active app _app_logout removed auth.env"
-printf 'PASS: _app_logout keeps all 3 locks free during HTTP.\n'
+printf 'PASS: _app_logout keeps all 4 locks free during HTTP.\n'
 
 # 3. _p2p_cmd_unregister holds none of the 4 locks during /v1/unregister,
 #    preserves local credentials on remote failure, and aborts teardown if

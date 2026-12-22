@@ -303,7 +303,7 @@ _ws_logout_revoke_remote() {
     hc="$(ws_http_call DELETE "Session" "${session_hash}" "${body}")" || rc=$?
     if ((rc != 0)); then
         log_warn "DELETE Session failed (curl exit ${rc}," \
-            "HTTP ${hc:-000}); clearing local auth anyway."
+            "HTTP ${hc:-000}); local auth already cleared."
     elif [[ "${hc:-}" != "200" ]]; then
         local ec em
         ec="$(_ws_extract_err_field "${body}" \
@@ -311,7 +311,7 @@ _ws_logout_revoke_remote() {
         em="$(_ws_extract_err_field "${body}" \
             '.errorMessage // ""' '')"
         log_warn "DELETE Session returned HTTP ${hc:-000}" \
-            "(errorCode=${ec}${em:+, ${em}}); clearing local auth."
+            "(errorCode=${ec}${em:+, ${em}}); local auth already cleared."
     else
         local ec
         ec="$(_ws_extract_err_field "${body}" \
@@ -322,7 +322,7 @@ _ws_logout_revoke_remote() {
                 '.errorMessage // ""' '')"
             log_warn "DELETE Session rejected" \
                 "(errorCode=${ec}${em:+, ${em}});" \
-                "clearing local auth anyway."
+                "local auth already cleared."
         fi
     fi
     gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
@@ -341,9 +341,16 @@ ws_logout_session() {
             log_info "Dry-run: would call DELETE Session"
         fi
         log_info "Dry-run: would remove ${config_dir}/auth.env"
+        if ((purge_keys == 1)); then
+            log_info "Dry-run: would remove ${config_dir}/wg_inet.key"
+            log_info "Dry-run: would remove ${config_dir}/wg_inet.psk"
+            log_info "Dry-run: would remove ${config_dir}/wg_inet.pub"
+        fi
         return 0
     fi
 
+    # Clear local credentials under locks first so global locks are never
+    # held across Windscribe HTTPS revocation I/O.
     local session_hash=""
     _ws_run_with_locks "${cleanup_locks[@]}" -- \
         _ws_logout_local_cleanup "${config_dir}" "${purge_keys}" session_hash
