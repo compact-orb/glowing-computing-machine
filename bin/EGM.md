@@ -19,7 +19,7 @@ Provides the sole user and systemd CLI entrypoint (`bin/gcm`) for `glowing-compu
   - `doctor`, `status`: lazily source `status_doctor` and call `gcm_cmd_<subcmd>` (note: both call `require_root` unless `--dry-run` is active).
   - `locations [-l|--location <filter>] [-p|--p2p]` (`bin/gcm:_cmd_locations`): lazily sources `windscribe_api` for read-only Windscribe server list lookup via `ws_list_locations` (`awk`, `curl`, `jq`).
   - `login [-f|--force-init] [-u|--username <user>]` (`bin/gcm:_cmd_login`): lazily sources `windscribe_api` and delegates CLI parsing, root/command checks, and interactive Windscribe authentication, staged WireGuard key generation, and `WgConfigs/init` to `ws_cmd_login` (in `lib/ws_auth.sh`, which calls `ws_login_interactive` and acquires `reconcile.lock -> state.lock` only for the final atomic commit; requires `curl`, `jq`, `openssl`, `base64`, `wg`).
-  - `logout [-p|--purge-keys]` (`bin/gcm:_cmd_logout`): lazily sources `windscribe_api` and delegates CLI parsing, root/command checks, locking (`reconcile.lock -> state.lock`), Windscribe session revocation, and `auth.env` (plus `wg_inet.*` with `-p`) cleanup to `ws_cmd_logout` (in `lib/ws_auth.sh`, which calls `ws_logout_session`; requires `curl`, `jq`).
+  - `logout [-p|--purge-keys]` (`bin/gcm:_cmd_logout`): lazily sources `windscribe_api` and delegates CLI parsing, root/command checks, local `auth.env` (plus `wg_inet.*` with `-p`) cleanup under `reconcile.lock -> state.lock`, and subsequent unlocked Windscribe `DELETE /Session` revocation to `ws_cmd_logout` (in `lib/ws_auth.sh`, which calls `ws_logout_session`; requires `curl`, `jq`).
   - `help`: prints `_GCM_SUBCOMMANDS_HELP` via `cli_show_help`.
 
 ## Invariants
@@ -31,8 +31,8 @@ Provides the sole user and systemd CLI entrypoint (`bin/gcm`) for `glowing-compu
 - Canonical lock ordering across login/logout (`bin/gcm`, `p2p_lifecycle.sh`) acquires `reconcile.lock` before `state.lock`, preventing AB-BA lock inversions with `gcm-reconcile.service`.
 
 ## Side Effects
-- `gcm login` acquires `reconcile.lock -> state.lock`, queries Windscribe HTTPS API, and writes root-owned `auth.env`, `wg_inet.key`, `wg_inet.pub`, and `wg_inet.psk` under `${GCM_CONFIG_DIR}`.
-- `gcm logout` acquires `reconcile.lock -> state.lock`, invokes `DELETE /Session`, and unlinks `auth.env` (and `wg_inet.*` when `--purge-keys` is passed).
+- `gcm login` queries Windscribe HTTPS API and stages credentials/keys unlocked, then acquires `reconcile.lock -> state.lock` only to atomically commit root-owned `auth.env`, `wg_inet.key`, `wg_inet.pub`, and `wg_inet.psk` under `${GCM_CONFIG_DIR}`.
+- `gcm logout` acquires `reconcile.lock -> state.lock` only to read `SESSION_AUTH_HASH` and unlink `auth.env` (and `wg_inet.*` when `--purge-keys` is passed), then invokes `DELETE /Session` unlocked afterward.
 - `gcm locations` sends read-only HTTPS GET requests to Windscribe inventory endpoints.
 - `gcm presets` queries Windscribe `UnblockParams/amneziawg` via `ws_list_awg_presets` (`lib/ws_awg.sh`) and writes `${GCM_STATE_DIR}/awg_presets.json` (`0600`) under `${GCM_STATE_DIR}/awg_presets.lock`.
 

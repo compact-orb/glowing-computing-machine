@@ -4,31 +4,6 @@
 [[ -n "${_GCM_RECONCILE_LOCK_TEST_HELPERS_LOADED:-}" ]] && return 0
 readonly _GCM_RECONCILE_LOCK_TEST_HELPERS_LOADED=1
 
-_setup_app_env() {
-    local cfg_d="$1" app_name="$2" slot="$3" ports="$4"
-    create_directory "${cfg_d}/apps.d/${app_name}"
-    cat >"${cfg_d}/config.env" <<'EOF'
-WS_INET_ENABLED=1
-WS_P2P_ENABLED=0
-EOF
-    cat >"${cfg_d}/apps.d/${app_name}.conf" <<EOF
-APP_SLOT=${slot}
-APP_LOCAL_PORTS=${ports}
-WS_LOCATION=US
-EOF
-    cat >"${cfg_d}/apps.d/${app_name}/auth.env" <<'EOF'
-SESSION_AUTH_HASH=valid-sess-hash
-DEVICE_ID_INET=dev-reconcile-lock
-WS_IS_PREMIUM=1
-EOF
-    (
-        umask 077
-        wg genkey >"${cfg_d}/apps.d/${app_name}/wg_inet.key"
-        wg pubkey <"${cfg_d}/apps.d/${app_name}/wg_inet.key" \
-            >"${cfg_d}/apps.d/${app_name}/wg_inet.pub"
-    )
-}
-
 # Helper to write minimal active app state JSON for delta reconcile tests.
 _write_active_app_json() {
     local run_d="$1" app_n="$2" slot="$3" ports="$4"
