@@ -302,22 +302,17 @@ _p2p_unregister_local_teardown() {
     if _wg_link_exists "${GCM_IF_INET:-ws-inet}"; then
         local tjson="" has_v6=0 i_dns="" i_v4="" i_v6=""
         local api_port="443"
-        local -a api_ips=()
         if tjson="$(tunnels_state_read "${state_dir}" 2>/dev/null)"; then
             i_v4="$(jq -r '.ws_inet.ipv4 // empty' <<<"${tjson}")"
             i_v6="$(jq -r '.ws_inet.ipv6 // empty' <<<"${tjson}")"
             [[ -n "${i_v6}" ]] && has_v6=1
             i_dns="$(jq -r '.ws_inet.dns // empty' <<<"${tjson}")"
-            mapfile -t api_ips < <(
-                jq -r '.api_ips[]? // empty' <<<"${tjson}" 2>/dev/null || true
-            )
         fi
         rules_install 0 "${has_v6}"
-        if [[ -n "${i_v4}" ]] && ((${#api_ips[@]} > 0)); then
+        if [[ -n "${i_v4}" ]]; then
             local _api_host=""
             IFS='|' read -r _api_host api_port < <(_api_host_and_port)
-            fw_apply_ruleset "${i_v4}" "${i_v6}" "" "${api_port}" \
-                "${api_ips[@]}"
+            fw_apply_ruleset "${i_v4}" "${i_v6}" "" "${api_port}"
         elif [[ -n "${i_dns}" ]]; then
             fw_sync_dns_guard "${has_v6}"
             log_warn "Run 'gcm reconcile' to drop stale wg-p2p firewall rules."
