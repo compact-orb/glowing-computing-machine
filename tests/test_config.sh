@@ -708,7 +708,8 @@ PATH="${dry_run_path}" bash -c '
             "$1" "$2" "$3" "$4" "$5" "$6" >>"${trace_f}"
     }
     ws_logout_session() {
-        printf "logout:%s|%s\n" "$1" "$2" >>"${trace_f}"
+        printf "logout:%s|%s|%s|%s\n" \
+            "$1" "$2" "${3:-}" "${4:-}" >>"${trace_f}"
     }
     ws_cmd_login "Usage: gcm login [options]" "desc" \
         "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" "${GCM_STATE_DIR}" \
@@ -721,6 +722,8 @@ exp_login_a="login:${auth_base}/cfg|${auth_base}/st|alice|1"
 exp_login_a+="|${auth_base}/rec.lock|${auth_base}/st/state.lock"
 exp_login_b="login:${auth_base}/cfg/p2p|${auth_base}/st/p2p|bob|0"
 exp_login_b+="|${auth_base}/rec.lock|${auth_base}/st/state.lock"
+exp_logout="logout:${auth_base}/cfg/p2p|1"
+exp_logout+="|${auth_base}/rec.lock|${auth_base}/st/state.lock"
 _assert_eq "$(
     printf '%s\n' \
         "root" \
@@ -728,9 +731,7 @@ _assert_eq "$(
         "root" \
         "${exp_login_b}" \
         "root" \
-        "flock:${auth_base}/rec.lock" \
-        "flock:${auth_base}/st/state.lock" \
-        "logout:${auth_base}/cfg/p2p|1"
+        "${exp_logout}"
 )" "$(<"${auth_trace}")" "ws_cmd_login/ws_cmd_logout delegation and lock order"
 
 # bin/gcm dry-run delegation for login, logout, p2p login, and p2p logout.

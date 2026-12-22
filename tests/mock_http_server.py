@@ -563,6 +563,45 @@ def _make_p2p_remote_fields_handler(_args):
     return Handler
 
 
+def _make_slow_logout_unregister_handler(args):
+    inflight_path = pathlib.Path(args.inflight_file)
+
+    class Handler(BaseMockHandler):
+        def do_DELETE(self):
+            path = urlparse(self.path).path
+            if path == "/Session":
+                inflight_path.write_text("delete_session", encoding="utf-8")
+                time.sleep(0.6)
+                return self._send_json(200, {"data": {"success": 1}})
+            return self._send_json(404, {"errorCode": 404})
+
+        def do_POST(self):
+            self._read_body()
+            path = urlparse(self.path).path
+            if path == "/v1/unregister":
+                auth = self.headers.get("Authorization", "")
+                inflight_path.write_text("unregister", encoding="utf-8")
+                time.sleep(0.6)
+                if auth == "Bearer fail-tok":
+                    return self._send_json(
+                        500,
+                        {"error": "server_error", "message": "injected"},
+                        {"X-Request-Id": "req-unreg-fail"},
+                    )
+                return self._send_json(
+                    200,
+                    {
+                        "schema_version": 1,
+                        "removed": "host-lock",
+                        "revision": 2,
+                    },
+                    {"X-Request-Id": "req-unreg-ok"},
+                )
+            return self._send_json(404, {"error": "not_found"})
+
+    return Handler
+
+
 def _make_slow_p2p_register_handler(args):
     inflight_path = pathlib.Path(args.inflight_file)
 
@@ -899,6 +938,7 @@ HANDLERS = {
     "p2p_ctrl": _make_p2p_ctrl_handler,
     "p2p_remote_fields": _make_p2p_remote_fields_handler,
     "p2p_san_err": _make_p2p_san_err_handler,
+    "slow_logout_unregister": _make_slow_logout_unregister_handler,
     "slow_p2p_register": _make_slow_p2p_register_handler,
     "sse_bounds": _make_sse_bounds_handler,
     "static_json": _make_static_json_handler,

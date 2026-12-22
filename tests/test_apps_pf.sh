@@ -225,8 +225,9 @@ rm -f "${apps_dir}/web.json"
 
 # === Test 3: _app_logout_impl ===
 logout_called=""
-ws_logout_session() {
+_ws_logout_local_cleanup() {
     logout_called="$1|$2"
+    printf -v "$3" '%s' "captured-tok"
 }
 
 # Blocks when .json exists
@@ -250,10 +251,13 @@ rc=0
 _assert_eq 1 "${rc}" "logout_impl blocks when netns exists"
 rm -f "${netns_run}/ns_app_box"
 
-# Succeeds and invokes ws_logout_session when inactive
-_app_logout_impl "box" 1
+# Succeeds and invokes _ws_logout_local_cleanup when inactive
+captured_box_tok=""
+_app_logout_impl "box" 1 captured_box_tok
 _assert_eq "${cfg_dir}/apps.d/box|1" "${logout_called}" \
-    "logout_impl calls ws_logout_session when inactive"
+    "logout_impl calls _ws_logout_local_cleanup when inactive"
+_assert_eq "captured-tok" "${captured_box_tok}" \
+    "logout_impl returns captured session token"
 
 # === Test 4: _app_up and _app_down ===
 app_dir="${cfg_dir}/apps.d/torrent"

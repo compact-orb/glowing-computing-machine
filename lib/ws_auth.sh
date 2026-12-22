@@ -276,53 +276,14 @@ ws_login_interactive() {
     log_info "Login succeeded (is_premium=${WS_IS_PREMIUM}, dir=${config_dir})."
 }
 
-ws_logout_session() {
+_ws_logout_local_cleanup() {
     local config_dir="${1:?missing config dir}"
     local purge_keys="${2:-0}"
+    local _wlc_tok_out="${3:?missing token outvar}"
 
     local -A auth=()
     config_load_auth "${config_dir}" auth
-    if [[ -n "${auth[SESSION_AUTH_HASH]}" ]]; then
-        if ((GCM_DRY_RUN == 1)); then
-            log_info "Dry-run: would call DELETE Session"
-        else
-            local tmp_dir tmp_trap="" body rc=0 hc=""
-            gcm_mktemp_dir tmp_dir tmp_trap
-            body="${tmp_dir}/logout.json"
-            hc="$(ws_http_call DELETE "Session" "${auth[SESSION_AUTH_HASH]}" \
-                "${body}")" || rc=$?
-            if ((rc != 0)); then
-                log_warn "DELETE Session failed (curl exit ${rc}," \
-                    "HTTP ${hc:-000}); clearing local auth anyway."
-            elif [[ "${hc:-}" != "200" ]]; then
-                local ec em
-                ec="$(_ws_extract_err_field "${body}" \
-                    '.errorCode // "unknown"' 'unknown')"
-                em="$(_ws_extract_err_field "${body}" \
-                    '.errorMessage // ""' '')"
-                log_warn "DELETE Session returned HTTP ${hc:-000}" \
-                    "(errorCode=${ec}${em:+, ${em}}); clearing local auth."
-            else
-                local ec
-                ec="$(_ws_extract_err_field "${body}" \
-                    '.errorCode // 0' 'parse_err')"
-                if [[ "${ec}" != "0" ]]; then
-                    local em
-                    em="$(_ws_extract_err_field "${body}" \
-                        '.errorMessage // ""' '')"
-                    log_warn "DELETE Session rejected" \
-                        "(errorCode=${ec}${em:+, ${em}});" \
-                        "clearing local auth anyway."
-                fi
-            fi
-            gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
-        fi
-    fi
-
-    if ((GCM_DRY_RUN == 1)); then
-        log_info "Dry-run: would remove ${config_dir}/auth.env"
-        return 0
-    fi
+    printf -v "${_wlc_tok_out}" '%s' "${auth["SESSION_AUTH_HASH"]:-}"
 
     force_remove "${config_dir}/auth.env"
     if ((purge_keys == 1)); then
@@ -330,6 +291,63 @@ ws_logout_session() {
             "${config_dir}/wg_inet.key" "${config_dir}/wg_inet.psk" \
             "${config_dir}/wg_inet.pub"
     fi
+}
+
+_ws_logout_revoke_remote() {
+    local session_hash="${1:-}"
+    [[ -n "${session_hash}" ]] || return 0
+
+    local tmp_dir tmp_trap="" body rc=0 hc=""
+    gcm_mktemp_dir tmp_dir tmp_trap
+    body="${tmp_dir}/logout.json"
+    hc="$(ws_http_call DELETE "Session" "${session_hash}" "${body}")" || rc=$?
+    if ((rc != 0)); then
+        log_warn "DELETE Session failed (curl exit ${rc}," \
+            "HTTP ${hc:-000}); clearing local auth anyway."
+    elif [[ "${hc:-}" != "200" ]]; then
+        local ec em
+        ec="$(_ws_extract_err_field "${body}" \
+            '.errorCode // "unknown"' 'unknown')"
+        em="$(_ws_extract_err_field "${body}" \
+            '.errorMessage // ""' '')"
+        log_warn "DELETE Session returned HTTP ${hc:-000}" \
+            "(errorCode=${ec}${em:+, ${em}}); clearing local auth."
+    else
+        local ec
+        ec="$(_ws_extract_err_field "${body}" \
+            '.errorCode // 0' 'parse_err')"
+        if [[ "${ec}" != "0" ]]; then
+            local em
+            em="$(_ws_extract_err_field "${body}" \
+                '.errorMessage // ""' '')"
+            log_warn "DELETE Session rejected" \
+                "(errorCode=${ec}${em:+, ${em}});" \
+                "clearing local auth anyway."
+        fi
+    fi
+    gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
+}
+
+ws_logout_session() {
+    local config_dir="${1:?missing config dir}"
+    local purge_keys="${2:-0}"
+    shift 2 2>/dev/null || shift $#
+    local -a cleanup_locks=("$@")
+
+    if ((GCM_DRY_RUN == 1)); then
+        local -A auth=()
+        config_load_auth "${config_dir}" auth
+        if [[ -n "${auth["SESSION_AUTH_HASH"]:-}" ]]; then
+            log_info "Dry-run: would call DELETE Session"
+        fi
+        log_info "Dry-run: would remove ${config_dir}/auth.env"
+        return 0
+    fi
+
+    local session_hash=""
+    _ws_run_with_locks "${cleanup_locks[@]}" -- \
+        _ws_logout_local_cleanup "${config_dir}" "${purge_keys}" session_hash
+    _ws_logout_revoke_remote "${session_hash}"
     log_info "Windscribe session cleared from ${config_dir}."
 }
 
@@ -382,7 +400,6 @@ ws_cmd_logout() {
     require_commands curl jq
     local rec_lock=""
     gcm_reconcile_lock_path rec_lock
-    with_flock "${rec_lock}" \
-        with_flock "${lock_state_dir}/state.lock" \
-        ws_logout_session "${cfg_dir}" "${purge_keys}"
+    ws_logout_session "${cfg_dir}" "${purge_keys}" \
+        "${rec_lock}" "${lock_state_dir}/state.lock"
 }

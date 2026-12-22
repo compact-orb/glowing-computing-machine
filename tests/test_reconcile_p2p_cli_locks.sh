@@ -612,9 +612,7 @@ env -u GCM_RECONCILE_LOCK -u GCM_APPS_LOCK -u GCM_P2P_SYNC_LOCK \
     ws_login_interactive() {
         [[ "$5" == "${GCM_RUN_DIR}/reconcile.lock" ]]
     }
-    ws_logout_session() {
-        [[ -n "${_GCM_HELD_LOCKS[${GCM_RUN_DIR}/reconcile.lock]:-}" ]]
-    }
+    _ws_logout_revoke_remote() { return 0; }
     ws_cmd_login "usage" "desc" "${cfg_d}" "${st_d}" "${st_d}" "none"
     ws_cmd_logout "usage" "desc" "${cfg_d}" "${st_d}"
 ' _ "${REPO_ROOT}" "${rd_ws_run}" "${rd_ws_cfg}" "${rd_ws_st}" >/dev/null 2>&1
