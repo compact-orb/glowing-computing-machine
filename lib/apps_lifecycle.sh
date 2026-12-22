@@ -95,9 +95,18 @@ _app_logout() {
 declare -gA _GCM_APP_UP_CTX=()
 _app_up_reset_ctx() {
     _GCM_APP_UP_CTX=([cfg_dir]="" [committed]=0 [name]="" [ns]=""
-        [pending]="" [restart]=0 [slot]="")
+        [pending]="" [restart]=0 [slot]="" [token]="")
 }
 _app_up_reset_ctx
+
+_app_pending_token_matches() {
+    local pending_file="${1:-}" expected_token="${2:-}"
+    [[ -n "${pending_file}" && -n "${expected_token}" &&
+        -r "${pending_file}" ]] || return 1
+    local cur_token=""
+    cur_token="$(jq -r '.token // empty' "${pending_file}" 2>/dev/null || true)"
+    [[ -n "${cur_token}" && "${cur_token}" == "${expected_token}" ]]
+}
 
 _app_teardown_ns() {
     local name="${1:-}" ns="${2:-}" vp_if="${3:-}"
@@ -114,7 +123,22 @@ _app_teardown_ns() {
 }
 
 _app_up_cleanup_restart() {
-    local name="$1" ns="$2" vp_if="$3" pending="$4" cfg_dir="$5"
+    local name="$1" ns="$2" slot="$3" vp_if="$4" pending="$5" cfg_dir="$6"
+    local token="$7" owns_pending=0
+    if _app_pending_token_matches "${pending}" "${token}"; then
+        owns_pending=1
+    fi
+    if ((owns_pending == 0)); then
+        if [[ -n "${name}" && ! -e "${GCM_APPS_RUN_DIR}/${name}.json" &&
+            (-z "${pending}" || ! -e "${pending}") ]]; then
+            local tmp_if=""
+            [[ -n "${slot}" ]] && tmp_if="app_tmp_${slot}"
+            _app_teardown_ns "${name}" "${ns}" "${vp_if}" "${tmp_if}" "" 1
+            [[ -n "${cfg_dir}" ]] && _app_sync_root_nft "${cfg_dir}" || true
+        fi
+        return 0
+    fi
+    [[ -n "${slot}" ]] && _run_ip link del "app_tmp_${slot}" 2>/dev/null || true
     if [[ -n "${name}" && -r "${GCM_APPS_RUN_DIR}/${name}.json" ]]; then
         [[ -n "${ns}" ]] && _ns_ip "${ns}" link del ws-pf 2>/dev/null || true
         [[ -n "${pending}" ]] && force_remove "${pending}"
@@ -126,7 +150,28 @@ _app_up_cleanup_restart() {
 }
 
 _app_up_cleanup_initial() {
-    local name="$1" ns="$2" pending="$3" cfg_dir="$4" removed=0
+    local name="$1" ns="$2" slot="$3" vp_if="$4" pending="$5" cfg_dir="$6"
+    local token="$7" removed=0 owns_pending=0
+    if [[ -n "${token}" ]]; then
+        _app_pending_token_matches "${pending}" "${token}" && owns_pending=1
+    elif [[ -n "${pending}" && -r "${pending}" ]]; then
+        local cur_tok=""
+        cur_tok="$(jq -r '.token // empty' "${pending}" 2>/dev/null || true)"
+        [[ -z "${cur_tok}" ]] && owns_pending=1
+    fi
+    if ((owns_pending == 0)); then
+        if [[ -n "${name}" && ! -e "${GCM_APPS_RUN_DIR}/${name}.json" &&
+            (-z "${pending}" || ! -e "${pending}") ]]; then
+            local tmp_if=""
+            [[ -n "${slot}" ]] && tmp_if="app_tmp_${slot}"
+            _app_teardown_ns "${name}" "${ns}" "${vp_if}" "${tmp_if}" "" 1
+            [[ -n "${cfg_dir}" ]] && _app_sync_root_nft "${cfg_dir}" || true
+        fi
+        return 0
+    fi
+    local tmp_if=""
+    [[ -n "${slot}" ]] && tmp_if="app_tmp_${slot}"
+    _app_teardown_ns "${name}" "${ns}" "${vp_if}" "${tmp_if}" "" 1
     if [[ -n "${ns}" && -n "${name}" &&
         -e "${GCM_APPS_RUN_DIR}/${name}.json" ]]; then
         removed=1
@@ -141,20 +186,21 @@ _app_up_cleanup() {
     if ((${_GCM_APP_UP_CTX[committed]:-0} == 0)); then
         local -n _auc=_GCM_APP_UP_CTX
         local slot="${_auc[slot]:-}" ns="${_auc[ns]:-}" name="${_auc[name]:-}"
-        local pending="${_auc[pending]:-}" cfg="${_auc[cfg_dir]:-}" vp_if=""
+        local pending="${_auc[pending]:-}" cfg="${_auc[cfg_dir]:-}"
+        local token="${_auc[token]:-}" vp_if=""
         local lock="${GCM_APPS_LOCK:-/run/gcm/apps.lock}"
         if [[ -n "${slot}" ]]; then
             vp_if="${GCM_APP_IF_PREFIX}${slot}"
-            _run_ip link del "app_tmp_${slot}" 2>/dev/null || true
         fi
-        if ((${_auc[restart]:-0} == 1)); then
-            with_flock "${lock}" _app_up_cleanup_restart \
-                "${name}" "${ns}" "${vp_if}" "${pending}" "${cfg}" || true
-        else
-            _app_teardown_ns "${name}" "${ns}" "${vp_if}" "" "" 1
-            if [[ -n "${pending}" || (-n "${ns}" && -n "${name}") ]]; then
+        if [[ -n "${pending}" || (-n "${ns}" && -n "${name}") ]]; then
+            if ((${_auc[restart]:-0} == 1)); then
+                with_flock "${lock}" _app_up_cleanup_restart \
+                    "${name}" "${ns}" "${slot}" "${vp_if}" "${pending}" \
+                    "${cfg}" "${token}" || true
+            else
                 with_flock "${lock}" _app_up_cleanup_initial \
-                    "${name}" "${ns}" "${pending}" "${cfg}" || true
+                    "${name}" "${ns}" "${slot}" "${vp_if}" "${pending}" \
+                    "${cfg}" "${token}" || true
             fi
         fi
     fi
@@ -170,6 +216,7 @@ _app_up_finish_traps() {
 _app_up_reserve() {
     local cfg_dir="$1" name="$2" ns="$3" slot="$4" vp_if="$5"
     local ports_csv="$6" pending_file="$7" is_restart="$8" out_aborted="$9"
+    local token="${10:?missing pending token}"
     if ((is_restart == 1)) &&
         [[ ! -r "${GCM_APPS_RUN_DIR}/${name}.json" ]]; then
         printf -v "${out_aborted}" '1'
@@ -180,11 +227,12 @@ _app_up_reserve() {
     local pending_json
     pending_json="$(jq --null-input --arg name "${name}" \
         --arg vp_if "${vp_if}" --arg ports "${ports_csv}" \
-        '{name: $name, vp_if: $vp_if, ports: $ports}')"
+        --arg token "${token}" \
+        '{name: $name, vp_if: $vp_if, ports: $ports, token: $token}')"
     write_file_atomic "${pending_file}" "0644" "${pending_json}"$'\n'
     _GCM_APP_UP_CTX=([cfg_dir]="${cfg_dir}" [committed]=0 [name]="${name}"
         [ns]="${ns}" [pending]="${pending_file}" [restart]="${is_restart}"
-        [slot]="${slot}")
+        [slot]="${slot}" [token]="${token}")
 }
 
 _app_up_configure_net() {
@@ -243,28 +291,46 @@ _app_up_configure_net() {
 
 _app_up_commit() {
     local cfg_dir="$1" name="$2" ns="$3" slot="$4" vp_if="$5"
-    local pending_file="$6" state_json="$7" is_restart="$8" out_aborted="$9"
-    # Abort a watchdog restart if `gcm app down` removed the state file while
-    # apps.lock was released, so the restart does not revive a stopped app.
-    if ((is_restart == 1)) &&
+    local pending_file="$6" state_json="$7" is_restart="$8"
+    local token="$9" out_aborted="${10}"
+    local owns_pending=0
+    if _app_pending_token_matches "${pending_file}" "${token}"; then
+        owns_pending=1
+    fi
+    # Abort if `gcm app down` removed the pending marker (or state file during
+    # restart) while apps.lock was released, so startup/restart does not revive
+    # a stopped app.
+    local should_abort=0
+    if ((owns_pending == 0)); then
+        should_abort=1
+    elif ((is_restart == 1)) &&
         [[ ! -r "${GCM_APPS_RUN_DIR}/${name}.json" ]]; then
+        should_abort=1
+    fi
+    if ((should_abort == 1)); then
         printf -v "${out_aborted}" '1'
-        _app_teardown_ns "${name}" "${ns}" "${vp_if}" "app_tmp_${slot}" \
-            "${pending_file}"
+        local rm_pending=""
+        ((owns_pending == 1)) && rm_pending="${pending_file}"
+        if [[ ! -r "${GCM_APPS_RUN_DIR}/${name}.json" &&
+            (! -e "${pending_file}" || "${owns_pending}" -eq 1) ]]; then
+            _app_teardown_ns "${name}" "${ns}" "${vp_if}" "app_tmp_${slot}" \
+                "${rm_pending}" 1
+        elif [[ -n "${rm_pending}" ]]; then
+            force_remove "${rm_pending}"
+        fi
     else
         write_file_atomic "${GCM_APPS_RUN_DIR}/${name}.json" "0644" \
             "${state_json}"$'\n'
         force_remove "${pending_file}"
     fi
     _GCM_APP_UP_CTX[pending]=""
+    _GCM_APP_UP_CTX[token]=""
     _app_sync_root_nft "${cfg_dir}"
     _GCM_APP_UP_CTX[committed]=1
 }
 
-_app_up() {
+_app_up_locked() {
     local name="$1" is_restart="${2:-0}"
-    _app_validate_name "${name}"
-    ((${GCM_DRY_RUN:-0} == 1)) || require_root
     require_commands curl jq openssl base64 wg ip nft nsenter sysctl
     local cfg_dir="${GCM_CONFIG_DIR:-/etc/gcm}"
     local app_dir="${cfg_dir}/apps.d/${name}"
@@ -304,11 +370,12 @@ _app_up() {
     ws_provision_parse_tunnel prov "${tmp_dir}/node.json" \
         "${tmp_dir}/init.json" "${app_pub}" "${app_mark}" \
         "${fetch_req[awg_json]}" 0 "ipv4" "app '${name}'"
-    local vp_if="${GCM_APP_IF_PREFIX}${slot}" restart_aborted=0
+    local vp_if="${GCM_APP_IF_PREFIX}${slot}" start_aborted=0 pending_token=""
+    generate_uuid pending_token
     with_flock "${apps_lock}" _app_up_reserve "${cfg_dir}" "${name}" "${ns}" \
         "${slot}" "${vp_if}" "${ports_csv}" "${pending_file}" "${is_restart}" \
-        restart_aborted
-    if ((restart_aborted == 1)); then
+        start_aborted "${pending_token}"
+    if ((start_aborted == 1)); then
         _app_up_finish_traps "${tmp_dir}" "${tmp_trap}" "${app_trap}"
         log_info "App '${name}' stopped during restart; aborting restart."
         return 0
@@ -333,16 +400,28 @@ _app_up() {
           protocol:$proto,awg_s4:$awg_s4,config_hash:$cfg_hash}')"
     with_flock "${apps_lock}" _app_up_commit "${cfg_dir}" "${name}" "${ns}" \
         "${slot}" "${vp_if}" "${pending_file}" "${state_json}" "${is_restart}" \
-        restart_aborted
+        "${pending_token}" start_aborted
     _app_up_finish_traps "${tmp_dir}" "${tmp_trap}" "${app_trap}"
     # Bail out if _app_up_commit saw `gcm app down` stop the app while
-    # apps.lock was released, preventing a watchdog restart from reviving it.
-    if ((restart_aborted == 1)); then
-        log_info "App '${name}' stopped during restart; cleaned up."
+    # apps.lock was released, preventing startup/restart from reviving it.
+    if ((start_aborted == 1)); then
+        if ((is_restart == 1)); then
+            log_info "App '${name}' stopped during restart; cleaned up."
+        else
+            log_info "App '${name}' stopped during startup; cleaned up."
+        fi
         return 0
     fi
     log_info "Started app '${name}' (ns=${ns}, veth=${app_ip}," \
         "ws-pf=${prov[ip_v4]})."
+}
+
+_app_up() {
+    local name="$1" is_restart="${2:-0}"
+    _app_validate_name "${name}"
+    ((${GCM_DRY_RUN:-0} == 1)) || require_root
+    local app_lock="${GCM_APPS_RUN_DIR}/${name}.lock"
+    with_flock "${app_lock}" _app_up_locked "${name}" "${is_restart}"
 }
 
 _app_down() {
@@ -355,12 +434,15 @@ _app_down() {
         return 0
     fi
     local ns="ns_app_${name}" st_file="${GCM_APPS_RUN_DIR}/${name}.json"
+    local pending_file="${GCM_APPS_RUN_DIR}/${name}.pending"
     local vp_if="" tmp_if=""
     [[ -r "${st_file}" ]] &&
         vp_if="$(jq -r '.vp_if // empty' "${st_file}" 2>/dev/null || true)"
+    [[ -z "${vp_if}" && -r "${pending_file}" ]] &&
+        vp_if="$(jq -r '.vp_if // empty' "${pending_file}" 2>/dev/null || true)"
     [[ "${vp_if}" == vp_* ]] && tmp_if="app_tmp_${vp_if#vp_}"
     _app_teardown_ns "${name}" "${ns}" "${vp_if}" "${tmp_if}" \
-        "${GCM_APPS_RUN_DIR}/${name}.pending"
+        "${pending_file}"
     _app_sync_root_nft "${GCM_CONFIG_DIR:-/etc/gcm}"
     log_info "Stopped app namespace ns_app_${name}."
 }
