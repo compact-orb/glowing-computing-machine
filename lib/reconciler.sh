@@ -42,7 +42,8 @@ if [[ -z "${_GCM_RECONCILE_STATE_LOADED:-}" ]]; then
     source "${GCM_LIB_DIR}/reconcile_state.sh"
 fi
 
-readonly GCM_RECONCILE_LOCK="${GCM_RECONCILE_LOCK:-/run/gcm/reconcile.lock}"
+: "${GCM_RECONCILE_LOCK:=${GCM_RUN_DIR:-/run/gcm}/reconcile.lock}"
+readonly GCM_RECONCILE_LOCK
 readonly -a _GCM_RECONCILE_FP_DOMAINS=(wg_peers dns_guard dns_apply apps_nft)
 _GCM_RECONCILE_P2P_INIT_PID=""
 
@@ -112,16 +113,19 @@ _reconcile_activate_ws_inet() {
         "${_rawi_req[cfg_hash]}" "${_rawi_req[awg_json]:-}" \
         "${_rawi_inet_json}" "${_rawi_req[ws_p2p_json]:-null}" \
         "${_rawi_ips[@]}"
-    if ((${_rawi_req[sync_p2p]:-0} == 1)); then
-        _p2p_sync_endpoint "${_rawi_req[cfg_dir]}" "${_rawi_req[state_dir]}" \
-            "${_rawi_req[peers_f]:-}" 1 || true
+    if ((${_rawi_req["sync_p2p"]:-0} == 1)); then
+        _p2p_mark_refresh_pending "${_rawi_req["state_dir"]}" \
+            "${_rawi_req["state_dir"]}/p2p_endpoint.refresh"
+        _reconcile_queue_p2p_sync "${_rawi_req["p2p_sync_var"]:-}" \
+            "${_rawi_req["cfg_dir"]}" "${_rawi_req["state_dir"]}" \
+            "${_rawi_req["peers_f"]:-}" 1
     fi
 }
 
 _reconcile_p2p_only_cleanup() { _teardown_system_impl || true; }
 
 _reconcile_init_p2p_only() {
-    local cfg_dir="$1" state_dir="$2"
+    local cfg_dir="$1" state_dir="$2" p2p_sync_var="${3:-}"
     _gcm_fp_clear "${_GCM_RECONCILE_FP_DOMAINS[@]}"
     local rt_mode cfg_hash
     rt_mode="$(gcm_runtime_mode)"
@@ -181,13 +185,17 @@ _reconcile_init_p2p_only() {
         "${awg_json}" "null" "${ws_p2p_json}"
     if ((has_wg_p2p == 1)); then
         dns_apply "${GCM_IF_P2P}" "10.255.255.1" 0 "${peers_f}"
-        _p2p_sync_endpoint "${cfg_dir}" "${state_dir}" "${peers_f}" 1 || true
+        _p2p_mark_refresh_pending "${state_dir}" \
+            "${state_dir}/p2p_endpoint.refresh"
+        _reconcile_queue_p2p_sync "${p2p_sync_var}" "${cfg_dir}" \
+            "${state_dir}" "${peers_f}" 1
     fi
     gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
     gcm_disarm_trap "${cleanup_trap}"
 }
 
 _reconcile_init_impl() {
+    local p2p_sync_var="${1:-}"
     local cfg_dir="${GCM_CONFIG_DIR}" state_dir="${GCM_STATE_DIR}"
     config_load "${cfg_dir}"
     if ((GCM_DRY_RUN == 1)); then
@@ -195,7 +203,7 @@ _reconcile_init_impl() {
         return 0
     fi
     if ((WS_INET_ENABLED == 0)); then
-        _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}"
+        _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}" "${p2p_sync_var}"
         return 0
     fi
     _gcm_fp_clear "${_GCM_RECONCILE_FP_DOMAINS[@]}"
@@ -284,7 +292,8 @@ _reconcile_init_impl() {
         [api_port]="${api_port}" [awg_json]="${awg_json}"
         [cfg_dir]="${cfg_dir}" [cfg_hash]="${cfg_hash}"
         [has_wg_p2p]="${has_wg_p2p}" [hs_label]="${GCM_IF_INET} handshake"
-        [node_inet]="${tmp_dir}/node_inet.json" [peers_f]="${peers_f}"
+        [node_inet]="${tmp_dir}/node_inet.json"
+        ["p2p_sync_var"]="${p2p_sync_var}" [peers_f]="${peers_f}"
         [state_dir]="${state_dir}" [sync_p2p]="${has_wg_p2p}"
         [wg_p2p_ip]="${wg_p2p_ip}" [ws_p2p_json]="${ws_p2p_json}"
         [ws_p2p_peer_key]="${ws_p2p_peer_key}"
@@ -294,6 +303,7 @@ _reconcile_init_impl() {
 }
 
 _reconcile_inet_only_impl() {
+    local p2p_sync_var="${1:-}"
     local cfg_dir="${GCM_CONFIG_DIR}" state_dir="${GCM_STATE_DIR}"
     config_load "${cfg_dir}"
     if ((WS_INET_ENABLED != 1)); then
@@ -383,13 +393,30 @@ _reconcile_inet_only_impl() {
         [cfg_dir]="${cfg_dir}" [cfg_hash]="${cfg_hash}"
         [has_wg_p2p]="${has_wg_p2p}"
         [hs_label]="${GCM_IF_INET} handshake during --inet-only"
-        [node_inet]="${tmp_dir}/node_inet.json" [peers_f]="${peers_f}"
+        [node_inet]="${tmp_dir}/node_inet.json"
+        ["p2p_sync_var"]="${p2p_sync_var}" [peers_f]="${peers_f}"
         [state_dir]="${state_dir}" [sync_p2p]="${sync_p2p}"
         [wg_p2p_ip]="${wg_p2p_v4}"
         [ws_p2p_json]="${prev_state[ws_p2p_json]:-null}" [ws_p2p_peer_key]=""
     )
     _reconcile_activate_ws_inet act_req inet_dev api_ips
     gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
+}
+
+_reconcile_delta_apps_locked() {
+    local mode="$1" cfg_dir="$2" restart_list_var="${3:-}"
+    if declare -F _app_reconcile_active >/dev/null 2>&1; then
+        _app_reconcile_active "${restart_list_var}"
+    fi
+    if [[ "${mode}" == "full_tunnel" ]] &&
+        declare -F _app_sync_root_nft >/dev/null 2>&1; then
+        local apps_fp=""
+        apps_fp="$(_gcm_fp_path apps_nft)"
+        if compgen -G "${GCM_APPS_RUN_DIR:-/run/gcm/apps}/*.json" >/dev/null ||
+            [[ -e "${apps_fp}" ]]; then
+            _app_sync_root_nft "${cfg_dir}"
+        fi
+    fi
 }
 
 _reconcile_delta_p2p_and_apps() {
@@ -405,9 +432,10 @@ _reconcile_delta_p2p_and_apps() {
         "${peers_f}" "${p2p_sync_var}" "${force_ep}" p2p_reinit
     if ((p2p_reinit == 1)); then
         if [[ "${mode}" == "full_tunnel" ]]; then
-            _reconcile_init_impl
+            _reconcile_init_impl "${p2p_sync_var}"
         else
-            _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}"
+            _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}" \
+                "${p2p_sync_var}"
         fi
         return 0
     fi
@@ -415,13 +443,13 @@ _reconcile_delta_p2p_and_apps() {
         fw_sync_dns_guard "${has_v6}"
         dns_apply "${GCM_IF_INET}" "${cur_dns}" "${has_v6}" "${peers_f}"
     fi
-    if declare -F _app_reconcile_active >/dev/null 2>&1; then
-        _app_reconcile_active "${restart_list_var}"
-    fi
-    if [[ "${mode}" == "full_tunnel" ]] &&
-        compgen -G "${GCM_APPS_RUN_DIR:-/run/gcm/apps}/*.json" >/dev/null &&
-        declare -F _app_sync_root_nft >/dev/null 2>&1; then
-        _app_sync_root_nft "${cfg_dir}"
+    if declare -F _app_reconcile_active >/dev/null 2>&1 ||
+        { [[ "${mode}" == "full_tunnel" ]] &&
+            declare -F _app_sync_root_nft >/dev/null 2>&1; }; then
+        local apps_lock="${GCM_APPS_LOCK:-${GCM_RUN_DIR:-/run/gcm}/apps.lock}"
+        with_flock "${apps_lock}" \
+            _reconcile_delta_apps_locked \
+            "${mode}" "${cfg_dir}" "${restart_list_var}"
     fi
 }
 
@@ -441,7 +469,7 @@ _reconcile_delta_direct_wan() {
     if [[ "${prev_state[p2p_mode]:-}" != "direct_wan" ]] ||
         _wg_link_exists "${GCM_IF_INET}" ||
         _wg_link_exists "${GCM_IF_WSP2P}" "${GCM_P2P_NS}"; then
-        _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}"
+        _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}" "${sync_var}"
         return 0
     fi
     _reconcile_delta_p2p_and_apps "direct_wan" "${cfg_dir}" "${state_dir}" \
@@ -459,7 +487,7 @@ _reconcile_delta_ws_p2p_only() {
         "${prev_state[config_hash]:-}" "${want_hash}" ||
         wg_has_stale_handshake "${HANDSHAKE_STALE_SEC}" \
             "${GCM_IF_WSP2P}" "${GCM_P2P_NS}" "" "${wsp2p_kind}"; then
-        _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}"
+        _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}" "${sync_var}"
         return 0
     fi
     _refresh_ws_p2p_mtu "" "${prev_state[ws_p2p_endpoint_ip]:-}" \
@@ -473,7 +501,7 @@ _reconcile_delta_full_tunnel() {
     local restart_var="$5" sync_var="$6" force_ep="$7"
 
     if ! _wg_link_exists "${GCM_IF_INET}"; then
-        _reconcile_init_impl
+        _reconcile_init_impl "${sync_var}"
         return 0
     fi
 
@@ -484,7 +512,7 @@ _reconcile_delta_full_tunnel() {
     if _reconcile_protocol_drifted "${inet_kind}" "${want_proto}" \
         "${prev_state[config_hash]:-}" "${want_hash}"; then
         log_info "Protocol/AWG config changed; re-initializing tunnels."
-        _reconcile_init_impl
+        _reconcile_init_impl "${sync_var}"
         return 0
     fi
 
@@ -505,12 +533,12 @@ _reconcile_delta_full_tunnel() {
     if ((stale_p2p == 1)); then
         log_warn "ws-p2p missing, wrong kind, or stale;" \
             "re-initializing tunnels."
-        _reconcile_init_impl
+        _reconcile_init_impl "${sync_var}"
         return 0
     elif ((stale_inet == 1)); then
         log_warn "ws-inet handshake age exceeded ${HANDSHAKE_STALE_SEC}s;" \
             "recovering ws-inet."
-        _reconcile_inet_only_impl
+        _reconcile_inet_only_impl "${sync_var}"
         return 0
     fi
 
@@ -524,7 +552,7 @@ _reconcile_delta_full_tunnel() {
             if [[ -n "${prev_v6}" ]] && ((wan_mtu_inet < _GCM_MIN_MTU)); then
                 log_warn "ws-inet MTU ${wan_mtu_inet} < ${_GCM_MIN_MTU};" \
                     "re-initializing ws-inet without IPv6."
-                _reconcile_inet_only_impl
+                _reconcile_inet_only_impl "${sync_var}"
                 return 0
             fi
             _wg_get_iface_mtu "${GCM_IF_INET}" "" cur_mtu_inet
@@ -655,25 +683,28 @@ gcm_cmd_reconcile() {
         return 0
     fi
     require_commands curl jq openssl base64 wg ip nft nsenter flock awk
+    local -a _gcm_p2p_sync=()
     case "${mode}" in
-    init) with_flock "${GCM_RECONCILE_LOCK}" _reconcile_init_impl ;;
+    init)
+        with_flock "${GCM_RECONCILE_LOCK}" _reconcile_init_impl _gcm_p2p_sync
+        ;;
     delta)
         local -a _gcm_delta_restart_apps=()
-        local -a _gcm_delta_p2p_sync=()
         with_flock "${GCM_RECONCILE_LOCK}" _reconcile_delta_impl \
-            _gcm_delta_restart_apps _gcm_delta_p2p_sync
+            _gcm_delta_restart_apps _gcm_p2p_sync
         if ((${#_gcm_delta_restart_apps[@]} > 0)) &&
             declare -F _app_restart_batch >/dev/null 2>&1; then
             _app_restart_batch "${_gcm_delta_restart_apps[@]}"
         fi
-        if ((${#_gcm_delta_p2p_sync[@]} > 0)); then
-            _p2p_sync_endpoint_deferred "${_gcm_delta_p2p_sync[@]}" || true
-        fi
         ;;
     inet_only)
-        with_flock "${GCM_RECONCILE_LOCK}" _reconcile_inet_only_impl
+        with_flock "${GCM_RECONCILE_LOCK}" _reconcile_inet_only_impl \
+            _gcm_p2p_sync
         ;;
     esac
+    if ((${#_gcm_p2p_sync[@]} > 0)); then
+        _p2p_sync_endpoint_deferred "${_gcm_p2p_sync[@]}" || true
+    fi
 }
 
 gcm_cmd_switch() {

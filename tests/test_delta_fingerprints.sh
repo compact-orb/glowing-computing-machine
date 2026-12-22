@@ -25,6 +25,7 @@ create_directory "${apps_dir}"
 export GCM_APPS_RUN_DIR="${apps_dir}"
 export GCM_RECONCILE_LOCK="${run_dir}/reconcile.lock"
 export GCM_APPS_LOCK="${run_dir}/apps.lock"
+export GCM_P2P_SYNC_LOCK="${run_dir}/p2p_sync.lock"
 export GCM_UNBOUND_CONF="${run_dir}/unbound.conf"
 export GCM_UPLINK_LINKS_FILE="${run_dir}/uplink_dns_links"
 export REAL_JQ REAL_REALPATH REAL_CMP REAL_AWK

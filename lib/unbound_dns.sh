@@ -167,17 +167,15 @@ _unbound_render_conf() {
     fi
 
     if [[ -n "${peers_f}" && -r "${peers_f}" ]]; then
-        jq -r --arg dom "${domain}" '
-            "\\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\z" as $host_re |
-            "(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])" as $oct |
-            ("\\A(" + $oct + "\\.){3}" + $oct + "\\z") as $ip_re |
+        jq -r --arg dom "${domain}" "${_GCM_JQ_VALIDATE_DEFS}"'
             objects | .peers | arrays[] | objects |
-            .device_id as $h | .assigned_ip as $ip |
+            .device_id as $h |
+            (if (.assigned_ip | type) == "string" then
+                (.assigned_ip | rtrimstr("/32"))
+            else null end) as $ip |
             select(
-                ($h | type == "string") and
-                ($ip | type == "string") and
-                ($h | test($host_re)) and
-                ($ip | test($ip_re))
+                ($h | valid_hostname_label) and
+                (($ip | parse_ipv4) != null)
             ) |
             "    local-data: \"\($h).\($dom). 60 IN A \($ip)\""
         ' "${peers_f}" 2>/dev/null || true

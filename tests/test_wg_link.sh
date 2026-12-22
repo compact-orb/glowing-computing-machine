@@ -512,6 +512,101 @@ EOF
         "200-peer snapshot renders all 200 peers"
     _assert_eq "200" "$(grep -c '^PersistentKeepalive = 25$' "${cap_conf}")" \
         "200-peer snapshot renders all 200 endpoints"
+
+    # Test F: Non-unicast endpoints dropped; numeric/exponent ports normalized
+    export P2P_SUBNET="198.19.240.0/24"
+    peers_ep_ports="${wg_dir}/peers_ep_ports.json"
+    cat >"${peers_ep_ports}" <<EOF
+{
+  "revision": 201,
+  "peers": [
+    {
+      "wg_p2p_pubkey": "${k1}",
+      "assigned_ip": "198.19.240.10",
+      "endpoint_ip": "0.1.2.3",
+      "endpoint_port": 51820
+    },
+    {
+      "wg_p2p_pubkey": "${k2}",
+      "assigned_ip": "198.19.240.11",
+      "endpoint_ip": "127.0.0.1",
+      "endpoint_port": 51820
+    },
+    {
+      "wg_p2p_pubkey": "${k3}",
+      "assigned_ip": "198.19.240.12",
+      "endpoint_ip": "169.254.1.1",
+      "endpoint_port": 51820
+    },
+    {
+      "wg_p2p_pubkey": "${k4}",
+      "assigned_ip": "198.19.240.13",
+      "endpoint_ip": "224.0.0.1",
+      "endpoint_port": 51820
+    },
+    {
+      "wg_p2p_pubkey": "${k5}",
+      "assigned_ip": "198.19.240.14",
+      "endpoint_ip": "255.255.255.255",
+      "endpoint_port": 51820
+    },
+    {
+      "wg_p2p_pubkey": "${k6}",
+      "assigned_ip": "198.19.240.15",
+      "endpoint_ip": "203.0.113.15",
+      "endpoint_port": 51820.0
+    },
+    {
+      "wg_p2p_pubkey": "${k7}",
+      "assigned_ip": "198.19.240.16",
+      "endpoint_ip": "203.0.113.16",
+      "endpoint_port": 1e4
+    },
+    {
+      "wg_p2p_pubkey": "${k8}",
+      "assigned_ip": "198.19.240.17",
+      "endpoint_ip": "203.0.113.17",
+      "endpoint_port": "051820"
+    },
+    {
+      "wg_p2p_pubkey": "I111111111111111111111111111111111111111111=",
+      "assigned_ip": "198.19.240.18",
+      "endpoint_ip": "203.0.113.18",
+      "endpoint_port": 51820.5
+    },
+    {
+      "wg_p2p_pubkey": "J111111111111111111111111111111111111111111=",
+      "assigned_ip": "198.19.240.19",
+      "endpoint_ip": "203.0.113.19",
+      "endpoint_port": 1e5
+    }
+  ]
+}
+EOF
+    : >"${wg_log}"
+    : >"${stderr_log}"
+    GCM_FORCE_REFRESH=1 wg_apply_peers "wg-p2p" "${wg_priv}" "51820" \
+        "${peers_ep_ports}" 2>"${stderr_log}"
+    _assert_eq "" "$(<"${stderr_log}")" \
+        "no stderr on non-unicast and numeric port peer cases"
+    _assert_eq "10" "$(grep -c '^\[Peer\]$' "${cap_conf}")" \
+        "all 10 peers rendered with AllowedIPs"
+    _assert_eq "3" "$(grep -c '^Endpoint = ' "${cap_conf}")" \
+        "only 3 valid unicast+port endpoints rendered"
+    for bad_ep in 0.1.2.3 127.0.0.1 169.254.1.1 224.0.0.1 255.255.255.255; do
+        _assert_not_contains "$(<"${cap_conf}")" "Endpoint = ${bad_ep}:" \
+            "non-unicast endpoint ${bad_ep} dropped"
+    done
+    _assert_contains "$(<"${cap_conf}")" "Endpoint = 203.0.113.15:51820" \
+        "float-integer port 51820.0 normalized to 51820"
+    _assert_contains "$(<"${cap_conf}")" "Endpoint = 203.0.113.16:10000" \
+        "exponent port 1e4 normalized to 10000"
+    _assert_contains "$(<"${cap_conf}")" "Endpoint = 203.0.113.17:51820" \
+        "leading-zero string port 051820 normalized to 51820"
+    _assert_not_contains "$(<"${cap_conf}")" "Endpoint = 203.0.113.18:" \
+        "fractional port 51820.5 dropped"
+    _assert_not_contains "$(<"${cap_conf}")" "Endpoint = 203.0.113.19:" \
+        "out-of-range exponent port 1e5 dropped"
 )
 
 printf 'All test_wg_link.sh tests passed.\n'
