@@ -555,44 +555,27 @@ if command -v strace >/dev/null 2>&1 &&
         >"${sse_st_hdr}"
     printf 'id: 42\nevent: snapshot\ndata: %s\n\n' "${bench_snap}" \
         >"${sse_st_in}"
-    sse_fold_bin="fold"
-    if command -v gnufold >/dev/null 2>&1; then
-        sse_fold_bin="gnufold"
-    fi
-    sse_stdbuf_bin="stdbuf"
-    if command -v gnustdbuf >/dev/null 2>&1; then
-        sse_stdbuf_bin="gnustdbuf"
-    fi
     if ! strace -f -e trace=read -c -o "${sse_st_log}" \
         bash -c '
             set -euo pipefail
             source "$1"
             hdr="$2"; work="$3"; sse_in="$4"; pub="$5"
-            stdbuf_bin="$6"; fold_bin="$7"
-            fifo="${work}/sse.fifo"
-            mkfifo --mode=0600 "${fifo}"
-            (
-                LC_ALL=C "${stdbuf_bin}" -oL "${fold_bin}" -b -w 262161 \
-                    <"${sse_in}" |
-                    LC_ALL=C awk \
-                        -v hdr_file="${hdr}" \
-                        -v tmp_dir="${work}" \
-                        -v max_bytes=262144 \
-                        -v max_line=262160 \
-                        "${_P2P_AWK_SSE_FRAME}" >"${fifo}"
-            ) &
-            pid="$!"
+            awk_bin=""; awk_opts=""; awk_chunked=0
+            _p2p_sse_detect_awk awk_bin awk_opts awk_chunked
+            fifo=""; pid=""
+            _p2p_sse_run_pipeline "${work}" "${hdr}" 262144 \
+                "${awk_bin}" "${awk_opts}" "${awk_chunked}" \
+                fifo pid --file "${sse_in}"
             last_rev=0; delay_sec=2; err_body=""
             exec {fd}<"${fifo}"
             _p2p_sync_consume_stream "${fd}" "${hdr}" "req-sse-st" \
                 "${pid}" "${pub}" "198.18.0.0/15" "${work}/st" \
                 "${work}/rn" 262144 "${work}" last_rev delay_sec err_body
             exec {fd}<&-
-            wait "${pid}" 2>/dev/null || true
+            gcm_terminate_pids "${pid}"
             [[ "${last_rev}" == "42" ]]
         ' _ "${REPO_ROOT}/lib/p2p_sync.sh" "${sse_st_hdr}" "${sse_st_dir}" \
-        "${sse_st_in}" "${peer_b_pub}" \
-        "${sse_stdbuf_bin}" "${sse_fold_bin}"; then
+        "${sse_st_in}" "${peer_b_pub}"; then
         sse_st_out="$(cat "${sse_st_log}" 2>/dev/null || true)"
         die "strace SSE event framing failed: ${sse_st_out}"
     fi
@@ -611,25 +594,17 @@ fi
     unit_dir=""
     gcm_mktemp_dir unit_dir
 
-    # 11a) _p2p_sync_reset_overflow clears buffers, restores delay, kills PID.
+    # 11a) _p2p_sync_reset_overflow restores delay, logs warning, kills PID.
     sleep 30 &
     ovf_pid="$!"
-    ev_id="42"
-    ev_name="snapshot"
-    ev_data='{"schema_version":1}'
-    ev_data_len="${#ev_data}"
     delay_sec=2
     ovf_log="${unit_dir}/ovf.log"
     _p2p_sync_reset_overflow "event" 262144 "req-ovf" "${ovf_pid}" 16 \
-        ev_id ev_name ev_data ev_data_len delay_sec 2>"${ovf_log}"
+        delay_sec 2>"${ovf_log}"
     wait "${ovf_pid}" 2>/dev/null || true
     if kill -0 "${ovf_pid}" 2>/dev/null; then
         die "Expected _p2p_sync_reset_overflow to terminate curl_pid"
     fi
-    _assert_eq "" "${ev_id}" "overflow reset clears ev_id"
-    _assert_eq "" "${ev_name}" "overflow reset clears ev_name"
-    _assert_eq "" "${ev_data}" "overflow reset clears ev_data"
-    _assert_eq "0" "${ev_data_len}" "overflow reset clears ev_data_len"
     _assert_eq "16" "${delay_sec}" "overflow reset restores prev_delay_sec"
     grep --fixed-strings --quiet \
         "SSE event exceeded 262144 bytes (id=req-ovf); resetting stream" \

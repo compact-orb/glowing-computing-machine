@@ -144,50 +144,6 @@ fi
 # shellcheck source=../lib/p2p_sync.sh
 source "${REPO_ROOT}/lib/p2p_sync.sh"
 
-sse_awk_bin="awk"
-sse_awk_chunked=0
-sse_awk_opts=()
-if [[ "$(awk -W version 2>&1 || true)" == mawk* ]]; then
-    if command -v gawk >/dev/null 2>&1; then
-        sse_awk_bin="gawk"
-    else
-        sse_awk_opts=(-W interactive)
-        sse_awk_chunked=1
-    fi
-fi
-sse_fold_bin="fold"
-if command -v gnufold >/dev/null 2>&1; then
-    sse_fold_bin="gnufold"
-fi
-sse_stdbuf_bin="stdbuf"
-if command -v gnustdbuf >/dev/null 2>&1; then
-    sse_stdbuf_bin="gnustdbuf"
-fi
-
-_sse_run_framer() {
-    local _rf_hdr="$1" _rf_work="$2"
-    if ((sse_awk_chunked == 1)); then
-        LC_ALL=C "${sse_stdbuf_bin}" -oL "${sse_fold_bin}" -b -w 262161 |
-            jq -R -r --unbuffered "${_P2P_JQ_CHUNK_MAWK}" |
-            LC_ALL=C "${sse_awk_bin}" "${sse_awk_opts[@]}" \
-                -v chunked=1 \
-                -v hdr_file="${_rf_hdr}" \
-                -v tmp_dir="${_rf_work}" \
-                -v max_bytes=262144 \
-                -v max_line=262160 \
-                "${_P2P_AWK_SSE_FRAME}"
-    else
-        LC_ALL=C "${sse_stdbuf_bin}" -oL "${sse_fold_bin}" -b -w 262161 |
-            LC_ALL=C "${sse_awk_bin}" "${sse_awk_opts[@]}" \
-                -v chunked=0 \
-                -v hdr_file="${_rf_hdr}" \
-                -v tmp_dir="${_rf_work}" \
-                -v max_bytes=262144 \
-                -v max_line=262160 \
-                "${_P2P_AWK_SSE_FRAME}"
-    fi
-}
-
 _sse_start_watchdog() {
     local _sw_sec="$1" _sw_pid="$2" _sw_marker="$3" _sw_out="$4"
     (
@@ -198,16 +154,40 @@ _sse_start_watchdog() {
     printf -v "${_sw_out}" '%s' "$!"
 }
 
+_sse_assert_no_orphans() {
+    local _ao_label="$1" _ao_src_file="$2"
+    shift 2
+    local -a _ao_pids=("$@")
+    if [[ -r "${_ao_src_file}" ]]; then
+        local _ao_src_pid=""
+        _ao_src_pid="$(<"${_ao_src_file}")"
+        _ao_src_pid="${_ao_src_pid//$'\n'/}"
+        if [[ -n "${_ao_src_pid}" ]]; then
+            _ao_pids+=("${_ao_src_pid}")
+        fi
+    fi
+    local _ao_pid="" _ao_i=0
+    for _ao_pid in "${_ao_pids[@]}"; do
+        [[ "${_ao_pid}" =~ ^[0-9]+$ ]] ||
+            die "Invalid ${_ao_label} child PID '${_ao_pid}'"
+        for ((_ao_i = 0; _ao_i < 40; _ao_i++)); do
+            kill -0 "${_ao_pid}" 2>/dev/null || break
+            sleep 0.05
+        done
+        if kill -0 "${_ao_pid}" 2>/dev/null; then
+            die "Orphan ${_ao_label} pipeline process still alive: ${_ao_pid}"
+        fi
+    done
+}
+
 # 1) Back-to-back event burst test (unnamed + snapshot events, comments, CRLF).
 burst_work="${tmp_dir}/burst-work"
 burst_state="${tmp_dir}/burst-state"
 burst_run="${tmp_dir}/burst-run"
 create_directory "${burst_work}" "${burst_state}" "${burst_run}"
 burst_hdr="${burst_work}/sse.hdr"
-burst_fifo="${burst_work}/sse.fifo"
 burst_tmo="${burst_work}/timed_out"
 printf 'HTTP/1.1 200 OK\r\nX-Request-Id: req-burst\r\n\r\n' >"${burst_hdr}"
-mkfifo --mode=0600 "${burst_fifo}"
 
 burst_in="${burst_work}/burst.sse"
 python3 - "${burst_in}" "${peer_b_pub}" <<'PY'
@@ -236,10 +216,12 @@ with open(out_path, "wb") as f:
     f.write("".join(chunks).encode("utf-8"))
 PY
 
-(
-    _sse_run_framer "${burst_hdr}" "${burst_work}" <"${burst_in}"
-) >"${burst_fifo}" &
-burst_pid="$!"
+burst_awk="" burst_awk_opts="" burst_chunked=0
+_p2p_sse_detect_awk burst_awk burst_awk_opts burst_chunked
+burst_fifo="" burst_pid=""
+_p2p_sse_run_pipeline "${burst_work}" "${burst_hdr}" 262144 \
+    "${burst_awk}" "${burst_awk_opts}" "${burst_chunked}" \
+    burst_fifo burst_pid --file "${burst_in}"
 burst_trap=""
 gcm_push_trap "gcm_terminate_pids ${burst_pid}" burst_trap
 burst_watch=""
@@ -278,14 +260,17 @@ ovf_state="${tmp_dir}/ovf-state"
 ovf_run="${tmp_dir}/ovf-run"
 create_directory "${ovf_work}" "${ovf_state}" "${ovf_run}"
 ovf_hdr="${ovf_work}/sse.hdr"
-ovf_fifo="${ovf_work}/sse.fifo"
 ovf_src_pid_file="${ovf_work}/src.pid"
 ovf_tmo="${ovf_work}/timed_out"
 printf 'HTTP/1.1 200 OK\r\nX-Request-Id: req-ovf-line\r\n\r\n' >"${ovf_hdr}"
-mkfifo --mode=0600 "${ovf_fifo}"
 
+ovf_awk="" ovf_awk_opts="" ovf_chunked=0
+_p2p_sse_detect_awk ovf_awk ovf_awk_opts ovf_chunked
 ovf_t0="$(_now_ms)"
-(
+ovf_fifo="" ovf_pipe_pid=""
+_p2p_sse_run_pipeline "${ovf_work}" "${ovf_hdr}" 262144 \
+    "${ovf_awk}" "${ovf_awk_opts}" "${ovf_chunked}" \
+    ovf_fifo ovf_pipe_pid -- \
     python3 -c '
 import os, sys, time
 with open(sys.argv[1], "w", encoding="utf-8") as fh:
@@ -296,10 +281,7 @@ try:
     time.sleep(30)
 except BrokenPipeError:
     pass
-' "${ovf_src_pid_file}" 2>/dev/null |
-        _sse_run_framer "${ovf_hdr}" "${ovf_work}"
-) >"${ovf_fifo}" &
-ovf_pipe_pid="$!"
+' "${ovf_src_pid_file}"
 ovf_trap=""
 gcm_push_trap "gcm_terminate_pids ${ovf_pipe_pid}" ovf_trap
 ovf_watch=""
@@ -333,24 +315,7 @@ grep -Fq "SSE line exceeded 262160 bytes (id=req-ovf-line)" "${ovf_log}" ||
     die "Expected newline-free line cap warning: $(<"${ovf_log}")"
 ((ovf_elapsed_ms < 10000)) ||
     die "Newline-free overflow took too long (${ovf_elapsed_ms}ms)"
-if [[ -r "${ovf_src_pid_file}" ]]; then
-    ovf_src_pid="$(<"${ovf_src_pid_file}")"
-    ovf_src_pid="${ovf_src_pid//$'\n'/}"
-    if [[ -n "${ovf_src_pid}" ]]; then
-        ovf_desc+=("${ovf_src_pid}")
-    fi
-fi
-for _c_pid in "${ovf_desc[@]}"; do
-    [[ "${_c_pid}" =~ ^[0-9]+$ ]] ||
-        die "Invalid pipeline child PID '${_c_pid}'"
-    for ((_i = 0; _i < 40; _i++)); do
-        kill -0 "${_c_pid}" 2>/dev/null || break
-        sleep 0.05
-    done
-    if kill -0 "${_c_pid}" 2>/dev/null; then
-        die "Orphan pipeline process still alive: ${_c_pid}"
-    fi
-done
+_sse_assert_no_orphans "newline-free" "${ovf_src_pid_file}" "${ovf_desc[@]}"
 
 # 3) strace read(2) regression check on a 200-peer SSE event (< 2000 reads).
 if command -v strace >/dev/null 2>&1 &&
@@ -387,35 +352,12 @@ PY
             set -euo pipefail
             source "$1"
             hdr="$2"; work="$3"; st="$4"; rn="$5"; sse_in="$6"; pub="$7"
-            awk_bin="$8"; awk_chunked="$9"
-            stdbuf_bin="${10}"; fold_bin="${11}"
-            fifo="${work}/sse.fifo"
-            mkfifo --mode=0600 "${fifo}"
-            (
-                if ((awk_chunked == 1)); then
-                    LC_ALL=C "${stdbuf_bin}" -oL "${fold_bin}" -b -w 262161 \
-                        <"${sse_in}" |
-                        jq -R -r --unbuffered "${_P2P_JQ_CHUNK_MAWK}" |
-                        LC_ALL=C "${awk_bin}" -W interactive \
-                            -v chunked=1 \
-                            -v hdr_file="${hdr}" \
-                            -v tmp_dir="${work}" \
-                            -v max_bytes=262144 \
-                            -v max_line=262160 \
-                            "${_P2P_AWK_SSE_FRAME}"
-                else
-                    LC_ALL=C "${stdbuf_bin}" -oL "${fold_bin}" -b -w 262161 \
-                        <"${sse_in}" |
-                        LC_ALL=C "${awk_bin}" \
-                            -v chunked=0 \
-                            -v hdr_file="${hdr}" \
-                            -v tmp_dir="${work}" \
-                            -v max_bytes=262144 \
-                            -v max_line=262160 \
-                            "${_P2P_AWK_SSE_FRAME}"
-                fi
-            ) >"${fifo}" &
-            pid="$!"
+            awk_bin=""; awk_opts=""; awk_chunked=0
+            _p2p_sse_detect_awk awk_bin awk_opts awk_chunked
+            fifo=""; pid=""
+            _p2p_sse_run_pipeline "${work}" "${hdr}" 262144 \
+                "${awk_bin}" "${awk_opts}" "${awk_chunked}" \
+                fifo pid --file "${sse_in}"
             last_rev=0; delay_sec=2; err_body=""
             exec {fd}<"${fifo}"
             _p2p_sync_consume_stream "${fd}" "${hdr}" "req-strace" \
@@ -425,9 +367,7 @@ PY
             gcm_terminate_pids "${pid}"
             [[ "${last_rev}" == "42" ]]
         ' _ "${REPO_ROOT}/lib/p2p_sync.sh" "${st_hdr}" "${st_work}" \
-        "${st_state}" "${st_run}" "${st_sse}" "${own_pub}" \
-        "${sse_awk_bin}" "${sse_awk_chunked}" \
-        "${sse_stdbuf_bin}" "${sse_fold_bin}"; then
+        "${st_state}" "${st_run}" "${st_sse}" "${own_pub}"; then
         st_out="$(cat "${st_log}" 2>/dev/null || true)"
         die "strace 200-peer SSE framing check failed: ${st_out}"
     fi
@@ -440,6 +380,140 @@ PY
     ((st_reads > 0 && st_reads < 2000)) ||
         die "Too many read(2) syscalls in 200-peer SSE framing: ${st_reads}"
 fi
+
+# 4) Forced mawk chunked=1 tests: valid multi-chunk snapshot (> 1,000 bytes)
+#    and oversized line (> 262,160 bytes) via _P2P_JQ_CHUNK_MAWK.
+chk_awk="" chk_awk_opts="" chk_chunked=0
+_p2p_sse_detect_awk chk_awk chk_awk_opts chk_chunked 1
+_assert_eq "1" "${chk_chunked}" "forced chunked mode sets awk_chunked=1"
+
+# 4a) Valid multi-chunk snapshot (> 1,000 bytes).
+chk_work="${tmp_dir}/chunk-ok-work"
+chk_state="${tmp_dir}/chunk-ok-state"
+chk_run="${tmp_dir}/chunk-ok-run"
+create_directory "${chk_work}" "${chk_state}" "${chk_run}"
+chk_hdr="${chk_work}/sse.hdr"
+chk_in="${chk_work}/multi_chunk.sse"
+chk_tmo="${chk_work}/timed_out"
+printf 'HTTP/1.1 200 OK\r\nX-Request-Id: req-chk-ok\r\n\r\n' >"${chk_hdr}"
+python3 - "${chk_in}" <<'PY'
+import base64, json, sys
+peers = []
+for i in range(1, 13):
+    k = base64.b64encode(bytes([i + 10]) * 32).decode()
+    peers.append({
+        "device_id": f"chunk-peer-{i}",
+        "wg_p2p_pubkey": k,
+        "assigned_ip": f"198.19.240.{i + 10}",
+        "endpoint_ip": f"198.51.100.{i + 10}",
+        "endpoint_port": 20000 + i,
+    })
+snap = json.dumps(
+    {"schema_version": 1, "revision": 77, "peers": peers},
+    separators=(",", ":"),
+)
+assert len(snap) > 1500, f"expected multi-chunk payload, got {len(snap)}"
+with open(sys.argv[1], "wb") as f:
+    f.write(f"id: 77\r\nevent: snapshot\r\ndata: {snap}\r\n\r\n".encode())
+PY
+
+chk_fifo="" chk_pid=""
+_p2p_sse_run_pipeline "${chk_work}" "${chk_hdr}" 262144 \
+    "${chk_awk}" "${chk_awk_opts}" "${chk_chunked}" \
+    chk_fifo chk_pid --file "${chk_in}"
+chk_trap=""
+gcm_push_trap "gcm_terminate_pids ${chk_pid}" chk_trap
+chk_watch=""
+_sse_start_watchdog 20 "${chk_pid}" "${chk_tmo}" chk_watch
+chk_watch_trap=""
+gcm_push_trap "gcm_terminate_pids ${chk_watch}" chk_watch_trap
+chk_rev=0
+chk_delay=8
+# shellcheck disable=SC2034
+chk_err=""
+exec {chk_fd}<"${chk_fifo}"
+_p2p_sync_consume_stream "${chk_fd}" "${chk_hdr}" "req-chk-ok" \
+    "${chk_pid}" "${own_pub}" "198.19.240.0/24" "${chk_state}" \
+    "${chk_run}" 262144 "${chk_work}" chk_rev chk_delay chk_err
+exec {chk_fd}<&-
+gcm_terminate_pids "${chk_watch}"
+gcm_disarm_trap "${chk_watch_trap}"
+gcm_terminate_pids "${chk_pid}"
+gcm_disarm_trap "${chk_trap}"
+[[ ! -e "${chk_tmo}" ]] || die "chunked=1 valid snapshot timed out after 20s"
+
+_assert_eq "77" "${chk_rev}" "chunked=1 applied multi-chunk snapshot rev=77"
+_assert_eq "2" "${chk_delay}" "chunked=1 resets delay to 2 on HTTP 200"
+_assert_eq "12" "$(jq -r '.peers | length' "${chk_run}/peers.json")" \
+    "chunked=1 persisted all 12 peers from multi-chunk snapshot"
+if compgen -G "${chk_work}/ev.*.json" >/dev/null; then
+    die "chunked=1 valid snapshot leaked ev.<seq>.json temp files"
+fi
+
+# 4b) Oversized line (> 262,160 bytes) in forced chunked=1 mode.
+chkovf_work="${tmp_dir}/chunk-ovf-work"
+chkovf_state="${tmp_dir}/chunk-ovf-state"
+chkovf_run="${tmp_dir}/chunk-ovf-run"
+create_directory "${chkovf_work}" "${chkovf_state}" "${chkovf_run}"
+chkovf_hdr="${chkovf_work}/sse.hdr"
+chkovf_src_pid_file="${chkovf_work}/src.pid"
+chkovf_tmo="${chkovf_work}/timed_out"
+chkovf_log="${chkovf_work}/ovf.log"
+printf 'HTTP/1.1 200 OK\r\nX-Request-Id: req-chk-ovf\r\n\r\n' \
+    >"${chkovf_hdr}"
+
+chkovf_t0="$(_now_ms)"
+chkovf_fifo="" chkovf_pid=""
+_p2p_sse_run_pipeline "${chkovf_work}" "${chkovf_hdr}" 262144 \
+    "${chk_awk}" "${chk_awk_opts}" "${chk_chunked}" \
+    chkovf_fifo chkovf_pid -- \
+    python3 -c '
+import os, sys, time
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    fh.write(f"{os.getpid()}\n")
+try:
+    sys.stdout.buffer.write(b"data: " + b"Y" * 524288)
+    sys.stdout.buffer.flush()
+    time.sleep(30)
+except BrokenPipeError:
+    pass
+' "${chkovf_src_pid_file}"
+chkovf_trap=""
+gcm_push_trap "gcm_terminate_pids ${chkovf_pid}" chkovf_trap
+chkovf_watch=""
+_sse_start_watchdog 20 "${chkovf_pid}" "${chkovf_tmo}" chkovf_watch
+chkovf_watch_trap=""
+gcm_push_trap "gcm_terminate_pids ${chkovf_watch}" chkovf_watch_trap
+chkovf_rev=0
+chkovf_delay=16
+# shellcheck disable=SC2034
+chkovf_err=""
+exec {chkovf_fd}<"${chkovf_fifo}"
+chkovf_desc=()
+gcm_collect_descendants chkovf_desc "${chkovf_pid}"
+_p2p_sync_consume_stream "${chkovf_fd}" "${chkovf_hdr}" "req-chk-ovf" \
+    "${chkovf_pid}" "${own_pub}" "198.19.240.0/24" "${chkovf_state}" \
+    "${chkovf_run}" 262144 "${chkovf_work}" chkovf_rev chkovf_delay \
+    chkovf_err 2>"${chkovf_log}"
+exec {chkovf_fd}<&-
+gcm_terminate_pids "${chkovf_watch}"
+gcm_disarm_trap "${chkovf_watch_trap}"
+gcm_terminate_pids "${chkovf_pid}"
+gcm_disarm_trap "${chkovf_trap}"
+chkovf_t1="$(_now_ms)"
+chkovf_elapsed_ms=$((chkovf_t1 - chkovf_t0))
+[[ ! -e "${chkovf_tmo}" ]] ||
+    die "chunked=1 oversized line timed out after 20s: $(<"${chkovf_log}")"
+
+_assert_eq "0" "${chkovf_rev}" \
+    "chunked=1 oversized line leaves last_rev unchanged"
+_assert_eq "16" "${chkovf_delay}" \
+    "chunked=1 oversized line restores prev delay"
+grep -Fq "SSE line exceeded 262160 bytes (id=req-chk-ovf)" "${chkovf_log}" ||
+    die "Expected chunked=1 line cap warning: $(<"${chkovf_log}")"
+((chkovf_elapsed_ms < 10000)) ||
+    die "chunked=1 oversized line took too long (${chkovf_elapsed_ms}ms)"
+_sse_assert_no_orphans "chunked=1" "${chkovf_src_pid_file}" "${chkovf_desc[@]}"
 
 printf 'All test_sse_bounds.sh tests passed (VmHWM delta=%d KiB).\n' \
     "${delta_hwm}"
