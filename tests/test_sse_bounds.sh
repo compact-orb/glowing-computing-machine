@@ -65,21 +65,30 @@ GCM_CONFIG_DIR="${cfg_dir}" \
 sync_pid="$!"
 
 # Wait for initial valid snapshot rev=1 before sampling baseline VmHWM.
-for ((_i = 0; _i < 50; _i++)); do
+for ((_i = 0; _i < 100; _i++)); do
     if [[ -r "${sync_run}/peers.json" ]] &&
         [[ "$(jq -r '.revision' "${sync_run}/peers.json" 2>/dev/null)" == "1" ]]; then # gcm-lint: long-line
         break
     fi
+    if ! kill -0 "${sync_pid}" 2>/dev/null; then
+        break
+    fi
     sleep 0.05
 done
-_assert_eq "1" "$(jq -r '.revision' "${sync_run}/peers.json")" \
-    "initial rev=1 applied"
+if [[ ! -r "${sync_run}/peers.json" ]] ||
+    [[ "$(jq -r '.revision' "${sync_run}/peers.json" 2>/dev/null)" != "1" ]]; then # gcm-lint: long-line
+    gcm_terminate_pids "${sync_pid}"
+    sync_pid=""
+    _sync_out="$(cat "${sync_log}" 2>/dev/null || true)"
+    _mock_out="$(cat "${log_file}" 2>/dev/null || true)"
+    die "initial rev=1 not applied; log=${_sync_out}; mock=${_mock_out}"
+fi
 
 base_hwm="$(_read_vmhwm_kb "${sync_pid}")"
 peak_hwm="${base_hwm}"
 
 # Wait for calls 1..4 to complete (call 4 returns HTTP 401 -> exit 78).
-for ((_i = 0; _i < 250; _i++)); do
+for ((_i = 0; _i < 350; _i++)); do
     if ! kill -0 "${sync_pid}" 2>/dev/null; then
         break
     fi
@@ -90,9 +99,23 @@ for ((_i = 0; _i < 250; _i++)); do
     sleep 0.1
 done
 
+if kill -0 "${sync_pid}" 2>/dev/null; then
+    _hung_desc=()
+    gcm_collect_descendants _hung_desc "${sync_pid}"
+    gcm_terminate_pids "${sync_pid}"
+    sync_pid=""
+    _sync_out="$(cat "${sync_log}" 2>/dev/null || true)"
+    _mock_out="$(cat "${log_file}" 2>/dev/null || true)"
+    die "gcm p2p sync timed out (descendants=${_hung_desc[*]});" \
+        "mock=${_mock_out}; log=${_sync_out}"
+fi
+
 sync_rc=0
 wait "${sync_pid}" || sync_rc=$?
 sync_pid=""
+
+test_stop_mock_server "${mock_pid}"
+mock_pid=""
 
 _assert_eq "78" "${sync_rc}" "gcm p2p sync exits 78 on HTTP 401"
 _assert_eq "2" "$(jq -r '.revision' "${sync_run}/peers.json")" \
@@ -121,6 +144,52 @@ fi
 # shellcheck source=../lib/p2p_sync.sh
 source "${REPO_ROOT}/lib/p2p_sync.sh"
 
+sse_awk_bin="awk"
+sse_awk_chunked=0
+sse_awk_opts=()
+if [[ "$(awk -W version 2>&1 || true)" == mawk* ]]; then
+    if command -v gawk >/dev/null 2>&1; then
+        sse_awk_bin="gawk"
+    else
+        sse_awk_opts=(-W interactive)
+        sse_awk_chunked=1
+    fi
+fi
+
+_sse_run_framer() {
+    local _rf_hdr="$1" _rf_work="$2"
+    if ((sse_awk_chunked == 1)); then
+        LC_ALL=C stdbuf -oL fold -b -w 262161 |
+            jq -R -r --unbuffered "${_P2P_JQ_CHUNK_MAWK}" |
+            LC_ALL=C "${sse_awk_bin}" "${sse_awk_opts[@]}" \
+                -v chunked=1 \
+                -v hdr_file="${_rf_hdr}" \
+                -v tmp_dir="${_rf_work}" \
+                -v max_bytes=262144 \
+                -v max_line=262160 \
+                "${_P2P_AWK_SSE_FRAME}"
+    else
+        LC_ALL=C stdbuf -oL fold -b -w 262161 |
+            LC_ALL=C "${sse_awk_bin}" "${sse_awk_opts[@]}" \
+                -v chunked=0 \
+                -v hdr_file="${_rf_hdr}" \
+                -v tmp_dir="${_rf_work}" \
+                -v max_bytes=262144 \
+                -v max_line=262160 \
+                "${_P2P_AWK_SSE_FRAME}"
+    fi
+}
+
+_sse_start_watchdog() {
+    local _sw_sec="$1" _sw_pid="$2" _sw_marker="$3" _sw_out="$4"
+    (
+        sleep "${_sw_sec}"
+        printf 'timeout\n' >"${_sw_marker}"
+        gcm_terminate_pids "${_sw_pid}"
+    ) &
+    printf -v "${_sw_out}" '%s' "$!"
+}
+
 # 1) Back-to-back event burst test (unnamed + snapshot events, comments, CRLF).
 burst_work="${tmp_dir}/burst-work"
 burst_state="${tmp_dir}/burst-state"
@@ -128,6 +197,7 @@ burst_run="${tmp_dir}/burst-run"
 create_directory "${burst_work}" "${burst_state}" "${burst_run}"
 burst_hdr="${burst_work}/sse.hdr"
 burst_fifo="${burst_work}/sse.fifo"
+burst_tmo="${burst_work}/timed_out"
 printf 'HTTP/1.1 200 OK\r\nX-Request-Id: req-burst\r\n\r\n' >"${burst_hdr}"
 mkfifo --mode=0600 "${burst_fifo}"
 
@@ -159,15 +229,15 @@ with open(out_path, "wb") as f:
 PY
 
 (
-    LC_ALL=C stdbuf -oL fold -b -w 262161 <"${burst_in}" |
-        LC_ALL=C awk \
-            -v hdr_file="${burst_hdr}" \
-            -v tmp_dir="${burst_work}" \
-            -v max_bytes=262144 \
-            -v max_line=262160 \
-            "${_P2P_AWK_SSE_FRAME}" >"${burst_fifo}"
-) &
+    _sse_run_framer "${burst_hdr}" "${burst_work}" <"${burst_in}"
+) >"${burst_fifo}" &
 burst_pid="$!"
+burst_trap=""
+gcm_push_trap "gcm_terminate_pids ${burst_pid}" burst_trap
+burst_watch=""
+_sse_start_watchdog 20 "${burst_pid}" "${burst_tmo}" burst_watch
+burst_watch_trap=""
+gcm_push_trap "gcm_terminate_pids ${burst_watch}" burst_watch_trap
 burst_rev=0
 burst_delay=8
 # shellcheck disable=SC2034
@@ -177,7 +247,11 @@ _p2p_sync_consume_stream "${burst_fd}" "${burst_hdr}" "req-burst" \
     "${burst_pid}" "${own_pub}" "198.19.240.0/24" "${burst_state}" \
     "${burst_run}" 262144 "${burst_work}" burst_rev burst_delay burst_err
 exec {burst_fd}<&-
-wait "${burst_pid}" 2>/dev/null || true
+gcm_terminate_pids "${burst_watch}"
+gcm_disarm_trap "${burst_watch_trap}"
+gcm_terminate_pids "${burst_pid}"
+gcm_disarm_trap "${burst_trap}"
+[[ ! -e "${burst_tmo}" ]] || die "burst test timed out after 20s"
 
 _assert_eq "14" "${burst_rev}" "burst test processed all back-to-back events"
 _assert_eq "2" "${burst_delay}" "burst test resets delay to 2 on HTTP 200"
@@ -196,75 +270,79 @@ ovf_state="${tmp_dir}/ovf-state"
 ovf_run="${tmp_dir}/ovf-run"
 create_directory "${ovf_work}" "${ovf_state}" "${ovf_run}"
 ovf_hdr="${ovf_work}/sse.hdr"
-ovf_raw="${ovf_work}/raw.fifo"
-ovf_fold="${ovf_work}/fold.fifo"
 ovf_fifo="${ovf_work}/sse.fifo"
-ovf_pids="${ovf_work}/pids"
+ovf_src_pid_file="${ovf_work}/src.pid"
+ovf_tmo="${ovf_work}/timed_out"
 printf 'HTTP/1.1 200 OK\r\nX-Request-Id: req-ovf-line\r\n\r\n' >"${ovf_hdr}"
-mkfifo --mode=0600 "${ovf_raw}" "${ovf_fold}" "${ovf_fifo}"
+mkfifo --mode=0600 "${ovf_fifo}"
 
+ovf_t0="$(_now_ms)"
 (
-    _p_src=""
-    _p_fold=""
-    _p_awk=""
-    _p_stop() {
-        local _p
-        for _p in "${_p_src}" "${_p_fold}" "${_p_awk}"; do
-            if [[ -n "${_p}" ]]; then
-                kill "${_p}" 2>/dev/null || true
-            fi
-        done
-    }
-    trap '_p_stop; wait 2>/dev/null || true; exit 143' TERM
-    trap '_p_stop' EXIT
     python3 -c '
-import sys, time
-sys.stdout.buffer.write(b"data: " + b"X" * 524288)
-sys.stdout.buffer.flush()
-time.sleep(30)
-' >"${ovf_raw}" 2>/dev/null &
-    _p_src="$!"
-    LC_ALL=C stdbuf -oL fold -b -w 262161 <"${ovf_raw}" >"${ovf_fold}" &
-    _p_fold="$!"
-    LC_ALL=C awk \
-        -v hdr_file="${ovf_hdr}" \
-        -v tmp_dir="${ovf_work}" \
-        -v max_bytes=262144 \
-        -v max_line=262160 \
-        "${_P2P_AWK_SSE_FRAME}" <"${ovf_fold}" >"${ovf_fifo}" &
-    _p_awk="$!"
-    printf '%s %s %s\n' "${_p_src}" "${_p_fold}" "${_p_awk}" >"${ovf_pids}"
-    wait "${_p_awk}" 2>/dev/null || true
-    _p_stop
-    wait "${_p_src}" "${_p_fold}" 2>/dev/null || true
-) &
+import os, sys, time
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    fh.write(f"{os.getpid()}\n")
+try:
+    sys.stdout.buffer.write(b"data: " + b"X" * 524288)
+    sys.stdout.buffer.flush()
+    time.sleep(30)
+except BrokenPipeError:
+    pass
+' "${ovf_src_pid_file}" 2>/dev/null |
+        _sse_run_framer "${ovf_hdr}" "${ovf_work}"
+) >"${ovf_fifo}" &
 ovf_pipe_pid="$!"
+ovf_trap=""
+gcm_push_trap "gcm_terminate_pids ${ovf_pipe_pid}" ovf_trap
+ovf_watch=""
+_sse_start_watchdog 20 "${ovf_pipe_pid}" "${ovf_tmo}" ovf_watch
+ovf_watch_trap=""
+gcm_push_trap "gcm_terminate_pids ${ovf_watch}" ovf_watch_trap
 ovf_rev=0
 ovf_delay=16
 # shellcheck disable=SC2034
 ovf_err=""
 ovf_log="${ovf_work}/ovf.log"
 exec {ovf_fd}<"${ovf_fifo}"
+ovf_desc=()
+gcm_collect_descendants ovf_desc "${ovf_pipe_pid}"
 _p2p_sync_consume_stream "${ovf_fd}" "${ovf_hdr}" "req-ovf-line" \
     "${ovf_pipe_pid}" "${own_pub}" "198.19.240.0/24" "${ovf_state}" \
     "${ovf_run}" 262144 "${ovf_work}" ovf_rev ovf_delay ovf_err 2>"${ovf_log}"
 exec {ovf_fd}<&-
-wait "${ovf_pipe_pid}" 2>/dev/null || true
+gcm_terminate_pids "${ovf_watch}"
+gcm_disarm_trap "${ovf_watch_trap}"
+gcm_terminate_pids "${ovf_pipe_pid}"
+gcm_disarm_trap "${ovf_trap}"
+ovf_t1="$(_now_ms)"
+ovf_elapsed_ms=$((ovf_t1 - ovf_t0))
+[[ ! -e "${ovf_tmo}" ]] ||
+    die "newline-free overflow test timed out after 20s: $(<"${ovf_log}")"
 
 _assert_eq "0" "${ovf_rev}" "newline-free overflow leaves last_rev unchanged"
 _assert_eq "16" "${ovf_delay}" "newline-free overflow restores prev delay"
 grep -Fq "SSE line exceeded 262160 bytes (id=req-ovf-line)" "${ovf_log}" ||
     die "Expected newline-free line cap warning: $(<"${ovf_log}")"
-if [[ -r "${ovf_pids}" ]]; then
-    IFS=' ' read -r _s_pid _f_pid _a_pid <"${ovf_pids}"
-    for _c_pid in "${_s_pid}" "${_f_pid}" "${_a_pid}"; do
-        [[ "${_c_pid}" =~ ^[0-9]+$ ]] ||
-            die "Invalid pipeline child PID '${_c_pid}'"
-        if kill -0 "${_c_pid}" 2>/dev/null; then
-            die "Orphan pipeline process still alive: ${_c_pid}"
-        fi
-    done
+((ovf_elapsed_ms < 10000)) ||
+    die "Newline-free overflow took too long (${ovf_elapsed_ms}ms)"
+if [[ -r "${ovf_src_pid_file}" ]]; then
+    ovf_src_pid="$(<"${ovf_src_pid_file}")"
+    ovf_src_pid="${ovf_src_pid//$'\n'/}"
+    if [[ -n "${ovf_src_pid}" ]]; then
+        ovf_desc+=("${ovf_src_pid}")
+    fi
 fi
+for _c_pid in "${ovf_desc[@]}"; do
+    [[ "${_c_pid}" =~ ^[0-9]+$ ]] ||
+        die "Invalid pipeline child PID '${_c_pid}'"
+    for ((_i = 0; _i < 40; _i++)); do
+        kill -0 "${_c_pid}" 2>/dev/null || break
+        sleep 0.05
+    done
+    if kill -0 "${_c_pid}" 2>/dev/null; then
+        die "Orphan pipeline process still alive: ${_c_pid}"
+    fi
+done
 
 # 3) strace read(2) regression check on a 200-peer SSE event (< 2000 reads).
 if command -v strace >/dev/null 2>&1 &&
@@ -296,22 +374,36 @@ snap = json.dumps(
 with open(sys.argv[1], "w", encoding="utf-8") as f:
     f.write(f"id: 42\nevent: snapshot\ndata: {snap}\n\n")
 PY
-    if ! strace -f -e trace=read -c -o "${st_log}" \
+    if ! timeout --kill-after=5 30 strace -f -e trace=read -c -o "${st_log}" \
         bash -c '
             set -euo pipefail
             source "$1"
             hdr="$2"; work="$3"; st="$4"; rn="$5"; sse_in="$6"; pub="$7"
+            awk_bin="$8"; awk_chunked="$9"
             fifo="${work}/sse.fifo"
             mkfifo --mode=0600 "${fifo}"
             (
-                LC_ALL=C stdbuf -oL fold -b -w 262161 <"${sse_in}" |
-                    LC_ALL=C awk \
-                        -v hdr_file="${hdr}" \
-                        -v tmp_dir="${work}" \
-                        -v max_bytes=262144 \
-                        -v max_line=262160 \
-                        "${_P2P_AWK_SSE_FRAME}" >"${fifo}"
-            ) &
+                if ((awk_chunked == 1)); then
+                    LC_ALL=C stdbuf -oL fold -b -w 262161 <"${sse_in}" |
+                        jq -R -r --unbuffered "${_P2P_JQ_CHUNK_MAWK}" |
+                        LC_ALL=C "${awk_bin}" -W interactive \
+                            -v chunked=1 \
+                            -v hdr_file="${hdr}" \
+                            -v tmp_dir="${work}" \
+                            -v max_bytes=262144 \
+                            -v max_line=262160 \
+                            "${_P2P_AWK_SSE_FRAME}"
+                else
+                    LC_ALL=C stdbuf -oL fold -b -w 262161 <"${sse_in}" |
+                        LC_ALL=C "${awk_bin}" \
+                            -v chunked=0 \
+                            -v hdr_file="${hdr}" \
+                            -v tmp_dir="${work}" \
+                            -v max_bytes=262144 \
+                            -v max_line=262160 \
+                            "${_P2P_AWK_SSE_FRAME}"
+                fi
+            ) >"${fifo}" &
             pid="$!"
             last_rev=0; delay_sec=2; err_body=""
             exec {fd}<"${fifo}"
@@ -319,10 +411,11 @@ PY
                 "${pid}" "${pub}" "198.18.0.0/15" "${st}" "${rn}" \
                 262144 "${work}" last_rev delay_sec err_body
             exec {fd}<&-
-            wait "${pid}" 2>/dev/null || true
+            gcm_terminate_pids "${pid}"
             [[ "${last_rev}" == "42" ]]
         ' _ "${REPO_ROOT}/lib/p2p_sync.sh" "${st_hdr}" "${st_work}" \
-        "${st_state}" "${st_run}" "${st_sse}" "${own_pub}"; then
+        "${st_state}" "${st_run}" "${st_sse}" "${own_pub}" \
+        "${sse_awk_bin}" "${sse_awk_chunked}"; then
         st_out="$(cat "${st_log}" 2>/dev/null || true)"
         die "strace 200-peer SSE framing check failed: ${st_out}"
     fi

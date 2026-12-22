@@ -6,6 +6,7 @@ import http.server
 import json
 import pathlib
 import ssl
+import threading
 import time
 from urllib.parse import parse_qs, urlparse
 
@@ -22,9 +23,11 @@ class BaseMockHandler(http.server.BaseHTTPRequestHandler):
 
     def _send_json(self, code, obj, extra_headers=None):
         raw = json.dumps(obj).encode("utf-8")
+        self.close_connection = True
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -593,6 +596,7 @@ def _make_sse_bounds_handler(args):
     peer_b_pub = args.peer_b_pub
     log_file = args.log_file
     state = {"calls": 0}
+    lock = threading.Lock()
 
     class Handler(BaseMockHandler):
         def do_GET(self):
@@ -600,8 +604,9 @@ def _make_sse_bounds_handler(args):
                 self.send_response(404)
                 self.end_headers()
                 return
-            state["calls"] += 1
-            call_n = state["calls"]
+            with lock:
+                state["calls"] += 1
+                call_n = state["calls"]
             last_id = self.headers.get("Last-Event-ID", "")
             req_id = self.headers.get("X-Request-Id", f"req-{call_n}")
             _log_jsonl(
@@ -681,7 +686,7 @@ def _make_sse_bounds_handler(args):
                     {"schema_version": 1, "error": "invalid_token"},
                     {"X-Request-Id": req_id},
                 )
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, OSError):
                 return
 
     return Handler
@@ -924,6 +929,7 @@ def main():
 
     handler_cls = HANDLERS[args.mode](args)
     srv = http.server.ThreadingHTTPServer((args.host, args.port), handler_cls)
+    srv.daemon_threads = True
     if args.tls_cert and args.tls_key:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_3
