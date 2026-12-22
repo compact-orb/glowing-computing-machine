@@ -108,7 +108,7 @@ ipv6_expand_bytes() {
     local _v6_addr="${1:-}"
     local _v6_out="${2:-}"
     if [[ -z "${_v6_addr}" || "${_v6_addr}" == *:::* ||
-        "${_v6_addr}" == *.* ]]; then
+        "${_v6_addr}" == *.* || "${_v6_addr}" == *$'\n'* ]]; then
         return 1
     fi
     local _v6_left="" _v6_right=""
@@ -191,3 +191,97 @@ is_valid_cidr() {
     ((10#${prefix} >= 0 && 10#${prefix} <= 32)) || return 1
     is_valid_ipv4 "${addr}"
 }
+
+# Shared jq validator predicates mirroring the Bash validators above and
+# lib/config.sh (_validate_dns_upstream_entry) / lib/p2p_api.sh
+# (_p2p_is_valid_unicast_ipv4).
+# shellcheck disable=SC2034
+readonly _GCM_JQ_VALIDATE_DEFS='
+    def parse_ipv4:
+        if (type == "string") and test(
+            "\\A(0|[1-9][0-9]{0,2})(\\.(0|[1-9][0-9]{0,2})){3}\\z"
+        ) then
+            (split(".") | map(tonumber)) as $o |
+            if ($o | all(. <= 255)) then $o else null end
+        else null end;
+    def ipv4_int:
+        (.[0] * 16777216) + (.[1] * 65536) + (.[2] * 256) + .[3];
+    def is_unicast:
+        .[0] != 0 and .[0] != 127 and .[0] < 224 and
+        ((.[0] == 169 and .[1] == 254) | not);
+    def valid_port:
+        if type == "number" then
+            (floor == .) and . >= 1 and . <= 65535
+        elif type == "string" then
+            test("\\A[0-9]+\\z") and
+            (sub("\\A0+"; "") |
+                length > 0 and length <= 5 and
+                (tonumber | . >= 1 and . <= 65535))
+        else false end;
+    def valid_b64_key:
+        (type == "string") and test("\\A[A-Za-z0-9+/]{43}=\\z");
+    def valid_hostname_label:
+        (type == "string") and
+        test("\\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\z");
+    def valid_dns_domain:
+        (type == "string") and
+        (length >= 1 and length <= 253) and
+        test(
+            "\\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?" +
+            "(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\\z"
+        ) and
+        (. != "local") and (endswith(".local") | not);
+    def valid_ipv6:
+        (type == "string") and (length > 0) and
+        (contains(":::") | not) and (contains(".") | not) and
+        (split("::") as $parts |
+            if ($parts | length) == 1 then
+                ($parts[0] | split(":")) as $g |
+                ($g | length) == 8 and
+                all($g[]; test("\\A[0-9a-fA-F]{1,4}\\z"))
+            elif ($parts | length) == 2 then
+                (if $parts[0] == "" then []
+                    else ($parts[0] | split(":")) end) as $lp |
+                (if $parts[1] == "" then []
+                    else ($parts[1] | split(":")) end) as $rp |
+                (($lp | length) + ($rp | length) <= 7) and
+                all($lp[]; test("\\A[0-9a-fA-F]{1,4}\\z")) and
+                all($rp[]; test("\\A[0-9a-fA-F]{1,4}\\z"))
+            else false end);
+    def valid_dns_upstream:
+        (type == "string") and (length > 0) and
+        (test("[\\s\"\\\\;]") | not) and
+        (index("#") as $hi |
+            if $hi == null then false
+            else
+                (.[0:$hi]) as $hp |
+                (.[$hi + 1:]) as $sni |
+                ($sni | ascii_downcase | valid_dns_domain) and
+                (($hp | index("@")) as $ai |
+                    if $ai == null then false
+                    else
+                        ($hp[0:$ai] | ltrimstr("[") | rtrimstr("]")) as $ip |
+                        ($hp[$ai + 1:]) as $port |
+                        ($port | valid_port) and
+                        (if ($ip | contains(":")) then ($ip | valid_ipv6)
+                            else (($ip | parse_ipv4) != null) end)
+                    end)
+            end);
+    def parse_subnet:
+        if (type == "string") and (test("[|\\r\\n]") | not) then
+            (if contains("/") then . else . + "/32" end) |
+            split("/") |
+            if length == 2 and (.[1] | test("\\A[0-9]+\\z")) then
+                (.[0] | parse_ipv4) as $o |
+                (.[1] | sub("\\A0+"; "") |
+                    if . == "" then 0
+                    elif length <= 2 then tonumber
+                    else -1 end) as $pref |
+                if $o != null and $pref >= 0 and $pref <= 32 then
+                    ($o | ipv4_int) as $ip |
+                    pow(2; 32 - $pref) as $div |
+                    {div: $div, net: ($ip / $div | floor)}
+                else null end
+            else null end
+        else null end;
+'
