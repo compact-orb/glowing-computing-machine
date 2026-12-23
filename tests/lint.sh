@@ -178,6 +178,18 @@ MOUNT_NS_DIRECTIVES = {
     "TemporaryFileSystem",
 }
 
+UNIT_DEP_KEYS = ("After", "BindsTo", "Requires", "Requisite", "Wants")
+REQUISITE_CONFLICTS = ("BindsTo", "Requires", "Wants")
+
+
+def _record_unit_dep(unit_deps, key, val):
+    tokens = val.split()
+    if not tokens:
+        unit_deps[key].clear()
+    else:
+        unit_deps[key].update(tokens)
+
+
 for p in check_files:
     if not p.is_file():
         continue
@@ -204,19 +216,41 @@ for p in check_files:
         section = None
         keys = []
         cont = False
+        cont_key = None
+        cont_val = []
+        unit_deps = {k: set() for k in UNIT_DEP_KEYS}
         for idx, line in enumerate(p.read_text().splitlines(), 1):
             st = line.strip()
             if cont:
+                if st.startswith(("#", ";")):
+                    continue
                 cont = line.rstrip().endswith("\\")
+                if cont_key is not None:
+                    piece = line.rstrip()[:-1] if cont else line
+                    cont_val.append(piece)
+                    if not cont:
+                        _record_unit_dep(
+                            unit_deps, cont_key, " ".join(cont_val)
+                        )
+                        cont_key = None
+                        cont_val = []
                 continue
-            if not st or st.startswith("#"):
+            if not st or st.startswith(("#", ";")):
                 continue
             if st.startswith("[") and st.endswith("]"):
                 section = st
                 keys = []
             elif "=" in line:
-                k = line.split("=", 1)[0].strip()
+                k, v = line.split("=", 1)
+                k = k.strip()
                 cont = line.rstrip().endswith("\\")
+                if section == "[Unit]" and k in unit_deps:
+                    piece = v.rstrip()[:-1] if cont else v
+                    if cont:
+                        cont_key = k
+                        cont_val = [piece]
+                    else:
+                        _record_unit_dep(unit_deps, k, piece)
                 if p.name in NETNS_UNITS and k in MOUNT_NS_DIRECTIVES:
                     errors.append(
                         f"{p}:{idx}: '{k}' isolates mount ns and drops"
@@ -230,6 +264,19 @@ for p in check_files:
                         f"'{keys[-1]}' in {section}"
                     )
                 keys.append(k)
+        if cont_key is not None:
+            _record_unit_dep(unit_deps, cont_key, " ".join(cont_val))
+        for target in sorted(unit_deps["Requisite"]):
+            for conflict in REQUISITE_CONFLICTS:
+                if target in unit_deps[conflict]:
+                    errors.append(
+                        f"{p}: Requisite={target} conflicts with "
+                        f"{conflict}={target} in [Unit]"
+                    )
+            if target not in unit_deps["After"]:
+                errors.append(
+                    f"{p}: Requisite={target} requires After={target} in [Unit]"
+                )
 
 if errors:
     for err in errors:

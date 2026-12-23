@@ -1,6 +1,5 @@
 [Unit]
 After=gcm-tunnel.service
-BindsTo=gcm-tunnel.service
 Description=GCM Windscribe and P2P Reconciler
 PartOf=gcm-tunnel.service
 Requisite=gcm-tunnel.service

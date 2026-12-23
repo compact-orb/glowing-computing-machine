@@ -146,6 +146,57 @@ SH
         printf 'FAIL [lint non-strict skip]: %s\n' "${out_skip}" >&2
         exit 1
     fi
+
+    # 5e) tests/lint.sh rejects Requisite= conflicts and missing After=.
+    lint_repo="${tmp_dir}/lint_repo"
+    for d in bin lib systemd tests examples control-server/src \
+        control-server/tests; do
+        create_directory "${lint_repo}/${d}"
+    done
+    cp "${REPO_ROOT}/tests/lint.sh" "${lint_repo}/tests/lint.sh"
+    chmod 0755 "${lint_repo}/tests/lint.sh"
+
+    _run_unit_lint() {
+        local unit_body="$1"
+        printf '%s\n' "${unit_body}" >"${lint_repo}/systemd/test.service"
+        PATH="${mini_bin}" "${lint_repo}/tests/lint.sh" 2>&1
+    }
+
+    for conflict in BindsTo Requires Wants; do
+        rc=0
+        out_unit="$(_run_unit_lint "$(
+            printf '[Unit]\nAfter=foo.service\n%s=foo.service\n' "${conflict}"
+            printf 'Requisite=foo.service\n'
+        )")" || rc=$?
+        _assert_eq "1" "${rc}" "lint rejects Requisite= with ${conflict}="
+        exp="Requisite=foo.service conflicts with ${conflict}=foo.service"
+        if [[ "${out_unit}" != *"${exp}"* ]]; then
+            printf 'FAIL [lint %s conflict]: %s\n' "${conflict}" \
+                "${out_unit}" >&2
+            exit 1
+        fi
+    done
+
+    rc=0
+    out_unit="$(_run_unit_lint "$(
+        printf '[Unit]\nAfter=sleep.target\nRequisite=foo.service\n'
+    )")" || rc=$?
+    _assert_eq "1" "${rc}" "lint rejects Requisite= missing After="
+    exp="Requisite=foo.service requires After=foo.service"
+    if [[ "${out_unit}" != *"${exp}"* ]]; then
+        printf 'FAIL [lint missing After]: %s\n' "${out_unit}" >&2
+        exit 1
+    fi
+
+    # Multi-token After=, repeated lines, and empty-assignment resets pass.
+    out_unit="$(_run_unit_lint "$(
+        printf '[Unit]\nAfter=bar.service\nAfter=foo.service sleep.target\n'
+        printf 'BindsTo=foo.service\nBindsTo=\nRequisite=foo.service\n'
+    )")"
+    if [[ "${out_unit}" != *"lint.sh finished cleanly."* ]]; then
+        printf 'FAIL [lint valid Requisite]: %s\n' "${out_unit}" >&2
+        exit 1
+    fi
 )
 
 printf 'PASS: diagnostics and lint strict-mode tests verified.\n'
