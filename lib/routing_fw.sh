@@ -502,8 +502,18 @@ fw_apply_ruleset() {
         return 0
     fi
 
-    fw_render_ruleset "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}" \
-        "${api_port}" "${api_ips[@]}" | _run_nft -f -
+    local -a ps=()
+    local rc=0
+    if fw_render_ruleset "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}" \
+        "${api_port}" "${api_ips[@]}" | _run_nft -f -; then
+        ps=("${PIPESTATUS[@]}")
+    else
+        ps=("${PIPESTATUS[@]}")
+        rc=1
+    fi
+    if ((rc != 0 || ${ps[0]:-0} != 0 || ${ps[1]:-0} != 0)); then
+        return 1
+    fi
     _gcm_fp_clear dns_guard
 }
 
@@ -515,7 +525,7 @@ fw_flush_api_ips() {
 fw_teardown() {
     ((GCM_DRY_RUN == 1)) && return 0
     if _run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1; then
-        _run_nft delete table "${GCM_NFT_TABLE}"
+        _run_nft delete table "${GCM_NFT_TABLE}" || return 1
     fi
     _gcm_fp_clear dns_guard
 }
@@ -568,20 +578,22 @@ rules_install() {
         return 0
     fi
 
-    _run_ip -4 route replace default dev ws-inet table "${TABLE_INET}"
+    _run_ip -4 route replace default dev ws-inet table "${TABLE_INET}" ||
+        return 1
     _run_ip -4 route replace blackhole default metric 10000 \
-        table "${TABLE_INET}"
+        table "${TABLE_INET}" || return 1
     if ((has_v6 == 1)); then
-        _run_ip -6 route replace default dev ws-inet table "${TABLE_INET}"
+        _run_ip -6 route replace default dev ws-inet table "${TABLE_INET}" ||
+            return 1
     else
         _run_ip -6 route del default table "${TABLE_INET}" 2>/dev/null || true
     fi
     _run_ip -6 route replace blackhole default metric 10000 \
-        table "${TABLE_INET}"
+        table "${TABLE_INET}" || return 1
 
     if ((has_wg_p2p == 1)); then
         _run_ip -4 route replace "${P2P_SUBNET}" dev wg-p2p \
-            table "${TABLE_P2P}"
+            table "${TABLE_P2P}" || return 1
     else
         _run_ip -4 route flush table "${TABLE_P2P}" 2>/dev/null || true
     fi
@@ -613,8 +625,8 @@ rules_install() {
     batch_v6+="rule add not fwmark 0x51800/0xfff00 lookup ${TABLE_INET}"
     batch_v6+=" pref 600"$'\n'
 
-    _run_ip -4 -batch - <<<"${batch_v4}"
-    _run_ip -6 -batch - <<<"${batch_v6}"
+    _run_ip -4 -batch - <<<"${batch_v4}" || return 1
+    _run_ip -6 -batch - <<<"${batch_v6}" || return 1
 }
 
 rules_install_p2p_only() {

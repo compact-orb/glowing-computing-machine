@@ -24,7 +24,7 @@ fi
 
 _gcm_fp_hash() {
     local _digest
-    _digest="$(printf '%s\0' "$@" | openssl dgst -sha256 -r)"
+    _digest="$(printf '%s\0' "$@" | openssl dgst -sha256 -r)" || return 1
     printf '%s\n' "${_digest%% *}"
 }
 
