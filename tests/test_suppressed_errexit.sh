@@ -437,3 +437,268 @@ _assert_contains "$(<"${wg_rb}")" \
     "Rollback step 'wg-link' failed (exit 7): wg set failed" \
     "_apply_outer_wg_link rollback warning logged"
 printf 'PASS: _apply_outer_wg_link propagates wg and awg failures.\n'
+
+# === 6. _teardown_system_impl under gcm_run_rollback_step ===
+td_dir="${tmp_dir}/teardown"
+td_cfg="${td_dir}/etc"
+td_state="${td_dir}/state"
+td_run="${td_dir}/run"
+td_rb1="${td_dir}/rb_cfg.log"
+td_rb2="${td_dir}/rb_fw.log"
+td_rb3="${td_dir}/rb_dns.log"
+td_ok="${td_dir}/ok.log"
+create_directory "${td_cfg}" "${td_state}" "${td_run}"
+
+bash -c '
+    set -euo pipefail
+    IFS=$'\''\n\t'\''
+    repo="$1"
+    cfg_d="$2"
+    state_d="$3"
+    run_d="$4"
+    rb1="$5"
+    rb2="$6"
+    rb3="$7"
+    ok_log="$8"
+    export GCM_CONFIG_DIR="${cfg_d}"
+    export GCM_STATE_DIR="${state_d}"
+    export GCM_RUN_DIR="${run_d}"
+    export GCM_UNBOUND_CONF="${run_d}/unbound.conf"
+    export GCM_DRY_RUN=0
+    export GCM_IF_INET="ws-inet"
+    export GCM_IF_P2P="wg-p2p"
+    export GCM_IF_WSP2P="ws-p2p"
+    export GCM_P2P_NS="ns_p2p"
+    source "${repo}/lib/common.sh"
+    source "${repo}/lib/config.sh"
+    source "${repo}/lib/reconciler.sh"
+
+    # 6a. Failing config_load returns immediately without running teardown
+    dns_called=0
+    config_load() {
+        printf "bad config\n" >&2
+        return 1
+    }
+    dns_revert() {
+        dns_called=1
+        return 0
+    }
+    gcm_run_rollback_step "teardown-cfg" _teardown_system_impl >"${rb1}" 2>&1
+    ((dns_called == 0)) || exit 61
+
+    # 6b. Failing fw_teardown logs rollback warning and still cleans links
+    config_load() { return 0; }
+    dns_revert() { return 0; }
+    force_remove() { return 0; }
+    _gcm_fp_clear() { return 0; }
+    rules_teardown() { return 0; }
+    fw_teardown() {
+        printf "fw teardown failed\n" >&2
+        return 1
+    }
+    ip_del_count=0
+    ns_del_count=0
+    _run_ip() {
+        ip_del_count=$((ip_del_count + 1))
+        return 0
+    }
+    _ns_ip() {
+        ns_del_count=$((ns_del_count + 1))
+        return 0
+    }
+    gcm_run_rollback_step "teardown-fw" _teardown_system_impl >"${rb2}" 2>&1
+    ((ip_del_count == 4)) || exit 62
+    ((ns_del_count == 1)) || exit 63
+
+    # 6c. Early dns_revert failure still runs fw_teardown and link cleanup
+    fw_called=0
+    ip_del_count=0
+    dns_revert() {
+        if [[ "${1:-}" == "ws-inet" ]]; then
+            printf "dns revert failed\n" >&2
+            return 1
+        fi
+        return 0
+    }
+    fw_teardown() {
+        fw_called=1
+        return 0
+    }
+    gcm_run_rollback_step "teardown-dns" _teardown_system_impl >"${rb3}" 2>&1
+    ((fw_called == 1)) || exit 64
+    ((ip_del_count == 4)) || exit 65
+
+    # 6d. Healthy teardown returns 0 and logs removal message
+    dns_revert() { return 0; }
+    gcm_run_rollback_step "teardown-ok" _teardown_system_impl >"${ok_log}" 2>&1
+' _ "${REPO_ROOT}" "${td_cfg}" "${td_state}" "${td_run}" \
+    "${td_rb1}" "${td_rb2}" "${td_rb3}" "${td_ok}"
+
+_assert_contains "$(<"${td_rb1}")" \
+    "Rollback step 'teardown-cfg' failed (exit 1): bad config" \
+    "_teardown_system_impl config_load rollback warning logged"
+_assert_contains "$(<"${td_rb2}")" \
+    "Rollback step 'teardown-fw' failed (exit 1): fw teardown failed" \
+    "_teardown_system_impl fw_teardown rollback warning logged"
+if grep -q "Tunnel, namespace, policy rules, firewall, and DNS removed." \
+    "${td_rb2}"; then
+    die "_teardown_system_impl logged success despite fw_teardown failure"
+fi
+_assert_contains "$(<"${td_rb3}")" \
+    "Rollback step 'teardown-dns' failed (exit 1): dns revert failed" \
+    "_teardown_system_impl dns_revert rollback warning logged"
+if grep -q "Tunnel, namespace, policy rules, firewall, and DNS removed." \
+    "${td_rb3}"; then
+    die "_teardown_system_impl logged success despite dns_revert failure"
+fi
+_assert_contains "$(<"${td_ok}")" \
+    "Tunnel, namespace, policy rules, firewall, and DNS removed." \
+    "_teardown_system_impl logs removal on healthy teardown"
+printf 'PASS: _teardown_system_impl propagates failures and keeps cleanup.\n'
+
+# === 7. _p2p_sync_endpoint under suppressed set -e (if !) ===
+p2p_dir="${tmp_dir}/p2p_sync"
+p2p_cfg="${p2p_dir}/etc"
+p2p_state="${p2p_dir}/state"
+p2p_peers="${p2p_dir}/peers.json"
+create_directory "${p2p_cfg}" "${p2p_state}"
+printf 'secret\n' >"${p2p_cfg}/control.secret"
+printf 'token\n' >"${p2p_cfg}/p2p.token"
+printf '{"p2p_port":51820}\n' >"${p2p_peers}"
+
+bash -c '
+    set -euo pipefail
+    IFS=$'\''\n\t'\''
+    repo="$1"
+    cfg_d="$2"
+    state_d="$3"
+    peers_f="$4"
+    export GCM_DRY_RUN=0
+    export GCM_IF_P2P="wg-p2p"
+    source "${repo}/lib/common.sh"
+    source "${repo}/lib/config.sh"
+    source "${repo}/lib/p2p_endpoint.sh"
+
+    _wg_link_exists() { return 0; }
+    config_load_p2p() {
+        CONTROL_URL="https://ctrl.example"
+        P2P_DEVICE_ID="dev-1"
+        return 0
+    }
+    gcm_runtime_mode() { printf "direct_wan\n"; }
+    p2p_ensure_direct_port() { printf "51820\n"; }
+    p2p_publish_endpoint() {
+        printf -v "$5" "%s" "203.0.113.10"
+        return 0
+    }
+
+    # 7a. Failing write_file_atomic returns non-zero and preserves marker
+    printf "1\n" >"${state_d}/p2p_endpoint.refresh"
+    write_file_atomic() { return 1; }
+    if _p2p_sync_endpoint "${cfg_d}" "${state_d}" "${peers_f}" 1; then
+        exit 71
+    fi
+    [[ -f "${state_d}/p2p_endpoint.refresh" ]] || exit 72
+    unset -f write_file_atomic
+
+    # 7b. Failing create_directory returns non-zero and preserves marker
+    printf "1\n" >"${state_d}/p2p_endpoint.refresh"
+    create_directory() { return 1; }
+    if _p2p_sync_endpoint "${cfg_d}" "${state_d}" "${peers_f}" 1; then
+        exit 73
+    fi
+    [[ -f "${state_d}/p2p_endpoint.refresh" ]] || exit 74
+    unset -f create_directory
+
+    # 7c. Failing config_load_p2p under if ! returns non-zero
+    config_load_p2p() { return 1; }
+    if _p2p_sync_endpoint "${cfg_d}" "${state_d}" "${peers_f}" 1; then
+        exit 75
+    fi
+    config_load_p2p() {
+        CONTROL_URL="https://ctrl.example"
+        P2P_DEVICE_ID="dev-1"
+        return 0
+    }
+
+    # 7d. Failing gcm_runtime_mode under if ! returns non-zero
+    gcm_runtime_mode() { return 1; }
+    if _p2p_sync_endpoint "${cfg_d}" "${state_d}" "${peers_f}" 1; then
+        exit 76
+    fi
+
+    # 7e. Failing p2p_ensure_direct_port under if ! returns non-zero
+    gcm_runtime_mode() { printf "direct_wan\n"; }
+    p2p_ensure_direct_port() { return 1; }
+    if _p2p_sync_endpoint "${cfg_d}" "${state_d}" "${peers_f}" 1; then
+        exit 77
+    fi
+
+    # 7f. Failing _p2p_port_from_peers under if ! returns non-zero
+    gcm_runtime_mode() { printf "full_tunnel\n"; }
+    _p2p_port_from_peers() { return 1; }
+    if _p2p_sync_endpoint "${cfg_d}" "${state_d}" "${peers_f}" 1; then
+        exit 78
+    fi
+' _ "${REPO_ROOT}" "${p2p_cfg}" "${p2p_state}" "${p2p_peers}"
+printf 'PASS: _p2p_sync_endpoint propagates errors and keeps refresh marker.\n'
+
+# === 8. rules_install_p2p_only under gcm_run_rollback_step ===
+p2p_fw_dir="${tmp_dir}/p2p_fw"
+p2p_fw_run="${p2p_fw_dir}/run"
+p2p_rb1="${p2p_fw_dir}/rb_route.log"
+p2p_rb2="${p2p_fw_dir}/rb_batch.log"
+create_directory "${p2p_fw_run}"
+
+bash -c '
+    set -euo pipefail
+    IFS=$'\''\n\t'\''
+    repo="$1"
+    run_d="$2"
+    rb1="$3"
+    rb2="$4"
+    export GCM_RUN_DIR="${run_d}"
+    export GCM_DRY_RUN=0
+    source "${repo}/lib/common.sh"
+    source "${repo}/lib/config.sh"
+    source "${repo}/lib/routing_fw.sh"
+    config_load "${run_d}"
+
+    # 8a. Failing IPv4 route replace must not fall through to batch
+    batch_called=0
+    _clear_gcm_rules() { return 0; }
+    _run_ip() {
+        if [[ "${1:-}" == "-4" && "${2:-}" == "route" &&
+            "${3:-}" == "replace" ]]; then
+            printf "p2p route error\n" >&2
+            return 1
+        fi
+        if [[ "${1:-}" == "-4" && "${2:-}" == "-batch" ]]; then
+            batch_called=1
+            return 0
+        fi
+        return 0
+    }
+    gcm_run_rollback_step "p2p-rules-route" \
+        rules_install_p2p_only 1 1 >"${rb1}" 2>&1
+    ((batch_called == 0)) || exit 81
+
+    # 8b. Failing IPv4 batch propagates error under gcm_run_rollback_step
+    _run_ip() {
+        if [[ "${1:-}" == "-4" && "${2:-}" == "-batch" ]]; then
+            printf "p2p batch error\n" >&2
+            return 1
+        fi
+        return 0
+    }
+    gcm_run_rollback_step "p2p-rules-batch" \
+        rules_install_p2p_only 1 1 >"${rb2}" 2>&1
+' _ "${REPO_ROOT}" "${p2p_fw_run}" "${p2p_rb1}" "${p2p_rb2}"
+
+_assert_contains "$(<"${p2p_rb1}")" \
+    "Rollback step 'p2p-rules-route' failed (exit 1): p2p route error" \
+    "rules_install_p2p_only route rollback warning logged"
+_assert_contains "$(<"${p2p_rb2}")" \
+    "Rollback step 'p2p-rules-batch' failed (exit 1): p2p batch error" \
+    "rules_install_p2p_only batch rollback warning logged"
+printf 'PASS: rules_install_p2p_only propagates route and batch failures.\n'

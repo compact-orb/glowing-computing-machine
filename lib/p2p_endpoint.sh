@@ -182,7 +182,7 @@ _p2p_sync_endpoint() {
     _wg_link_exists "${GCM_IF_P2P}" || return 0
     [[ -r "${cfg_dir}/control.secret" && -r "${cfg_dir}/p2p.token" ]] ||
         return 0
-    config_load_p2p "${cfg_dir}"
+    config_load_p2p "${cfg_dir}" || return 1
     [[ -n "${CONTROL_URL}" && -n "${P2P_DEVICE_ID}" ]] || return 0
 
     local rt_mode ep_cache="${state_dir}/p2p_endpoint"
@@ -191,15 +191,15 @@ _p2p_sync_endpoint() {
     if ((force_refresh == 1)) || [[ -e "${refresh_marker}" ]]; then
         effective_force=1
     fi
-    rt_mode="$(gcm_runtime_mode)"
+    rt_mode="$(gcm_runtime_mode)" || return 1
 
     local ep_mode="epf" ep_port=""
     if [[ "${rt_mode}" == "direct_wan" ]]; then
         ep_mode="direct"
-        ep_port="$(p2p_ensure_direct_port "${state_dir}")"
+        ep_port="$(p2p_ensure_direct_port "${state_dir}")" || return 1
     else
         [[ -n "${peers_f}" && -r "${peers_f}" ]] || return 0
-        ep_port="$(_p2p_port_from_peers "${peers_f}")"
+        ep_port="$(_p2p_port_from_peers "${peers_f}")" || return 1
         if [[ "${ep_port}" == "0" ]]; then
             force_remove "${ep_cache}" "${refresh_marker}"
             return 0
@@ -237,9 +237,9 @@ _p2p_sync_endpoint() {
             force_remove "${refresh_marker}"
             return 0
         fi
-        create_directory "${state_dir}"
+        create_directory "${state_dir}" || return 1
         write_file_atomic "${ep_cache}" "0600" \
-            "${published_ip}:${ep_port}"$'\n'
+            "${published_ip}:${ep_port}"$'\n' || return 1
         force_remove "${refresh_marker}"
         return 0
     fi
