@@ -299,7 +299,7 @@ _p2p_post_json() {
     _pj_res["err_json"]="error"
 
     local _pj_tmp="" _pj_trap="" _pj_resp="" _pj_hdr="" _pj_req_id=""
-    gcm_mktemp_dir _pj_tmp _pj_trap
+    gcm_mktemp_dir _pj_tmp _pj_trap || return 1
     _pj_resp="${_pj_tmp}/resp.json"
     _pj_hdr="${_pj_tmp}/resp.hdr"
     generate_uuid _pj_req_id
