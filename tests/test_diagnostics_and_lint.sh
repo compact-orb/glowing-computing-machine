@@ -197,6 +197,76 @@ SH
         printf 'FAIL [lint valid Requisite]: %s\n' "${out_unit}" >&2
         exit 1
     fi
+
+    # 5f) AGENTS.md fast unprivileged local checks match Makefile SHELL_TESTS.
+    python3 - "${REPO_ROOT}/Makefile" "${REPO_ROOT}/AGENTS.md" <<'PY'
+import pathlib
+import re
+import sys
+
+mk_text = pathlib.Path(sys.argv[1]).read_text()
+agents_text = pathlib.Path(sys.argv[2]).read_text()
+
+mk_lines = mk_text.splitlines()
+mk_tests = []
+in_shell_tests = False
+for line in mk_lines:
+    if not in_shell_tests:
+        m = re.match(r"^SHELL_TESTS\s*:?=\s*(.*)$", line)
+        if not m:
+            continue
+        rest = m.group(1)
+        in_shell_tests = True
+    else:
+        rest = line
+    cont = rest.rstrip().endswith("\\")
+    chunk = rest.rstrip()[:-1] if cont else rest
+    mk_tests.extend(chunk.split())
+    if not cont:
+        break
+
+assert mk_tests, "Makefile SHELL_TESTS not found or empty"
+assert len(mk_tests) == len(set(mk_tests)), (
+    f"Duplicate entries in Makefile SHELL_TESTS: {mk_tests}"
+)
+
+ag_lines = agents_text.splitlines()
+in_section = False
+in_block = False
+ag_tests = []
+for line in ag_lines:
+    s = line.strip()
+    if not in_section:
+        if "Fast unprivileged local checks:" in s:
+            in_section = True
+        continue
+    if not in_block:
+        if s.startswith("```"):
+            in_block = True
+        continue
+    if s == "```":
+        break
+    if not s or s.startswith("#"):
+        continue
+    if s == "./tests/lint.sh":
+        continue
+    ag_tests.append(s)
+
+assert ag_tests, "AGENTS.md Fast unprivileged local checks block empty"
+assert len(ag_tests) == len(set(ag_tests)), (
+    f"Duplicate entries in AGENTS.md local checks: {ag_tests}"
+)
+
+mk_set = set(mk_tests)
+ag_set = set(ag_tests)
+missing_in_agents = sorted(mk_set - ag_set)
+missing_in_makefile = sorted(ag_set - mk_set)
+assert not missing_in_agents and not missing_in_makefile, (
+    "AGENTS.md vs Makefile SHELL_TESTS drift: "
+    f"missing_in_agents={missing_in_agents}, "
+    f"missing_in_makefile={missing_in_makefile}"
+)
+PY
 )
 
 printf 'PASS: diagnostics and lint strict-mode tests verified.\n'
