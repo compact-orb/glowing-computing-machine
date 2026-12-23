@@ -135,7 +135,7 @@ _p2p_mark_refresh_pending() {
     local state_dir="$1"
     local refresh_marker="$2"
     if _wg_link_exists "${GCM_IF_P2P}"; then
-        create_directory "${state_dir}"
+        create_directory "${state_dir}" || return 1
         write_file_atomic "${refresh_marker}" "0600" "1"$'\n'
     else
         force_remove "${refresh_marker}"

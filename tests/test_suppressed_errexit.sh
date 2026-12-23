@@ -813,3 +813,156 @@ _assert_contains "$(<"${p2p_rb2}")" \
     "Rollback step 'p2p-rules-batch' failed (exit 1): p2p batch error" \
     "rules_install_p2p_only batch rollback warning logged"
 printf 'PASS: rules_install_p2p_only propagates route and batch failures.\n'
+
+# === 11. P2P endpoint helpers under suppressed set -e ===
+p2p_h_dir="${tmp_dir}/p2p_helpers"
+p2p_h_cfg="${p2p_h_dir}/etc"
+p2p_h_state="${p2p_h_dir}/state"
+create_directory "${p2p_h_cfg}" "${p2p_h_state}"
+printf 'ctrl-secret\n' >"${p2p_h_cfg}/control.secret"
+printf 'bearer-token\n' >"${p2p_h_cfg}/p2p.token"
+
+bash -c '
+    set -euo pipefail
+    IFS=$'\''\n\t'\''
+    repo="$1"
+    cfg="$2"
+    state="$3"
+    export GCM_DRY_RUN=0
+    export GCM_IF_P2P="wg-p2p"
+    source "${repo}/lib/common.sh"
+    source "${repo}/lib/config.sh"
+    source "${repo}/lib/p2p_api.sh"
+    source "${repo}/lib/p2p_endpoint.sh"
+
+    # 11a. p2p_ensure_direct_port: failing p2p_pick_random_port
+    write_called=0
+    p2p_pick_random_port() { return 1; }
+    write_file_atomic() {
+        write_called=1
+        return 0
+    }
+    rc=0
+    out=""
+    out="$(p2p_ensure_direct_port "${state}" 2>/dev/null)" || rc=$?
+    ((rc == 1)) || exit 111
+    [[ -z "${out}" ]] || exit 112
+    p2p_ensure_direct_port "${state}" >/dev/null 2>&1 || true
+    if p2p_ensure_direct_port "${state}" >/dev/null 2>&1; then
+        exit 113
+    fi
+    ((write_called == 0)) || exit 114
+    [[ ! -e "${state}/p2p_port" ]] || exit 115
+
+    # 11b. p2p_ensure_direct_port: failing write_file_atomic
+    p2p_pick_random_port() { printf "51821\n"; }
+    write_file_atomic() { return 1; }
+    rc=0
+    out=""
+    out="$(p2p_ensure_direct_port "${state}" 2>&1)" || rc=$?
+    ((rc == 1)) || exit 116
+    [[ -z "${out}" ]] || exit 117
+    p2p_ensure_direct_port "${state}" >/dev/null 2>&1 || true
+    if p2p_ensure_direct_port "${state}" >/dev/null 2>&1; then
+        exit 118
+    fi
+    [[ ! -e "${state}/p2p_port" ]] || exit 119
+
+    # 11c. p2p_publish_endpoint: failing config_load_p2p (stale globals)
+    P2P_DEVICE_ID="stale-dev"
+    CONTROL_URL="https://stale.example"
+    secret_called=0
+    post_called=0
+    config_load_p2p() { return 1; }
+    _p2p_read_secret_file() {
+        secret_called=1
+        printf -v "$2" "%s" "secret"
+    }
+    _p2p_post_json() {
+        post_called=1
+        return 0
+    }
+    rc=0
+    p2p_publish_endpoint "${cfg}" "" "51820" "direct" 2>/dev/null || rc=$?
+    ((rc == 1)) || exit 120
+    p2p_publish_endpoint "${cfg}" "" "51820" "direct" 2>/dev/null || true
+    if p2p_publish_endpoint "${cfg}" "" "51820" "direct" 2>/dev/null; then
+        exit 121
+    fi
+    ((secret_called == 0)) || exit 122
+    ((post_called == 0)) || exit 123
+
+    # 11d. p2p_publish_endpoint: failing _p2p_read_secret_file (1st & 2nd)
+    config_load_p2p() {
+        CONTROL_URL="https://ctrl.example"
+        P2P_DEVICE_ID="dev-1"
+        return 0
+    }
+    build_called=0
+    _p2p_build_endpoint_payload() {
+        build_called=1
+        printf "{}\n"
+    }
+    _p2p_read_secret_file() { return 1; }
+    rc=0
+    p2p_publish_endpoint "${cfg}" "" "51820" "direct" 2>/dev/null || rc=$?
+    ((rc == 1)) || exit 124
+    p2p_publish_endpoint "${cfg}" "" "51820" "direct" 2>/dev/null || true
+    if p2p_publish_endpoint "${cfg}" "" "51820" "direct" 2>/dev/null; then
+        exit 125
+    fi
+    ((build_called == 0)) || exit 126
+    ((post_called == 0)) || exit 127
+
+    _p2p_read_secret_file() {
+        if [[ "$1" == */control.secret ]]; then
+            printf -v "$2" "%s" "ctrl-secret"
+            return 0
+        fi
+        return 1
+    }
+    rc=0
+    p2p_publish_endpoint "${cfg}" "" "51820" "direct" 2>/dev/null || rc=$?
+    ((rc == 1)) || exit 128
+    p2p_publish_endpoint "${cfg}" "" "51820" "direct" 2>/dev/null || true
+    if p2p_publish_endpoint "${cfg}" "" "51820" "direct" 2>/dev/null; then
+        exit 129
+    fi
+    ((build_called == 0)) || exit 130
+    ((post_called == 0)) || exit 131
+
+    # 11e. p2p_publish_endpoint: failing _p2p_build_endpoint_payload
+    _p2p_read_secret_file() {
+        printf -v "$2" "%s" "secret-val"
+        return 0
+    }
+    _p2p_build_endpoint_payload() { return 1; }
+    rc=0
+    p2p_publish_endpoint "${cfg}" "" "51820" "direct" 2>/dev/null || rc=$?
+    ((rc == 1)) || exit 132
+    p2p_publish_endpoint "${cfg}" "" "51820" "direct" 2>/dev/null || true
+    if p2p_publish_endpoint "${cfg}" "" "51820" "direct" 2>/dev/null; then
+        exit 133
+    fi
+    ((post_called == 0)) || exit 134
+
+    # 11f. _p2p_mark_refresh_pending: failing create_directory
+    _wg_link_exists() { return 0; }
+    write_called=0
+    create_directory() { return 1; }
+    write_file_atomic() {
+        write_called=1
+        return 0
+    }
+    marker="${state}/p2p_endpoint.refresh"
+    rc=0
+    _p2p_mark_refresh_pending "${state}" "${marker}" 2>/dev/null || rc=$?
+    ((rc == 1)) || exit 135
+    _p2p_mark_refresh_pending "${state}" "${marker}" 2>/dev/null || true
+    if _p2p_mark_refresh_pending "${state}" "${marker}" 2>/dev/null; then
+        exit 136
+    fi
+    ((write_called == 0)) || exit 137
+    [[ ! -e "${marker}" ]] || exit 138
+' _ "${REPO_ROOT}" "${p2p_h_cfg}" "${p2p_h_state}"
+printf 'PASS: P2P endpoint helpers propagate failures under suppressed -e.\n'

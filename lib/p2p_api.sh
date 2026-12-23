@@ -195,8 +195,8 @@ p2p_ensure_direct_port() {
         fi
     fi
     local _ed_new
-    _ed_new="$(p2p_pick_random_port 0)"
-    write_file_atomic "${_ed_path}" "0600" "${_ed_new}"$'\n'
+    _ed_new="$(p2p_pick_random_port 0)" || return 1
+    write_file_atomic "${_ed_path}" "0600" "${_ed_new}"$'\n' || return 1
     log_info "Selected random direct-WAN P2P UDP port ${_ed_new}" \
         "(saved to ${_ed_path})." >&2
     printf '%d\n' "${_ed_new}"
@@ -417,7 +417,7 @@ p2p_publish_endpoint() {
         return 1
     fi
 
-    config_load_p2p "${_pe_cfg_dir}"
+    config_load_p2p "${_pe_cfg_dir}" || return 1
     if [[ -z "${P2P_DEVICE_ID}" || -z "${CONTROL_URL}" ]] ||
         [[ ! -r "${_pe_cfg_dir}/control.secret" ]] ||
         [[ ! -r "${_pe_cfg_dir}/p2p.token" ]]; then
@@ -425,8 +425,9 @@ p2p_publish_endpoint() {
     fi
 
     local _pe_ctrl_sec _pe_tok
-    _p2p_read_secret_file "${_pe_cfg_dir}/control.secret" _pe_ctrl_sec
-    _p2p_read_secret_file "${_pe_cfg_dir}/p2p.token" _pe_tok
+    _p2p_read_secret_file "${_pe_cfg_dir}/control.secret" _pe_ctrl_sec ||
+        return 1
+    _p2p_read_secret_file "${_pe_cfg_dir}/p2p.token" _pe_tok || return 1
 
     if ((${GCM_DRY_RUN:-0} == 1)); then
         log_info "Dry-run: would POST mode=${_pe_mode}" \
@@ -441,7 +442,7 @@ p2p_publish_endpoint() {
     _pe_payload="$(
         _p2p_build_endpoint_payload "${P2P_DEVICE_ID}" "${_pe_mode}" \
             "${_pe_ep_ip}" "${_pe_ep_port}"
-    )"
+    )" || return 1
     local _pe_url="${CONTROL_URL%/}/v1/endpoint"
     local -A _pe_res=()
     if ! _p2p_post_json _pe_res "${_pe_url}" "${_pe_ctrl_sec}" "${_pe_tok}" \
