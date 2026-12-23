@@ -563,6 +563,11 @@ _gcm_flock_release() {
     exec {_gfr_fd}>&-
 }
 
+gcm_lock_is_held() {
+    local _glih_lock="${1:?missing lock path}"
+    [[ -n "${_GCM_HELD_LOCKS[${_glih_lock}]:-}" ]]
+}
+
 with_flock() {
     local _wf_nonblock=0 _wf_busy_msg=""
     while (($# > 0)); do
