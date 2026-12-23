@@ -33,6 +33,9 @@ _app_restart_batch_cleanup() {
 
 _app_restart_check_state() {
     local name="$1" st_file="$2" pending_file="$3" out_var="$4"
+    if [[ -e "${pending_file}" ]]; then
+        _app_reclaim_stale_pending "${name}"
+    fi
     if [[ ! -r "${st_file}" ]]; then
         printf -v "${out_var}" '0'
         log_info "App '${name}' state removed; skipping restart."

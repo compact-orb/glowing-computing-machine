@@ -438,7 +438,7 @@ _assert_contains "$(<"${wg_rb}")" \
     "_apply_outer_wg_link rollback warning logged"
 printf 'PASS: _apply_outer_wg_link propagates wg and awg failures.\n'
 
-# === 6. _teardown_system_impl under gcm_run_rollback_step ===
+# === 6. _teardown_system_impl under suppressed set -e ===
 td_dir="${tmp_dir}/teardown"
 td_cfg="${td_dir}/etc"
 td_state="${td_dir}/state"
@@ -446,7 +446,7 @@ td_run="${td_dir}/run"
 td_rb1="${td_dir}/rb_cfg.log"
 td_rb2="${td_dir}/rb_fw.log"
 td_rb3="${td_dir}/rb_dns.log"
-td_ok="${td_dir}/ok.log"
+td_ok="${td_dir}/ok_td.log"
 create_directory "${td_cfg}" "${td_state}" "${td_run}"
 
 bash -c '
@@ -473,7 +473,7 @@ bash -c '
     source "${repo}/lib/config.sh"
     source "${repo}/lib/reconciler.sh"
 
-    # 6a. Failing config_load returns immediately without running teardown
+    # 6a. Failing config_load returns non-zero without running teardown
     dns_called=0
     config_load() {
         printf "bad config\n" >&2
@@ -483,36 +483,52 @@ bash -c '
         dns_called=1
         return 0
     }
+    rc=0
+    _teardown_system_impl 2>/dev/null || rc=$?
+    ((rc != 0)) || exit 61
+    if _teardown_system_impl 2>/dev/null; then
+        exit 62
+    fi
     gcm_run_rollback_step "teardown-cfg" _teardown_system_impl >"${rb1}" 2>&1
-    ((dns_called == 0)) || exit 61
+    ((dns_called == 0)) || exit 63
 
-    # 6b. Failing fw_teardown logs rollback warning and still cleans links
+    # 6b. Failing fw_teardown still removes links/ns and triggers rollback warn
     config_load() { return 0; }
     dns_revert() { return 0; }
+    systemctl() { return 0; }
     force_remove() { return 0; }
     _gcm_fp_clear() { return 0; }
     rules_teardown() { return 0; }
     fw_teardown() {
-        printf "fw teardown failed\n" >&2
+        printf "nft table delete failed\n" >&2
         return 1
     }
-    ip_del_count=0
-    ns_del_count=0
+    ip_links_del=0
+    ip_ns_del=0
+    ns_ip_del=0
     _run_ip() {
-        ip_del_count=$((ip_del_count + 1))
+        if [[ "${1:-}" == "link" && "${2:-}" == "del" ]]; then
+            ip_links_del=$((ip_links_del + 1))
+        elif [[ "${1:-}" == "netns" && "${2:-}" == "del" ]]; then
+            ip_ns_del=$((ip_ns_del + 1))
+        fi
         return 0
     }
     _ns_ip() {
-        ns_del_count=$((ns_del_count + 1))
+        ns_ip_del=$((ns_ip_del + 1))
         return 0
     }
-    gcm_run_rollback_step "teardown-fw" _teardown_system_impl >"${rb2}" 2>&1
-    ((ip_del_count == 4)) || exit 62
-    ((ns_del_count == 1)) || exit 63
+    gcm_run_rollback_step "teardown init" \
+        _teardown_system_impl >"${rb2}" 2>&1
+    ((ip_links_del == 3)) || exit 64
+    ((ip_ns_del == 1)) || exit 65
+    ((ns_ip_del == 1)) || exit 66
 
     # 6c. Early dns_revert failure still runs fw_teardown and link cleanup
     fw_called=0
-    ip_del_count=0
+    ip_links_del=0
+    ip_ns_del=0
+    ns_ip_del=0
     dns_revert() {
         if [[ "${1:-}" == "ws-inet" ]]; then
             printf "dns revert failed\n" >&2
@@ -525,12 +541,13 @@ bash -c '
         return 0
     }
     gcm_run_rollback_step "teardown-dns" _teardown_system_impl >"${rb3}" 2>&1
-    ((fw_called == 1)) || exit 64
-    ((ip_del_count == 4)) || exit 65
+    ((fw_called == 1)) || exit 67
+    ((ip_links_del == 3)) || exit 68
+    ((ip_ns_del == 1)) || exit 69
 
-    # 6d. Healthy teardown returns 0 and logs removal message
+    # 6d. Succeeding teardown returns 0 and logs completion message
     dns_revert() { return 0; }
-    gcm_run_rollback_step "teardown-ok" _teardown_system_impl >"${ok_log}" 2>&1
+    _teardown_system_impl >"${ok_log}" 2>&1
 ' _ "${REPO_ROOT}" "${td_cfg}" "${td_state}" "${td_run}" \
     "${td_rb1}" "${td_rb2}" "${td_rb3}" "${td_ok}"
 
@@ -538,40 +555,43 @@ _assert_contains "$(<"${td_rb1}")" \
     "Rollback step 'teardown-cfg' failed (exit 1): bad config" \
     "_teardown_system_impl config_load rollback warning logged"
 _assert_contains "$(<"${td_rb2}")" \
-    "Rollback step 'teardown-fw' failed (exit 1): fw teardown failed" \
+    "Rollback step 'teardown init' failed (exit 1): nft table delete failed" \
     "_teardown_system_impl fw_teardown rollback warning logged"
-if grep -q "Tunnel, namespace, policy rules, firewall, and DNS removed." \
+if grep --fixed-strings --quiet \
+    "Tunnel, namespace, policy rules, firewall, and DNS removed." \
     "${td_rb2}"; then
     die "_teardown_system_impl logged success despite fw_teardown failure"
 fi
 _assert_contains "$(<"${td_rb3}")" \
     "Rollback step 'teardown-dns' failed (exit 1): dns revert failed" \
     "_teardown_system_impl dns_revert rollback warning logged"
-if grep -q "Tunnel, namespace, policy rules, firewall, and DNS removed." \
+if grep --fixed-strings --quiet \
+    "Tunnel, namespace, policy rules, firewall, and DNS removed." \
     "${td_rb3}"; then
     die "_teardown_system_impl logged success despite dns_revert failure"
 fi
 _assert_contains "$(<"${td_ok}")" \
     "Tunnel, namespace, policy rules, firewall, and DNS removed." \
-    "_teardown_system_impl logs removal on healthy teardown"
+    "_teardown_system_impl logs completion on success"
 printf 'PASS: _teardown_system_impl propagates failures and keeps cleanup.\n'
 
-# === 7. _p2p_sync_endpoint under suppressed set -e (if !) ===
-p2p_dir="${tmp_dir}/p2p_sync"
-p2p_cfg="${p2p_dir}/etc"
-p2p_state="${p2p_dir}/state"
-p2p_peers="${p2p_dir}/peers.json"
-create_directory "${p2p_cfg}" "${p2p_state}"
-printf 'secret\n' >"${p2p_cfg}/control.secret"
-printf 'token\n' >"${p2p_cfg}/p2p.token"
-printf '{"p2p_port":51820}\n' >"${p2p_peers}"
+# === 7. _p2p_sync_endpoint under suppressed set -e ===
+ep_dir="${tmp_dir}/p2p_ep"
+ep_cfg="${ep_dir}/etc"
+ep_state="${ep_dir}/state"
+ep_peers="${ep_dir}/peers.json"
+create_directory "${ep_cfg}" "${ep_state}"
+printf 'ctrl-secret\n' >"${ep_cfg}/control.secret"
+printf 'bearer-token\n' >"${ep_cfg}/p2p.token"
+printf '1\n' >"${ep_state}/p2p_endpoint.refresh"
+printf '{"p2p_port":51820}\n' >"${ep_peers}"
 
 bash -c '
     set -euo pipefail
     IFS=$'\''\n\t'\''
     repo="$1"
-    cfg_d="$2"
-    state_d="$3"
+    cfg="$2"
+    state="$3"
     peers_f="$4"
     export GCM_DRY_RUN=0
     export GCM_IF_P2P="wg-p2p"
@@ -580,70 +600,161 @@ bash -c '
     source "${repo}/lib/p2p_endpoint.sh"
 
     _wg_link_exists() { return 0; }
+    gcm_runtime_mode() { printf "direct_wan\n"; }
+
+    # 7a. Failing config_load_p2p under || rc=$? and if !
+    port_called=0
+    config_load_p2p() { return 1; }
+    p2p_ensure_direct_port() {
+        port_called=1
+        printf "51820\n"
+    }
+    rc=0
+    _p2p_sync_endpoint "${cfg}" "${state}" "${peers_f}" 1 2>/dev/null || rc=$?
+    ((rc != 0)) || exit 71
+    if _p2p_sync_endpoint "${cfg}" "${state}" "${peers_f}" 1 2>/dev/null; then
+        exit 72
+    fi
+    ((port_called == 0)) || exit 73
+
     config_load_p2p() {
         CONTROL_URL="https://ctrl.example"
         P2P_DEVICE_ID="dev-1"
         return 0
     }
+
+    # 7b. Failing gcm_runtime_mode under if !
+    gcm_runtime_mode() { return 1; }
+    if _p2p_sync_endpoint "${cfg}" "${state}" "${peers_f}" 1 2>/dev/null; then
+        exit 74
+    fi
+
+    # 7c. Failing p2p_ensure_direct_port under if !
     gcm_runtime_mode() { printf "direct_wan\n"; }
-    p2p_ensure_direct_port() { printf "51820\n"; }
+    pub_called=0
+    p2p_ensure_direct_port() { return 1; }
     p2p_publish_endpoint() {
-        printf -v "$5" "%s" "203.0.113.10"
+        pub_called=1
         return 0
     }
-
-    # 7a. Failing write_file_atomic returns non-zero and preserves marker
-    printf "1\n" >"${state_d}/p2p_endpoint.refresh"
-    write_file_atomic() { return 1; }
-    if _p2p_sync_endpoint "${cfg_d}" "${state_d}" "${peers_f}" 1; then
-        exit 71
-    fi
-    [[ -f "${state_d}/p2p_endpoint.refresh" ]] || exit 72
-    unset -f write_file_atomic
-
-    # 7b. Failing create_directory returns non-zero and preserves marker
-    printf "1\n" >"${state_d}/p2p_endpoint.refresh"
-    create_directory() { return 1; }
-    if _p2p_sync_endpoint "${cfg_d}" "${state_d}" "${peers_f}" 1; then
-        exit 73
-    fi
-    [[ -f "${state_d}/p2p_endpoint.refresh" ]] || exit 74
-    unset -f create_directory
-
-    # 7c. Failing config_load_p2p under if ! returns non-zero
-    config_load_p2p() { return 1; }
-    if _p2p_sync_endpoint "${cfg_d}" "${state_d}" "${peers_f}" 1; then
+    if _p2p_sync_endpoint "${cfg}" "${state}" "${peers_f}" 1 2>/dev/null; then
         exit 75
     fi
-    config_load_p2p() {
-        CONTROL_URL="https://ctrl.example"
-        P2P_DEVICE_ID="dev-1"
-        return 0
-    }
+    ((pub_called == 0)) || exit 76
 
-    # 7d. Failing gcm_runtime_mode under if ! returns non-zero
-    gcm_runtime_mode() { return 1; }
-    if _p2p_sync_endpoint "${cfg_d}" "${state_d}" "${peers_f}" 1; then
-        exit 76
-    fi
-
-    # 7e. Failing p2p_ensure_direct_port under if ! returns non-zero
-    gcm_runtime_mode() { printf "direct_wan\n"; }
-    p2p_ensure_direct_port() { return 1; }
-    if _p2p_sync_endpoint "${cfg_d}" "${state_d}" "${peers_f}" 1; then
+    # 7d. Failing _p2p_port_from_peers under if !
+    gcm_runtime_mode() { printf "full_tunnel\n"; }
+    _p2p_port_from_peers() { return 1; }
+    if _p2p_sync_endpoint "${cfg}" "${state}" "${peers_f}" 1 2>/dev/null; then
         exit 77
     fi
 
-    # 7f. Failing _p2p_port_from_peers under if ! returns non-zero
-    gcm_runtime_mode() { printf "full_tunnel\n"; }
-    _p2p_port_from_peers() { return 1; }
-    if _p2p_sync_endpoint "${cfg_d}" "${state_d}" "${peers_f}" 1; then
-        exit 78
-    fi
-' _ "${REPO_ROOT}" "${p2p_cfg}" "${p2p_state}" "${p2p_peers}"
-printf 'PASS: _p2p_sync_endpoint propagates errors and keeps refresh marker.\n'
+    # 7e. Failing create_directory under || rc=$? and || true keeps marker
+    gcm_runtime_mode() { printf "direct_wan\n"; }
+    p2p_ensure_direct_port() { printf "51820\n"; }
+    p2p_publish_endpoint() {
+        printf -v "$5" "%s" "198.51.100.10"
+        return 0
+    }
+    create_directory() { return 1; }
+    rc=0
+    _p2p_sync_endpoint "${cfg}" "${state}" "${peers_f}" 1 2>/dev/null || rc=$?
+    ((rc != 0)) || exit 78
+    _p2p_sync_endpoint "${cfg}" "${state}" "${peers_f}" 1 2>/dev/null || true
+    [[ -f "${state}/p2p_endpoint.refresh" ]] || exit 79
 
-# === 8. rules_install_p2p_only under gcm_run_rollback_step ===
+    # 7f. Failing write_file_atomic under if ! and || true keeps marker
+    create_directory() { return 0; }
+    write_file_atomic() { return 1; }
+    if _p2p_sync_endpoint "${cfg}" "${state}" "${peers_f}" 1 2>/dev/null; then
+        exit 80
+    fi
+    _p2p_sync_endpoint "${cfg}" "${state}" "${peers_f}" 1 2>/dev/null || true
+    [[ -f "${state}/p2p_endpoint.refresh" ]] || exit 81
+' _ "${REPO_ROOT}" "${ep_cfg}" "${ep_state}" "${ep_peers}"
+printf 'PASS: _p2p_sync_endpoint preserves refresh marker on failures.\n'
+
+# === 8. _p2p_post_json under suppressed set -e ===
+bash -c '
+    set -euo pipefail
+    IFS=$'\''\n\t'\''
+    repo="$1"
+    source "${repo}/lib/common.sh"
+    source "${repo}/lib/p2p_api.sh"
+
+    http_called=0
+    gcm_mktemp_dir() { return 1; }
+    _p2p_http_post() {
+        http_called=1
+        return 0
+    }
+
+    declare -A res=()
+    rc=0
+    _p2p_post_json res "https://ctrl.example/v1/endpoint" "sec" "tok" "{}" \
+        2>/dev/null || rc=$?
+    ((rc == 1)) || exit 81
+    ((http_called == 0)) || exit 82
+    [[ "${res["http_code"]}" == "0" ]] || exit 83
+    [[ "${res["err_code"]}" == "unknown" ]] || exit 84
+    [[ "${res["err_detail"]}" == "unknown error" ]] || exit 85
+    [[ "${res["err_json"]}" == "error" ]] || exit 86
+
+    if _p2p_post_json res "https://ctrl.example/v1/endpoint" "sec" "tok" "{}" \
+        2>/dev/null; then
+        exit 87
+    fi
+    ((http_called == 0)) || exit 88
+' _ "${REPO_ROOT}"
+printf 'PASS: _p2p_post_json fails cleanly when gcm_mktemp_dir fails.\n'
+
+# === 9. with_flock under suppressed set -e and set -u ===
+fl_dir="${tmp_dir}/flock"
+create_directory "${fl_dir}"
+
+bash -c '
+    set -euo pipefail
+    IFS=$'\''\n\t'\''
+    repo="$1"
+    fdir="$2"
+    export GCM_DRY_RUN=0
+    source "${repo}/lib/common.sh"
+
+    cmd_called=0
+    _marker_cmd() {
+        cmd_called=1
+        return 0
+    }
+
+    # 9a. Failing install_directory under || rc=$?, || true, and if !
+    lock_a="${fdir}/missing_a/test.lock"
+    install_directory() { return 1; }
+    rc=0
+    with_flock "${lock_a}" _marker_cmd 2>/dev/null || rc=$?
+    ((rc == 1)) || exit 91
+    with_flock "${lock_a}" _marker_cmd 2>/dev/null || true
+    if with_flock "${lock_a}" _marker_cmd 2>/dev/null; then
+        exit 92
+    fi
+    ((cmd_called == 0)) || exit 93
+    [[ -z "${_GCM_HELD_LOCKS[${lock_a}]:-}" ]] || exit 94
+
+    # 9b. Failing exec lock open under || rc=$?, || true, and if !
+    lock_b="${fdir}/missing_b/test.lock"
+    install_directory() { return 0; }
+    rc=0
+    with_flock "${lock_b}" _marker_cmd 2>/dev/null || rc=$?
+    ((rc == 1)) || exit 95
+    with_flock "${lock_b}" _marker_cmd 2>/dev/null || true
+    if with_flock "${lock_b}" _marker_cmd 2>/dev/null; then
+        exit 96
+    fi
+    ((cmd_called == 0)) || exit 97
+    [[ -z "${_GCM_HELD_LOCKS[${lock_b}]:-}" ]] || exit 98
+' _ "${REPO_ROOT}" "${fl_dir}"
+printf 'PASS: with_flock returns cleanly on lock dir or fd open failure.\n'
+
+# === 10. rules_install_p2p_only under gcm_run_rollback_step ===
 p2p_fw_dir="${tmp_dir}/p2p_fw"
 p2p_fw_run="${p2p_fw_dir}/run"
 p2p_rb1="${p2p_fw_dir}/rb_route.log"
@@ -664,7 +775,7 @@ bash -c '
     source "${repo}/lib/routing_fw.sh"
     config_load "${run_d}"
 
-    # 8a. Failing IPv4 route replace must not fall through to batch
+    # 10a. Failing IPv4 route replace must not fall through to batch
     batch_called=0
     _clear_gcm_rules() { return 0; }
     _run_ip() {
@@ -681,9 +792,9 @@ bash -c '
     }
     gcm_run_rollback_step "p2p-rules-route" \
         rules_install_p2p_only 1 1 >"${rb1}" 2>&1
-    ((batch_called == 0)) || exit 81
+    ((batch_called == 0)) || exit 101
 
-    # 8b. Failing IPv4 batch propagates error under gcm_run_rollback_step
+    # 10b. Failing IPv4 batch propagates error under gcm_run_rollback_step
     _run_ip() {
         if [[ "${1:-}" == "-4" && "${2:-}" == "-batch" ]]; then
             printf "p2p batch error\n" >&2
