@@ -120,15 +120,18 @@ _run_mocked_app_up() {
             t_start="$(
                 python3 -c "import time; print(int(time.monotonic()*1000))"
             )"
-            if [[ -n "${hs_entered}" ]]; then
-                printf "%s\n" "${ns}" >"${hs_entered}"
-            fi
             if [[ "${hs_sleep}" == "block" ]]; then
                 local fifo="${run_d}/${app_n}.hs.fifo"
                 rm --force -- "${fifo}"
                 mkfifo "${fifo}"
+                if [[ -n "${hs_entered}" ]]; then
+                    printf "%s\n" "${ns}" >"${hs_entered}"
+                fi
                 read -r -t 30 <>"${fifo}" || true
             else
+                if [[ -n "${hs_entered}" ]]; then
+                    printf "%s\n" "${ns}" >"${hs_entered}"
+                fi
                 sleep "${hs_sleep}" &
                 wait "$!"
             fi
@@ -166,7 +169,6 @@ create_directory "${app_cfg}" "${app_st}" "${app_run}"
 _setup_app_env "${app_cfg}" "app1" 1 "8081"
 _setup_app_env "${app_cfg}" "app2" 2 "8082"
 
-t_par_start="$(_now_ms)"
 _run_mocked_app_up "${app_cfg}" "${app_st}" "${app_run}" "${app_lock}" \
     "app1" "1.5" "${hs_log}" "${hs_ent1}" "" >/dev/null 2>&1 &
 p1="$!"
@@ -186,19 +188,59 @@ flock --nonblock "${app_lock}" true ||
 
 wait "${p1}"
 wait "${p2}"
-t_par_end="$(_now_ms)"
-par_elapsed_ms=$((t_par_end - t_par_start))
 
-# Two 1.5s waits in parallel must finish well under 2.8s (serial would be >=3s).
-((par_elapsed_ms < 2800)) ||
-    die "Concurrent _app_up serialized (${par_elapsed_ms}ms >= 2800ms)"
+# Verify monotonic handshake intervals overlapped rather than serialized.
+[[ -r "${hs_log}" ]] || die "Missing handshake timestamp log: ${hs_log}"
+start1=""
+end1=""
+start2=""
+end2=""
+while IFS=' ' read -r hs_ns hs_s hs_e hs_extra; do
+    [[ -n "${hs_ns}" ]] || continue
+    [[ -z "${hs_extra}" && "${hs_s}" =~ ^[0-9]+$ &&
+        "${hs_e}" =~ ^[0-9]+$ ]] ||
+        die "Malformed hs_log entry: ${hs_ns} ${hs_s} ${hs_e} ${hs_extra}"
+    hs_s=$((10#${hs_s}))
+    hs_e=$((10#${hs_e}))
+    ((hs_s <= hs_e)) ||
+        die "Non-monotonic hs_log entry for ${hs_ns}: ${hs_s} > ${hs_e}"
+    case "${hs_ns}" in
+    ns_app_app1)
+        [[ -z "${start1}" ]] || die "Duplicate hs_log entry for ${hs_ns}"
+        start1="${hs_s}"
+        end1="${hs_e}"
+        ;;
+    ns_app_app2)
+        [[ -z "${start2}" ]] || die "Duplicate hs_log entry for ${hs_ns}"
+        start2="${hs_s}"
+        end2="${hs_e}"
+        ;;
+    *)
+        die "Unexpected hs_log namespace: ${hs_ns}"
+        ;;
+    esac
+done <"${hs_log}"
+[[ -n "${start1}" && -n "${end1}" ]] ||
+    die "Missing ns_app_app1 timestamps in ${hs_log}"
+[[ -n "${start2}" && -n "${end2}" ]] ||
+    die "Missing ns_app_app2 timestamps in ${hs_log}"
+
+overlap_start=$((start1 > start2 ? start1 : start2))
+overlap_end=$((end1 < end2 ? end1 : end2))
+if ((overlap_start >= overlap_end)); then
+    overlap_msg="Concurrent _app_up serialized"
+    overlap_msg+=" (app1=${start1}..${end1}, app2=${start2}..${end2})"
+    die "${overlap_msg}"
+fi
+overlap_ms=$((overlap_end - overlap_start))
+
 [[ -r "${app_run}/app1.json" && -r "${app_run}/app2.json" ]] ||
     die "Expected both app1.json and app2.json after commit"
 [[ ! -e "${app_run}/app1.pending" && ! -e "${app_run}/app2.pending" ]] ||
     die "Pending markers should be removed after commit"
 _assert_eq "644" "$(_mode_of "${app_run}/app1.json")" "app1.json mode"
-printf 'PASS: concurrent _app_up overlapped handshakes (%dms for 2x1500ms).\n' \
-    "${par_elapsed_ms}"
+printf 'PASS: concurrent _app_up overlapped handshakes (%dms overlap).\n' \
+    "${overlap_ms}"
 
 # 2. Concurrent collision on APP_SLOT and APP_LOCAL_PORTS via pending marker.
 col_run="${tmp_dir}/col_run"
