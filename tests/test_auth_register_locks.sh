@@ -76,7 +76,8 @@ _assert_eq "600" "$(_mode_of "${login_cfg}/wg_inet.psk")" "wg_inet.psk mode"
 printf 'PASS: login keeps reconcile.lock/state.lock free during TTY prompt'
 printf ' (lock check=%dms).\n' "${reconcile_wait_ms}"
 
-# 2. p2p_register_device does NOT hold state.lock during HTTPS /v1/register.
+# 2. p2p_register_device does NOT hold reconcile.lock, state.lock, or
+#    p2p_sync.lock during HTTPS /v1/register.
 ctrl_port_file="${tmp_dir}/ctrl.port"
 inflight_f="${tmp_dir}/reg.inflight"
 ctrl_port=""
@@ -89,6 +90,8 @@ CTRL_URL="http://127.0.0.1:${ctrl_port}"
 
 p2p_cfg="${tmp_dir}/p2p_cfg"
 p2p_st="${tmp_dir}/p2p_st"
+p2p_rec_lock="${tmp_dir}/p2p_reconcile.lock"
+p2p_sync_lock="${tmp_dir}/p2p_sync.lock"
 create_directory "${p2p_cfg}" "${p2p_st}"
 printf 'P2P_SUBNET=198.19.240.0/24\nWS_P2P_ENABLED=0\n' >"${p2p_cfg}/config.env"
 printf 'boot-sec\n' >"${p2p_cfg}/bootstrap.secret"
@@ -98,6 +101,8 @@ set_permissions 0600 "${p2p_cfg}/bootstrap.secret" "${p2p_cfg}/control.secret"
 (
     gcm_init_traps
     export GCM_P2P_REQUIRE_INET=0
+    export GCM_RECONCILE_LOCK="${p2p_rec_lock}"
+    export GCM_P2P_SYNC_LOCK="${p2p_sync_lock}"
     export GCM_SYNC_STATE_DIR="${tmp_dir}/sync_st"
     export GCM_SYNC_RUN_DIR="${tmp_dir}/sync_run"
     create_directory "${GCM_SYNC_STATE_DIR}" "${GCM_SYNC_RUN_DIR}"
@@ -117,12 +122,16 @@ for ((_i = 0; _i < 50; _i++)); do
 done
 [[ -e "${inflight_f}" ]] || die "Register request did not reach server"
 
+flock --nonblock "${p2p_rec_lock}" true ||
+    die "reconcile.lock was held during /v1/register HTTPS call"
 flock --nonblock "${p2p_st}/state.lock" true ||
     die "state.lock was held during /v1/register HTTPS call"
+flock --nonblock "${p2p_sync_lock}" true ||
+    die "p2p_sync.lock was held during /v1/register HTTPS call"
 wait "${reg_pid}"
 _assert_eq "600" "$(_mode_of "${p2p_cfg}/p2p.token")" "p2p.token mode"
 _assert_eq "600" "$(_mode_of "${p2p_cfg}/wg_p2p.key")" "wg_p2p.key mode"
 _assert_eq "600" "$(_mode_of "${p2p_cfg}/wg_p2p.pub")" "wg_p2p.pub mode"
-printf 'PASS: p2p_register_device keeps state.lock free during HTTPS call.\n'
+printf 'PASS: p2p_register_device keeps locks free during HTTPS call.\n'
 
 printf 'All test_auth_register_locks.sh tests passed.\n'

@@ -689,4 +689,317 @@ _assert_eq $'app_hold_start\napp_hold_end\ndelta_apps' "$(<"${rd_ser_ord}")" \
     "apps_lifecycle and reconciler serialize on GCM_RUN_DIR/apps.lock"
 printf 'PASS: lock and runtime defaults derive from GCM_RUN_DIR.\n'
 
+# 25. p2p_register_device runs POST /v1/register unlocked while reconcile.lock
+#     is held, serializes _p2p_register_commit behind reconcile.lock, marks
+#     p2p_endpoint.refresh when wg-p2p exists, and releases locks before
+#     _p2p_register_post_sync.
+rg_cfg="${tmp_dir}/rg_cfg"
+rg_st="${tmp_dir}/rg_st"
+rg_run="${tmp_dir}/rg_run"
+rg_rec_l="${tmp_dir}/rg_rec.lock"
+rg_sync_l="${tmp_dir}/rg_sync.lock"
+rg_rec_ent="${tmp_dir}/rg_rec.entered"
+rg_ord="${tmp_dir}/rg.order"
+_setup_direct_wan_env "${rg_cfg}" "${rg_st}" "${rg_run}" "41111"
+printf 'boot-sec\n' >"${rg_cfg}/bootstrap.secret"
+set_permissions 0600 "${rg_cfg}/bootstrap.secret" "${rg_cfg}/control.secret"
+printf '203.0.113.50:41111\n' >"${rg_st}/p2p_endpoint"
+: >"${rg_ord}"
+
+bash -c '
+    set -euo pipefail
+    IFS=$'\''\n\t'\''
+    repo="$1" rec_l="$2" ent_f="$3" ord_f="$4"
+    source "${repo}/lib/common.sh"
+    _hold_rec() {
+        printf "rec_start\n" >>"${ord_f}"
+        printf "1\n" >"${ent_f}"
+        sleep 0.5 &
+        wait "$!"
+        printf "rec_end\n" >>"${ord_f}"
+    }
+    with_flock "${rec_l}" _hold_rec
+' _ "${REPO_ROOT}" "${rg_rec_l}" "${rg_rec_ent}" "${rg_ord}" &
+p_rg_rec="$!"
+
+for ((_i = 0; _i < 60; _i++)); do
+    [[ -s "${rg_rec_ent}" ]] && break
+    sleep 0.05
+done
+[[ -s "${rg_rec_ent}" ]] || die "reconcile.lock holder did not start"
+
+bash -c '
+    set -euo pipefail
+    IFS=$'\''\n\t'\''
+    repo="$1"
+    export GCM_CONFIG_DIR="$2" GCM_STATE_DIR="$3" GCM_RUN_DIR="$4"
+    export GCM_RECONCILE_LOCK="$5" GCM_P2P_SYNC_LOCK="$6"
+    export GCM_SYNC_STATE_DIR="$3/sync" GCM_SYNC_RUN_DIR="$4/sync"
+    export GCM_P2P_REQUIRE_INET=0 GCM_DRY_RUN=0
+    ord_f="$7"
+    source "${repo}/lib/common.sh"
+    source "${repo}/lib/config.sh"
+    source "${repo}/lib/p2p_control.sh"
+    create_directory "${GCM_SYNC_STATE_DIR}" "${GCM_SYNC_RUN_DIR}"
+    systemctl() { return 1; }
+    _wg_link_exists() { [[ "$1" == "wg-p2p" ]]; }
+    stage_wg_keypair() {
+        printf "new-priv-key\n" >"$3/wg_p2p.key"
+        printf "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n" \
+            >"$3/wg_p2p.pub"
+        printf -v "$5" "%s" \
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    }
+    _p2p_post_json() {
+        local -n _res="$1"
+        local _body
+        _body="{\"assigned_ip\":\"198.18.0.21\",\"bearer_token\":\"tok-new\","
+        _body+="\"revision\":2,\"dns\":null,\"p2p_port\":41111,\"peers\":[]}"
+        printf "post_start\n" >>"${ord_f}"
+        _res=(
+            ["http_code"]="200"
+            ["req_id"]="req-rec-race"
+            ["body"]="${_body}"
+        )
+    }
+    _orig_commit="$(declare -f _p2p_register_commit)"
+    eval "_real_${_orig_commit}"
+    _p2p_register_commit() {
+        printf "commit_start\n" >>"${ord_f}"
+        _real__p2p_register_commit "$@"
+    }
+    _p2p_register_post_sync() {
+        flock --nonblock "${GCM_RECONCILE_LOCK}" true ||
+            die "reconcile.lock held in _p2p_register_post_sync"
+        flock --nonblock "${GCM_STATE_DIR}/state.lock" true ||
+            die "state.lock held in _p2p_register_post_sync"
+        flock --nonblock "${GCM_P2P_SYNC_LOCK}" true ||
+            die "p2p_sync.lock held in _p2p_register_post_sync"
+        printf "post_sync\n" >>"${ord_f}"
+    }
+    p2p_register_device "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
+        "https://control.example.test" "reg-rec-dev"
+' _ "${REPO_ROOT}" "${rg_cfg}" "${rg_st}" "${rg_run}" "${rg_rec_l}" \
+    "${rg_sync_l}" "${rg_ord}" >/dev/null 2>&1
+wait "${p_rg_rec}"
+
+_assert_eq $'rec_start\npost_start\nrec_end\ncommit_start\npost_sync' \
+    "$(<"${rg_ord}")" \
+    "p2p_register_device kept POST unlocked and serialized commit"
+[[ ! -e "${rg_st}/p2p_endpoint" ]] ||
+    die "p2p_register_device did not remove stale p2p_endpoint"
+_assert_eq "1" "$(<"${rg_st}/p2p_endpoint.refresh")" \
+    "p2p_register_device wrote p2p_endpoint.refresh when wg-p2p exists"
+
+# Verify _p2p_register_commit clears stale p2p_endpoint.refresh when wg-p2p
+# does not exist.
+bash -c '
+    set -euo pipefail
+    IFS=$'\''\n\t'\''
+    repo="$1" cfg_d="$2" st_d="$3" run_d="$4"
+    export GCM_SYNC_STATE_DIR="$3/sync" GCM_SYNC_RUN_DIR="$4/sync"
+    source "${repo}/lib/common.sh"
+    source "${repo}/lib/p2p_lifecycle.sh"
+    systemctl() { return 1; }
+    _wg_link_exists() { return 1; }
+    stg="" stg_t=""
+    gcm_mktemp_dir stg stg_t
+    printf "k\n" >"${stg}/wg_p2p.key"
+    printf "p\n" >"${stg}/wg_p2p.pub"
+    _snap="{\"schema_version\":1,\"revision\":3,\"dns\":null,"
+    _snap+="\"p2p_port\":41111,\"peers\":[]}"
+    _p2p_register_commit "${cfg_d}" "${st_d}" "${stg}" \
+        "https://control.example.test" "reg-nolink" "198.18.0.22" \
+        "tok-nolink" "${_snap}" "3"
+    gcm_cleanup_tmp "${stg}" "${stg_t}"
+' _ "${REPO_ROOT}" "${rg_cfg}" "${rg_st}" "${rg_run}" >/dev/null 2>&1
+[[ ! -e "${rg_st}/p2p_endpoint.refresh" ]] ||
+    die "_p2p_register_commit left p2p_endpoint.refresh when wg-p2p absent"
+printf 'PASS: p2p_register_device serializes commit behind reconcile.lock.\n'
+
+# 26. p2p_register_device racing against an in-flight stale endpoint sync
+#     (holding p2p_sync.lock) drains the sync before commit, writes
+#     p2p_endpoint.refresh, and a subsequent non-forced delta reconcile still
+#     publishes the newly registered device endpoint.
+rs_cfg="${tmp_dir}/rs_cfg"
+rs_st="${tmp_dir}/rs_st"
+rs_run="${tmp_dir}/rs_run"
+rs_rec_l="${tmp_dir}/rs_rec.lock"
+rs_sync_l="${tmp_dir}/rs_sync.lock"
+rs_sync_ent="${tmp_dir}/rs_sync.entered"
+rs_ord="${tmp_dir}/rs.order"
+rs_pub_log="${tmp_dir}/rs_pub.log"
+_setup_direct_wan_env "${rs_cfg}" "${rs_st}" "${rs_run}" "41111"
+cat >"${rs_cfg}/p2p.env" <<'EOF'
+CONTROL_URL=https://control.example.test
+P2P_DEVICE_ID=old-dev
+P2P_ASSIGNED_IP=198.18.0.20
+EOF
+printf 'boot-sec\n' >"${rs_cfg}/bootstrap.secret"
+set_permissions 0600 "${rs_cfg}/bootstrap.secret" "${rs_cfg}/control.secret"
+: >"${rs_ord}"
+: >"${rs_pub_log}"
+
+# Start in-flight stale endpoint sync for old-dev holding p2p_sync.lock.
+bash -c '
+    set -euo pipefail
+    IFS=$'\''\n\t'\''
+    repo="$1"
+    export GCM_CONFIG_DIR="$2" GCM_STATE_DIR="$3" GCM_RUN_DIR="$4"
+    export GCM_P2P_SYNC_LOCK="$5" GCM_DRY_RUN=0
+    ent_f="$6" ord_f="$7" pub_log="$8"
+    source "${repo}/lib/common.sh"
+    source "${repo}/lib/config.sh"
+    source "${repo}/lib/p2p_endpoint.sh"
+    config_load "${GCM_CONFIG_DIR}"
+    _wg_link_exists() { [[ "$1" == "wg-p2p" ]]; }
+    p2p_publish_endpoint() {
+        printf "sync_old_start\n" >>"${ord_f}"
+        printf "1\n" >"${ent_f}"
+        sleep 0.5 &
+        wait "$!"
+        printf "pub:%s:%s\n" "${P2P_DEVICE_ID}" "$3" >>"${pub_log}"
+        printf -v "$5" "%s" "203.0.113.50"
+        printf "sync_old_end\n" >>"${ord_f}"
+        return 0
+    }
+    _p2p_sync_endpoint_deferred "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" "" 0
+' _ "${REPO_ROOT}" "${rs_cfg}" "${rs_st}" "${rs_run}" "${rs_sync_l}" \
+    "${rs_sync_ent}" "${rs_ord}" "${rs_pub_log}" >/dev/null 2>&1 &
+p_rs_sync="$!"
+
+for ((_i = 0; _i < 60; _i++)); do
+    [[ -s "${rs_sync_ent}" ]] && break
+    sleep 0.05
+done
+[[ -s "${rs_sync_ent}" ]] || die "stale old-dev endpoint sync did not start"
+
+# Concurrently register new-dev while old-dev sync holds p2p_sync.lock.
+bash -c '
+    set -euo pipefail
+    IFS=$'\''\n\t'\''
+    repo="$1"
+    export GCM_CONFIG_DIR="$2" GCM_STATE_DIR="$3" GCM_RUN_DIR="$4"
+    export GCM_RECONCILE_LOCK="$5" GCM_P2P_SYNC_LOCK="$6"
+    export GCM_SYNC_STATE_DIR="$3/sync" GCM_SYNC_RUN_DIR="$4/sync"
+    export GCM_P2P_REQUIRE_INET=0 GCM_DRY_RUN=0
+    ord_f="$7"
+    source "${repo}/lib/common.sh"
+    source "${repo}/lib/config.sh"
+    source "${repo}/lib/p2p_control.sh"
+    create_directory "${GCM_SYNC_STATE_DIR}" "${GCM_SYNC_RUN_DIR}"
+    systemctl() { return 1; }
+    _wg_link_exists() { [[ "$1" == "wg-p2p" ]]; }
+    stage_wg_keypair() {
+        printf "new-priv-key\n" >"$3/wg_p2p.key"
+        printf "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n" \
+            >"$3/wg_p2p.pub"
+        printf -v "$5" "%s" \
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    }
+    _p2p_post_json() {
+        local -n _res="$1"
+        local _body
+        _body="{\"assigned_ip\":\"198.18.0.21\","
+        _body+="\"bearer_token\":\"tok-new-dev\",\"revision\":4,"
+        _body+="\"dns\":null,\"p2p_port\":41111,\"peers\":[]}"
+        printf "reg_post\n" >>"${ord_f}"
+        _res=(
+            ["http_code"]="200"
+            ["req_id"]="req-sync-race"
+            ["body"]="${_body}"
+        )
+    }
+    _orig_commit="$(declare -f _p2p_register_commit)"
+    eval "_real_${_orig_commit}"
+    _p2p_register_commit() {
+        printf "reg_commit\n" >>"${ord_f}"
+        _real__p2p_register_commit "$@"
+    }
+    p2p_register_device "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
+        "https://control.example.test" "new-dev"
+' _ "${REPO_ROOT}" "${rs_cfg}" "${rs_st}" "${rs_run}" "${rs_rec_l}" \
+    "${rs_sync_l}" "${rs_ord}" >/dev/null 2>&1
+wait "${p_rs_sync}"
+
+_assert_eq $'sync_old_start\nreg_post\nsync_old_end\nreg_commit' \
+    "$(<"${rs_ord}")" \
+    "p2p_register_device drained p2p_sync.lock before commit"
+[[ ! -e "${rs_st}/p2p_endpoint" ]] ||
+    die "stale p2p_endpoint survived concurrent register commit"
+_assert_eq "1" "$(<"${rs_st}/p2p_endpoint.refresh")" \
+    "p2p_endpoint.refresh set after draining stale endpoint sync"
+
+# Follow-up non-forced delta reconcile must publish new-dev on port 41111.
+bash -c '
+    set -euo pipefail
+    IFS=$'\''\n\t'\''
+    repo="$1"
+    export GCM_CONFIG_DIR="$2" GCM_STATE_DIR="$3" GCM_RUN_DIR="$4"
+    export GCM_RECONCILE_LOCK="$5" GCM_P2P_SYNC_LOCK="$6"
+    export GCM_APPS_RUN_DIR="$4/apps" GCM_APPS_LOCK="$4/apps.lock"
+    export GCM_DRY_RUN=0 GCM_FORCE_REFRESH=0
+    pub_log="$7"
+    source "${repo}/lib/common.sh"
+    source "${repo}/lib/config.sh"
+    source "${repo}/lib/netns_wg.sh"
+    require_root() { return 0; }
+    require_commands() { return 0; }
+    find_peers_json() { return 0; }
+    _wg_link_exists() { [[ "$1" == "wg-p2p" ]]; }
+    wg_compute_direct_wan_mtu() { printf "1420\n"; }
+    wg_apply_peers() { return 0; }
+    _wg_get_iface_mtu() { printf -v "$3" "%s" "1420"; }
+    dns_apply() { return 0; }
+    _app_reconcile_active() { return 0; }
+    p2p_publish_endpoint() {
+        printf "pub:%s:%s\n" "${P2P_DEVICE_ID}" "$3" >>"${pub_log}"
+        printf -v "$5" "%s" "203.0.113.50"
+        return 0
+    }
+    gcm_cmd_reconcile --delta
+' _ "${REPO_ROOT}" "${rs_cfg}" "${rs_st}" "${rs_run}" "${rs_rec_l}" \
+    "${rs_sync_l}" "${rs_pub_log}" >/dev/null 2>&1
+
+_assert_eq "pub:new-dev:41111" "$(tail -n 1 "${rs_pub_log}")" \
+    "non-forced delta published new-dev after concurrent stale sync"
+_assert_eq "203.0.113.50:41111" "$(<"${rs_st}/p2p_endpoint")" \
+    "p2p_endpoint updated after new-dev publish"
+[[ ! -e "${rs_st}/p2p_endpoint.refresh" ]] ||
+    die "p2p_endpoint.refresh not cleared after new-dev publish"
+printf 'PASS: register drains p2p_sync.lock and delta publishes new-dev.\n'
+
+# 27. _p2p_cmd_register fails fast when flock is missing from PATH.
+nf_bin="${tmp_dir}/bin_no_flock"
+nf_called="${tmp_dir}/nf.called"
+create_directory "${nf_bin}"
+for _cmd in curl jq openssl wg ip; do
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${nf_bin}/${_cmd}"
+    chmod 0755 "${nf_bin}/${_cmd}"
+done
+nf_rc=0
+nf_err="$(
+    bash -c '
+        set -euo pipefail
+        IFS=$'\''\n\t'\''
+        repo="$1" nf_bin="$2" called_f="$3"
+        export GCM_DRY_RUN=0
+        source "${repo}/lib/common.sh"
+        source "${repo}/lib/p2p_lifecycle.sh"
+        require_root() { return 0; }
+        p2p_register_device() {
+            printf "called\n" >"${called_f}"
+            return 0
+        }
+        PATH="${nf_bin}" _p2p_cmd_register \
+            --control-url "https://control.example.test" \
+            --device-id "no-flock-dev"
+    ' _ "${REPO_ROOT}" "${nf_bin}" "${nf_called}" 2>&1
+)" || nf_rc=$?
+((nf_rc != 0)) || die "_p2p_cmd_register should fail when flock is missing"
+_assert_contains "${nf_err}" "flock" "_p2p_cmd_register missing flock error"
+[[ ! -e "${nf_called}" ]] ||
+    die "_p2p_cmd_register invoked p2p_register_device despite missing flock"
+printf 'PASS: _p2p_cmd_register fails fast when flock is missing.\n'
+
 printf 'All test_reconcile_p2p_cli_locks.sh tests passed.\n'
