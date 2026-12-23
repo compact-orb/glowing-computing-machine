@@ -72,6 +72,12 @@ _app_logout_impl() {
     fi
 }
 
+_app_logout_locked() {
+    local name="$1" purge_keys="$2" tok_out="${3:-}"
+    _app_reclaim_stale_pending "${name}"
+    _app_logout_impl "${name}" "${purge_keys}" "${tok_out}"
+}
+
 _app_logout() {
     local name="${1:-}" purge_keys=0
     shift || true
@@ -103,7 +109,7 @@ _app_logout() {
         with_flock "${rec_lock}" \
         with_flock "${GCM_STATE_DIR:-/var/lib/gcm}/state.lock" \
         with_flock "${apps_lock}" \
-        _app_logout_impl "${name}" "${purge_keys}" session_hash
+        _app_logout_locked "${name}" "${purge_keys}" session_hash
     _ws_logout_revoke_remote "${session_hash}"
     log_info "Windscribe session cleared from ${app_dir}."
 }
@@ -139,6 +145,39 @@ _app_teardown_ns() {
         gcm_apps_lock_path apps_lock
         with_flock "${apps_lock}" force_remove "${pending}" || true
     fi
+}
+
+_app_reclaim_stale_pending() {
+    local name="$1" fallback_slot="${2:-}"
+    local app_lock="${GCM_APPS_RUN_DIR}/${name}.lock" apps_lock=""
+    gcm_apps_lock_path apps_lock
+    if ! gcm_lock_is_held "${app_lock}" ||
+        ! gcm_lock_is_held "${apps_lock}"; then
+        die "Internal error: _app_reclaim_stale_pending requires" \
+            "${app_lock} and ${apps_lock}."
+    fi
+    local pending_file="${GCM_APPS_RUN_DIR}/${name}.pending"
+    [[ -e "${pending_file}" ]] || return 0
+    local st_file="${GCM_APPS_RUN_DIR}/${name}.json"
+    local ns="ns_app_${name}" vp_if="" tmp_if=""
+    [[ -r "${pending_file}" ]] &&
+        vp_if="$(jq -r '.vp_if // empty' "${pending_file}" 2>/dev/null || true)"
+    [[ -z "${vp_if}" && -r "${st_file}" ]] &&
+        vp_if="$(jq -r '.vp_if // empty' "${st_file}" 2>/dev/null || true)"
+    [[ -z "${vp_if}" && -n "${fallback_slot}" ]] &&
+        vp_if="${GCM_APP_IF_PREFIX}${fallback_slot}"
+    [[ "${vp_if}" == "${GCM_APP_IF_PREFIX}"* ]] &&
+        tmp_if="app_tmp_${vp_if#"${GCM_APP_IF_PREFIX}"}"
+    if [[ -e "${st_file}" ]]; then
+        log_warn "Reclaiming stale pending marker for active app '${name}'."
+        [[ -n "${tmp_if}" ]] && _run_ip link del "${tmp_if}" 2>/dev/null || true
+        force_remove "${pending_file}"
+        return 0
+    fi
+    log_warn "Reclaiming stale pending marker and residual state for" \
+        "app '${name}'."
+    _app_teardown_ns "${name}" "${ns}" "${vp_if}" "${tmp_if}" "" 1
+    force_remove "${pending_file}"
 }
 
 _app_up_cleanup_restart() {
@@ -384,7 +423,12 @@ _app_up_locked() {
     local -A app_cfg=() app_auth=() prov=()
     config_load_app "${cfg_dir}/apps.d/${name}.conf" app_cfg
     local allow_p2p="${app_cfg[APP_ALLOW_P2P]}" slot="${app_cfg[APP_SLOT]}"
-    local ports_csv="${app_cfg[APP_LOCAL_PORTS]}"
+    local ports_csv="${app_cfg[APP_LOCAL_PORTS]}" apps_lock=""
+    gcm_apps_lock_path apps_lock
+    if ((${GCM_DRY_RUN:-0} == 0)) &&
+        [[ -e "${GCM_APPS_RUN_DIR}/${name}.pending" ]]; then
+        with_flock "${apps_lock}" _app_reclaim_stale_pending "${name}" "${slot}"
+    fi
     _app_check_unique_slot "${cfg_dir}" "${name}" "${slot}" "${ports_csv}"
     if ((${GCM_DRY_RUN:-0} == 1)); then
         log_info "Dry-run: would start ns_app_${name} (slot=${slot})"
@@ -393,8 +437,7 @@ _app_up_locked() {
     config_load_auth "${app_dir}" app_auth
     [[ -n "${app_auth[SESSION_AUTH_HASH]}" && -r "${app_dir}/wg_inet.key" ]] ||
         die "App '${name}' not logged in; run 'gcm app login ${name}'."
-    local ns="ns_app_${name}" apps_lock=""
-    gcm_apps_lock_path apps_lock
+    local ns="ns_app_${name}"
     local pending_file="${GCM_APPS_RUN_DIR}/${name}.pending"
     local app_trap="" tmp_dir tmp_trap="" proto="${WS_PROTOCOL:-wireguard}"
     local cfg_hash app_mark host_ip app_ip app_pub=""
