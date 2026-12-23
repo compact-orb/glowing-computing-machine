@@ -947,6 +947,14 @@ bash -c '
     require_commands() { return 0; }
     find_peers_json() { return 0; }
     _wg_link_exists() { [[ "$1" == "wg-p2p" ]]; }
+    _run_ip() {
+        if [[ "${1:-}" == "-o" && "${2:-}" == "-4" &&
+            "${3:-}" == "addr" && "${4:-}" == "show" &&
+            "${5:-}" == "dev" && "${6:-}" == "wg-p2p" ]]; then
+            printf "3: wg-p2p    inet 198.18.0.21/32 scope global wg-p2p\n"
+        fi
+        return 0
+    }
     wg_compute_direct_wan_mtu() { printf "1420\n"; }
     wg_apply_peers() { return 0; }
     _wg_get_iface_mtu() { printf -v "$3" "%s" "1420"; }
