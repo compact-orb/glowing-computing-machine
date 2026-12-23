@@ -103,6 +103,8 @@ _p2p_register_commit() {
     _p2p_write_env "${cfg_dir}"
 
     force_remove "${state_dir}/p2p_endpoint"
+    _p2p_mark_refresh_pending "${state_dir}" \
+        "${state_dir}/p2p_endpoint.refresh"
     if command -v systemctl >/dev/null 2>&1 &&
         systemctl is-active --quiet gcm-sync.service 2>/dev/null; then
         systemctl stop gcm-sync.service ||
@@ -215,7 +217,11 @@ p2p_register_device() {
     local -A reg_data=()
     _p2p_register_parse_response "${post_res["body"]}" "${wg_pub}" reg_data
 
-    with_flock "${state_dir}/state.lock" _p2p_register_commit \
+    local rec_lock="" sync_lock=""
+    gcm_reconcile_lock_path rec_lock
+    gcm_p2p_sync_lock_path sync_lock
+    _ws_run_with_locks "${rec_lock}" "${state_dir}/state.lock" \
+        "${sync_lock}" -- _p2p_register_commit \
         "${cfg_dir}" "${state_dir}" "${stage_dir}" "${control_url}" \
         "${device_id}" "${reg_data["assigned_ip"]}" \
         "${reg_data["bearer_token"]}" "${reg_data["filtered_snap"]}" \
@@ -267,7 +273,7 @@ _p2p_cmd_register() {
     cli_parse "$@"
 
     ((${GCM_DRY_RUN:-0} == 1)) || require_root
-    require_commands curl jq openssl wg ip
+    require_commands curl jq openssl wg ip flock
     p2p_register_device "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
         "${control_url}" "${device_id}"
 }
