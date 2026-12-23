@@ -43,6 +43,20 @@ delta_test_init() {
     stub_write ip <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "${1:-}" == "-o" && "${2:-}" == "-4" && "${3:-}" == "addr" &&
+    "${4:-}" == "show" && "${5:-}" == "dev" ]]; then
+    dev="${6:-}"
+    if [[ "${dev}" == "wg-p2p" && -f "${MOCK_STATE_DIR}/link_wg_p2p" ]]; then
+        p2p_ip="198.19.240.1/32"
+        if [[ -f "${MOCK_STATE_DIR}/wg_p2p_ipv4" ]]; then
+            p2p_ip="$(<"${MOCK_STATE_DIR}/wg_p2p_ipv4")"
+        fi
+        if [[ -n "${p2p_ip}" ]]; then
+            printf '3: wg-p2p    inet %s scope global wg-p2p\\\n' "${p2p_ip}"
+        fi
+    fi
+    exit 0
+fi
 if [[ "${1:-}" == "-o" && "${2:-}" == "link" && "${3:-}" == "show" ]]; then
     printf 'ip_o_link_show %s\n' "${4:-all}" >>"${MOCK_CALL_LOG}"
     printf '1: lo: <LOOPBACK,UP> mtu 65536\n'

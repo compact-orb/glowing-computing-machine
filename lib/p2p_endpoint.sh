@@ -298,8 +298,9 @@ _reconcile_check_p2p_collision() {
     return 1
 }
 
-# Reconcile wg-p2p peers, inner MTU, split-DNS (P2P-only), and deferred sync.
+# Reconcile wg-p2p IPv4, peers, inner MTU, split-DNS (P2P-only), and sync.
 # Sets out_needs_reinit=1 when wg-p2p is configured but missing.
+# Sets optional out_ip_changed=1 when wg-p2p IPv4 address is updated in place.
 _reconcile_delta_sync_wg_p2p() {
     local _rdp_mode="${1:?missing mode}"
     local _rdp_cfg="${2:?missing cfg dir}"
@@ -308,13 +309,44 @@ _reconcile_delta_sync_wg_p2p() {
     local _rdp_sync_var="${5:-}"
     local _rdp_force_ep="${6:-0}"
     local -n _rdp_reinit="${7:?missing reinit outvar}"
+    local _rdp_ip_changed_var="${8:-}"
 
     _rdp_reinit=0
+    if [[ -n "${_rdp_ip_changed_var}" ]]; then
+        printf -v "${_rdp_ip_changed_var}" '%s' "0"
+    fi
     [[ -r "${_rdp_cfg}/wg_p2p.key" ]] &&
         is_valid_ipv4 "${P2P_ASSIGNED_IP}" || return 0
     if ! _wg_link_exists "${GCM_IF_P2P}"; then
         _rdp_reinit=1
         return 0
+    fi
+
+    local _rdp_want_ip="${P2P_ASSIGNED_IP}/32"
+    local _rdp_addr_out="" _rdp_line="" _rdp_cur_ips=""
+    local _rdp_fam="" _rdp_addr=""
+    _rdp_addr_out="$(
+        _run_ip -o -4 addr show dev "${GCM_IF_P2P}" 2>/dev/null || true
+    )"
+    while IFS= read -r _rdp_line; do
+        [[ -n "${_rdp_line}" ]] || continue
+        _rdp_fam=""
+        _rdp_addr=""
+        IFS=$' \t' read -r _ _ _rdp_fam _rdp_addr _ <<<"${_rdp_line}"
+        if [[ "${_rdp_fam}" == "inet" && -n "${_rdp_addr}" ]]; then
+            _rdp_cur_ips+="${_rdp_cur_ips:+$'\n'}${_rdp_addr}"
+        fi
+    done <<<"${_rdp_addr_out}"
+    if [[ "${_rdp_cur_ips}" != "${_rdp_want_ip}" ]]; then
+        _run_ip -4 addr flush dev "${GCM_IF_P2P}" 2>/dev/null || true
+        _run_ip -4 addr add "${_rdp_want_ip}" dev "${GCM_IF_P2P}" || return 1
+        _run_ip link set "${GCM_IF_P2P}" up || return 1
+        _run_ip -4 route replace "${P2P_SUBNET}" dev "${GCM_IF_P2P}" \
+            table "${TABLE_P2P}" || return 1
+        _rdp_force_ep=1
+        if [[ -n "${_rdp_ip_changed_var}" ]]; then
+            printf -v "${_rdp_ip_changed_var}" '%s' "1"
+        fi
     fi
 
     local _rdp_port _rdp_inner_mtu _rdp_cur_mtu=""

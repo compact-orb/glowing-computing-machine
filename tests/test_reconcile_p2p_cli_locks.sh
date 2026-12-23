@@ -73,6 +73,14 @@ bash -c '
     require_commands() { return 0; }
     find_peers_json() { return 0; }
     _wg_link_exists() { [[ "$1" == "wg-p2p" ]]; }
+    _run_ip() {
+        if [[ "${1:-}" == "-o" && "${2:-}" == "-4" &&
+            "${3:-}" == "addr" && "${4:-}" == "show" &&
+            "${5:-}" == "dev" && "${6:-}" == "wg-p2p" ]]; then
+            printf "3: wg-p2p    inet 198.18.0.20/32 scope global wg-p2p\n"
+        fi
+        return 0
+    }
     wg_compute_direct_wan_mtu() { printf "1420\n"; }
     wg_apply_peers() { return 0; }
     _wg_get_iface_mtu() { printf -v "$3" "%s" "1420"; }
@@ -555,7 +563,7 @@ env -u GCM_RECONCILE_LOCK -u GCM_APPS_LOCK -u GCM_P2P_SYNC_LOCK \
 
     # reconciler.sh + p2p_endpoint.sh
     _reconcile_delta_p2p_and_apps "full_tunnel" "${GCM_CONFIG_DIR}" \
-        "${GCM_STATE_DIR}" "" "" 0 "" "" 0 ""
+        "${GCM_STATE_DIR}" "" "" 0 0 ""
     _reconcile_queue_p2p_sync "" "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
         "${GCM_RUN_DIR}/peers.json" 1
 
@@ -673,7 +681,7 @@ env -u GCM_RECONCILE_LOCK -u GCM_APPS_LOCK -u GCM_P2P_SYNC_LOCK \
     }
     _app_reconcile_active() { printf "delta_apps\n" >>"${ord}"; }
     _reconcile_delta_p2p_and_apps "ws_p2p_only" "${GCM_CONFIG_DIR}" \
-        "${GCM_STATE_DIR}" "" "" 0 "" "" 0 ""
+        "${GCM_STATE_DIR}" "" "" 0 0 ""
 ' _ "${REPO_ROOT}" "${rd_cfg}" "${rd_st}" "${rd_ser_run}" "${rd_ser_ord}" \
     >/dev/null 2>&1
 wait "${p_rd_hold}"

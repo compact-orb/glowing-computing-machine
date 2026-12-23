@@ -133,7 +133,14 @@ _run_mocked_p2p_delta() {
         wg_has_stale_handshake() { return 1; }
         wg_compute_outer_mtu() { printf "1420\n"; }
         wg_compute_inner_mtu() { printf "1340\n"; }
-        _run_ip() { return 0; }
+        _run_ip() {
+            if [[ "${1:-}" == "-o" && "${2:-}" == "-4" &&
+                "${3:-}" == "addr" && "${4:-}" == "show" &&
+                "${5:-}" == "dev" && "${6:-}" == "wg-p2p" ]]; then
+                printf "3: wg-p2p    inet 198.18.0.10/32 scope global wg-p2p\n"
+            fi
+            return 0
+        }
         _wg_get_iface_mtu() { printf -v "$3" "%s" "1420"; }
         _refresh_ws_p2p_mtu() { return 0; }
         wg_apply_peers() { return 0; }
