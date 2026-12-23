@@ -599,10 +599,10 @@ with_flock() {
     if [[ "${_wf_lock_file}" == */* ]]; then
         local _wf_lock_dir="${_wf_lock_file%/*}"
         [[ -d "${_wf_lock_dir:-/}" ]] ||
-            install_directory 0755 "${_wf_lock_dir:-/}"
+            install_directory 0755 "${_wf_lock_dir:-/}" || return 1
     fi
-    local _wf_fd
-    exec {_wf_fd}>"${_wf_lock_file}"
+    local _wf_fd=""
+    exec {_wf_fd}>"${_wf_lock_file}" || return 1
     if ((_wf_nonblock == 1)); then
         if ! flock --nonblock "${_wf_fd}"; then
             exec {_wf_fd}>&-
