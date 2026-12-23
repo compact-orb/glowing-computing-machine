@@ -191,7 +191,7 @@ _p2p_sync_endpoint() {
     if ((force_refresh == 1)) || [[ -e "${refresh_marker}" ]]; then
         effective_force=1
     fi
-    rt_mode="$(gcm_runtime_mode)"
+    rt_mode="$(gcm_runtime_mode)" || return 1
 
     local ep_mode="epf" ep_port=""
     if [[ "${rt_mode}" == "direct_wan" ]]; then
@@ -199,7 +199,7 @@ _p2p_sync_endpoint() {
         ep_port="$(p2p_ensure_direct_port "${state_dir}")" || return 1
     else
         [[ -n "${peers_f}" && -r "${peers_f}" ]] || return 0
-        ep_port="$(_p2p_port_from_peers "${peers_f}")"
+        ep_port="$(_p2p_port_from_peers "${peers_f}")" || return 1
         if [[ "${ep_port}" == "0" ]]; then
             force_remove "${ep_cache}" "${refresh_marker}"
             return 0

@@ -642,7 +642,7 @@ rules_install_p2p_only() {
     _run_ip -6 route flush table "${TABLE_INET}" 2>/dev/null || true
     if ((has_wg_p2p == 1)); then
         _run_ip -4 route replace "${P2P_SUBNET}" dev wg-p2p \
-            table "${TABLE_P2P}"
+            table "${TABLE_P2P}" || return 1
     else
         _run_ip -4 route flush table "${TABLE_P2P}" 2>/dev/null || true
     fi
@@ -654,7 +654,7 @@ rules_install_p2p_only() {
     if ((has_ws_p2p == 1)); then
         batch_v4+="rule add fwmark 0x51800/0xfff00 lookup main pref 500"$'\n'
     fi
-    _run_ip -4 -batch - <<<"${batch_v4}"
+    _run_ip -4 -batch - <<<"${batch_v4}" || return 1
 }
 
 rules_teardown() {

@@ -640,26 +640,24 @@ _teardown_system_impl() {
             "and nftables."
         return 0
     fi
-    dns_revert "${GCM_IF_INET}"
-    dns_revert "${GCM_IF_P2P}"
+    local failed=0
+    dns_revert "${GCM_IF_INET}" || failed=1
+    dns_revert "${GCM_IF_P2P}" || failed=1
     if command -v systemctl >/dev/null 2>&1; then
         systemctl stop gcm-unbound.service 2>/dev/null || true
     fi
     force_remove "${GCM_UNBOUND_CONF}" "${GCM_STATE_DIR}/p2p_endpoint" \
-        "${GCM_STATE_DIR}/p2p_endpoint.refresh"
-    _gcm_fp_clear "${_GCM_RECONCILE_FP_DOMAINS[@]}"
-    rules_teardown
-    local teardown_rc=0
-    fw_teardown || teardown_rc=$?
+        "${GCM_STATE_DIR}/p2p_endpoint.refresh" || failed=1
+    _gcm_fp_clear "${_GCM_RECONCILE_FP_DOMAINS[@]}" || failed=1
+    rules_teardown || failed=1
+    fw_teardown || failed=1
     _run_ip link del "${GCM_IF_INET}" 2>/dev/null || true
     _run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
     _ns_ip "${GCM_P2P_NS}" link del "${GCM_IF_WSP2P}" 2>/dev/null || true
     _run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
     _run_ip netns del "${GCM_P2P_NS}" 2>/dev/null || true
-    if ((teardown_rc == 0)); then
-        log_info "Tunnel, namespace, policy rules, firewall, and DNS removed."
-    fi
-    return "${teardown_rc}"
+    ((failed == 0)) || return 1
+    log_info "Tunnel, namespace, policy rules, firewall, and DNS removed."
 }
 
 gcm_cmd_reconcile() {
