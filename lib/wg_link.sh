@@ -382,7 +382,7 @@ _apply_outer_wg_link() {
             endpoint "${ep_ip}:${ep_port}" \
             allowed-ips "${allowed_ips}" \
             persistent-keepalive 25
-        return 0
+        return $?
     fi
 
     # Validate & extract all fields BEFORE creating temp dir so early
@@ -391,10 +391,10 @@ _apply_outer_wg_link() {
     # shellcheck disable=SC2034
     local -A awg=()
     _awg_load_and_validate_params "${iface}" "${priv_key_file}" \
-        "${psk_file}" "${awg_json}" priv_key psk_val awg
+        "${psk_file}" "${awg_json}" priv_key psk_val awg || return 1
 
     local tmp_dir tmp_trap="" conf_f rc=0
-    gcm_mktemp_dir tmp_dir tmp_trap
+    gcm_mktemp_dir tmp_dir tmp_trap || return 1
     conf_f="${tmp_dir}/${iface}.awg.conf"
     _awg_write_conf_file "${conf_f}" "${priv_key}" "${fwmark}" "${peer_key}" \
         "${psk_val}" "${ep_ip}" "${ep_port}" "${allowed_ips}" awg || rc=$?

@@ -289,7 +289,7 @@ gcm_mktemp_dir() {
     _mk_dir="$(
         umask 077
         mktemp --directory "${_mk_base}/gcm.XXXXXX"
-    )"
+    )" || return 1
     local _mk_quoted _mk_handle=""
     printf -v _mk_quoted '%q' "${_mk_dir}"
     gcm_push_trap "force_remove ${_mk_quoted}" _mk_handle
@@ -321,7 +321,7 @@ create_directory() {
     for dir in "$@"; do
         [[ -d "${dir}" ]] && continue
         log_debug "Creating ${dir}"
-        mkdir --parents -- "${dir}"
+        mkdir --parents -- "${dir}" || return 1
     done
 }
 
@@ -362,13 +362,13 @@ write_file_atomic() {
         parent="${dest%/*}"
         [[ -n "${parent}" ]] || parent="/"
     fi
-    create_directory "${parent}"
+    create_directory "${parent}" || return 1
     log_debug "Writing ${dest} (mode ${mode})"
     local tmp _wf_q _wf_trap=""
     tmp="$(
         umask 077
         mktemp "${dest}.tmp.XXXXXX"
-    )"
+    )" || return 1
     printf -v _wf_q '%q' "${tmp}"
     gcm_push_trap "force_remove ${_wf_q}" _wf_trap
     if ((has_content == 1)); then
@@ -390,9 +390,15 @@ write_file_atomic() {
     )"
     if [[ "${resolved_parent}" != "/run" &&
         "${resolved_parent}" != /run/* ]]; then
-        sync -- "${tmp}"
+        if ! sync -- "${tmp}"; then
+            gcm_cleanup_tmp "${tmp}" "${_wf_trap}"
+            return 1
+        fi
     fi
-    mv --force -- "${tmp}" "${dest}"
+    if ! mv --force -- "${tmp}" "${dest}"; then
+        gcm_cleanup_tmp "${tmp}" "${_wf_trap}"
+        return 1
+    fi
     gcm_disarm_trap "${_wf_trap}"
 }
 

@@ -95,23 +95,24 @@ _app_nft_append_app_rules() {
 
 _app_sync_root_nft() {
     local cfg_dir="${1:?missing cfg_dir}"
-    config_load "${cfg_dir}"
-    config_load_p2p "${cfg_dir}"
+    config_load "${cfg_dir}" || return 1
+    config_load_p2p "${cfg_dir}" || return 1
     local p2p_self="${P2P_ASSIGNED_IP:-}"
 
     local -a state_files=()
     _app_list_state_files state_files
     if ((${#state_files[@]} == 0)); then
         if _run_nft list table "${GCM_APPS_NFT_TABLE}" >/dev/null 2>&1; then
-            _run_nft delete table "${GCM_APPS_NFT_TABLE}"
+            _run_nft delete table "${GCM_APPS_NFT_TABLE}" || return 1
         fi
         _gcm_fp_clear apps_nft
         return 0
     fi
 
     local app_hashes fp
-    app_hashes="$(openssl dgst -sha256 -r "${state_files[@]}")"
-    fp="$(_gcm_fp_hash "${p2p_self}" "${P2P_SUBNET}" "${app_hashes}")"
+    app_hashes="$(openssl dgst -sha256 -r "${state_files[@]}")" || return 1
+    fp="$(_gcm_fp_hash "${p2p_self}" "${P2P_SUBNET}" "${app_hashes}")" ||
+        return 1
     if _gcm_fp_matches "apps_nft" "${fp}" &&
         _run_nft list table "${GCM_APPS_NFT_TABLE}" >/dev/null 2>&1; then
         log_debug "App nftables fingerprint unchanged; skipping flush."
@@ -140,7 +141,7 @@ _app_sync_root_nft() {
             "${allow_p2p}" "${ports_csv}" "${p2p_self}"
     done
 
-    _run_nft -f - <<<"${batch}"
+    _run_nft -f - <<<"${batch}" || return 1
     _gcm_fp_write "apps_nft" "${fp}"
 }
 

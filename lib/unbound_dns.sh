@@ -290,8 +290,9 @@ _dns_set_uplinks_default_route() {
             resolvectl default-route "${u}" no 2>/dev/null || true
             body+="${u}"$'\n'
         done
-        create_directory "${GCM_RUN_DIR:-/run/gcm}"
-        write_file_atomic "${GCM_UPLINK_LINKS_FILE}" "0644" "${body}"
+        create_directory "${GCM_RUN_DIR:-/run/gcm}" || return 1
+        write_file_atomic "${GCM_UPLINK_LINKS_FILE}" "0644" "${body}" ||
+            return 1
     elif [[ -r "${GCM_UPLINK_LINKS_FILE}" ]]; then
         local u=""
         while IFS= read -r u || [[ -n "${u}" ]]; do
@@ -350,33 +351,38 @@ _unbound_sync_conf_file() {
         _us_changed=0
         return 0
     fi
-    create_directory "${GCM_RUN_DIR:-/run/gcm}"
+    create_directory "${GCM_RUN_DIR:-/run/gcm}" || return 1
     if command -v unbound-checkconf >/dev/null 2>&1; then
-        local chk_dir chk_trap="" chk_f
-        gcm_mktemp_dir chk_dir chk_trap
+        local chk_dir chk_trap="" chk_f chk_rc=0
+        gcm_mktemp_dir chk_dir chk_trap || return 1
         chk_f="${chk_dir}/unbound.conf"
-        printf '%s\n' "${conf_body}" >"${chk_f}"
-        unbound-checkconf "${chk_f}" >/dev/null
+        if ! printf '%s\n' "${conf_body}" >"${chk_f}"; then
+            gcm_cleanup_tmp "${chk_dir}" "${chk_trap}"
+            return 1
+        fi
+        unbound-checkconf "${chk_f}" >/dev/null || chk_rc=$?
         gcm_cleanup_tmp "${chk_dir}" "${chk_trap}"
+        ((chk_rc == 0)) || return "${chk_rc}"
     fi
-    write_file_atomic "${GCM_UNBOUND_CONF}" "0644" "${conf_body}"$'\n'
+    write_file_atomic "${GCM_UNBOUND_CONF}" "0644" "${conf_body}"$'\n' ||
+        return 1
 }
 
 _unbound_apply_resolvectl() {
     local iface="${1:?missing iface}"
     local domain="${2:?missing domain}"
     log_debug "resolvectl dns ${iface} ${GCM_UNBOUND_ADDR}"
-    resolvectl dns "${iface}" "${GCM_UNBOUND_ADDR}"
+    resolvectl dns "${iface}" "${GCM_UNBOUND_ADDR}" || return 1
     if [[ "${iface}" == "wg-p2p" ]]; then
-        resolvectl domain "${iface}" "~${domain}"
-        resolvectl default-route "${iface}" no
+        resolvectl domain "${iface}" "~${domain}" || return 1
+        resolvectl default-route "${iface}" no || return 1
     else
-        _dns_set_uplinks_default_route "no"
-        resolvectl domain "${iface}" "~." "${domain}"
-        resolvectl default-route "${iface}" yes
+        _dns_set_uplinks_default_route "no" || return 1
+        resolvectl domain "${iface}" "~." "${domain}" || return 1
+        resolvectl default-route "${iface}" yes || return 1
     fi
-    resolvectl dnssec "${iface}" no
-    resolvectl dnsovertls "${iface}" no
+    resolvectl dnssec "${iface}" no || return 1
+    resolvectl dnsovertls "${iface}" no || return 1
 }
 
 unbound_dns_apply() {
@@ -400,7 +406,7 @@ unbound_dns_apply() {
         resolved_id="$(_dns_resolved_invocation_id)"
         input_fp="$(_unbound_compute_input_fp "${iface}" "${robert_dns}" \
             "${has_v6}" "${cfg_dir}" "${peers_f}" "${uplinks_list}" \
-            "${resolved_id}")"
+            "${resolved_id}")" || return 1
         if systemctl is-active --quiet gcm-unbound.service 2>/dev/null; then
             was_active=1
         fi
@@ -422,14 +428,14 @@ unbound_dns_apply() {
     fi
 
     local mode="" domain="" upstreams=""
-    _dns_effective_policy "${peers_f}" mode domain upstreams
+    _dns_effective_policy "${peers_f}" mode domain upstreams || return 1
 
     local conf_body changed=0
     conf_body="$(
         _unbound_render_conf "${mode}" "${domain}" "${upstreams}" \
             "${has_v6}" "${robert_dns}" "${cfg_dir}" "${peers_f}"
-    )"
-    _unbound_sync_conf_file "${conf_body}" changed
+    )" || return 1
+    _unbound_sync_conf_file "${conf_body}" changed || return 1
 
     if ((${GCM_SKIP_RESOLVECTL:-0} == 1)); then
         return 0
@@ -447,11 +453,11 @@ unbound_dns_apply() {
 
     local render_fp
     render_fp="$(_gcm_fp_hash "${iface}" "${domain}" "${conf_body}" \
-        "${uplinks_list}" "${resolved_id}" "1")"
+        "${uplinks_list}" "${resolved_id}" "1")" || return 1
     if ((changed == 0 && was_active == 1 && ${GCM_FORCE_REFRESH:-0} == 0)) &&
         [[ -n "${resolved_id}" && -n "${stored_out_fp}" &&
             "${stored_out_fp}" == "${render_fp}" ]]; then
-        _gcm_fp_write "dns_apply" "${input_fp}:${render_fp}"
+        _gcm_fp_write "dns_apply" "${input_fp}:${render_fp}" || return 1
         log_debug "DNS/uplink fingerprint unchanged; skipping resolvectl."
         return 0
     fi
@@ -460,14 +466,14 @@ unbound_dns_apply() {
         _unbound_ensure_listening 1 || return 1
     fi
 
-    _unbound_apply_resolvectl "${iface}" "${domain}"
+    _unbound_apply_resolvectl "${iface}" "${domain}" || return 1
     if ((changed == 1)); then
         input_fp="$(_unbound_compute_input_fp "${iface}" "${robert_dns}" \
             "${has_v6}" "${cfg_dir}" "${peers_f}" "${uplinks_list}" \
-            "${resolved_id}" "${conf_body}")"
+            "${resolved_id}" "${conf_body}")" || return 1
     fi
     if [[ -n "${resolved_id}" ]]; then
-        _gcm_fp_write "dns_apply" "${input_fp}:${render_fp}"
+        _gcm_fp_write "dns_apply" "${input_fp}:${render_fp}" || return 1
     fi
 }
 
