@@ -282,9 +282,9 @@ _fw_emit_forward_rules() {
     _nft_rule "${table}" forward 'oifname { "ws-inet", "wg-p2p" } counter drop'
 }
 
-_fw_emit_raw_mangle_rules() {
+_fw_emit_wg_raw_pre_rules() {
     local table="$1"
-    local ws_inet_v4="$2" ws_inet_v6="$3" wg_p2p_v4="$4"
+    local ws_inet_v4="${2:-}" ws_inet_v6="${3:-}" wg_p2p_v4="${4:-}"
     if [[ -n "${ws_inet_v4}" ]]; then
         _nft_rule "${table}" wg_raw_pre \
             "iifname != \"ws-inet\" ip daddr ${ws_inet_v4}" \
@@ -300,6 +300,42 @@ _fw_emit_raw_mangle_rules() {
             "iifname != \"wg-p2p\" ip daddr ${wg_p2p_v4}" \
             "fib saddr type != local counter drop"
     fi
+}
+
+fw_sync_wg_raw_pre() {
+    local ws_inet_v4="${1:-}"
+    local ws_inet_v6="${2:-}"
+    local wg_p2p_v4="${3:-}"
+    ((GCM_DRY_RUN == 1)) && return 0
+
+    [[ -z "${ws_inet_v4}" ]] || is_valid_cidr "${ws_inet_v4}" ||
+        die "Invalid ws_inet_v4 '${ws_inet_v4}'."
+    [[ -z "${ws_inet_v6}" ]] || is_valid_cidr "${ws_inet_v6}" ||
+        die "Invalid ws_inet_v6 '${ws_inet_v6}'."
+    [[ -z "${wg_p2p_v4}" ]] || is_valid_cidr "${wg_p2p_v4}" ||
+        die "Invalid wg_p2p_v4 '${wg_p2p_v4}'."
+    _run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1 || return 0
+
+    local fp
+    fp="$(_gcm_fp_hash "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}")"
+    if _gcm_fp_matches "wg_raw_pre" "${fp}"; then
+        log_debug "wg_raw_pre fingerprint unchanged; skipping nft flush."
+        return 0
+    fi
+
+    {
+        printf 'flush chain %s wg_raw_pre\n' "${GCM_NFT_TABLE}"
+        _fw_emit_wg_raw_pre_rules "${GCM_NFT_TABLE}" "${ws_inet_v4}" \
+            "${ws_inet_v6}" "${wg_p2p_v4}"
+    } | _run_nft -f - || return 1
+    _gcm_fp_write "wg_raw_pre" "${fp}"
+}
+
+_fw_emit_raw_mangle_rules() {
+    local table="$1"
+    local ws_inet_v4="$2" ws_inet_v6="$3" wg_p2p_v4="$4"
+    _fw_emit_wg_raw_pre_rules "${table}" "${ws_inet_v4}" \
+        "${ws_inet_v6}" "${wg_p2p_v4}"
 
     _nft_rule "${table}" wg_mangle_post \
         "meta l4proto udp meta mark & 0xfff00 == 0x51800" \
@@ -514,7 +550,7 @@ fw_apply_ruleset() {
     if ((rc != 0 || ${ps[0]:-0} != 0 || ${ps[1]:-0} != 0)); then
         return 1
     fi
-    _gcm_fp_clear dns_guard
+    _gcm_fp_clear dns_guard wg_raw_pre
 }
 
 fw_flush_api_ips() {
@@ -527,7 +563,7 @@ fw_teardown() {
     if _run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1; then
         _run_nft delete table "${GCM_NFT_TABLE}" || return 1
     fi
-    _gcm_fp_clear dns_guard
+    _gcm_fp_clear dns_guard wg_raw_pre
 }
 
 _del_rules_for_prefs() {

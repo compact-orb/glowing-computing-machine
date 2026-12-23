@@ -486,8 +486,20 @@ EOF
     printf '{"p2p_port":51888,"peers":[]}\n' >"${peers_f}"
 
     ops_log="${tmp_dir}/ops.log"
+    wg_p2p_live_ips="198.19.240.2/32"
     _run_ip() {
         local IFS=' '
+        if [[ "${1:-}" == "-o" && "${2:-}" == "-4" && "${3:-}" == "addr" &&
+            "${4:-}" == "show" && "${5:-}" == "dev" &&
+            "${6:-}" == "wg-p2p" ]]; then
+            local _ip_line=""
+            while IFS= read -r _ip_line; do
+                [[ -n "${_ip_line}" ]] || continue
+                printf '3: wg-p2p    inet %s scope global wg-p2p\\\n' \
+                    "${_ip_line}"
+            done <<<"${wg_p2p_live_ips}"
+            return 0
+        fi
         printf 'ip|%s\n' "$*" >>"${ops_log}"
         if [[ "$1" == "-4" && "$2" == "route" ]]; then
             return 0
@@ -520,7 +532,8 @@ EOF
     _assert_eq "1" "${reinit_flag}" "missing wg-p2p sets reinit=1"
     _assert_eq "0" "${#sync_q[@]}" "missing wg-p2p does not queue sync"
 
-    # 4d) _reconcile_delta_sync_wg_p2p across all three modes when link up.
+    # 4d) _reconcile_delta_sync_wg_p2p across all three modes when link up
+    #     and live IPv4 matches P2P_ASSIGNED_IP/32 (zero addr/route mutations).
     _wg_link_exists() { return 0; }
     p2p_ensure_direct_port() { printf '51999\n'; }
     wg_compute_direct_wan_mtu() { printf '1380\n'; }
@@ -541,9 +554,15 @@ EOF
     # direct_wan
     : >"${ops_log}"
     sync_q=()
+    ip_changed=0
     _reconcile_delta_sync_wg_p2p "direct_wan" "${cfg_dir}" "${state_dir}" \
-        "${peers_f}" sync_q 1 reinit_flag
+        "${peers_f}" sync_q 1 reinit_flag ip_changed
     _assert_eq "0" "${reinit_flag}" "direct_wan reinit=0"
+    _assert_eq "0" "${ip_changed}" "direct_wan unchanged IP ip_changed=0"
+    _assert_eq "0" "$(grep -c '^ip|-4 addr ' "${ops_log}")" \
+        "direct_wan unchanged IP skips ip addr"
+    _assert_eq "0" "$(grep -c '^ip|-4 route ' "${ops_log}")" \
+        "direct_wan unchanged IP skips ip route"
     _assert_eq "1" "$(grep -c '^apply_peers|wg-p2p|51999$' "${ops_log}")" \
         "direct_wan applies peers with direct port"
     _assert_eq "1" "$(grep -c '^ip|link set wg-p2p mtu 1380$' "${ops_log}")" \
@@ -556,9 +575,15 @@ EOF
     # ws_p2p_only
     : >"${ops_log}"
     sync_q=()
+    ip_changed=0
     _reconcile_delta_sync_wg_p2p "ws_p2p_only" "${cfg_dir}" "${state_dir}" \
-        "${peers_f}" sync_q 0 reinit_flag
+        "${peers_f}" sync_q 0 reinit_flag ip_changed
     _assert_eq "0" "${reinit_flag}" "ws_p2p_only reinit=0"
+    _assert_eq "0" "${ip_changed}" "ws_p2p_only unchanged IP ip_changed=0"
+    _assert_eq "0" "$(grep -c '^ip|-4 addr ' "${ops_log}")" \
+        "ws_p2p_only unchanged IP skips ip addr"
+    _assert_eq "0" "$(grep -c '^ip|-4 route ' "${ops_log}")" \
+        "ws_p2p_only unchanged IP skips ip route"
     _assert_eq "1" "$(grep -c '^apply_peers|wg-p2p|51888$' "${ops_log}")" \
         "ws_p2p_only applies peers with peer port"
     _assert_eq "1" "$(grep -c '^inner_mtu|ws-p2p|ns_p2p$' "${ops_log}")" \
@@ -568,14 +593,21 @@ EOF
     _assert_eq "1" "$(grep -c '^dns_apply|wg-p2p$' "${ops_log}")" \
         "ws_p2p_only applies split-dns"
     _assert_eq "4" "${#sync_q[@]}" "ws_p2p_only queues deferred p2p sync"
+    _assert_eq "0" "${sync_q[3]}" "ws_p2p_only unchanged IP keeps force_ep=0"
 
     # full_tunnel (WS_P2P_ENABLED=0 -> inner mtu from ws-inet, no dns_apply)
     export WS_P2P_ENABLED=0
     : >"${ops_log}"
     sync_q=()
+    ip_changed=0
     _reconcile_delta_sync_wg_p2p "full_tunnel" "${cfg_dir}" "${state_dir}" \
-        "${peers_f}" sync_q 0 reinit_flag
+        "${peers_f}" sync_q 0 reinit_flag ip_changed
     _assert_eq "0" "${reinit_flag}" "full_tunnel reinit=0"
+    _assert_eq "0" "${ip_changed}" "full_tunnel unchanged IP ip_changed=0"
+    _assert_eq "0" "$(grep -c '^ip|-4 addr ' "${ops_log}")" \
+        "full_tunnel unchanged IP skips ip addr"
+    _assert_eq "0" "$(grep -c '^ip|-4 route ' "${ops_log}")" \
+        "full_tunnel unchanged IP skips ip route"
     _assert_eq "1" "$(grep -c '^inner_mtu|ws-inet|$' "${ops_log}")" \
         "full_tunnel (WS_P2P_ENABLED=0) computes inner mtu from ws-inet"
     _assert_eq "1" "$(grep -c '^ip|link set wg-p2p mtu 1340$' "${ops_log}")" \
@@ -583,6 +615,191 @@ EOF
     _assert_eq "0" "$(grep -c '^dns_apply|' "${ops_log}")" \
         "full_tunnel leaves dns_apply to caller"
     _assert_eq "4" "${#sync_q[@]}" "full_tunnel queues deferred p2p sync"
+    _assert_eq "0" "${sync_q[3]}" "full_tunnel unchanged IP keeps force_ep=0"
+
+    # 4e) P2P_ASSIGNED_IP drift across direct_wan, ws_p2p_only, and full_tunnel
+    export P2P_SUBNET="198.19.240.0/24"
+    export TABLE_P2P="51802"
+    export P2P_ASSIGNED_IP="198.19.240.25"
+    for mode in direct_wan ws_p2p_only full_tunnel; do
+        wg_p2p_live_ips="198.19.240.10/32"
+        : >"${ops_log}"
+        sync_q=()
+        ip_changed=0
+        _reconcile_delta_sync_wg_p2p "${mode}" "${cfg_dir}" "${state_dir}" \
+            "${peers_f}" sync_q 0 reinit_flag ip_changed
+        _assert_eq "0" "${reinit_flag}" "${mode} IP drift reinit=0"
+        _assert_eq "1" "${ip_changed}" "${mode} IP drift sets ip_changed=1"
+        _assert_eq "1" "$(grep -c '^ip|-4 addr flush dev wg-p2p$' \
+            "${ops_log}")" "${mode} IP drift flushes wg-p2p addr"
+        _assert_eq "1" "$(grep -c \
+            '^ip|-4 addr add 198\.19\.240\.25/32 dev wg-p2p$' "${ops_log}")" \
+            "${mode} IP drift adds new wg-p2p addr"
+        _assert_eq "1" "$(grep -c '^ip|link set wg-p2p up$' "${ops_log}")" \
+            "${mode} IP drift brings wg-p2p up"
+        _assert_eq "1" "$(grep -c \
+            '^ip|-4 route replace 198\.19\.240\.0/24 dev wg-p2p table 51802$' \
+            "${ops_log}")" "${mode} IP drift replaces P2P_SUBNET route"
+        _assert_eq "1" "${sync_q[3]}" "${mode} IP drift forces endpoint sync"
+    done
+
+    # Duplicate/extra live IPv4 address on wg-p2p also triggers in-place flush.
+    wg_p2p_live_ips=$'198.19.240.10/32\n198.19.240.25/32'
+    : >"${ops_log}"
+    sync_q=()
+    ip_changed=0
+    _reconcile_delta_sync_wg_p2p "full_tunnel" "${cfg_dir}" "${state_dir}" \
+        "${peers_f}" sync_q 0 reinit_flag ip_changed
+    _assert_eq "1" "${ip_changed}" "multi-IP drift sets ip_changed=1"
+    _assert_eq "1" "$(grep -c '^ip|-4 addr flush dev wg-p2p$' "${ops_log}")" \
+        "multi-IP drift flushes wg-p2p"
+
+    # 4f) _reconcile_delta_p2p_and_apps full_tunnel: fw_sync_wg_raw_pre when
+    #     ws_inet_v4 is present, and _reconcile_init_impl fallback when missing
+    #     on IP drift (preserving ws-inet anti-spoofing rules).
+    printf 'P2P_ASSIGNED_IP=198.19.240.25\n' >"${cfg_dir}/p2p.env"
+    find_peers_json() { printf '%s\n' "${peers_f}"; }
+    fw_sync_dns_guard() { printf 'dns_guard|%s\n' "$1" >>"${ops_log}"; }
+    fw_sync_wg_raw_pre() {
+        printf 'wg_raw_pre|%s|%s|%s\n' "$1" "$2" "$3" >>"${ops_log}"
+    }
+    _reconcile_init_impl() {
+        printf 'init_impl|%s\n' "${1:-}" >>"${ops_log}"
+    }
+
+    wg_p2p_live_ips="198.19.240.10/32"
+    : >"${ops_log}"
+    sync_q=()
+    _reconcile_delta_p2p_and_apps "full_tunnel" "${cfg_dir}" "${state_dir}" \
+        "" sync_q 0 1 "10.255.255.1" "100.64.0.2/32" "fd00::2/128"
+    _assert_eq "0" "$(grep -c '^init_impl|' "${ops_log}")" \
+        "full_tunnel IP drift with ws_inet_v4 avoids full reinit"
+    _assert_eq "1" "$(grep -c \
+        '^wg_raw_pre|100\.64\.0\.2/32|fd00::2/128|198\.19\.240\.25/32$' \
+        "${ops_log}")" \
+        "full_tunnel IP drift updates wg_raw_pre with ws_inet and new wg_p2p"
+    _assert_eq "1" "${sync_q[3]}" \
+        "full_tunnel IP drift forces deferred p2p endpoint sync"
+
+    # Missing ws_inet_v4 + IP drift -> falls back to _reconcile_init_impl.
+    wg_p2p_live_ips="198.19.240.10/32"
+    : >"${ops_log}"
+    sync_q=()
+    _reconcile_delta_p2p_and_apps "full_tunnel" "${cfg_dir}" "${state_dir}" \
+        "" sync_q 0 0 "10.255.255.1" "" ""
+    _assert_eq "1" "$(grep -c '^init_impl|sync_q$' "${ops_log}")" \
+        "missing ws_inet_v4 on IP drift falls back to _reconcile_init_impl"
+    _assert_eq "0" "$(grep -c '^wg_raw_pre|' "${ops_log}")" \
+        "missing ws_inet_v4 on IP drift skips fw_sync_wg_raw_pre"
+
+    # Missing ws_inet_v4 + unchanged IP -> skips fw_sync_wg_raw_pre & reinit.
+    wg_p2p_live_ips="198.19.240.25/32"
+    : >"${ops_log}"
+    sync_q=()
+    _reconcile_delta_p2p_and_apps "full_tunnel" "${cfg_dir}" "${state_dir}" \
+        "" sync_q 0 0 "10.255.255.1" "" ""
+    _assert_eq "0" "$(grep -c '^init_impl|' "${ops_log}")" \
+        "missing ws_inet_v4 with unchanged IP avoids reinit"
+    _assert_eq "0" "$(grep -c '^wg_raw_pre|' "${ops_log}")" \
+        "missing ws_inet_v4 with unchanged IP skips fw_sync_wg_raw_pre"
+)
+
+# === Test 4g: fw_sync_wg_raw_pre fingerprint caching & ruleset parity ===
+(
+    # shellcheck source=../lib/common.sh
+    source "${REPO_ROOT}/lib/common.sh"
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/routing_fw.sh
+    source "${REPO_ROOT}/lib/routing_fw.sh"
+
+    gcm_init_traps
+    config_set_defaults
+    tmp_dir=""
+    gcm_mktemp_dir tmp_dir
+    export GCM_RUN_DIR="${tmp_dir}/run"
+    export GCM_DRY_RUN=0
+    export GCM_FORCE_REFRESH=0
+    create_directory "${GCM_RUN_DIR}"
+
+    nft_log="${tmp_dir}/nft.log"
+    nft_body="${tmp_dir}/nft.body"
+    nft_table_present=1
+    _run_nft() {
+        if [[ "${1:-}" == "list" && "${2:-}" == "table" ]]; then
+            ((nft_table_present == 1))
+            return $?
+        fi
+        if [[ "${1:-}" == "-f" && "${2:-}" == "-" ]]; then
+            cat >"${nft_body}"
+            printf 'nft_apply\n' >>"${nft_log}"
+            return 0
+        fi
+        printf 'nft|%s\n' "$*" >>"${nft_log}"
+        return 0
+    }
+
+    # First sync writes wg_raw_pre rules and caches fingerprint.
+    : >"${nft_log}"
+    fw_sync_wg_raw_pre "100.64.0.2/32" "fd00::2/128" "198.19.240.10/32"
+    _assert_eq "1" "$(grep -c '^nft_apply$' "${nft_log}")" \
+        "fw_sync_wg_raw_pre applies on cold fingerprint"
+    body="$(<"${nft_body}")"
+    _assert_contains "${body}" "flush chain inet gcm wg_raw_pre" \
+        "fw_sync_wg_raw_pre flushes wg_raw_pre chain"
+    _assert_contains "${body}" \
+        'iifname != "ws-inet" ip daddr 100.64.0.2/32' \
+        "fw_sync_wg_raw_pre emits ws-inet IPv4 rule"
+    _assert_contains "${body}" \
+        'iifname != "ws-inet" ip6 daddr fd00::2/128' \
+        "fw_sync_wg_raw_pre emits ws-inet IPv6 rule"
+    _assert_contains "${body}" \
+        'iifname != "wg-p2p" ip daddr 198.19.240.10/32' \
+        "fw_sync_wg_raw_pre emits wg-p2p IPv4 rule"
+
+    # Second call with identical inputs hits fingerprint cache (zero nft).
+    : >"${nft_log}"
+    fw_sync_wg_raw_pre "100.64.0.2/32" "fd00::2/128" "198.19.240.10/32"
+    _assert_eq "0" "$(grep -c '^nft_apply$' "${nft_log}")" \
+        "fw_sync_wg_raw_pre skips nft on matching fingerprint"
+
+    # Changed wg_p2p_v4 invalidates cache and emits updated rule.
+    : >"${nft_log}"
+    fw_sync_wg_raw_pre "100.64.0.2/32" "fd00::2/128" "198.19.240.25/32"
+    _assert_eq "1" "$(grep -c '^nft_apply$' "${nft_log}")" \
+        "fw_sync_wg_raw_pre reapplies when wg_p2p_v4 changes"
+    body="$(<"${nft_body}")"
+    _assert_contains "${body}" \
+        'iifname != "wg-p2p" ip daddr 198.19.240.25/32' \
+        "fw_sync_wg_raw_pre emits updated wg-p2p IPv4 rule"
+
+    # GCM_FORCE_REFRESH=1 bypasses cache.
+    : >"${nft_log}"
+    GCM_FORCE_REFRESH=1 \
+        fw_sync_wg_raw_pre "100.64.0.2/32" "fd00::2/128" "198.19.240.25/32"
+    _assert_eq "1" "$(grep -c '^nft_apply$' "${nft_log}")" \
+        "GCM_FORCE_REFRESH=1 bypasses wg_raw_pre fingerprint"
+
+    # fw_apply_ruleset clears wg_raw_pre fingerprint alongside dns_guard.
+    [[ -f "${GCM_RUN_DIR}/fp_wg_raw_pre" ]] || {
+        printf 'FAIL: expected fp_wg_raw_pre before fw_apply_ruleset\n' >&2
+        exit 1
+    }
+    find_peers_json() { return 1; }
+    fw_apply_ruleset "100.64.0.2/32" "fd00::2/128" "198.19.240.25/32" 443
+    [[ ! -e "${GCM_RUN_DIR}/fp_wg_raw_pre" ]] || {
+        printf 'FAIL: fw_apply_ruleset did not clear fp_wg_raw_pre\n' >&2
+        exit 1
+    }
+
+    # Invalid CIDR is rejected fail-closed.
+    rc=0
+    (
+        fw_sync_wg_raw_pre "not-a-cidr" "" "198.19.240.25/32"
+    ) >/dev/null 2>&1 &
+    wait "$!" || rc=$?
+    _assert_eq "1" "$((rc != 0 ? 1 : 0))" \
+        "fw_sync_wg_raw_pre rejects invalid CIDR"
 )
 
 # === Test 8: Non-fatal warnings on failed systemctl starts ===

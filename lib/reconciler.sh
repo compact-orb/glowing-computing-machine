@@ -46,7 +46,9 @@ if [[ -z "${GCM_RECONCILE_LOCK:-}" ]]; then
     gcm_reconcile_lock_path GCM_RECONCILE_LOCK
 fi
 readonly GCM_RECONCILE_LOCK
-readonly -a _GCM_RECONCILE_FP_DOMAINS=(wg_peers dns_guard dns_apply apps_nft)
+readonly -a _GCM_RECONCILE_FP_DOMAINS=(
+    wg_peers dns_guard wg_raw_pre dns_apply apps_nft
+)
 _GCM_RECONCILE_P2P_INIT_PID=""
 
 _reconcile_p2p_init_cleanup() {
@@ -427,13 +429,17 @@ _reconcile_delta_p2p_and_apps() {
     local state_dir="${3:?missing state dir}" restart_list_var="${4:-}"
     local p2p_sync_var="${5:-}" force_ep="${6:-0}" has_v6="${7:-0}"
     local cur_dns="${8:-10.255.255.1}"
+    local ws_inet_v4="${9:-}" ws_inet_v6="${10:-}"
 
-    local peers_f="" p2p_reinit=0
+    local peers_f="" p2p_reinit=0 p2p_ip_changed=0
     peers_f="$(find_peers_json || true)"
     config_load_p2p "${cfg_dir}"
     _reconcile_delta_sync_wg_p2p "${mode}" "${cfg_dir}" "${state_dir}" \
-        "${peers_f}" "${p2p_sync_var}" "${force_ep}" p2p_reinit
-    if ((p2p_reinit == 1)); then
+        "${peers_f}" "${p2p_sync_var}" "${force_ep}" p2p_reinit \
+        p2p_ip_changed
+    if ((p2p_reinit == 1)) ||
+        { [[ "${mode}" == "full_tunnel" ]] && ((p2p_ip_changed == 1)) &&
+            [[ -z "${ws_inet_v4}" ]]; }; then
         if [[ "${mode}" == "full_tunnel" ]]; then
             _reconcile_init_impl "${p2p_sync_var}"
         else
@@ -444,6 +450,14 @@ _reconcile_delta_p2p_and_apps() {
     fi
     if [[ "${mode}" == "full_tunnel" ]]; then
         fw_sync_dns_guard "${has_v6}"
+        if [[ -n "${ws_inet_v4}" ]]; then
+            local wg_p2p_v4=""
+            if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
+                is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
+                wg_p2p_v4="${P2P_ASSIGNED_IP}/32"
+            fi
+            fw_sync_wg_raw_pre "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}"
+        fi
         dns_apply "${GCM_IF_INET}" "${cur_dns}" "${has_v6}" "${peers_f}"
     fi
     if declare -F _app_reconcile_active >/dev/null 2>&1 ||
@@ -574,7 +588,8 @@ _reconcile_delta_full_tunnel() {
     [[ -n "${prev_v6}" ]] && has_v6=1
     _reconcile_delta_p2p_and_apps "full_tunnel" "${cfg_dir}" "${state_dir}" \
         "${restart_var}" "${sync_var}" "${force_ep}" "${has_v6}" \
-        "${prev_state[ws_inet_dns]:-10.255.255.1}"
+        "${prev_state[ws_inet_dns]:-10.255.255.1}" \
+        "${prev_state[ws_inet_ipv4]:-}" "${prev_v6}"
 }
 
 _reconcile_delta_impl() {
