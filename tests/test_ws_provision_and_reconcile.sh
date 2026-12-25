@@ -1068,4 +1068,87 @@ EOF
     done
 )
 
+# === Test 11: _reconcile_teardown_ws_links & _reconcile_preserve_p2p ===
+(
+    # shellcheck source=../lib/reconcile_init.sh
+    source "${REPO_ROOT}/lib/reconcile_init.sh"
+
+    gcm_init_traps
+    tmp_dir=""
+    gcm_mktemp_dir tmp_dir
+    ops_log="${tmp_dir}/ops.log"
+
+    dns_revert() { printf 'dns_revert|%s\n' "$1" >>"${ops_log}"; }
+    _run_ip() {
+        local IFS=' '
+        printf 'ip|%s\n' "$*" >>"${ops_log}"
+    }
+    _ns_ip() {
+        local IFS=' '
+        printf 'ns_ip|%s\n' "$*" >>"${ops_log}"
+    }
+
+    : >"${ops_log}"
+    _reconcile_teardown_ws_links 0
+    _assert_eq "0" "$(grep -c '^dns_revert|' "${ops_log}")" \
+        "teardown_ws_links 0 skips dns_revert"
+    _assert_eq "1" "$(grep -cFx "ip|link del ${GCM_IF_INET}" "${ops_log}")" \
+        "teardown_ws_links deletes GCM_IF_INET"
+    _assert_eq "1" \
+        "$(grep -cFx "ns_ip|${GCM_P2P_NS} link del ${GCM_IF_WSP2P}" \
+            "${ops_log}")" "teardown_ws_links deletes ns ws-p2p"
+    _assert_eq "1" "$(grep -cFx "ip|netns del ${GCM_P2P_NS}" "${ops_log}")" \
+        "teardown_ws_links deletes GCM_P2P_NS"
+
+    : >"${ops_log}"
+    _reconcile_teardown_ws_links 1
+    _assert_eq "1" "$(grep -cFx "dns_revert|${GCM_IF_INET}" "${ops_log}")" \
+        "teardown_ws_links 1 reverts GCM_IF_INET DNS"
+
+    # _reconcile_preserve_p2p_on_switch: WS_P2P_ENABLED=0 MTU update
+    cfg_d="${tmp_dir}/cfg"
+    create_directory "${cfg_d}"
+    printf 'key\n' >"${cfg_d}/wg_p2p.key"
+    P2P_SUBNET="198.19.240.0/24"
+    P2P_ASSIGNED_IP="198.19.240.10"
+    WS_P2P_ENABLED=0
+    _reconcile_check_p2p_collision() { return 0; }
+    _wg_link_exists() { [[ "$1" == "${GCM_IF_P2P}" ]]; }
+    wg_compute_inner_mtu() { printf '1340\n'; }
+    _wg_get_iface_mtu() { printf -v "$3" '%s' "1300"; }
+
+    : >"${ops_log}"
+    has_p2p=0
+    v4_p2p="198.19.240.10/32"
+    _reconcile_preserve_p2p_on_switch has_p2p v4_p2p "${cfg_d}" \
+        "100.64.0.0/16" ""
+    _assert_eq "1" "${has_p2p}" "preserve_p2p keeps wg-p2p when no collision"
+    _assert_eq "198.19.240.10/32" "${v4_p2p}" "preserve_p2p keeps v4"
+    _assert_eq "1" \
+        "$(grep -cFx "ip|link set ${GCM_IF_P2P} mtu 1340" "${ops_log}")" \
+        "preserve_p2p updates inner MTU on switch"
+
+    # Collision clears wg_p2p_v4 and sets has_wg_p2p=0.
+    _reconcile_check_p2p_collision() { return 1; }
+    _reconcile_preserve_p2p_on_switch has_p2p v4_p2p "${cfg_d}" \
+        "198.19.240.0/24" ""
+    _assert_eq "0" "${has_p2p}" "preserve_p2p clears has_wg_p2p on collision"
+    _assert_eq "" "${v4_p2p}" "preserve_p2p clears wg_p2p_v4 on collision"
+
+    # WS_P2P_ENABLED=1 passes both inet and ws-p2p CIDRs.
+    WS_P2P_ENABLED=1
+    v4_p2p="198.19.240.10/32"
+    _reconcile_check_p2p_collision() {
+        printf 'coll|%s|%s|%s\n' "$1" "$2" "$3" >>"${ops_log}"
+        return 0
+    }
+    : >"${ops_log}"
+    _reconcile_preserve_p2p_on_switch has_p2p v4_p2p "${cfg_d}" \
+        "100.64.0.0/16" "100.65.0.0/16"
+    _assert_eq "1" "${has_p2p}" "preserve_p2p WS_P2P_ENABLED=1 sets has_p2p"
+    _assert_eq "1" \
+        "$(grep -cFx "coll|198.19.240.0/24|100.64.0.0/16|100.65.0.0/16" \
+            "${ops_log}")" "preserve_p2p checks both CIDRs"
+)
+
 printf 'PASS: ws_provision and reconciler helper unit tests verified.\n'
