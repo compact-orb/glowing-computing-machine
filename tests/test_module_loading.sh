@@ -44,13 +44,13 @@ status_sources="$(
         env -u GCM_LIB_DIR bash -x -c \
         "source '${REPO_ROOT}/lib/status_doctor.sh'"
 )"
-for forbidden in apps_ p2p_ reconciler.sh reconcile_state.sh \
+for forbidden in apps_ p2p_ reconciler.sh reconcile_ \
     wg_recover.sh ws_auth.sh netns_wg.sh; do
     _assert_not_contains "${status_sources}" "${forbidden}" \
         "status_doctor.sh does not source ${forbidden}"
 done
 
-_trace_sources "lib/netns_wg.sh" 33 \
+_trace_sources "lib/netns_wg.sh" 37 \
     env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/netns_wg.sh'" \
     >/dev/null
 _trace_sources "lib/apps_pf.sh" 22 \
@@ -89,12 +89,61 @@ for forbidden in routing_fw.sh unbound_dns.sh ws_http.sh; do
 done
 
 reconciler_sources="$(
-    _trace_sources "lib/reconciler.sh" 25 \
+    _trace_sources "lib/reconciler.sh" 29 \
         env -u GCM_LIB_DIR bash -x -c \
         "source '${REPO_ROOT}/lib/reconciler.sh'"
 )"
 _assert_not_contains "${reconciler_sources}" "p2p_control.sh" \
     "reconciler.sh does not source p2p_control.sh"
+_assert_not_contains "${reconciler_sources}" "apps_pf.sh" \
+    "reconciler.sh does not source apps_pf.sh"
+
+rec_td_sources="$(
+    _trace_sources "lib/reconcile_teardown.sh" 14 \
+        env -u GCM_LIB_DIR bash -x -c \
+        "source '${REPO_ROOT}/lib/reconcile_teardown.sh'"
+)"
+_assert_contains "${rec_td_sources}" "routing_fw.sh" \
+    "reconcile_teardown.sh sources routing_fw.sh"
+_assert_contains "${rec_td_sources}" "wg_link.sh" \
+    "reconcile_teardown.sh sources wg_link.sh"
+for forbidden in ws_provision.sh wg_recover.sh windscribe_api.sh \
+    p2p_ apps_ reconcile_init.sh reconcile_delta.sh reconcile_cli.sh; do
+    _assert_not_contains "${rec_td_sources}" "${forbidden}" \
+        "reconcile_teardown.sh does not source ${forbidden}"
+done
+
+rec_init_sources="$(
+    _trace_sources "lib/reconcile_init.sh" 26 \
+        env -u GCM_LIB_DIR bash -x -c \
+        "source '${REPO_ROOT}/lib/reconcile_init.sh'"
+)"
+for forbidden in apps_ p2p_control.sh reconcile_delta.sh reconcile_cli.sh; do
+    _assert_not_contains "${rec_init_sources}" "${forbidden}" \
+        "reconcile_init.sh does not source ${forbidden}"
+done
+
+rec_delta_sources="$(
+    _trace_sources "lib/reconcile_delta.sh" 27 \
+        env -u GCM_LIB_DIR bash -x -c \
+        "source '${REPO_ROOT}/lib/reconcile_delta.sh'"
+)"
+for forbidden in apps_ p2p_control.sh reconcile_cli.sh; do
+    _assert_not_contains "${rec_delta_sources}" "${forbidden}" \
+        "reconcile_delta.sh does not source ${forbidden}"
+done
+
+rec_cli_sources="$(
+    _trace_sources "lib/reconcile_cli.sh" 10 \
+        env -u GCM_LIB_DIR bash -x -c \
+        "source '${REPO_ROOT}/lib/reconcile_cli.sh'"
+)"
+for forbidden in routing_fw.sh wg_link.sh netns_wg.sh apps_ p2p_ \
+    windscribe_api.sh reconcile_teardown.sh reconcile_init.sh \
+    reconcile_delta.sh; do
+    _assert_not_contains "${rec_cli_sources}" "${forbidden}" \
+        "reconcile_cli.sh does not source ${forbidden}"
+done
 
 p2p_ep_sources="$(
     _trace_sources "lib/p2p_endpoint.sh" 16 \
@@ -141,9 +190,139 @@ _assert_not_contains "${p2p_rot_sources}" "windscribe_api.sh" \
 _trace_sources "bin/gcm p2p register --help" 20 \
     env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" p2p register --help \
     >/dev/null
-_trace_sources "bin/gcm reconcile --help" 33 \
-    env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" reconcile --help \
-    >/dev/null
+for lc_cmd in reconcile disconnect switch connect; do
+    lc_sources="$(
+        _trace_sources "bin/gcm ${lc_cmd} --help" 10 \
+            env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" \
+            "${lc_cmd}" --help
+    )"
+    _assert_contains "${lc_sources}" "reconcile_cli.sh" \
+        "gcm ${lc_cmd} --help sources reconcile_cli.sh"
+    for forbidden in netns_wg.sh apps_pf.sh p2p_control.sh \
+        reconcile_teardown.sh reconcile_init.sh reconcile_delta.sh; do
+        _assert_not_contains "${lc_sources}" "${forbidden}" \
+            "gcm ${lc_cmd} --help does not source ${forbidden}"
+    done
+done
+
+# Dry-run lazy CLI dispatch per lifecycle subcommand/flag.
+lazy_bin="${tmp_dir}/lazy-bin"
+lazy_cfg="${tmp_dir}/lazy-cfg"
+lazy_st="${tmp_dir}/lazy-st"
+lazy_run="${tmp_dir}/lazy-run"
+create_directory "${lazy_bin}" "${lazy_cfg}" "${lazy_st}" "${lazy_run}/apps"
+printf 'WS_INET_ENABLED=1\nWS_P2P_ENABLED=0\n' >"${lazy_cfg}/config.env"
+printf 'SESSION_AUTH_HASH=stubhash\nDEVICE_ID_INET=stubdev\n' \
+    >"${lazy_cfg}/auth.env"
+for stub_cmd in ip nft wg nsenter; do
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${lazy_bin}/${stub_cmd}"
+    chmod 0755 "${lazy_bin}/${stub_cmd}"
+done
+
+for sd_cmd in connect disconnect; do
+    sd_sources="$(
+        _trace_sources "bin/gcm --dry-run ${sd_cmd}" 10 \
+            env -u GCM_LIB_DIR "PATH=${lazy_bin}:${PATH}" \
+            bash -x "${REPO_ROOT}/bin/gcm" --dry-run \
+            -c "${lazy_cfg}" -s "${lazy_st}" "${sd_cmd}"
+    )"
+    _assert_not_contains "${sd_sources}" "reconcile_teardown.sh" \
+        "gcm --dry-run ${sd_cmd} skips reconcile_teardown.sh"
+done
+
+td_sys_sources="$(
+    _trace_sources "bin/gcm --dry-run disconnect --system" 15 \
+        env -u GCM_LIB_DIR "PATH=${lazy_bin}:${PATH}" \
+        "GCM_RUN_DIR=${lazy_run}" \
+        bash -x "${REPO_ROOT}/bin/gcm" --dry-run \
+        -c "${lazy_cfg}" -s "${lazy_st}" disconnect --system
+)"
+_assert_contains "${td_sys_sources}" "reconcile_teardown.sh" \
+    "gcm disconnect --system sources reconcile_teardown.sh"
+for forbidden in ws_provision.sh wg_recover.sh p2p_ apps_pf.sh \
+    reconcile_init.sh reconcile_delta.sh; do
+    _assert_not_contains "${td_sys_sources}" "${forbidden}" \
+        "gcm disconnect --system does not source ${forbidden}"
+done
+
+boot_lock_sources="$(
+    _trace_sources "bin/gcm --dry-run reconcile --boot-lock" 15 \
+        env -u GCM_LIB_DIR "PATH=${lazy_bin}:${PATH}" \
+        "GCM_RUN_DIR=${lazy_run}" \
+        bash -x "${REPO_ROOT}/bin/gcm" --dry-run \
+        -c "${lazy_cfg}" -s "${lazy_st}" reconcile --boot-lock
+)"
+_assert_contains "${boot_lock_sources}" "reconcile_teardown.sh" \
+    "gcm reconcile --boot-lock sources reconcile_teardown.sh"
+for forbidden in ws_provision.sh wg_recover.sh p2p_ apps_pf.sh \
+    reconcile_init.sh reconcile_delta.sh; do
+    _assert_not_contains "${boot_lock_sources}" "${forbidden}" \
+        "gcm reconcile --boot-lock does not source ${forbidden}"
+done
+
+init_cli_sources="$(
+    _trace_sources "bin/gcm --dry-run reconcile --init" 27 \
+        env -u GCM_LIB_DIR "PATH=${lazy_bin}:${PATH}" \
+        "GCM_RUN_DIR=${lazy_run}" \
+        bash -x "${REPO_ROOT}/bin/gcm" --dry-run \
+        -c "${lazy_cfg}" -s "${lazy_st}" reconcile --init
+)"
+_assert_contains "${init_cli_sources}" "reconcile_init.sh" \
+    "gcm reconcile --init sources reconcile_init.sh"
+for forbidden in apps_pf.sh p2p_control.sh reconcile_delta.sh; do
+    _assert_not_contains "${init_cli_sources}" "${forbidden}" \
+        "gcm reconcile --init does not source ${forbidden}"
+done
+
+switch_cli_sources="$(
+    _trace_sources "bin/gcm --dry-run switch -l US" 27 \
+        env -u GCM_LIB_DIR "PATH=${lazy_bin}:${PATH}" \
+        "GCM_RUN_DIR=${lazy_run}" \
+        bash -x "${REPO_ROOT}/bin/gcm" --dry-run \
+        -c "${lazy_cfg}" -s "${lazy_st}" switch -l US
+)"
+_assert_contains "${switch_cli_sources}" "reconcile_init.sh" \
+    "gcm switch sources reconcile_init.sh"
+for forbidden in apps_pf.sh p2p_control.sh reconcile_delta.sh; do
+    _assert_not_contains "${switch_cli_sources}" "${forbidden}" \
+        "gcm switch does not source ${forbidden}"
+done
+
+delta_idle_sources="$(
+    _trace_sources "bin/gcm --dry-run reconcile --delta (no apps)" 28 \
+        env -u GCM_LIB_DIR "PATH=${lazy_bin}:${PATH}" \
+        "GCM_RUN_DIR=${lazy_run}" \
+        bash -x "${REPO_ROOT}/bin/gcm" --dry-run \
+        -c "${lazy_cfg}" -s "${lazy_st}" reconcile --delta
+)"
+_assert_contains "${delta_idle_sources}" "reconcile_delta.sh" \
+    "gcm reconcile --delta sources reconcile_delta.sh"
+_assert_not_contains "${delta_idle_sources}" "apps_pf.sh" \
+    "gcm reconcile --delta skips apps_pf.sh when idle"
+
+printf '{}\n' >"${lazy_run}/apps/app1.json"
+delta_json_sources="$(
+    _trace_sources "bin/gcm --dry-run reconcile --delta (app json)" 33 \
+        env -u GCM_LIB_DIR "PATH=${lazy_bin}:${PATH}" \
+        "GCM_RUN_DIR=${lazy_run}" \
+        bash -x "${REPO_ROOT}/bin/gcm" --dry-run \
+        -c "${lazy_cfg}" -s "${lazy_st}" reconcile --delta
+)"
+_assert_contains "${delta_json_sources}" "apps_pf.sh" \
+    "gcm reconcile --delta loads apps_pf.sh when app json exists"
+rm -f "${lazy_run}/apps/app1.json"
+
+printf 'stale\n' >"${lazy_run}/fp_apps_nft"
+delta_fp_sources="$(
+    _trace_sources "bin/gcm --dry-run reconcile --delta (fp_apps_nft)" 33 \
+        env -u GCM_LIB_DIR "PATH=${lazy_bin}:${PATH}" \
+        "GCM_RUN_DIR=${lazy_run}" \
+        bash -x "${REPO_ROOT}/bin/gcm" --dry-run \
+        -c "${lazy_cfg}" -s "${lazy_st}" reconcile --delta
+)"
+_assert_contains "${delta_fp_sources}" "apps_pf.sh" \
+    "gcm reconcile --delta loads apps_pf.sh when fp_apps_nft exists"
+rm -f "${lazy_run}/fp_apps_nft"
 
 # === Test 2: Fast path skips realpath on absolute non-symlink paths ===
 _count_realpath_calls() {
