@@ -32,7 +32,7 @@ _app_restart_batch_cleanup() {
 _app_restart_check_state() {
     local name="$1" st_file="$2" pending_file="$3" out_var="$4"
     if [[ -e "${pending_file}" ]]; then
-        _app_reclaim_stale_pending "${name}"
+        app_reclaim_stale_pending "${name}"
     fi
     if [[ ! -r "${st_file}" ]]; then
         printf -v "${out_var}" '0'
@@ -51,12 +51,12 @@ _app_restart_one_locked() {
     if ((should_restart == 0)); then
         return 0
     fi
-    _app_up "${name}" 1
+    app_up "${name}" 1
 }
 
 _app_restart_one() {
     local name="$1"
-    _app_validate_name "${name}"
+    app_validate_name "${name}"
     local st_file="${GCM_APPS_RUN_DIR}/${name}.json"
     local pending_file="${GCM_APPS_RUN_DIR}/${name}.pending"
     local apps_lock=""
@@ -64,7 +64,7 @@ _app_restart_one() {
 
     if ((${GCM_DRY_RUN:-0} == 1)); then
         [[ -r "${st_file}" ]] || return 0
-        _app_up "${name}" 1
+        app_up "${name}" 1
         return 0
     fi
 
@@ -125,7 +125,7 @@ _app_restart_reap_one() {
     _app_restart_reap_pid "$1" "${_arr_map_name}" "${done_pid}"
 }
 
-_app_restart_batch() {
+app_restart_batch() {
     (($# > 0)) || return 0
     local max_jobs="${GCM_APP_RESTART_CONCURRENCY:-4}"
     if [[ ! "${max_jobs}" =~ ^[1-9][0-9]*$ ]]; then
@@ -164,10 +164,10 @@ _app_restart_batch() {
     gcm_disarm_trap "${batch_trap}"
 }
 
-_app_reconcile_active() {
+app_reconcile_active() {
     local out_var="${1:-}"
     local -a app_files=()
-    _app_list_state_files app_files
+    app_list_state_files app_files
     ((${#app_files[@]} > 0)) || return 0
 
     local jq_filter
@@ -176,12 +176,12 @@ _app_reconcile_active() {
     jq_filter+=' ((.awg_s4 // 0) | tostring), (.config_hash // "")]'
     jq_filter+=' | join("|")'
     local -a app_records=()
-    _app_load_run_records app_records "${jq_filter}" "${app_files[@]}"
+    app_load_run_records app_records "${jq_filter}" "${app_files[@]}"
     ((${#app_records[@]} > 0)) || return 0
 
     local p2p_mtu="" want_proto="${WS_PROTOCOL:-wireguard}" want_hash=""
     want_hash="$(config_awg_fingerprint)"
-    _wg_host_links_snapshot
+    wg_host_links_snapshot
     p2p_mtu="${_GCM_HOST_LINK_MTU[${GCM_IF_P2P}]:-}"
     local p2p_fwd_checked=0
     local -a to_restart=()
@@ -201,11 +201,11 @@ _app_reconcile_active() {
             local fwd_val=""
             [[ -r "${fwd_proc}" ]] && fwd_val="$(<"${fwd_proc}")"
             if [[ "${fwd_val}" != "1" ]]; then
-                _run_sysctl -w "net.ipv4.conf.${GCM_IF_P2P}.forwarding=1" \
+                run_sysctl -w "net.ipv4.conf.${GCM_IF_P2P}.forwarding=1" \
                     >/dev/null 2>&1 || true
             fi
         fi
-        _wg_link_kind_mtu ws-pf "${ns}" live_kind cur_mtu
+        wg_link_kind_mtu ws-pf "${ns}" live_kind cur_mtu
         if [[ -z "${live_kind}" || "${live_kind}" != "${want_proto}" ||
             (-n "${prev_hash}" && "${prev_hash}" != "${want_hash}") ]] ||
             wg_has_stale_handshake "${HANDSHAKE_STALE_SEC:-180}" \
@@ -217,37 +217,37 @@ _app_reconcile_active() {
         fi
         ep_ip="${ep%:*}"
         if is_valid_ipv4 "${ep_ip}" && [[ "${slot}" =~ ^[0-9]+$ ]]; then
-            _app_fwmark "${slot}" app_mark
+            app_fwmark "${slot}" app_mark
             local wan_mtu=""
             wg_compute_outer_mtu "${ep_ip}" "${app_mark}" "${awg_s4}" wan_mtu
             if [[ -n "${cur_mtu}" && "${cur_mtu}" != "${wan_mtu}" ]]; then
-                _ns_ip "${ns}" link set ws-pf mtu "${wan_mtu}" \
+                ns_ip "${ns}" link set ws-pf mtu "${wan_mtu}" \
                     2>/dev/null || true
             fi
         fi
         if [[ -n "${p2p_mtu}" ]]; then
             local cur_vp="${_GCM_HOST_LINK_MTU[${vp_if}]:-}"
             if [[ -n "${cur_vp}" && "${cur_vp}" != "${p2p_mtu}" ]]; then
-                _run_ip link set "${vp_if}" mtu "${p2p_mtu}" 2>/dev/null || true
-                _ns_ip "${ns}" link set vp-host mtu "${p2p_mtu}" \
+                run_ip link set "${vp_if}" mtu "${p2p_mtu}" 2>/dev/null || true
+                ns_ip "${ns}" link set vp-host mtu "${p2p_mtu}" \
                     2>/dev/null || true
             fi
         fi
     done
-    _wg_host_links_clear
+    wg_host_links_clear
     if [[ -n "${out_var}" ]]; then
         if ((${#to_restart[@]} > 0)); then
             local -n _ara_out="${out_var}"
             _ara_out+=("${to_restart[@]}")
         fi
     elif ((${#to_restart[@]} > 0)); then
-        _app_restart_batch "${to_restart[@]}"
+        app_restart_batch "${to_restart[@]}"
     fi
 }
 
 _app_status() {
     local -a state_files=()
-    _app_list_state_files state_files
+    app_list_state_files state_files
     if ((${#state_files[@]} == 0)); then
         printf 'No active app namespaces.\n'
         return 0
@@ -259,7 +259,7 @@ _app_status() {
     jq_ns_filter+=' error("delimiter") else join("|") end'
 
     local -a ns_records=()
-    _app_load_run_records ns_records "${jq_ns_filter}" "${state_files[@]}"
+    app_load_run_records ns_records "${jq_ns_filter}" "${state_files[@]}"
     if ((${#ns_records[@]} == 0)); then
         printf 'No active app namespaces.\n'
         return 0
@@ -280,9 +280,9 @@ _app_status() {
             prev_src="${src}"
         fi
         if [[ -n "${ns}" ]]; then
-            _wg_link_kind_mtu ws-pf "${ns}" kind mtu
+            wg_link_kind_mtu ws-pf "${ns}" kind mtu
             IFS=$'\t' read -r _ hs_ts \
-                < <(_wg_latest_handshakes ws-pf "${ns}" "${kind}") || true
+                < <(wg_latest_handshakes ws-pf "${ns}" "${kind}") || true
             if [[ "${hs_ts}" =~ ^[0-9]+$ ]] && ((10#${hs_ts} > 0)); then
                 hs_age="$((now_s - 10#${hs_ts}))"
             fi
@@ -338,17 +338,17 @@ gcm_cmd_app() {
         (($# == 1)) || die "Usage: gcm app down <name>"
         local apps_lock=""
         gcm_apps_lock_path apps_lock
-        with_flock "${apps_lock}" _app_down "$1"
+        with_flock "${apps_lock}" app_down "$1"
         ;;
     login)
         (($# >= 1)) || die \
             "Usage: gcm app login <name>" \
             "[-f|--force-init] [-u|--username <user>]"
-        _app_login "$@"
+        app_login "$@"
         ;;
     logout)
         (($# >= 1)) || die "Usage: gcm app logout <name> [-p|--purge-keys]"
-        _app_logout "$@"
+        app_logout "$@"
         ;;
     status)
         if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ||
@@ -366,7 +366,7 @@ gcm_cmd_app() {
             return 0
         fi
         (($# == 1)) || die "Usage: gcm app up <name>"
-        _app_up "$1"
+        app_up "$1"
         ;;
     -h | --help | help) _app_usage ;;
     *) die "Unknown app action '${action}'. Run 'gcm app --help'." ;;

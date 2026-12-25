@@ -95,13 +95,13 @@ test_init_sandbox
     _assert_eq "0" "${APP_ALLOW_P2P}" \
         "config_load_app map preserves global allow_p2p"
 
-    # 6c) _configure_ws_inet_dev and _configure_ws_p2p_dev emit zero stdout.
+    # 6c) configure_ws_inet_dev and _configure_ws_p2p_dev emit zero stdout.
     config_set_defaults
-    _apply_outer_wg_link() { return 0; }
-    _wg_link_exists() { return 1; }
-    _run_ip() { return 0; }
-    _run_wg() { return 0; }
-    _ns_ip() { return 0; }
+    apply_outer_wg_link() { return 0; }
+    wg_link_exists() { return 1; }
+    run_ip() { return 0; }
+    run_wg() { return 0; }
+    ns_ip() { return 0; }
     nsenter() { return 0; }
     wg_compute_outer_mtu() { printf '1420\n'; }
     cfg_t="${tmp_dir}/t_cfg"
@@ -125,9 +125,9 @@ test_init_sandbox
 
     declare -A inet_res=()
     out_file="${tmp_dir}/inet.stdout"
-    _configure_ws_inet_dev inet_res "${cfg_t}" "${node_f}" "${init_f}" \
+    configure_ws_inet_dev inet_res "${cfg_t}" "${node_f}" "${init_f}" \
         >"${out_file}"
-    _assert_eq "" "$(<"${out_file}")" "_configure_ws_inet_dev emits zero stdout"
+    _assert_eq "" "$(<"${out_file}")" "configure_ws_inet_dev emits zero stdout"
     _assert_eq "198.51.100.10" "${inet_res[ep_ip]}" "inet_res ep_ip"
     _assert_eq "443" "${inet_res[ep_port]}" "inet_res ep_port"
     _assert_eq "10.255.255.1" "${inet_res[dns]}" "inet_res dns"
@@ -145,8 +145,8 @@ test_init_sandbox
         exit 1
     fi
 
-    # 6d) _recover_begin uses nameref request map and outputs api_ips via ref.
-    _wg_link_kind() { printf 'wireguard\n'; }
+    # 6d) recover_begin uses nameref request map and outputs api_ips via ref.
+    wg_link_kind() { printf 'wireguard\n'; }
     fw_cached_api_ips() { printf '198.51.100.1\n198.51.100.2\n'; }
     rules_suspend_catchall() { return 0; }
     dns_revert() { return 0; }
@@ -164,19 +164,19 @@ test_init_sandbox
         [prev_wgp2p]="198.19.240.1/24"
     )
     declare -a api_ips_out=()
-    _recover_begin api_ips_out "${tmp_dir}/st" rec_req
+    recover_begin api_ips_out "${tmp_dir}/st" rec_req
     _assert_eq "2" "${#api_ips_out[@]}" \
-        "_recover_begin populates api_ips_out array"
+        "recover_begin populates api_ips_out array"
     _assert_eq "198.51.100.1" "${api_ips_out[0]}" \
-        "_recover_begin first api_ip"
+        "recover_begin first api_ip"
     _assert_eq "198.51.100.9" "${_GCM_RECOVER_CTX[prev_ep]}" \
-        "_recover_begin stores prev_ep in context"
+        "recover_begin stores prev_ep in context"
     _assert_eq "1" "${_GCM_RECOVER_CTX[has_wgp2p]}" \
-        "_recover_begin stores has_wgp2p in context"
-    _recover_end
+        "recover_begin stores has_wgp2p in context"
+    recover_end
 )
 
-# === Test 7: _reconcile_delta_p2p_and_apps, _reconcile_persist_state, ===
+# === Test 7: _reconcile_delta_p2p_and_apps, reconcile_persist_state, ===
 # ===         and unified _p2p_sync_endpoint ===
 (
     # shellcheck source=../lib/common.sh
@@ -204,24 +204,24 @@ test_init_sandbox
     find_peers_json() { printf '%s/peers.json\n' "${tmp_dir}"; }
     config_load_p2p() { printf 'load_p2p|%s\n' "$1" >>"${trace_log}"; }
     _mock_reinit=0
-    _reconcile_delta_sync_wg_p2p() {
+    reconcile_delta_sync_wg_p2p() {
         printf 'sync_wg|%s|%s\n' "$1" "$6" >>"${trace_log}"
         printf -v "$7" '%s' "${_mock_reinit}"
     }
-    _reconcile_init_p2p_only() {
+    reconcile_init_p2p_only() {
         printf 'init_p2p_only|%s\n' "$1" >>"${trace_log}"
     }
-    _reconcile_init_impl() {
+    reconcile_init_impl() {
         printf 'init_impl\n' >>"${trace_log}"
     }
     fw_sync_dns_guard() { printf 'dns_guard|%s\n' "$1" >>"${trace_log}"; }
     dns_apply() {
         printf 'dns_apply|%s|%s|%s\n' "$1" "$2" "$3" >>"${trace_log}"
     }
-    _app_reconcile_active() {
+    app_reconcile_active() {
         printf 'app_reconcile|%s\n' "${1:-}" >>"${trace_log}"
     }
-    _app_sync_root_nft() { printf 'app_nft|%s\n' "$1" >>"${trace_log}"; }
+    app_sync_root_nft() { printf 'app_nft|%s\n' "$1" >>"${trace_log}"; }
 
     # 7a) direct_wan normal + reinit
     : >"${trace_log}"
@@ -240,7 +240,7 @@ test_init_sandbox
     _reconcile_delta_p2p_and_apps "ws_p2p_only" "${cfg_dir}" "${state_dir}" \
         "r_apps" "p_sync" 0
     _assert_eq "1" "$(grep -c "^init_p2p_only|${cfg_dir}$" "${trace_log}")" \
-        "delta tail ws_p2p_only reinit calls _reconcile_init_p2p_only"
+        "delta tail ws_p2p_only reinit calls reconcile_init_p2p_only"
     _assert_eq "0" "$(grep -c '^app_reconcile|' "${trace_log}")" \
         "delta tail stops on reinit"
 
@@ -261,9 +261,9 @@ test_init_sandbox
     _reconcile_delta_p2p_and_apps "full_tunnel" "${cfg_dir}" "${state_dir}" \
         "r_apps" "p_sync" 0 0 "10.255.255.1"
     _assert_eq "1" "$(grep -c '^init_impl$' "${trace_log}")" \
-        "delta tail full_tunnel reinit calls _reconcile_init_impl"
+        "delta tail full_tunnel reinit calls reconcile_init_impl"
 
-    # 7c) _reconcile_persist_state writes/removes awg_active.json & tunnels.json
+    # 7c) reconcile_persist_state writes/removes awg_active.json & tunnels.json
     export WS_PROTOCOL="amneziawg"
     awg_src="${tmp_dir}/awg.json"
     printf '{"preset":"P1","jc":3,"jmin":40,"jmax":70,"s4":32}\n' >"${awg_src}"
@@ -281,8 +281,8 @@ test_init_sandbox
         [outer_mtu]="1388"
         [peer_key]="k1"
     )
-    inet_json="$(_build_ws_inet_json "${node_f}" inet_dev_t)"
-    _reconcile_persist_state "${state_dir}" "full_tunnel" "hash123" \
+    inet_json="$(build_ws_inet_json "${node_f}" inet_dev_t)"
+    reconcile_persist_state "${state_dir}" "full_tunnel" "hash123" \
         "${awg_src}" "${inet_json}" "null" "198.51.100.5" "198.51.100.6"
     _assert_eq "1" \
         "$([[ -r "${state_dir}/awg_active.json" ]] && echo 1 || echo 0)" \
@@ -294,7 +294,7 @@ test_init_sandbox
         "persist_state writes full_tunnel tunnels.json schema"
 
     export WS_PROTOCOL="wireguard"
-    _reconcile_persist_state "${state_dir}" "direct_wan" "hash456" \
+    reconcile_persist_state "${state_dir}" "direct_wan" "hash456" \
         "" "null" "null"
     _assert_eq "0" \
         "$([[ -e "${state_dir}/awg_active.json" ]] && echo 1 || echo 0)" \
@@ -315,7 +315,7 @@ test_init_sandbox
         # shellcheck disable=SC2034
         P2P_DEVICE_ID="dev-1"
     }
-    _wg_link_exists() { return 0; }
+    wg_link_exists() { return 0; }
     p2p_ensure_direct_port() { printf '51820\n'; }
     gcm_runtime_mode() { printf 'direct_wan\n'; }
     pub_calls=0
@@ -341,7 +341,7 @@ test_init_sandbox
         "$([[ -e "${state_dir}/p2p_endpoint" ]] && echo 1 || echo 0)" \
         "epf port=0 clears ep_cache"
 
-    # 7e) _reconcile_state_load & _reconcile_state_parse_json (NUL-delimited)
+    # 7e) reconcile_state_load & _reconcile_state_parse_json (NUL-delimited)
     declare -A st_map=()
     st_json='{"schema_version":1,"p2p_mode":"full_tunnel",'
     st_json+='"config_hash":"h|1","awg":{"s4":16},'
@@ -350,7 +350,7 @@ test_init_sandbox
     st_json+='"mtu":1404},"ws_p2p":{"endpoint_ip":"198.51.100.2",'
     st_json+='"hashed_v4":"100.65.0.0/16"}}'
     tunnels_state_write "${state_dir}" "${st_json}"
-    _reconcile_state_load st_map "${state_dir}"
+    reconcile_state_load st_map "${state_dir}"
     _assert_eq "full_tunnel" "${st_map[p2p_mode]}" "state_load p2p_mode"
     _assert_eq "h|1" "${st_map[config_hash]}" "state_load preserves pipe char"
     _assert_eq "pk|1" "${st_map[ws_inet_wg_pubkey]}" \

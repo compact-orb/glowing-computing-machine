@@ -24,7 +24,7 @@ if [[ -z "${_GCM_CONFIG_LOADED:-}" ]]; then
     source "${GCM_LIB_DIR}/config.sh"
 fi
 
-_p2p_read_secret_file() {
+p2p_read_secret_file() {
     local _pr_path="${1:?missing secret file path}"
     local _pr_out="${2:?missing outvar}"
     [[ -r "${_pr_path}" ]] ||
@@ -39,7 +39,7 @@ _p2p_read_secret_file() {
     printf -v "${_pr_out}" '%s' "${_pr_val}"
 }
 
-_p2p_parse_http_code() {
+p2p_parse_http_code() {
     local _ph_file="${1:?missing header file}"
     local _ph_out="${2:?missing outvar}"
     local _ph_code=0 _ph_line=""
@@ -61,7 +61,7 @@ _p2p_parse_http_code() {
     printf -v "${_ph_out}" '%s' "${_ph_code}"
 }
 
-_p2p_parse_req_id() {
+p2p_parse_req_id() {
     local _pq_file="${1:?missing header file}"
     local _pq_fb="${2:-}"
     local _pq_out="${3:?missing outvar}"
@@ -133,7 +133,7 @@ readonly _P2P_JQ_VALIDATE_SNAPSHOT="${_GCM_JQ_VALIDATE_DEFS}"'
     tojson
 '
 
-_p2p_validate_and_filter_snapshot() {
+p2p_validate_and_filter_snapshot() {
     local raw_json="${1:?missing raw json}"
     local own_pub="${2:-}"
     local p2p_subnet="${3:?missing p2p subnet}"
@@ -173,7 +173,7 @@ _p2p_write_sync_state() {
     write_file_atomic "${run_dir}/state.json" "0644" "${state_json}"
 }
 
-_p2p_seed_sync_dirs() {
+p2p_seed_sync_dirs() {
     local snap_json="${1:?missing snapshot json}"
     local revision="${2:?missing revision}"
     local state_dir="${GCM_SYNC_STATE_DIR:-/var/lib/gcm-sync}"
@@ -230,15 +230,15 @@ _p2p_sync_load_config() {
     _p2p_resolve_sync_cred "wg_p2p_pub" "${_lc_cfg_dir}/wg_p2p.pub" _lc_pub_p
 
     local _lc_ctrl_sec _lc_bearer _lc_pub
-    _p2p_read_secret_file "${_lc_ctrl_p}" _lc_ctrl_sec
-    _p2p_read_secret_file "${_lc_tok_p}" _lc_bearer
+    p2p_read_secret_file "${_lc_ctrl_p}" _lc_ctrl_sec
+    p2p_read_secret_file "${_lc_tok_p}" _lc_bearer
     _lc_pub="$(<"${_lc_pub_p}")"
     _lc_pub="${_lc_pub//[$'\r\n ']/}"
     is_valid_b64_key "${_lc_pub}" || die "Invalid wg_p2p_pub credential."
 
     config_set_defaults
     parse_env_allowlist "${_lc_cfg_p}" "${_GCM_CONFIG_KEYS_RE}"
-    _validate_p2p_subnet "${P2P_SUBNET}" ||
+    validate_p2p_subnet "${P2P_SUBNET}" ||
         die "Invalid P2P_SUBNET in config.env: ${P2P_SUBNET}"
 
     CONTROL_URL=""
@@ -270,7 +270,7 @@ _p2p_sync_bootstrap_cache() {
     if [[ -r "${_bc_state_dir}/peers.json" ]]; then
         local _bc_cached
         _bc_cached="$(<"${_bc_state_dir}/peers.json")"
-        if _p2p_validate_and_filter_snapshot "${_bc_cached}" "${_bc_own_pub}" \
+        if p2p_validate_and_filter_snapshot "${_bc_cached}" "${_bc_own_pub}" \
             "${_bc_subnet}" >/dev/null 2>&1; then
             write_file_atomic "${_bc_run_dir}/peers.json" "0644" \
                 "${_bc_cached}"$'\n'
@@ -318,7 +318,7 @@ _p2p_sync_apply_snapshot() {
 
     local _as_clean
     if _as_clean="$(
-        _p2p_validate_and_filter_snapshot "${_as_data}" \
+        p2p_validate_and_filter_snapshot "${_as_data}" \
             "${_as_pub}" "${_as_subnet}"
     )"; then
         local _as_new_rev
@@ -329,7 +329,7 @@ _p2p_sync_apply_snapshot() {
             _as_last_rev="${_as_new_rev}"
             GCM_SYNC_STATE_DIR="${_as_state_dir}" \
                 GCM_SYNC_RUN_DIR="${_as_run_dir}" \
-                _p2p_seed_sync_dirs "${_as_clean}" "${_as_new_rev}"
+                p2p_seed_sync_dirs "${_as_clean}" "${_as_new_rev}"
             _p2p_write_sync_state "${_as_run_dir}" "${_as_new_rev}" \
                 "ok" 200 "${_as_req_id}"
             _as_delay_sec=2
@@ -500,7 +500,7 @@ _p2p_sync_consume_stream() {
 
     while IFS= read -r _cs_ctrl <&"${_cs_fd}"; do
         if [[ "${_cs_ctrl}" == "OK" ]]; then
-            _p2p_parse_req_id "${_cs_hdr}" "${_cs_req_id}" _cs_srv_rid
+            p2p_parse_req_id "${_cs_hdr}" "${_cs_req_id}" _cs_srv_rid
             _cs_delay_sec=2
             _p2p_write_sync_state "${_cs_run_dir}" "${_cs_last_rev}" \
                 "ok" 200 "${_cs_srv_rid}"
@@ -547,8 +547,8 @@ _p2p_sync_handle_disconnect() {
     local err_body="${6:-}"
 
     local exit_code srv_rid
-    _p2p_parse_http_code "${hdr_file}" exit_code
-    _p2p_parse_req_id "${hdr_file}" "${req_id}" srv_rid
+    p2p_parse_http_code "${hdr_file}" exit_code
+    p2p_parse_req_id "${hdr_file}" "${req_id}" srv_rid
     if [[ "${exit_code}" == "401" ]] ||
         [[ "${exit_code}" == "403" &&
             "${err_body}" == *'"device_revoked"'* ]]; then
@@ -775,7 +775,7 @@ p2p_sync_loop() {
     done
 }
 
-_p2p_cmd_sync() {
+p2p_cmd_sync() {
     cli_reset
     cli_set_help "Usage: gcm p2p sync [options]"
     cli_parse "$@"

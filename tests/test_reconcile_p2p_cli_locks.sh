@@ -72,8 +72,8 @@ bash -c '
     require_root() { return 0; }
     require_commands() { return 0; }
     find_peers_json() { return 0; }
-    _wg_link_exists() { [[ "$1" == "wg-p2p" ]]; }
-    _run_ip() {
+    wg_link_exists() { [[ "$1" == "wg-p2p" ]]; }
+    run_ip() {
         if [[ "${1:-}" == "-o" && "${2:-}" == "-4" &&
             "${3:-}" == "addr" && "${4:-}" == "show" &&
             "${5:-}" == "dev" && "${6:-}" == "wg-p2p" ]]; then
@@ -83,9 +83,9 @@ bash -c '
     }
     wg_compute_direct_wan_mtu() { printf "1420\n"; }
     wg_apply_peers() { return 0; }
-    _wg_get_iface_mtu() { printf -v "$3" "%s" "1420"; }
+    wg_get_iface_mtu() { printf -v "$3" "%s" "1420"; }
     dns_apply() { return 0; }
-    _app_reconcile_active() { return 0; }
+    app_reconcile_active() { return 0; }
     p2p_publish_endpoint() {
         printf "delta_entered\n" >"${ent_f}"
         sleep 0.6 &
@@ -120,8 +120,8 @@ bash -c '
     require_root() { return 0; }
     require_commands() { return 0; }
     find_peers_json() { return 0; }
-    _wg_link_exists() { [[ "$1" == "wg-p2p" ]]; }
-    _run_wg() { return 0; }
+    wg_link_exists() { [[ "$1" == "wg-p2p" ]]; }
+    run_wg() { return 0; }
     p2p_pick_random_port() { printf "42222\n"; }
     p2p_publish_endpoint() {
         printf "rot_entered\n" >"${ent_f}"
@@ -131,13 +131,13 @@ bash -c '
         printf -v "$5" "%s" "203.0.113.50"
         return 0
     }
-    _orig_deferred="$(declare -f _p2p_sync_endpoint_deferred)"
+    _orig_deferred="$(declare -f p2p_sync_endpoint_deferred)"
     eval "_real_${_orig_deferred}"
-    _p2p_sync_endpoint_deferred() {
+    p2p_sync_endpoint_deferred() {
         if [[ -e "${GCM_STATE_DIR}/p2p_endpoint.refresh" ]]; then
             printf "marked\n" >"${mk_chk}"
         fi
-        _real__p2p_sync_endpoint_deferred "$@"
+        _real_p2p_sync_endpoint_deferred "$@"
     }
     gcm_cmd_p2p rotate-port
 ' _ "${REPO_ROOT}" "${rp_cfg}" "${rp_st}" "${rp_run}" "${rp_rec_l}" \
@@ -213,7 +213,7 @@ bash -c '
     require_root() { return 0; }
     require_commands() { return 0; }
     find_peers_json() { printf "%s/peers.json\n" "${GCM_RUN_DIR}"; }
-    _wg_link_exists() { [[ "$1" == "wg-p2p" ]]; }
+    wg_link_exists() { [[ "$1" == "wg-p2p" ]]; }
     fw_resolve_api_ips() { printf "203.0.113.10\n"; }
     ws_myip() {
         printf "ref_entered\n" >"${ent_f}"
@@ -270,20 +270,20 @@ _run_mocked_reconcile_mode() {
         require_root() { return 0; }
         require_commands() { return 0; }
         dns_require_resolved() { return 0; }
-        _recover_begin() { return 0; }
-        _recover_end() { return 0; }
+        recover_begin() { return 0; }
+        recover_end() { return 0; }
         fw_apply_ruleset() { return 0; }
         rules_install() { return 0; }
         dns_apply() { return 0; }
         wg_wait_handshake_or_die() { return 0; }
-        _reconcile_persist_state() { return 0; }
-        _build_ws_inet_json() { printf "{}\n"; }
-        _reconcile_check_p2p_collision() { return 0; }
-        _setup_wg_p2p_overlay() { return 0; }
+        reconcile_persist_state() { return 0; }
+        build_ws_inet_json() { printf "{}\n"; }
+        reconcile_check_p2p_collision() { return 0; }
+        setup_wg_p2p_overlay() { return 0; }
         wg_compute_inner_mtu() { printf "1340\n"; }
-        _wg_get_iface_mtu() { printf -v "$3" "%s" "1340"; }
-        _run_ip() { return 0; }
-        _wg_link_exists() { return 0; }
+        wg_get_iface_mtu() { printf -v "$3" "%s" "1340"; }
+        run_ip() { return 0; }
+        wg_link_exists() { return 0; }
         find_peers_json() { printf "%s/peers.json\n" "${GCM_RUN_DIR}"; }
         _reconcile_provision_ws_inet() {
             local -n _dev_out="$1"
@@ -305,13 +305,13 @@ _run_mocked_reconcile_mode() {
             printf "pub:%s:%s\n" "$2" "$3" >>"${pub_log}"
             return 0
         }
-        _orig_deferred="$(declare -f _p2p_sync_endpoint_deferred)"
+        _orig_deferred="$(declare -f p2p_sync_endpoint_deferred)"
         eval "_real_${_orig_deferred}"
-        _p2p_sync_endpoint_deferred() {
+        p2p_sync_endpoint_deferred() {
             if [[ -e "${GCM_STATE_DIR}/p2p_endpoint.refresh" ]]; then
                 printf "marked\n" >"${mk_chk}"
             fi
-            _real__p2p_sync_endpoint_deferred "$@"
+            _real_p2p_sync_endpoint_deferred "$@"
         }
         gcm_cmd_reconcile "${mode_flag}"
     ' _ "${REPO_ROOT}" "${mode_flag}" "${cfg_d}" "${st_d}" "${run_d}" \
@@ -439,11 +439,11 @@ bash -c '
     source "${repo}/lib/p2p_control.sh"
     require_root() { return 0; }
     require_commands() { return 0; }
-    _wg_link_exists() { return 1; }
-    _run_ip() { return 0; }
-    _del_rules_for_prefs() { return 0; }
+    wg_link_exists() { return 1; }
+    run_ip() { return 0; }
+    del_rules_for_prefs() { return 0; }
     dns_revert() { return 0; }
-    _p2p_unregister_remote() {
+    p2p_unregister_remote() {
         printf "unreg_remote\n" >>"${ord_f}"
         return 0
     }
@@ -457,7 +457,7 @@ _assert_eq $'sync_start\nsync_end\nunreg_remote' "$(<"${un_ord}")" \
     die "unregister left p2p_endpoint or p2p_endpoint.refresh behind"
 printf 'PASS: unregister drains GCM_P2P_SYNC_LOCK and cleans refresh marker.\n'
 
-# 23. _reconcile_queue_p2p_sync direct fallback uses GCM_P2P_SYNC_LOCK.
+# 23. reconcile_queue_p2p_sync direct fallback uses GCM_P2P_SYNC_LOCK.
 fb_cfg="${tmp_dir}/fb_cfg"
 fb_st="${tmp_dir}/fb_st"
 fb_run="${tmp_dir}/fb_run"
@@ -499,21 +499,21 @@ bash -c '
     source "${repo}/lib/config.sh"
     source "${repo}/lib/p2p_endpoint.sh"
     config_load "${GCM_CONFIG_DIR}"
-    _wg_link_exists() { return 0; }
+    wg_link_exists() { return 0; }
     fw_resolve_api_ips() { printf "203.0.113.10\n"; }
     ws_myip() { printf "198.51.100.99\n"; }
     p2p_publish_endpoint() {
         printf "fb_pub\n" >>"${ord_f}"
         return 0
     }
-    _reconcile_queue_p2p_sync "" "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
+    reconcile_queue_p2p_sync "" "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
         "${GCM_RUN_DIR}/peers.json" 1
 ' _ "${REPO_ROOT}" "${fb_cfg}" "${fb_st}" "${fb_run}" "${fb_sync_l}" \
     "${fb_ord}" >/dev/null 2>&1
 wait "${p_fb_hold}"
 _assert_eq $'hold_start\nhold_end\nfb_pub' "$(<"${fb_ord}")" \
-    "_reconcile_queue_p2p_sync fallback waited on GCM_P2P_SYNC_LOCK"
-printf 'PASS: _reconcile_queue_p2p_sync fallback serializes on sync lock.\n'
+    "reconcile_queue_p2p_sync fallback waited on GCM_P2P_SYNC_LOCK"
+printf 'PASS: reconcile_queue_p2p_sync fallback serializes on sync lock.\n'
 
 # 24. Lock and runtime path defaults derive from GCM_RUN_DIR across modules
 #     when individual override env vars are unset.
@@ -543,17 +543,17 @@ env -u GCM_RECONCILE_LOCK -u GCM_APPS_LOCK -u GCM_P2P_SYNC_LOCK \
     [[ "${GCM_APPS_RUN_DIR}" == "${GCM_RUN_DIR}/apps" ]]
     [[ "${GCM_UNBOUND_CONF}" == "${GCM_RUN_DIR}/unbound.conf" ]]
     config_load "${GCM_CONFIG_DIR}"
-    _reconcile_delta_sync_wg_p2p() {
+    reconcile_delta_sync_wg_p2p() {
         local -n _r="$7"
         _r=0
     }
     fw_sync_dns_guard() { return 0; }
     dns_apply() { return 0; }
-    _app_reconcile_active() { return 0; }
-    _app_sync_root_nft() {
+    app_reconcile_active() { return 0; }
+    app_sync_root_nft() {
         printf "sync_nft\n" >>"${lock_log}"
     }
-    _wg_link_exists() { return 0; }
+    wg_link_exists() { return 0; }
     fw_resolve_api_ips() { printf "203.0.113.10\n"; }
     ws_myip() { printf "198.51.100.77\n"; }
     p2p_publish_endpoint() { return 0; }
@@ -564,7 +564,7 @@ env -u GCM_RECONCILE_LOCK -u GCM_APPS_LOCK -u GCM_P2P_SYNC_LOCK \
     # reconciler.sh + p2p_endpoint.sh
     _reconcile_delta_p2p_and_apps "full_tunnel" "${GCM_CONFIG_DIR}" \
         "${GCM_STATE_DIR}" "" "" 0 0 ""
-    _reconcile_queue_p2p_sync "" "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
+    reconcile_queue_p2p_sync "" "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
         "${GCM_RUN_DIR}/peers.json" 1
 
     # p2p_lifecycle.sh: _p2p_sync_apps_root_nft + unregister + rotate-port
@@ -585,8 +585,8 @@ env -u GCM_RECONCILE_LOCK -u GCM_APPS_LOCK -u GCM_P2P_SYNC_LOCK \
     _p2p_cmd_rotate_port
 
     # apps_ops.sh + apps_lifecycle.sh (re-entrant _app_teardown_ns)
-    _run_ip() { return 0; }
-    _ns_exists() { return 1; }
+    run_ip() { return 0; }
+    ns_exists() { return 1; }
     printf "{\"name\":\"demo\"}\n" >"${GCM_RUN_DIR}/apps/demo.pending"
     gcm_cmd_app down demo
     [[ ! -e "${GCM_RUN_DIR}/apps/demo.pending" ]]
@@ -620,14 +620,14 @@ env -u GCM_RECONCILE_LOCK -u GCM_APPS_LOCK -u GCM_P2P_SYNC_LOCK \
     ws_login_interactive() {
         [[ "$5" == "${GCM_RUN_DIR}/reconcile.lock" ]]
     }
-    _ws_logout_revoke_remote() { return 0; }
+    ws_logout_revoke_remote() { return 0; }
     ws_cmd_login "usage" "desc" "${cfg_d}" "${st_d}" "${st_d}" "none"
     ws_cmd_logout "usage" "desc" "${cfg_d}" "${st_d}"
 ' _ "${REPO_ROOT}" "${rd_ws_run}" "${rd_ws_cfg}" "${rd_ws_st}" >/dev/null 2>&1
 [[ -e "${rd_ws_run}/reconcile.lock" ]] ||
     die "ws_cmd_logout did not lock reconcile.lock under GCM_RUN_DIR"
 
-# Verify concurrent _app_up and _reconcile_delta_p2p_and_apps serialize on
+# Verify concurrent app_up and _reconcile_delta_p2p_and_apps serialize on
 # ${GCM_RUN_DIR}/apps.lock when only GCM_RUN_DIR is set.
 rd_ser_run="${tmp_dir}/rd_ser_run"
 rd_ser_ord="${tmp_dir}/rd_ser.ord"
@@ -675,11 +675,11 @@ env -u GCM_RECONCILE_LOCK -u GCM_APPS_LOCK -u GCM_P2P_SYNC_LOCK \
     source "${repo}/lib/config.sh"
     source "${repo}/lib/reconciler.sh"
     config_load "${GCM_CONFIG_DIR}"
-    _reconcile_delta_sync_wg_p2p() {
+    reconcile_delta_sync_wg_p2p() {
         local -n _r="$7"
         _r=0
     }
-    _app_reconcile_active() { printf "delta_apps\n" >>"${ord}"; }
+    app_reconcile_active() { printf "delta_apps\n" >>"${ord}"; }
     _reconcile_delta_p2p_and_apps "ws_p2p_only" "${GCM_CONFIG_DIR}" \
         "${GCM_STATE_DIR}" "" "" 0 0 ""
 ' _ "${REPO_ROOT}" "${rd_cfg}" "${rd_st}" "${rd_ser_run}" "${rd_ser_ord}" \
@@ -742,7 +742,7 @@ bash -c '
     source "${repo}/lib/p2p_control.sh"
     create_directory "${GCM_SYNC_STATE_DIR}" "${GCM_SYNC_RUN_DIR}"
     systemctl() { return 1; }
-    _wg_link_exists() { [[ "$1" == "wg-p2p" ]]; }
+    wg_link_exists() { [[ "$1" == "wg-p2p" ]]; }
     stage_wg_keypair() {
         printf "new-priv-key\n" >"$3/wg_p2p.key"
         printf "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n" \
@@ -750,7 +750,7 @@ bash -c '
         printf -v "$5" "%s" \
             "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
     }
-    _p2p_post_json() {
+    p2p_post_json() {
         local -n _res="$1"
         local _body
         _body="{\"assigned_ip\":\"198.18.0.21\",\"bearer_token\":\"tok-new\","
@@ -801,7 +801,7 @@ bash -c '
     source "${repo}/lib/common.sh"
     source "${repo}/lib/p2p_lifecycle.sh"
     systemctl() { return 1; }
-    _wg_link_exists() { return 1; }
+    wg_link_exists() { return 1; }
     stg="" stg_t=""
     gcm_mktemp_dir stg stg_t
     printf "k\n" >"${stg}/wg_p2p.key"
@@ -852,7 +852,7 @@ bash -c '
     source "${repo}/lib/config.sh"
     source "${repo}/lib/p2p_endpoint.sh"
     config_load "${GCM_CONFIG_DIR}"
-    _wg_link_exists() { [[ "$1" == "wg-p2p" ]]; }
+    wg_link_exists() { [[ "$1" == "wg-p2p" ]]; }
     p2p_publish_endpoint() {
         printf "sync_old_start\n" >>"${ord_f}"
         printf "1\n" >"${ent_f}"
@@ -863,7 +863,7 @@ bash -c '
         printf "sync_old_end\n" >>"${ord_f}"
         return 0
     }
-    _p2p_sync_endpoint_deferred "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" "" 0
+    p2p_sync_endpoint_deferred "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" "" 0
 ' _ "${REPO_ROOT}" "${rs_cfg}" "${rs_st}" "${rs_run}" "${rs_sync_l}" \
     "${rs_sync_ent}" "${rs_ord}" "${rs_pub_log}" >/dev/null 2>&1 &
 p_rs_sync="$!"
@@ -889,7 +889,7 @@ bash -c '
     source "${repo}/lib/p2p_control.sh"
     create_directory "${GCM_SYNC_STATE_DIR}" "${GCM_SYNC_RUN_DIR}"
     systemctl() { return 1; }
-    _wg_link_exists() { [[ "$1" == "wg-p2p" ]]; }
+    wg_link_exists() { [[ "$1" == "wg-p2p" ]]; }
     stage_wg_keypair() {
         printf "new-priv-key\n" >"$3/wg_p2p.key"
         printf "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n" \
@@ -897,7 +897,7 @@ bash -c '
         printf -v "$5" "%s" \
             "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
     }
-    _p2p_post_json() {
+    p2p_post_json() {
         local -n _res="$1"
         local _body
         _body="{\"assigned_ip\":\"198.18.0.21\","
@@ -946,8 +946,8 @@ bash -c '
     require_root() { return 0; }
     require_commands() { return 0; }
     find_peers_json() { return 0; }
-    _wg_link_exists() { [[ "$1" == "wg-p2p" ]]; }
-    _run_ip() {
+    wg_link_exists() { [[ "$1" == "wg-p2p" ]]; }
+    run_ip() {
         if [[ "${1:-}" == "-o" && "${2:-}" == "-4" &&
             "${3:-}" == "addr" && "${4:-}" == "show" &&
             "${5:-}" == "dev" && "${6:-}" == "wg-p2p" ]]; then
@@ -957,9 +957,9 @@ bash -c '
     }
     wg_compute_direct_wan_mtu() { printf "1420\n"; }
     wg_apply_peers() { return 0; }
-    _wg_get_iface_mtu() { printf -v "$3" "%s" "1420"; }
+    wg_get_iface_mtu() { printf -v "$3" "%s" "1420"; }
     dns_apply() { return 0; }
-    _app_reconcile_active() { return 0; }
+    app_reconcile_active() { return 0; }
     p2p_publish_endpoint() {
         printf "pub:%s:%s\n" "${P2P_DEVICE_ID}" "$3" >>"${pub_log}"
         printf -v "$5" "%s" "203.0.113.50"

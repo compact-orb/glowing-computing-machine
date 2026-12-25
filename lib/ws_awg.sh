@@ -241,7 +241,7 @@ _ws_fetch_awg_params_work() {
     fi
 
     local _fa_ec
-    _fa_ec="$(_ws_extract_err_field "${_fa_raw}" \
+    _fa_ec="$(ws_extract_err_field "${_fa_raw}" \
         '.errorCode // 0' 'parse_err')"
     if [[ "${_fa_ec}" == "parse_err" ]]; then
         _ws_fa_fail "${_fa_errvar}" "invalid JSON (HTTP ${_fa_hc:-000})"
@@ -249,7 +249,7 @@ _ws_fetch_awg_params_work() {
     fi
     if [[ "${_fa_ec}" != "0" ]]; then
         local _fa_em
-        _fa_em="$(_ws_extract_err_field "${_fa_raw}" \
+        _fa_em="$(ws_extract_err_field "${_fa_raw}" \
             '.errorMessage // "error"' 'error')"
         _ws_fa_fail "${_fa_errvar}" "API error ${_fa_ec}: ${_fa_em}"
         return 1
@@ -657,7 +657,7 @@ ws_list_awg_presets() {
     fi
 
     local -A auth=()
-    _ws_load_any_auth "${cfg_dir}" auth
+    ws_load_any_auth "${cfg_dir}" auth
 
     local tmp_dir tmp_trap="" presets_f fetch_err=""
     gcm_mktemp_dir tmp_dir tmp_trap

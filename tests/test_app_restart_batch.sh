@@ -8,7 +8,7 @@ source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 tmp_dir="" stub_bin=""
 test_init_sandbox
 
-# 16. _app_restart_batch reaps immediate-exit, mixed-failure, and SIGKILLed
+# 16. app_restart_batch reaps immediate-exit, mixed-failure, and SIGKILLed
 #     workers without wait -n errors at concurrency caps 4 and 2.
 rb_err="${tmp_dir}/reap_batch.err"
 for rb_cap in 4 2; do
@@ -30,7 +30,7 @@ for rb_cap in 4 2; do
                 esac
             }
             GCM_APP_RESTART_CONCURRENCY="${cap}" \
-                _app_restart_batch fail7 ok1 fail9 ok2 killme ok3
+                app_restart_batch fail7 ok1 fail9 ok2 killme ok3
             ((${#_GCM_APP_RESTART_PIDS[@]} == 0)) || exit 91
         ' _ "${REPO_ROOT}" "${rb_cap}" >/dev/null 2>"${rb_err}"
         grep -q "Failed to restart app 'fail7' (rc=7)." "${rb_err}" ||
@@ -44,9 +44,9 @@ for rb_cap in 4 2; do
         fi
     done
 done
-printf 'PASS: _app_restart_batch reaps mixed/immediate/SIGKILL workers.\n'
+printf 'PASS: app_restart_batch reaps mixed/immediate/SIGKILL workers.\n'
 
-# 17. SIGTERM during active _app_restart_batch terminates all workers.
+# 17. SIGTERM during active app_restart_batch terminates all workers.
 rt_pids_f="${tmp_dir}/reap_term.pids"
 : >"${rt_pids_f}"
 bash -c '
@@ -62,7 +62,7 @@ bash -c '
         exec sleep 30
     }
     GCM_APP_RESTART_CONCURRENCY=3 \
-        _app_restart_batch term1 term2 term3 term4
+        app_restart_batch term1 term2 term3 term4
 ' _ "${REPO_ROOT}" "${rt_pids_f}" >/dev/null 2>&1 &
 p_rt="$!"
 
@@ -86,12 +86,12 @@ while IFS= read -r rt_wpid; do
     done
     if kill -0 "${rt_wpid}" 2>/dev/null; then
         kill -KILL "${rt_wpid}" 2>/dev/null || true
-        die "Worker PID ${rt_wpid} survived _app_restart_batch SIGTERM"
+        die "Worker PID ${rt_wpid} survived app_restart_batch SIGTERM"
     fi
 done <"${rt_pids_f}"
-printf 'PASS: SIGTERM during _app_restart_batch terminates all workers.\n'
+printf 'PASS: SIGTERM during app_restart_batch terminates all workers.\n'
 
-# 18. SIGTERM during _app_restart_batch terminates workers running a
+# 18. SIGTERM during app_restart_batch terminates workers running a
 #     synchronous foreground external sleep (no exec, no interruptible sleep)
 #     and runs outer teardown promptly with zero surviving child processes.
 fg_real_sleep="$(command -v sleep)"
@@ -130,7 +130,7 @@ PATH="${stub_bin}:${PATH}" \
         sleep 30
     }
     GCM_APP_RESTART_CONCURRENCY=3 \
-        _app_restart_batch fg1 fg2 fg3 fg4
+        app_restart_batch fg1 fg2 fg3 fg4
 ' _ "${REPO_ROOT}" "${fg_worker_pids}" "${fg_teardown_f}" >/dev/null 2>&1 &
 p_fg="$!"
 

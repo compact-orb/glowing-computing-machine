@@ -154,7 +154,7 @@ main() {
         sync)
             shift
             _load_module "p2p_sync"
-            _p2p_cmd_sync "$@"
+            p2p_cmd_sync "$@"
             ;;
         register | unregister)
             _load_module "p2p_lifecycle"

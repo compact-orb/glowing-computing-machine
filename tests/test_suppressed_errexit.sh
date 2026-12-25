@@ -74,7 +74,7 @@ _assert_contains "$(<"${wf_rb_log}")" \
     "write_file_atomic rollback warning logged"
 printf 'PASS: write_file_atomic propagates errors and cleans temp files.\n'
 
-# === 2. _app_sync_root_nft under suppressed set -e ===
+# === 2. app_sync_root_nft under suppressed set -e ===
 nft_dir="${tmp_dir}/apps_nft"
 nft_cfg="${nft_dir}/etc"
 nft_run="${nft_dir}/run"
@@ -102,8 +102,8 @@ bash -c '
     source "${repo}/lib/common.sh"
     source "${repo}/lib/apps_nft.sh"
 
-    # 2a. Failing _run_nft -f - under || true must not write fp_apps_nft
-    _run_nft() {
+    # 2a. Failing run_nft -f - under || true must not write fp_apps_nft
+    run_nft() {
         if [[ "${1:-}" == "list" ]]; then
             return 1
         fi
@@ -111,14 +111,14 @@ bash -c '
         return 1
     }
     rc=0
-    _app_sync_root_nft "${cfg}" 2>/dev/null || rc=$?
+    app_sync_root_nft "${cfg}" 2>/dev/null || rc=$?
     ((rc != 0)) || exit 21
-    _app_sync_root_nft "${cfg}" 2>/dev/null || true
+    app_sync_root_nft "${cfg}" 2>/dev/null || true
     [[ ! -e "${run_d}/fp_apps_nft" ]] || exit 22
 
-    # 2b. Failing openssl dgst must return non-zero and skip _run_nft -f -
+    # 2b. Failing openssl dgst must return non-zero and skip run_nft -f -
     nft_apply_called=0
-    _run_nft() {
+    run_nft() {
         if [[ "${1:-}" == "-f" ]]; then
             nft_apply_called=1
         fi
@@ -126,16 +126,16 @@ bash -c '
     }
     openssl() { return 1; }
     rc=0
-    _app_sync_root_nft "${cfg}" 2>/dev/null || rc=$?
+    app_sync_root_nft "${cfg}" 2>/dev/null || rc=$?
     ((rc != 0)) || exit 23
     ((nft_apply_called == 0)) || exit 24
     [[ ! -e "${run_d}/fp_apps_nft" ]] || exit 25
     unset -f openssl
 
-    # 2c. Failing _run_nft delete table must not clear fp_apps_nft
+    # 2c. Failing run_nft delete table must not clear fp_apps_nft
     rm -f "${apps_d}/demo.json"
     printf "sentinel-fp\n" >"${run_d}/fp_apps_nft"
-    _run_nft() {
+    run_nft() {
         if [[ "${1:-}" == "list" ]]; then
             return 0
         fi
@@ -146,13 +146,13 @@ bash -c '
         return 0
     }
     rc=0
-    _app_sync_root_nft "${cfg}" 2>/dev/null || rc=$?
+    app_sync_root_nft "${cfg}" 2>/dev/null || rc=$?
     ((rc != 0)) || exit 26
-    _app_sync_root_nft "${cfg}" 2>/dev/null || true
+    app_sync_root_nft "${cfg}" 2>/dev/null || true
     [[ -f "${run_d}/fp_apps_nft" ]] || exit 27
     [[ "$(<"${run_d}/fp_apps_nft")" == "sentinel-fp" ]] || exit 28
 ' _ "${REPO_ROOT}" "${nft_cfg}" "${nft_run}" "${nft_apps}"
-printf 'PASS: _app_sync_root_nft keeps fp_apps_nft unpoisoned on failure.\n'
+printf 'PASS: app_sync_root_nft keeps fp_apps_nft unpoisoned on failure.\n'
 
 # === 3. _unbound_sync_conf_file and unbound_dns_apply ===
 dns_dir="${tmp_dir}/dns"
@@ -283,10 +283,10 @@ bash -c '
     source "${repo}/lib/routing_fw.sh"
     config_load "${run_d}"
 
-    # 4a. fw_apply_ruleset failing _run_nft -f - under gcm_run_rollback_step
+    # 4a. fw_apply_ruleset failing run_nft -f - under gcm_run_rollback_step
     printf "guard-fp\n" >"${run_d}/fp_dns_guard"
     fw_render_ruleset() { printf "flush ruleset\n"; }
-    _run_nft() {
+    run_nft() {
         printf "nft load error\n" >&2
         return 1
     }
@@ -296,7 +296,7 @@ bash -c '
 
     # 4b. fw_apply_ruleset failing fw_render_ruleset even with pipefail off
     fw_render_ruleset() { return 2; }
-    _run_nft() {
+    run_nft() {
         cat >/dev/null
         return 0
     }
@@ -307,8 +307,8 @@ bash -c '
     ((rc != 0)) || exit 42
     [[ -f "${run_d}/fp_dns_guard" ]] || exit 43
 
-    # 4c. fw_teardown failing _run_nft delete table under gcm_run_rollback_step
-    _run_nft() {
+    # 4c. fw_teardown failing run_nft delete table under gcm_run_rollback_step
+    run_nft() {
         if [[ "${1:-}" == "list" ]]; then
             return 0
         fi
@@ -320,8 +320,8 @@ bash -c '
 
     # 4d. rules_install failing IPv4 route must not fall through to IPv6
     v6_called=0
-    _clear_gcm_rules() { return 0; }
-    _run_ip() {
+    clear_gcm_rules() { return 0; }
+    run_ip() {
         if [[ "${1:-}" == "-6" ]]; then
             v6_called=1
             return 0
@@ -337,7 +337,7 @@ bash -c '
 
     # 4e. rules_install failing IPv4 batch must not fall through to IPv6 batch
     v6_batch_called=0
-    _run_ip() {
+    run_ip() {
         if [[ "${1:-}" == "-4" && "${2:-}" == "-batch" ]]; then
             printf "ipv4 batch error\n" >&2
             return 1
@@ -366,7 +366,7 @@ _assert_contains "$(<"${fw_rb4}")" \
     "rules_install batch rollback warning logged"
 printf 'PASS: routing_fw propagates nft/ip failures without cache poison.\n'
 
-# === 5. _apply_outer_wg_link under suppressed set -e ===
+# === 5. apply_outer_wg_link under suppressed set -e ===
 wg_dir="${tmp_dir}/wg"
 wg_rb="${wg_dir}/rb_wg.log"
 create_directory "${wg_dir}"
@@ -383,20 +383,20 @@ bash -c '
     source "${repo}/lib/config.sh"
     source "${repo}/lib/wg_link.sh"
 
-    # 5a. wireguard branch returns _run_wg set exit status
-    _run_wg() {
+    # 5a. wireguard branch returns run_wg set exit status
+    run_wg() {
         printf "wg set failed\n" >&2
         return 7
     }
     rc=0
-    _apply_outer_wg_link "ws-inet" "wireguard" "0x51801" \
+    apply_outer_wg_link "ws-inet" "wireguard" "0x51801" \
         "${wdir}/priv.key" "${wdir}/psk.key" \
         "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=" \
         "198.51.100.1" "443" "0.0.0.0/0" "" 2>/dev/null || rc=$?
     ((rc == 7)) || exit 51
 
     gcm_run_rollback_step "wg-link" \
-        _apply_outer_wg_link "ws-inet" "wireguard" "0x51801" \
+        apply_outer_wg_link "ws-inet" "wireguard" "0x51801" \
         "${wdir}/priv.key" "${wdir}/psk.key" \
         "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=" \
         "198.51.100.1" "443" "0.0.0.0/0" "" >"${rb_log}" 2>&1
@@ -409,7 +409,7 @@ bash -c '
         return 0
     }
     rc=0
-    _apply_outer_wg_link "ws-inet" "amneziawg" "0x51801" \
+    apply_outer_wg_link "ws-inet" "amneziawg" "0x51801" \
         "${wdir}/priv.key" "${wdir}/psk.key" \
         "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=" \
         "198.51.100.1" "443" "0.0.0.0/0" "{}" 2>/dev/null || rc=$?
@@ -425,7 +425,7 @@ bash -c '
         return 0
     }
     rc=0
-    _apply_outer_wg_link "ws-inet" "amneziawg" "0x51801" \
+    apply_outer_wg_link "ws-inet" "amneziawg" "0x51801" \
         "${wdir}/priv.key" "${wdir}/psk.key" \
         "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=" \
         "198.51.100.1" "443" "0.0.0.0/0" "{}" 2>/dev/null || rc=$?
@@ -435,10 +435,10 @@ bash -c '
 
 _assert_contains "$(<"${wg_rb}")" \
     "Rollback step 'wg-link' failed (exit 7): wg set failed" \
-    "_apply_outer_wg_link rollback warning logged"
-printf 'PASS: _apply_outer_wg_link propagates wg and awg failures.\n'
+    "apply_outer_wg_link rollback warning logged"
+printf 'PASS: apply_outer_wg_link propagates wg and awg failures.\n'
 
-# === 6. _teardown_system_impl under suppressed set -e ===
+# === 6. teardown_system_impl under suppressed set -e ===
 td_dir="${tmp_dir}/teardown"
 td_cfg="${td_dir}/etc"
 td_state="${td_dir}/state"
@@ -484,12 +484,12 @@ bash -c '
         return 0
     }
     rc=0
-    _teardown_system_impl 2>/dev/null || rc=$?
+    teardown_system_impl 2>/dev/null || rc=$?
     ((rc != 0)) || exit 61
-    if _teardown_system_impl 2>/dev/null; then
+    if teardown_system_impl 2>/dev/null; then
         exit 62
     fi
-    gcm_run_rollback_step "teardown-cfg" _teardown_system_impl >"${rb1}" 2>&1
+    gcm_run_rollback_step "teardown-cfg" teardown_system_impl >"${rb1}" 2>&1
     ((dns_called == 0)) || exit 63
 
     # 6b. Failing fw_teardown still removes links/ns and triggers rollback warn
@@ -497,7 +497,7 @@ bash -c '
     dns_revert() { return 0; }
     systemctl() { return 0; }
     force_remove() { return 0; }
-    _gcm_fp_clear() { return 0; }
+    gcm_fp_clear() { return 0; }
     rules_teardown() { return 0; }
     fw_teardown() {
         printf "nft table delete failed\n" >&2
@@ -506,7 +506,7 @@ bash -c '
     ip_links_del=0
     ip_ns_del=0
     ns_ip_del=0
-    _run_ip() {
+    run_ip() {
         if [[ "${1:-}" == "link" && "${2:-}" == "del" ]]; then
             ip_links_del=$((ip_links_del + 1))
         elif [[ "${1:-}" == "netns" && "${2:-}" == "del" ]]; then
@@ -514,12 +514,12 @@ bash -c '
         fi
         return 0
     }
-    _ns_ip() {
+    ns_ip() {
         ns_ip_del=$((ns_ip_del + 1))
         return 0
     }
     gcm_run_rollback_step "teardown init" \
-        _teardown_system_impl >"${rb2}" 2>&1
+        teardown_system_impl >"${rb2}" 2>&1
     ((ip_links_del == 3)) || exit 64
     ((ip_ns_del == 1)) || exit 65
     ((ns_ip_del == 1)) || exit 66
@@ -540,40 +540,40 @@ bash -c '
         fw_called=1
         return 0
     }
-    gcm_run_rollback_step "teardown-dns" _teardown_system_impl >"${rb3}" 2>&1
+    gcm_run_rollback_step "teardown-dns" teardown_system_impl >"${rb3}" 2>&1
     ((fw_called == 1)) || exit 67
     ((ip_links_del == 3)) || exit 68
     ((ip_ns_del == 1)) || exit 69
 
     # 6d. Succeeding teardown returns 0 and logs completion message
     dns_revert() { return 0; }
-    _teardown_system_impl >"${ok_log}" 2>&1
+    teardown_system_impl >"${ok_log}" 2>&1
 ' _ "${REPO_ROOT}" "${td_cfg}" "${td_state}" "${td_run}" \
     "${td_rb1}" "${td_rb2}" "${td_rb3}" "${td_ok}"
 
 _assert_contains "$(<"${td_rb1}")" \
     "Rollback step 'teardown-cfg' failed (exit 1): bad config" \
-    "_teardown_system_impl config_load rollback warning logged"
+    "teardown_system_impl config_load rollback warning logged"
 _assert_contains "$(<"${td_rb2}")" \
     "Rollback step 'teardown init' failed (exit 1): nft table delete failed" \
-    "_teardown_system_impl fw_teardown rollback warning logged"
+    "teardown_system_impl fw_teardown rollback warning logged"
 if grep --fixed-strings --quiet \
     "Tunnel, namespace, policy rules, firewall, and DNS removed." \
     "${td_rb2}"; then
-    die "_teardown_system_impl logged success despite fw_teardown failure"
+    die "teardown_system_impl logged success despite fw_teardown failure"
 fi
 _assert_contains "$(<"${td_rb3}")" \
     "Rollback step 'teardown-dns' failed (exit 1): dns revert failed" \
-    "_teardown_system_impl dns_revert rollback warning logged"
+    "teardown_system_impl dns_revert rollback warning logged"
 if grep --fixed-strings --quiet \
     "Tunnel, namespace, policy rules, firewall, and DNS removed." \
     "${td_rb3}"; then
-    die "_teardown_system_impl logged success despite dns_revert failure"
+    die "teardown_system_impl logged success despite dns_revert failure"
 fi
 _assert_contains "$(<"${td_ok}")" \
     "Tunnel, namespace, policy rules, firewall, and DNS removed." \
-    "_teardown_system_impl logs completion on success"
-printf 'PASS: _teardown_system_impl propagates failures and keeps cleanup.\n'
+    "teardown_system_impl logs completion on success"
+printf 'PASS: teardown_system_impl propagates failures and keeps cleanup.\n'
 
 # === 7. _p2p_sync_endpoint under suppressed set -e ===
 ep_dir="${tmp_dir}/p2p_ep"
@@ -599,7 +599,7 @@ bash -c '
     source "${repo}/lib/config.sh"
     source "${repo}/lib/p2p_endpoint.sh"
 
-    _wg_link_exists() { return 0; }
+    wg_link_exists() { return 0; }
     gcm_runtime_mode() { printf "direct_wan\n"; }
 
     # 7a. Failing config_load_p2p under || rc=$? and if !
@@ -674,7 +674,7 @@ bash -c '
 ' _ "${REPO_ROOT}" "${ep_cfg}" "${ep_state}" "${ep_peers}"
 printf 'PASS: _p2p_sync_endpoint preserves refresh marker on failures.\n'
 
-# === 8. _p2p_post_json under suppressed set -e ===
+# === 8. p2p_post_json under suppressed set -e ===
 bash -c '
     set -euo pipefail
     IFS=$'\''\n\t'\''
@@ -691,7 +691,7 @@ bash -c '
 
     declare -A res=()
     rc=0
-    _p2p_post_json res "https://ctrl.example/v1/endpoint" "sec" "tok" "{}" \
+    p2p_post_json res "https://ctrl.example/v1/endpoint" "sec" "tok" "{}" \
         2>/dev/null || rc=$?
     ((rc == 1)) || exit 81
     ((http_called == 0)) || exit 82
@@ -700,13 +700,13 @@ bash -c '
     [[ "${res["err_detail"]}" == "unknown error" ]] || exit 85
     [[ "${res["err_json"]}" == "error" ]] || exit 86
 
-    if _p2p_post_json res "https://ctrl.example/v1/endpoint" "sec" "tok" "{}" \
+    if p2p_post_json res "https://ctrl.example/v1/endpoint" "sec" "tok" "{}" \
         2>/dev/null; then
         exit 87
     fi
     ((http_called == 0)) || exit 88
 ' _ "${REPO_ROOT}"
-printf 'PASS: _p2p_post_json fails cleanly when gcm_mktemp_dir fails.\n'
+printf 'PASS: p2p_post_json fails cleanly when gcm_mktemp_dir fails.\n'
 
 # === 9. with_flock under suppressed set -e and set -u ===
 fl_dir="${tmp_dir}/flock"
@@ -777,8 +777,8 @@ bash -c '
 
     # 10a. Failing IPv4 route replace must not fall through to batch
     batch_called=0
-    _clear_gcm_rules() { return 0; }
-    _run_ip() {
+    clear_gcm_rules() { return 0; }
+    run_ip() {
         if [[ "${1:-}" == "-4" && "${2:-}" == "route" &&
             "${3:-}" == "replace" ]]; then
             printf "p2p route error\n" >&2
@@ -795,7 +795,7 @@ bash -c '
     ((batch_called == 0)) || exit 101
 
     # 10b. Failing IPv4 batch propagates error under gcm_run_rollback_step
-    _run_ip() {
+    run_ip() {
         if [[ "${1:-}" == "-4" && "${2:-}" == "-batch" ]]; then
             printf "p2p batch error\n" >&2
             return 1
@@ -874,11 +874,11 @@ bash -c '
     secret_called=0
     post_called=0
     config_load_p2p() { return 1; }
-    _p2p_read_secret_file() {
+    p2p_read_secret_file() {
         secret_called=1
         printf -v "$2" "%s" "secret"
     }
-    _p2p_post_json() {
+    p2p_post_json() {
         post_called=1
         return 0
     }
@@ -892,7 +892,7 @@ bash -c '
     ((secret_called == 0)) || exit 122
     ((post_called == 0)) || exit 123
 
-    # 11d. p2p_publish_endpoint: failing _p2p_read_secret_file (1st & 2nd)
+    # 11d. p2p_publish_endpoint: failing p2p_read_secret_file (1st & 2nd)
     config_load_p2p() {
         CONTROL_URL="https://ctrl.example"
         P2P_DEVICE_ID="dev-1"
@@ -903,7 +903,7 @@ bash -c '
         build_called=1
         printf "{}\n"
     }
-    _p2p_read_secret_file() { return 1; }
+    p2p_read_secret_file() { return 1; }
     rc=0
     p2p_publish_endpoint "${cfg}" "" "51820" "direct" 2>/dev/null || rc=$?
     ((rc == 1)) || exit 124
@@ -914,7 +914,7 @@ bash -c '
     ((build_called == 0)) || exit 126
     ((post_called == 0)) || exit 127
 
-    _p2p_read_secret_file() {
+    p2p_read_secret_file() {
         if [[ "$1" == */control.secret ]]; then
             printf -v "$2" "%s" "ctrl-secret"
             return 0
@@ -932,7 +932,7 @@ bash -c '
     ((post_called == 0)) || exit 131
 
     # 11e. p2p_publish_endpoint: failing _p2p_build_endpoint_payload
-    _p2p_read_secret_file() {
+    p2p_read_secret_file() {
         printf -v "$2" "%s" "secret-val"
         return 0
     }
@@ -946,8 +946,8 @@ bash -c '
     fi
     ((post_called == 0)) || exit 134
 
-    # 11f. _p2p_mark_refresh_pending: failing create_directory
-    _wg_link_exists() { return 0; }
+    # 11f. p2p_mark_refresh_pending: failing create_directory
+    wg_link_exists() { return 0; }
     write_called=0
     create_directory() { return 1; }
     write_file_atomic() {
@@ -956,10 +956,10 @@ bash -c '
     }
     marker="${state}/p2p_endpoint.refresh"
     rc=0
-    _p2p_mark_refresh_pending "${state}" "${marker}" 2>/dev/null || rc=$?
+    p2p_mark_refresh_pending "${state}" "${marker}" 2>/dev/null || rc=$?
     ((rc == 1)) || exit 135
-    _p2p_mark_refresh_pending "${state}" "${marker}" 2>/dev/null || true
-    if _p2p_mark_refresh_pending "${state}" "${marker}" 2>/dev/null; then
+    p2p_mark_refresh_pending "${state}" "${marker}" 2>/dev/null || true
+    if p2p_mark_refresh_pending "${state}" "${marker}" 2>/dev/null; then
         exit 136
     fi
     ((write_called == 0)) || exit 137

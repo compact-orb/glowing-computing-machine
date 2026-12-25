@@ -40,18 +40,18 @@ readonly -a _GCM_RECONCILE_FP_DOMAINS=(
     wg_peers dns_guard wg_raw_pre dns_apply apps_nft
 )
 
-_reconcile_teardown_ws_links() {
+reconcile_teardown_ws_links() {
     local revert_dns="${1:-0}"
     if ((revert_dns == 1)); then
         dns_revert "${GCM_IF_INET}" || true
     fi
-    _run_ip link del "${GCM_IF_INET}" 2>/dev/null || true
-    _ns_ip "${GCM_P2P_NS}" link del "${GCM_IF_WSP2P}" 2>/dev/null || true
-    _run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
-    _run_ip netns del "${GCM_P2P_NS}" 2>/dev/null || true
+    run_ip link del "${GCM_IF_INET}" 2>/dev/null || true
+    ns_ip "${GCM_P2P_NS}" link del "${GCM_IF_WSP2P}" 2>/dev/null || true
+    run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
+    run_ip netns del "${GCM_P2P_NS}" 2>/dev/null || true
 }
 
-_teardown_system_impl() {
+teardown_system_impl() {
     config_load "${GCM_CONFIG_DIR}" || return 1
     if ((GCM_DRY_RUN == 1)); then
         log_info "Dry-run: would tear down tunnels, ns_p2p, policy rules," \
@@ -66,11 +66,11 @@ _teardown_system_impl() {
     fi
     force_remove "${GCM_UNBOUND_CONF}" "${GCM_STATE_DIR}/p2p_endpoint" \
         "${GCM_STATE_DIR}/p2p_endpoint.refresh" || failed=1
-    _gcm_fp_clear "${_GCM_RECONCILE_FP_DOMAINS[@]}" || failed=1
+    gcm_fp_clear "${_GCM_RECONCILE_FP_DOMAINS[@]}" || failed=1
     rules_teardown || failed=1
     fw_teardown || failed=1
-    _run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
-    _reconcile_teardown_ws_links 0
+    run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
+    reconcile_teardown_ws_links 0
     ((failed == 0)) || return 1
     log_info "Tunnel, namespace, policy rules, firewall, and DNS removed."
 }

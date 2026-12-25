@@ -52,12 +52,12 @@ readonly GCM_ROBERT_DNS_DEFAULT="10.255.255.1"
 # shellcheck disable=SC2034
 readonly GCM_ROBERT_DNS_SUBNET="10.255.255.0/24"
 
-_run_ip() {
+run_ip() {
     log_debug "ip $*"
     ip "$@"
 }
 
-_run_nft() {
+run_nft() {
     log_debug "nft $*"
     nft "$@"
 }

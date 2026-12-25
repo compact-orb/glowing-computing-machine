@@ -160,9 +160,9 @@ _ws_diagnose_inventory_files() {
     local locs_f="$2"
     local srvs_f="$3"
     local login_cmd="${4:-gcm login}"
-    _ws_check_api_json "${pmap_f}" "PortMap" "${login_cmd}"
-    _ws_check_api_json "${locs_f}" "Inventory/locations" "${login_cmd}"
-    _ws_check_api_json "${srvs_f}" "Inventory/servers" "${login_cmd}"
+    ws_check_api_json "${pmap_f}" "PortMap" "${login_cmd}"
+    ws_check_api_json "${locs_f}" "Inventory/locations" "${login_cmd}"
+    ws_check_api_json "${srvs_f}" "Inventory/servers" "${login_cmd}"
 }
 
 _ws_validate_inventory_files() {
@@ -416,7 +416,7 @@ ws_select_node() {
     fi
 }
 
-_ws_load_any_auth() {
+ws_load_any_auth() {
     local _la_cfg_dir="${1:?missing config dir}"
     local _la_out_name="${2:?missing auth map var}"
     local _la_cmd_var="${3:-}"
@@ -426,7 +426,7 @@ _ws_load_any_auth() {
     if [[ -r "${_la_cfg_dir}/auth.env" ]]; then
         config_load_auth "${_la_cfg_dir}" "${_la_out_name}"
         if [[ -n "${_la_cmd_var}" ]]; then
-            _la_login_cmd="$(_ws_login_cmd_for_dir "${_la_cfg_dir}")"
+            _la_login_cmd="$(ws_login_cmd_for_dir "${_la_cfg_dir}")"
         fi
     elif [[ -r "${_la_cfg_dir}/p2p/auth.env" ]]; then
         config_load_auth "${_la_cfg_dir}/p2p" "${_la_out_name}"
@@ -448,7 +448,7 @@ ws_list_locations() {
 
     local login_cmd=""
     local -A auth=()
-    _ws_load_any_auth "${cfg_dir}" auth login_cmd
+    ws_load_any_auth "${cfg_dir}" auth login_cmd
 
     if ((${GCM_DRY_RUN:-0} == 1)); then
         log_info "Dry-run: would query Windscribe Inventory/locations"

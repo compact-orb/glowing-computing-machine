@@ -193,8 +193,8 @@ is_valid_cidr() {
 }
 
 # Shared jq validator predicates mirroring the Bash validators above and
-# lib/config.sh (_validate_dns_upstream_entry) / lib/p2p_api.sh
-# (_p2p_is_valid_unicast_ipv4).
+# lib/config.sh (validate_dns_upstream_entry) / lib/p2p_api.sh
+# (p2p_is_valid_unicast_ipv4).
 # shellcheck disable=SC2034
 readonly _GCM_JQ_VALIDATE_DEFS='
     def parse_ipv4:

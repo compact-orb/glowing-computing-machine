@@ -28,7 +28,7 @@ if [[ -z "${_GCM_WG_LINK_LOADED:-}" ]]; then
     source "${GCM_LIB_DIR}/wg_link.sh"
 fi
 
-_build_ws_p2p_json() {
+build_ws_p2p_json() {
     local -n _bwp_dev="$1"
     local _bwp_proto="${2:-wireguard}"
     local _bwp_s4="${3:-0}"
@@ -48,7 +48,7 @@ _build_ws_p2p_json() {
         }'
 }
 
-_build_ws_inet_json() {
+build_ws_inet_json() {
     local _bwi_node="$1"
     local -n _bwi_dev="$2"
     jq --null-input \
@@ -69,7 +69,7 @@ _build_ws_inet_json() {
         }'
 }
 
-_reconcile_persist_state() {
+reconcile_persist_state() {
     local state_dir="$1"
     local rt_mode="$2"
     local cfg_hash="$3"
@@ -87,7 +87,7 @@ _reconcile_persist_state() {
 
     local awg_sum="null"
     if [[ -n "${awg_json}" ]]; then
-        awg_sum="$(_awg_summary_json "${awg_json}")"
+        awg_sum="$(awg_summary_json "${awg_json}")"
     fi
     [[ -n "${awg_sum}" ]] || awg_sum="null"
     [[ -n "${ws_inet_json}" ]] || ws_inet_json="null"
@@ -156,7 +156,7 @@ _reconcile_state_parse_json() {
     fi
 }
 
-_reconcile_state_load() {
+reconcile_state_load() {
     local _rsl_out="${1:?missing out map}"
     local _rsl_state_dir="${2:?missing state dir}"
     local _rsl_json=""
@@ -164,7 +164,7 @@ _reconcile_state_load() {
     _reconcile_state_parse_json "${_rsl_out}" "${_rsl_json}"
 }
 
-_refresh_ws_p2p_mtu() {
+refresh_ws_p2p_mtu() {
     local prev_json="${1:-}"
     local ep_wsp2p="${2:-}"
     local awg_s4="${3:-}"
@@ -181,8 +181,8 @@ _refresh_ws_p2p_mtu() {
     local wan_mtu_p2p cur_mtu_p2p=""
     wan_mtu_p2p="$(wg_compute_outer_mtu "${ep_wsp2p}" "${MARK_P2P}" \
         "${awg_s4}")"
-    _wg_get_iface_mtu "${GCM_IF_WSP2P}" "${GCM_P2P_NS}" cur_mtu_p2p
+    wg_get_iface_mtu "${GCM_IF_WSP2P}" "${GCM_P2P_NS}" cur_mtu_p2p
     if [[ -n "${cur_mtu_p2p}" && "${cur_mtu_p2p}" != "${wan_mtu_p2p}" ]]; then
-        _ns_ip "${GCM_P2P_NS}" link set "${GCM_IF_WSP2P}" mtu "${wan_mtu_p2p}"
+        ns_ip "${GCM_P2P_NS}" link set "${GCM_IF_WSP2P}" mtu "${wan_mtu_p2p}"
     fi
 }

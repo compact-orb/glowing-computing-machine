@@ -34,14 +34,14 @@ _reconcile_cli_load_submodule() {
 
 _reconcile_cli_maybe_load_apps() {
     [[ -z "${_GCM_APPS_PF_LOADED:-}" ]] || return 0
-    if declare -F _app_reconcile_active >/dev/null 2>&1 ||
-        declare -F _app_sync_root_nft >/dev/null 2>&1 ||
-        declare -F _app_restart_batch >/dev/null 2>&1; then
+    if declare -F app_reconcile_active >/dev/null 2>&1 ||
+        declare -F app_sync_root_nft >/dev/null 2>&1 ||
+        declare -F app_restart_batch >/dev/null 2>&1; then
         return 0
     fi
     local apps_run_dir="" apps_fp=""
     gcm_apps_run_dir_path apps_run_dir
-    apps_fp="$(_gcm_fp_path apps_nft)"
+    apps_fp="$(gcm_fp_path apps_nft)"
     if compgen -G "${apps_run_dir}/*.json" >/dev/null ||
         [[ -e "${apps_fp}" ]]; then
         _reconcile_cli_load_submodule "apps_pf"
@@ -82,27 +82,27 @@ gcm_cmd_reconcile() {
     case "${mode}" in
     init)
         _reconcile_cli_load_submodule "reconcile_init"
-        with_flock "${GCM_RECONCILE_LOCK}" _reconcile_init_impl _gcm_p2p_sync
+        with_flock "${GCM_RECONCILE_LOCK}" reconcile_init_impl _gcm_p2p_sync
         ;;
     delta)
         _reconcile_cli_load_submodule "reconcile_delta"
         _reconcile_cli_maybe_load_apps
         local -a _gcm_delta_restart_apps=()
-        with_flock "${GCM_RECONCILE_LOCK}" _reconcile_delta_impl \
+        with_flock "${GCM_RECONCILE_LOCK}" reconcile_delta_impl \
             _gcm_delta_restart_apps _gcm_p2p_sync
         if ((${#_gcm_delta_restart_apps[@]} > 0)) &&
-            declare -F _app_restart_batch >/dev/null 2>&1; then
-            _app_restart_batch "${_gcm_delta_restart_apps[@]}"
+            declare -F app_restart_batch >/dev/null 2>&1; then
+            app_restart_batch "${_gcm_delta_restart_apps[@]}"
         fi
         ;;
     inet_only)
         _reconcile_cli_load_submodule "reconcile_init"
-        with_flock "${GCM_RECONCILE_LOCK}" _reconcile_inet_only_impl \
+        with_flock "${GCM_RECONCILE_LOCK}" reconcile_inet_only_impl \
             _gcm_p2p_sync
         ;;
     esac
     if ((${#_gcm_p2p_sync[@]} > 0)); then
-        _p2p_sync_endpoint_deferred "${_gcm_p2p_sync[@]}" || true
+        p2p_sync_endpoint_deferred "${_gcm_p2p_sync[@]}" || true
     fi
 }
 
@@ -181,7 +181,7 @@ gcm_cmd_disconnect() {
     if ((sys_mode == 1)); then
         require_commands ip nft wg
         _reconcile_cli_load_submodule "reconcile_teardown"
-        with_flock "${GCM_RECONCILE_LOCK}" _teardown_system_impl
+        with_flock "${GCM_RECONCILE_LOCK}" teardown_system_impl
     else
         ((GCM_DRY_RUN == 1)) && {
             log_info "Dry-run: would disable and stop gcm-tunnel.service"

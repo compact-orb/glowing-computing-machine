@@ -87,19 +87,19 @@ _run_mocked_delta_reconcile() {
         nsenter() { return 1; }
         sysctl() { return 0; }
         nft() { return 0; }
-        _ns_ip() { return 0; }
-        _apply_outer_wg_link() { return 0; }
-        _app_apply_ns_nft() { return 0; }
-        _app_sync_root_nft() { return 0; }
+        ns_ip() { return 0; }
+        apply_outer_wg_link() { return 0; }
+        app_apply_ns_nft() { return 0; }
+        app_sync_root_nft() { return 0; }
         fw_sync_dns_guard() { return 0; }
         dns_apply() { return 0; }
         find_peers_json() { return 0; }
         wg_compute_outer_mtu() { printf "1420\n"; }
-        _wg_link_exists() {
+        wg_link_exists() {
             [[ "$1" == "ws-inet" ]] && return 0
             return 1
         }
-        _wg_link_kind() {
+        wg_link_kind() {
             if [[ "$1" == "ws-inet" ]]; then
                 printf "wireguard\n"
             elif [[ "$1" == "ws-pf" ]]; then
@@ -124,7 +124,7 @@ _run_mocked_delta_reconcile() {
                 return 0
             }
         elif [[ "${mode}" == "fast_mock" ]]; then
-            _app_up() {
+            app_up() {
                 local app_n="$1"
                 if [[ -n "${entered_f}" ]]; then
                     printf "%s\n" "${app_n}" >>"${entered_f}"

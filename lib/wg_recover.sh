@@ -72,41 +72,41 @@ _recover_restore_ws_inet() {
     [[ -r "${cfg_dir}/wg_inet.key" && -r "${psk_file}" ]] || return 0
     local allowed="0.0.0.0/0"
     [[ -n "${v6}" ]] && allowed="0.0.0.0/0, ::/0"
-    if _wg_link_exists "${GCM_IF_INET}"; then
+    if wg_link_exists "${GCM_IF_INET}"; then
         local live_kind
-        live_kind="$(_wg_link_kind "${GCM_IF_INET}")"
+        live_kind="$(wg_link_kind "${GCM_IF_INET}")"
         if [[ "${live_kind}" != "${prev_kind}" ]]; then
             gcm_run_rollback_step "delete mismatched ${GCM_IF_INET}" \
-                _run_ip link del "${GCM_IF_INET}"
+                run_ip link del "${GCM_IF_INET}"
             gcm_run_rollback_step "create ${GCM_IF_INET} (${prev_kind})" \
-                _run_ip link add "${GCM_IF_INET}" type "${prev_kind}"
+                run_ip link add "${GCM_IF_INET}" type "${prev_kind}"
         elif [[ "${prev_kind}" == "wireguard" ]]; then
             local _old_p
             while IFS= read -r _old_p; do
                 if [[ -n "${_old_p}" && "${_old_p}" != "${key}" ]]; then
                     gcm_run_rollback_step \
                         "remove stale peer on ${GCM_IF_INET}" \
-                        _run_wg set "${GCM_IF_INET}" peer "${_old_p}" remove
+                        run_wg set "${GCM_IF_INET}" peer "${_old_p}" remove
                 fi
-            done < <(_run_wg show "${GCM_IF_INET}" peers 2>/dev/null || true)
+            done < <(run_wg show "${GCM_IF_INET}" peers 2>/dev/null || true)
         fi
     else
         gcm_run_rollback_step "create ${GCM_IF_INET} (${prev_kind})" \
-            _run_ip link add "${GCM_IF_INET}" type "${prev_kind}"
+            run_ip link add "${GCM_IF_INET}" type "${prev_kind}"
     fi
     if [[ "${prev_kind}" == "amneziawg" &&
         -n "${prev_awg_json}" && -r "${prev_awg_json}" ]]; then
         gcm_run_rollback_step "restore ${GCM_IF_INET} (amneziawg)" \
-            _apply_outer_wg_link "${GCM_IF_INET}" amneziawg "${MARK_INET}" \
+            apply_outer_wg_link "${GCM_IF_INET}" amneziawg "${MARK_INET}" \
             "${cfg_dir}/wg_inet.key" "${psk_file}" "${key}" "${ep}" "${port}" \
             "${allowed}" "${prev_awg_json}"
     elif [[ "${prev_kind}" == "amneziawg" &&
         -n "${prev_awg_conf}" && -r "${prev_awg_conf}" ]]; then
         gcm_run_rollback_step "restore ${GCM_IF_INET} (awg setconf)" \
-            _run_wg_kind amneziawg setconf "${GCM_IF_INET}" "${prev_awg_conf}"
+            run_wg_kind amneziawg setconf "${GCM_IF_INET}" "${prev_awg_conf}"
     elif [[ "${prev_kind}" == "wireguard" ]]; then
         gcm_run_rollback_step "restore ${GCM_IF_INET} (wireguard)" \
-            _apply_outer_wg_link "${GCM_IF_INET}" wireguard "${MARK_INET}" \
+            apply_outer_wg_link "${GCM_IF_INET}" wireguard "${MARK_INET}" \
             "${cfg_dir}/wg_inet.key" "${psk_file}" "${key}" "${ep}" "${port}" \
             "${allowed}" ""
     else
@@ -114,19 +114,19 @@ _recover_restore_ws_inet() {
             "no saved preset or showconf."
     fi
     gcm_run_rollback_step "flush IPv4 addresses on ${GCM_IF_INET}" \
-        _run_ip -4 addr flush dev "${GCM_IF_INET}"
+        run_ip -4 addr flush dev "${GCM_IF_INET}"
     gcm_run_rollback_step "flush IPv6 addresses on ${GCM_IF_INET}" \
-        _run_ip -6 addr flush dev "${GCM_IF_INET}" scope global
+        run_ip -6 addr flush dev "${GCM_IF_INET}" scope global
     if [[ -n "${v4}" ]]; then
         gcm_run_rollback_step "restore IPv4 address on ${GCM_IF_INET}" \
-            _run_ip -4 addr add "${v4}" dev "${GCM_IF_INET}"
+            run_ip -4 addr add "${v4}" dev "${GCM_IF_INET}"
     fi
     if [[ -n "${v6}" ]]; then
         gcm_run_rollback_step "restore IPv6 address on ${GCM_IF_INET}" \
-            _run_ip -6 addr add "${v6}" dev "${GCM_IF_INET}"
+            run_ip -6 addr add "${v6}" dev "${GCM_IF_INET}"
     fi
     gcm_run_rollback_step "bring up ${GCM_IF_INET}" \
-        _run_ip link set "${GCM_IF_INET}" mtu "${mtu}" up
+        run_ip link set "${GCM_IF_INET}" mtu "${mtu}" up
 }
 
 _recover_cleanup() {
@@ -153,9 +153,9 @@ _recover_cleanup() {
                 "${_GCM_RECOVER_CTX[prev_dns]:-${GCM_ROBERT_DNS_DEFAULT}}" \
                 "${_GCM_RECOVER_CTX[has_v6]:-0}" "${rec_peers}"
         else
-            if declare -F _teardown_system_impl >/dev/null 2>&1; then
+            if declare -F teardown_system_impl >/dev/null 2>&1; then
                 gcm_run_rollback_step "teardown failed init state" \
-                    _teardown_system_impl
+                    teardown_system_impl
             fi
             if ((${GCM_DRY_RUN:-0} == 0)) && command -v systemctl >/dev/null \
                 2>&1 && systemctl is-active --quiet \
@@ -172,7 +172,7 @@ _recover_cleanup() {
     _recover_reset_ctx
 }
 
-_recover_begin() {
+recover_begin() {
     local -n _rb_api_ips="${1:?missing api_ips outvar}"
     local _rb_state_dir="${2:?missing state dir}"
     local _rb_req_name="${3:-}"
@@ -195,7 +195,7 @@ _recover_begin() {
         _rb_psk="${_rb_req[prev_psk]:-}"
     fi
     local _rb_host _rb_api_port
-    IFS='|' read -r _rb_host _rb_api_port < <(_api_host_and_port)
+    IFS='|' read -r _rb_host _rb_api_port < <(api_host_and_port)
 
     _recover_reset_ctx
     _GCM_RECOVER_CTX[prev_v4]="${_rb_v4}"
@@ -211,7 +211,7 @@ _recover_begin() {
     _GCM_RECOVER_CTX[prev_key]="${_rb_key}"
     _GCM_RECOVER_CTX[prev_mtu]="${_rb_mtu}"
     _GCM_RECOVER_CTX[prev_psk]="${_rb_psk}"
-    _GCM_RECOVER_CTX[prev_kind]="$(_wg_link_kind "${GCM_IF_INET}")"
+    _GCM_RECOVER_CTX[prev_kind]="$(wg_link_kind "${GCM_IF_INET}")"
     if [[ "${_GCM_RECOVER_CTX[prev_kind]}" == "amneziawg" &&
         -n "${_rb_awg_dir}" ]]; then
         if [[ -r "${_rb_state_dir}/awg_active.json" ]]; then
@@ -237,7 +237,7 @@ _recover_begin() {
     _rb_api_ips=()
     mapfile -t _rb_api_ips < <(fw_cached_api_ips "${_rb_state_dir}")
     if ((${#_rb_api_ips[@]} == 0)); then
-        if ! is_valid_ipv4 "${_rb_host}" && _run_nft list chain \
+        if ! is_valid_ipv4 "${_rb_host}" && run_nft list chain \
             "${GCM_NFT_TABLE}" dns_guard >/dev/null 2>&1; then
             fw_temp_allow_boot_dns
         fi
@@ -259,7 +259,7 @@ _recover_begin() {
         "${_rb_api_port}" "${_rb_api_ips[@]}"
 }
 
-_recover_end() {
+recover_end() {
     local trap_h="${_GCM_RECOVER_CTX[trap_handle]:-}"
     _GCM_RECOVER_CTX[active]=0
     _recover_cleanup

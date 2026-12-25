@@ -232,10 +232,10 @@ gcm_interruptible_sleep() {
 }
 require_root() { :; }
 require_commands() { :; }
-_reconcile_init_impl() {
+reconcile_init_impl() {
     printf '\''init\n'\'' >>"${EVENT_LOG}"
 }
-_reconcile_delta_impl() {
+reconcile_delta_impl() {
     local -n _r="$1" _p="$2"
     _r=("app1")
     _p=("198.51.100.1")
@@ -245,13 +245,13 @@ _reconcile_delta_impl() {
     mv -f "${DELTA_PID_FILE}.tmp" "${DELTA_PID_FILE}"
     gcm_interruptible_sleep 30
 }
-_app_restart_batch() {
+app_restart_batch() {
     printf '\''app_restart_batch\n'\'' >>"${EVENT_LOG}"
 }
-_p2p_sync_endpoint_deferred() {
+p2p_sync_endpoint_deferred() {
     printf '\''p2p_sync_endpoint_deferred\n'\'' >>"${EVENT_LOG}"
 }
-_teardown_system_impl() {
+teardown_system_impl() {
     printf '\''teardown_start\n'\'' >>"${EVENT_LOG}"
 }
 gcm_cmd_connect --foreground
@@ -347,8 +347,8 @@ gcm_interruptible_sleep() {
 }
 require_root() { :; }
 require_commands() { :; }
-_reconcile_init_impl() { :; }
-_reconcile_delta_impl() {
+reconcile_init_impl() { :; }
+reconcile_delta_impl() {
     case "${iter}" in
     1) return 0 ;;
     2) return 1 ;;
@@ -359,7 +359,7 @@ _reconcile_delta_impl() {
         ;;
     esac
 }
-_teardown_system_impl() { :; }
+teardown_system_impl() { :; }
 gcm_cmd_connect --foreground
 ' >/dev/null 2>"${fg_bal_err_log}" &
 fg_bal_proc="$!"
@@ -386,7 +386,7 @@ if grep -q "gcm_disarm_trap" "${fg_bal_err_log}"; then
 fi
 
 # 7. SIGTERM during gcm_cmd_connect --foreground --delta when
-#    _reconcile_delta_impl runs a synchronous foreground external sleep
+#    reconcile_delta_impl runs a synchronous foreground external sleep
 #    (no exec, no gcm_interruptible_sleep) terminates both subshell and child
 #    promptly and runs outer teardown.
 fg_ext_events="${tmp_dir}/fg_ext_events.log"
@@ -410,10 +410,10 @@ gcm_interruptible_sleep() {
 }
 require_root() { :; }
 require_commands() { :; }
-_reconcile_init_impl() {
+reconcile_init_impl() {
     printf '\''init\n'\'' >>"${EVENT_LOG}"
 }
-_reconcile_delta_impl() {
+reconcile_delta_impl() {
     local -n _r="$1" _p="$2"
     _r=("app1")
     _p=("198.51.100.1")
@@ -423,13 +423,13 @@ _reconcile_delta_impl() {
     mv -f "${DELTA_PID_FILE}.tmp" "${DELTA_PID_FILE}"
     sleep 30
 }
-_app_restart_batch() {
+app_restart_batch() {
     printf '\''app_restart_batch\n'\'' >>"${EVENT_LOG}"
 }
-_p2p_sync_endpoint_deferred() {
+p2p_sync_endpoint_deferred() {
     printf '\''p2p_sync_endpoint_deferred\n'\'' >>"${EVENT_LOG}"
 }
-_teardown_system_impl() {
+teardown_system_impl() {
     printf '\''teardown_start\n'\'' >>"${EVENT_LOG}"
 }
 gcm_cmd_connect --foreground

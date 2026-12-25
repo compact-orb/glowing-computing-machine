@@ -141,7 +141,7 @@ inv_run_tmp="$(<"${inv_tmp_f}")"
     die "Inventory tmp_dir '${inv_run_tmp}' was not removed on SIGTERM"
 printf 'PASS: SIGTERM during _ws_fetch_inventory terminates all 3 workers.\n'
 
-# 3. Early error in _reconcile_init_impl after spawning p2p_init_pid cleans
+# 3. Early error in reconcile_init_impl after spawning p2p_init_pid cleans
 #    up p2p_init_pid before releasing reconcile.lock.
 ri_cfg="${tmp_dir}/ri_cfg"
 ri_state="${tmp_dir}/ri_state"
@@ -186,8 +186,8 @@ bash -c '
     gcm_init_traps
 
     dns_require_resolved() { return 0; }
-    _api_host_and_port() { printf "api.windscribe.com|443\n"; }
-    _recover_begin() { return 0; }
+    api_host_and_port() { printf "api.windscribe.com|443\n"; }
+    recover_begin() { return 0; }
     ws_wg_init() {
         printf "%s\n" "${BASHPID}" >"${pid_f}"
         sleep 30
@@ -201,20 +201,20 @@ bash -c '
         die "simulated pre-prefetch failure"
     }
 
-    with_flock "${rec_lock}" _reconcile_init_impl
+    with_flock "${rec_lock}" reconcile_init_impl
 ' _ "${REPO_ROOT}" "${ri_cfg}" "${ri_state}" "${ri_lock}" "${ri_pid_f}" \
     >/dev/null 2>&1 &
 wait "$!" || ri_rc=$?
-((ri_rc != 0)) || die "Expected non-zero exit on _reconcile_init_impl error"
+((ri_rc != 0)) || die "Expected non-zero exit on reconcile_init_impl error"
 ri_p2p_pid="$(<"${ri_pid_f}")"
 [[ "${ri_p2p_pid}" =~ ^[0-9]+$ ]] ||
     die "p2p_init_pid worker did not record PID before early error"
 if kill -0 "${ri_p2p_pid}" 2>/dev/null; then
     kill -KILL "${ri_p2p_pid}" 2>/dev/null || true
-    die "p2p_init_pid ${ri_p2p_pid} survived early _reconcile_init_impl error"
+    die "p2p_init_pid ${ri_p2p_pid} survived early reconcile_init_impl error"
 fi
 flock --nonblock "${ri_lock}" true ||
-    die "reconcile.lock remained locked after _reconcile_init_impl error"
-printf 'PASS: early error in _reconcile_init_impl terminates p2p_init_pid.\n'
+    die "reconcile.lock remained locked after reconcile_init_impl error"
+printf 'PASS: early error in reconcile_init_impl terminates p2p_init_pid.\n'
 
 printf 'All test_worker_cleanup_locks.sh tests passed.\n'

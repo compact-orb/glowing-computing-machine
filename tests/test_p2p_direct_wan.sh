@@ -99,9 +99,9 @@ if (config_load_app "${bad_app}" 2>/dev/null); then
 fi
 
 # Unregister remote (200) cleans local credentials and state.
-_wg_link_exists() { return 1; }
-_run_ip() { return 0; }
-_del_rules_for_prefs() { return 0; }
+wg_link_exists() { return 1; }
+run_ip() { return 0; }
+del_rules_for_prefs() { return 0; }
 dns_revert() { return 0; }
 _p2p_unregister_impl "${cfg_dir}" "${state_dir}" 0 >/dev/null 2>&1
 [[ ! -e "${cfg_dir}/p2p.env" && ! -e "${cfg_dir}/p2p.token" &&
@@ -155,7 +155,7 @@ if max_bytes > 0:
 PY
     }
 
-    # 8a) _p2p_post_json with JSON OSC payload.
+    # 8a) p2p_post_json with JSON OSC payload.
     (
         _p2p_http_post() {
             local out_body="$5" out_hdrs="$6"
@@ -168,27 +168,27 @@ PY
             return 0
         }
         declare -A san_res=()
-        _p2p_post_json san_res "http://127.0.0.1:1/v1/register" \
+        p2p_post_json san_res "http://127.0.0.1:1/v1/register" \
             "ctrl" "tok" '{}'
         _assert_eq "500" "${san_res["http_code"]}" \
-            "_p2p_post_json JSON OSC http_code"
+            "p2p_post_json JSON OSC http_code"
         _assert_eq "req-1" "${san_res["req_id"]}" \
-            "_p2p_post_json JSON OSC req_id"
+            "p2p_post_json JSON OSC req_id"
         _assert_eq "errcode" "${san_res["err_code"]}" \
-            "_p2p_post_json JSON OSC err_code"
+            "p2p_post_json JSON OSC err_code"
         _assert_eq "errtail" "${san_res["err_msg"]}" \
-            "_p2p_post_json JSON OSC err_msg"
+            "p2p_post_json JSON OSC err_msg"
         _assert_eq "errtail" "${san_res["err_json"]}" \
-            "_p2p_post_json JSON OSC err_json"
+            "p2p_post_json JSON OSC err_json"
         printf 'Register failed (HTTP %s, id=%s): %s\n' \
             "${san_res["http_code"]}" "${san_res["req_id"]}" \
             "${san_res["err_detail"]}" >"${err_f}"
     )
     _assert_p2p_clean "${err_f}" \
         "Register failed (HTTP 500, id=req-1): errtail" \
-        "_p2p_post_json JSON OSC"
+        "p2p_post_json JSON OSC"
 
-    # 8b) _p2p_post_json with oversized non-JSON HTML + OSC/CSI/newlines.
+    # 8b) p2p_post_json with oversized non-JSON HTML + OSC/CSI/newlines.
     html_f="${san_dir}/err.html"
     python3 - "${html_f}" <<'PY'
 import sys
@@ -211,23 +211,23 @@ PY
             return 0
         }
         declare -A san_res=()
-        _p2p_post_json san_res "http://127.0.0.1:1/v1/register" \
+        p2p_post_json san_res "http://127.0.0.1:1/v1/register" \
             "ctrl" "tok" '{}'
         _assert_eq "502" "${san_res["http_code"]}" \
-            "_p2p_post_json HTML OSC http_code"
+            "p2p_post_json HTML OSC http_code"
         _assert_eq "unknown" "${san_res["err_code"]}" \
-            "_p2p_post_json HTML OSC err_code"
+            "p2p_post_json HTML OSC err_code"
         _assert_eq "" "${san_res["err_msg"]}" \
-            "_p2p_post_json HTML OSC err_msg"
+            "p2p_post_json HTML OSC err_msg"
         _assert_eq "error" "${san_res["err_json"]}" \
-            "_p2p_post_json HTML OSC err_json"
+            "p2p_post_json HTML OSC err_json"
         printf 'Register failed (HTTP %s, id=%s): %s\n' \
             "${san_res["http_code"]}" "${san_res["req_id"]}" \
             "${san_res["err_detail"]}" >"${err_f}"
     )
     _assert_p2p_clean "${err_f}" \
         "Register failed (HTTP 502, id=req-2): <html> <body>502 Bad Gateway" \
-        "_p2p_post_json HTML OSC" 380
+        "p2p_post_json HTML OSC" 380
 
     # 8c) p2p_publish_endpoint & _p2p_unregister_impl with HTTP 500 OSC JSON.
     san_port_f="${san_dir}/port"

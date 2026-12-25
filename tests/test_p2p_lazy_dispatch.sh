@@ -82,7 +82,7 @@ test_init_sandbox
 
     bash -euo pipefail -c '
         source "$1/lib/fp_cache.sh"
-        declare -F _gcm_fp_clear >/dev/null
+        declare -F gcm_fp_clear >/dev/null
         [[ -n "${_GCM_COMMON_CORE_LOADED:-}" ]]
         [[ -z "${_GCM_COMMON_LOADED:-}" ]]
         [[ -z "${_GCM_VALIDATE_LOADED:-}" ]]
@@ -117,7 +117,7 @@ test_init_sandbox
     bash -euo pipefail -c '
         source "$1/lib/p2p_sync.sh"
         declare -F p2p_sync_loop >/dev/null
-        declare -F _p2p_cmd_sync >/dev/null
+        declare -F p2p_cmd_sync >/dev/null
         [[ -z "${_GCM_WINDSCRIBE_API_LOADED:-}" ]]
         [[ -z "${_GCM_P2P_API_LOADED:-}" ]]
         [[ -z "${_GCM_P2P_LIFECYCLE_LOADED:-}" ]]
@@ -127,8 +127,8 @@ test_init_sandbox
     # Isolated sourcing of lib/p2p_api.sh loads only common, config, p2p_sync.
     bash -euo pipefail -c '
         source "$1/lib/p2p_api.sh"
-        for fn in _p2p_is_valid_unicast_ipv4 p2p_ensure_direct_port \
-            _p2p_post_json p2p_publish_endpoint; do
+        for fn in p2p_is_valid_unicast_ipv4 p2p_ensure_direct_port \
+            p2p_post_json p2p_publish_endpoint; do
             declare -F "${fn}" >/dev/null
         done
         [[ "${_GCM_P2P_API_LOADED:-}" == "1" ]]
@@ -143,7 +143,7 @@ test_init_sandbox
     bash -euo pipefail -c '
         source "$1/lib/p2p_endpoint.sh"
         for fn in _p2p_sync_endpoint p2p_ensure_direct_port \
-            _p2p_is_valid_unicast_ipv4 p2p_publish_endpoint; do
+            p2p_is_valid_unicast_ipv4 p2p_publish_endpoint; do
             declare -F "${fn}" >/dev/null
         done
         [[ "${_GCM_P2P_ENDPOINT_LOADED:-}" == "1" ]]
@@ -168,14 +168,14 @@ test_init_sandbox
         "GCM_APPS_RUN_DIR=${lazy_dir}/apps" \
         bash -euo pipefail -c '
         source "$1/lib/p2p_lifecycle.sh"
-        for fn in _wg_link_exists _run_ip rules_install fw_apply_ruleset \
-            _api_host_and_port fw_sync_dns_guard dns_apply \
-            _del_rules_for_prefs dns_revert; do
+        for fn in wg_link_exists run_ip rules_install fw_apply_ruleset \
+            api_host_and_port fw_sync_dns_guard dns_apply \
+            del_rules_for_prefs dns_revert; do
             declare -F "${fn}" >/dev/null
         done
-        _wg_link_exists() { return 1; }
-        _run_ip() { return 0; }
-        _del_rules_for_prefs() { return 0; }
+        wg_link_exists() { return 1; }
+        run_ip() { return 0; }
+        del_rules_for_prefs() { return 0; }
         dns_revert() { return 0; }
         systemctl() { return 1; }
         _p2p_unregister_impl "$2" "$3" 1 >/dev/null 2>&1
@@ -214,10 +214,10 @@ test_init_sandbox
             bash -euo pipefail -c '
             source "$1/lib/p2p_lifecycle.sh"
             log_file="$4"
-            _wg_link_exists() { [[ "$1" == "ws-inet" ]]; }
-            _run_ip() { return 0; }
+            wg_link_exists() { [[ "$1" == "ws-inet" ]]; }
+            run_ip() { return 0; }
             systemctl() { return 1; }
-            _api_host_and_port() { printf "%s\n" "api.example.test|8443"; }
+            api_host_and_port() { printf "%s\n" "api.example.test|8443"; }
             rules_install() {
                 printf "rules_install|%s|%s\n" "$1" "$2" >>"${log_file}"
             }
