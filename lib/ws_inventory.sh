@@ -87,7 +87,7 @@ readonly _WS_JQ_INVENTORY_OK_EXPR='
     (($srvs_a[0].errorCode // 0) | tostring) == "0"
 '
 
-declare -a _GCM_WS_INV_PIDS=()
+declare -ga _GCM_WS_INV_PIDS=()
 
 _ws_fetch_inventory_cleanup() {
     ((${#_GCM_WS_INV_PIDS[@]} > 0)) || return 0

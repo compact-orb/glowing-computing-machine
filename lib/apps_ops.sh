@@ -22,7 +22,7 @@ if [[ -z "${_GCM_APPS_LIFECYCLE_LOADED:-}" ]]; then
     source "${GCM_LIB_DIR}/apps_lifecycle.sh"
 fi
 
-declare -a _GCM_APP_RESTART_PIDS=()
+declare -ga _GCM_APP_RESTART_PIDS=()
 
 _app_restart_batch_cleanup() {
     ((${#_GCM_APP_RESTART_PIDS[@]} > 0)) || return 0

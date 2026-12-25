@@ -448,8 +448,8 @@ ku_err="${tmp_dir}/ku.err"
 create_directory "${ku_run}" "${ku_cfg}"
 _setup_app_env "${ku_cfg}" "killup" 8 "9008"
 
-_run_mocked_app_up "${ku_cfg}" "${app_st}" "${ku_run}" "${ku_lock}" \
-    "killup" "block" "" "${ku_ent}" "" "up" >/dev/null 2>&1 &
+TMPDIR="${tmp_dir}" _run_mocked_app_up "${ku_cfg}" "${app_st}" "${ku_run}" \
+    "${ku_lock}" "killup" "block" "" "${ku_ent}" "" "up" >/dev/null 2>&1 &
 p_ku="$!"
 
 for ((_i = 0; _i < 50; _i++)); do
@@ -502,8 +502,9 @@ _run_mocked_app_up "${kr_cfg}" "${app_st}" "${kr_run}" "${kr_lock}" \
 [[ -r "${kr_run}/killrst.json" ]] ||
     die "Expected killrst.json after initial start"
 
-_run_mocked_app_up "${kr_cfg}" "${app_st}" "${kr_run}" "${kr_lock}" \
-    "killrst" "block" "" "${kr_ent1}" "" "up_restart" >/dev/null 2>&1 &
+TMPDIR="${tmp_dir}" _run_mocked_app_up "${kr_cfg}" "${app_st}" "${kr_run}" \
+    "${kr_lock}" "killrst" "block" "" "${kr_ent1}" "" "up_restart" \
+    >/dev/null 2>&1 &
 p_kr="$!"
 
 for ((_i = 0; _i < 50; _i++)); do
@@ -550,8 +551,8 @@ kl_err="${tmp_dir}/kl.err"
 create_directory "${kl_run}" "${kl_cfg}"
 _setup_app_env "${kl_cfg}" "killout" 10 "9010"
 
-_run_mocked_app_up "${kl_cfg}" "${app_st}" "${kl_run}" "${kl_lock}" \
-    "killout" "block" "" "${kl_ent}" "" "up" >/dev/null 2>&1 &
+TMPDIR="${tmp_dir}" _run_mocked_app_up "${kl_cfg}" "${app_st}" "${kl_run}" \
+    "${kl_lock}" "killout" "block" "" "${kl_ent}" "" "up" >/dev/null 2>&1 &
 p_kl="$!"
 
 for ((_i = 0; _i < 50; _i++)); do

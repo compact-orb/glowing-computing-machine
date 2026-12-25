@@ -22,15 +22,15 @@ if [[ -z "${_GCM_COMMON_CORE_LOADED:-}" ]]; then
     source "${GCM_LIB_DIR}/common_core.sh"
 fi
 
-declare -a _cli_keys=()
-declare -A _cli_opt_map=()
-declare -A _cli_short_map=()
-declare -A _cli_long_map=()
-declare -A _cli_desc_map=()
-declare -A _cli_req_map=()
-declare -A _cli_def_map=()
-declare -A _cli_flag_map=()
-declare -a CLI_REMAINDER=()
+declare -ga _cli_keys=()
+declare -gA _cli_opt_map=()
+declare -gA _cli_short_map=()
+declare -gA _cli_long_map=()
+declare -gA _cli_desc_map=()
+declare -gA _cli_req_map=()
+declare -gA _cli_def_map=()
+declare -gA _cli_flag_map=()
+declare -ga CLI_REMAINDER=()
 _cli_usage_line=""
 _cli_help_footer=""
 

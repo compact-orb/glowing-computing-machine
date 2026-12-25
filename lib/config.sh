@@ -52,8 +52,8 @@ readonly _GCM_AUTH_KEYS_RE
 _GCM_P2P_KEYS_RE='^(CONTROL_URL|P2P_ASSIGNED_IP|P2P_DEVICE_ID)$'
 readonly _GCM_P2P_KEYS_RE
 
-declare -a GCM_EXCLUDES_V4=()
-declare -a GCM_EXCLUDES_V6=()
+declare -ga GCM_EXCLUDES_V4=()
+declare -ga GCM_EXCLUDES_V6=()
 
 config_set_defaults() {
     local _csd_k

@@ -4,7 +4,7 @@
 [[ -n "${_GCM_COMMON_CORE_LOADED:-}" ]] && return 0
 readonly _GCM_COMMON_CORE_LOADED=1
 
-declare -a _GCM_TRAP_ORDER=()
+declare -ga _GCM_TRAP_ORDER=()
 declare -gA _GCM_TRAP_CMDS=()
 declare -gA _GCM_TRAP_IDX=()
 # Keyed by lock path only (never BASHPID): synchronous subshells inherit
@@ -123,6 +123,9 @@ gcm_init_traps() {
 gcm_push_trap() {
     local _gt_cmd="${1:?missing trap command}"
     local _gt_out="${2:-}"
+    if [[ "${_GCM_TRAP_OWNER_PID:-}" != "${BASHPID}" ]]; then
+        gcm_init_traps
+    fi
     _GCM_TRAP_SEQ=$((_GCM_TRAP_SEQ + 1))
     local _gt_owner="${_GCM_TRAP_OWNER_PID:-${BASHPID}}"
     local _gt_handle="t_${_gt_owner}_${_GCM_TRAP_SEQ}"
