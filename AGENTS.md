@@ -24,9 +24,8 @@ Whenever code changes affect CLI flags, config keys, systemd units, firewall/rou
 Sibling checkouts may exist alongside this repo at `../<repo>`:
 
 - **Deployment & packaging:**
-  - https://github.com/compact-orb/solid-octo-couscous — Gentoo Ansible (`ansible-pull`) playbook deploying `gcm-control`, NGINX, and Bunny CDN; check parity when changing `gcm-control` CLI flags, `config.env`, socket path/group, or NGINX SSE proxy headers.
   - https://github.com/compact-orb/automatic-journey — Gentoo overlay (`net-vpn/glowing-computing-machine`, `acct-user/gcm-control`, `acct-group/gcm-control`).
-  - https://github.com/compact-orb/potential-memory — Host Gentoo baseline (`optimize` profile, overlay setup, sysctl/NetworkManager conventions).
+  - https://github.com/compact-orb/potential-memory — Host Gentoo Ansible (`ansible-pull`) baseline (`optimize` profile, overlay setup, sysctl/NetworkManager conventions) plus `roles/gcm_control` and `roles/nginx` deploying `gcm-control` behind NGINX; check parity when changing `gcm-control` CLI flags, `config.env`, socket path/group, or NGINX SSE proxy headers.
 - **Upstream read-only references:**
   - https://github.com/Windscribe/Desktop-App & https://github.com/Windscribe/wsnet — Windscribe REST API endpoints, `HashedCIDR` IP derivation, and API error codes (`1310`, `1313`, `701`, `707`, `1340`, `1341`).
   - https://github.com/WireGuard/wireguard-tools — `wg` CLI and policy-routing behavior.
@@ -108,4 +107,4 @@ Sibling checkouts may exist alongside this repo at `../<repo>`:
 2. Pass `make check` (including ASan/UBSan + `tests/test_control_server_*.py`) and root netns/systemd verification.
 3. Commit with Conventional Commits, create annotated tag `vX.Y.Z`, and push commit + tag.
 4. Update `automatic-journey/net-vpn/glowing-computing-machine/` (`v${PV}.tar.gz`, keeping duplicate `/usr/lib/sysusers.d/gcm-control.conf` removal in `src_install()`, and regenerate `Manifest` `BLAKE2B`/`SHA512`).
-5. Check `solid-octo-couscous` parity for any `gcm-control` CLI/config/socket/NGINX changes.
+5. Check `potential-memory` (`roles/gcm_control`, `roles/nginx`) parity for any `gcm-control` CLI/config/socket/NGINX changes.
