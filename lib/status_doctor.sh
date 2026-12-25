@@ -413,9 +413,9 @@ _doctor_check_full_tunnel() {
             "'gcm reconcile --init'."
         rc=1
     }
-    _doctor_check_awg_kind "ws-inet" "${_doc_st[ws_protocol]}" \
+    _doctor_check_awg_kind "${GCM_IF_INET}" "${_doc_st[ws_protocol]}" \
         "${_doc_st[ws_inet_up]}" "${_doc_st[ws_inet_kind]}" || rc=1
-    _doctor_check_awg_kind "ws-p2p" "${_doc_st[ws_protocol]}" \
+    _doctor_check_awg_kind "${GCM_IF_WSP2P}" "${_doc_st[ws_protocol]}" \
         "${_doc_st[ws_p2p_up]}" "${_doc_st[ws_p2p_kind]}" || rc=1
     [[ "${_doc_st[fw_table_present]}" == "true" ]] || {
         log_error "nftables table 'inet gcm' is absent;" \
@@ -480,7 +480,7 @@ _doctor_check_p2p_only() {
                 "'gcm reconcile --init'."
             rc=1
         }
-        _doctor_check_awg_kind "ws-p2p" "${_doc_st[ws_protocol]}" \
+        _doctor_check_awg_kind "${GCM_IF_WSP2P}" "${_doc_st[ws_protocol]}" \
             "${_doc_st[ws_p2p_up]}" "${_doc_st[ws_p2p_kind]}" || rc=1
     fi
     ((${_doc_st[fw_rule_count]:-0} >= 2)) || {

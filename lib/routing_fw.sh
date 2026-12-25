@@ -159,17 +159,17 @@ _fw_emit_dns_guard_rules() {
         ((has_d4 > 0 || (has_v6 == 1 && has_d6 > 0))); then
         if ((has_d4 > 0)); then
             _nft_rule "${table}" dns_guard \
-                'oifname "ws-inet" ip daddr @dns_upstreams_v4' \
+                "oifname \"${GCM_IF_INET}\" ip daddr @dns_upstreams_v4" \
                 'tcp dport 853 counter accept'
         fi
         if ((has_v6 == 1 && has_d6 > 0)); then
             _nft_rule "${table}" dns_guard \
-                'oifname "ws-inet" ip6 daddr @dns_upstreams_v6' \
+                "oifname \"${GCM_IF_INET}\" ip6 daddr @dns_upstreams_v6" \
                 'tcp dport 853 counter accept'
         fi
     else
         _nft_rule "${table}" dns_guard \
-            "oifname \"ws-inet\" ip daddr ${GCM_ROBERT_DNS_SUBNET}" \
+            "oifname \"${GCM_IF_INET}\" ip daddr ${GCM_ROBERT_DNS_SUBNET}" \
             'meta l4proto { tcp, udp } th dport 53 counter accept'
     fi
     _nft_rule "${table}" dns_guard \
@@ -273,13 +273,15 @@ _fw_emit_forward_rules() {
     _nft_rule "${table}" forward \
         'tcp flags syn tcp option maxseg size set rt mtu'
     _nft_rule "${table}" forward \
-        "iifname \"wg-p2p\" oifname \"${GCM_APP_IF_PREFIX}*\"" \
+        "iifname \"${GCM_IF_P2P}\" oifname \"${GCM_APP_IF_PREFIX}*\"" \
         "ip saddr ${P2P_SUBNET} counter accept"
     _nft_rule "${table}" forward \
-        "iifname \"${GCM_APP_IF_PREFIX}*\" oifname \"wg-p2p\"" \
+        "iifname \"${GCM_APP_IF_PREFIX}*\" oifname \"${GCM_IF_P2P}\"" \
         "ip daddr ${P2P_SUBNET} counter accept"
-    _nft_rule "${table}" forward 'iifname { "ws-inet", "wg-p2p" } counter drop'
-    _nft_rule "${table}" forward 'oifname { "ws-inet", "wg-p2p" } counter drop'
+    _nft_rule "${table}" forward \
+        "iifname { \"${GCM_IF_INET}\", \"${GCM_IF_P2P}\" } counter drop"
+    _nft_rule "${table}" forward \
+        "oifname { \"${GCM_IF_INET}\", \"${GCM_IF_P2P}\" } counter drop"
 }
 
 _fw_emit_wg_raw_pre_rules() {
@@ -287,17 +289,17 @@ _fw_emit_wg_raw_pre_rules() {
     local ws_inet_v4="${2:-}" ws_inet_v6="${3:-}" wg_p2p_v4="${4:-}"
     if [[ -n "${ws_inet_v4}" ]]; then
         _nft_rule "${table}" wg_raw_pre \
-            "iifname != \"ws-inet\" ip daddr ${ws_inet_v4}" \
+            "iifname != \"${GCM_IF_INET}\" ip daddr ${ws_inet_v4}" \
             "fib saddr type != local counter drop"
     fi
     if [[ -n "${ws_inet_v6}" ]]; then
         _nft_rule "${table}" wg_raw_pre \
-            "iifname != \"ws-inet\" ip6 daddr ${ws_inet_v6}" \
+            "iifname != \"${GCM_IF_INET}\" ip6 daddr ${ws_inet_v6}" \
             "fib saddr type != local counter drop"
     fi
     if [[ -n "${wg_p2p_v4}" ]]; then
         _nft_rule "${table}" wg_raw_pre \
-            "iifname != \"wg-p2p\" ip daddr ${wg_p2p_v4}" \
+            "iifname != \"${GCM_IF_P2P}\" ip daddr ${wg_p2p_v4}" \
             "fib saddr type != local counter drop"
     fi
 }
@@ -349,18 +351,19 @@ _fw_emit_lan_bypass_rules() {
     local table="$1" chain="$2" if_dir="$3" addr_dir="$4" rfc1918_v4="$5"
     ((ALLOW_LAN_BYPASS == 1)) || return 0
     _nft_rule "${table}" "${chain}" \
-        "${if_dir} != \"ws-inet\" ip ${addr_dir} ${GCM_ROBERT_DNS_SUBNET}" \
-        'counter drop'
+        "${if_dir} != \"${GCM_IF_INET}\" ip ${addr_dir}" \
+        "${GCM_ROBERT_DNS_SUBNET} counter drop"
     _nft_rule "${table}" "${chain}" \
-        "${if_dir} != \"ws-inet\" ip daddr 224.0.0.251 udp dport 5353" \
+        "${if_dir} != \"${GCM_IF_INET}\" ip daddr 224.0.0.251 udp dport 5353" \
         'counter accept'
     _nft_rule "${table}" "${chain}" \
-        "${if_dir} != \"ws-inet\" ip6 daddr ff02::fb udp dport 5353" \
+        "${if_dir} != \"${GCM_IF_INET}\" ip6 daddr ff02::fb udp dport 5353" \
         'counter accept'
     _nft_rule "${table}" "${chain}" \
-        "${if_dir} != \"ws-inet\" ip ${addr_dir} ${rfc1918_v4} counter accept"
+        "${if_dir} != \"${GCM_IF_INET}\" ip ${addr_dir} ${rfc1918_v4}" \
+        'counter accept'
     _nft_rule "${table}" "${chain}" \
-        "${if_dir} != \"ws-inet\" ip6 ${addr_dir}" \
+        "${if_dir} != \"${GCM_IF_INET}\" ip6 ${addr_dir}" \
         '{ fc00::/7, fe80::/10, ff00::/8 } counter accept'
 }
 
@@ -383,21 +386,24 @@ _fw_emit_input_rules() {
         "iifname \"${GCM_APP_IF_PREFIX}*\" ip saddr ${GCM_APP_SUBNET}" \
         "ip daddr ${P2P_SUBNET} counter accept"
     _nft_rule "${table}" input \
-        "iifname \"ws-inet\" ip saddr ${GCM_ROBERT_DNS_SUBNET} counter accept"
+        "iifname \"${GCM_IF_INET}\" ip saddr ${GCM_ROBERT_DNS_SUBNET}" \
+        'counter accept'
     _nft_rule "${table}" input \
-        "iifname \"ws-inet\" ip saddr ${rfc1918_v4} counter drop"
+        "iifname \"${GCM_IF_INET}\" ip saddr ${rfc1918_v4} counter drop"
     _nft_rule "${table}" input \
-        'iifname "ws-inet" ip6 saddr { fc00::/7, ff00::/8 } counter drop'
+        "iifname \"${GCM_IF_INET}\" ip6 saddr { fc00::/7, ff00::/8 }" \
+        'counter drop'
     _nft_rule "${table}" input 'ct state established,related counter accept'
     _nft_rule "${table}" input \
-        'iifname "ws-inet" meta nfproto ipv4 counter accept'
+        "iifname \"${GCM_IF_INET}\" meta nfproto ipv4 counter accept"
     if [[ -n "${ws_inet_v6}" ]]; then
         _nft_rule "${table}" input \
-            'iifname "ws-inet" meta nfproto ipv6 counter accept'
+            "iifname \"${GCM_IF_INET}\" meta nfproto ipv6 counter accept"
         _nft_rule "${table}" input \
-            'iifname "ws-inet" icmpv6 type { 1, 2, 3, 4 } counter accept'
+            "iifname \"${GCM_IF_INET}\" icmpv6 type { 1, 2, 3, 4 }" \
+            'counter accept'
     fi
-    _nft_rule "${table}" input 'iifname "wg-p2p" counter accept'
+    _nft_rule "${table}" input "iifname \"${GCM_IF_P2P}\" counter accept"
     _nft_rule "${table}" input \
         'meta nfproto ipv4 udp sport 67 udp dport 68 counter accept'
     _nft_rule "${table}" input \
@@ -406,9 +412,9 @@ _fw_emit_input_rules() {
         "ip6 saddr fe80::/10 meta l4proto ipv6-icmp" \
         "icmpv6 type ${icmp_in} counter accept"
     _nft_rule "${table}" input \
-        'iifname != "ws-inet" ip saddr @excludes_v4 counter accept'
+        "iifname != \"${GCM_IF_INET}\" ip saddr @excludes_v4 counter accept"
     _nft_rule "${table}" input \
-        'iifname != "ws-inet" ip6 saddr @excludes_v6 counter accept'
+        "iifname != \"${GCM_IF_INET}\" ip6 saddr @excludes_v6 counter accept"
     _fw_emit_lan_bypass_rules "${table}" input iifname saddr "${rfc1918_v4}"
 }
 
@@ -425,32 +431,34 @@ _fw_emit_output_rules() {
         "oifname \"${GCM_APP_IF_PREFIX}*\" ip daddr ${GCM_APP_SUBNET}" \
         'counter accept'
     _nft_rule "${table}" output \
-        "oifname \"ws-inet\" ip daddr ${GCM_ROBERT_DNS_SUBNET} counter accept"
+        "oifname \"${GCM_IF_INET}\" ip daddr ${GCM_ROBERT_DNS_SUBNET}" \
+        'counter accept'
     _nft_rule "${table}" output \
-        "oifname \"ws-inet\" ip daddr ${rfc1918_v4} counter drop"
+        "oifname \"${GCM_IF_INET}\" ip daddr ${rfc1918_v4} counter drop"
     _nft_rule "${table}" output \
-        'oifname "ws-inet" ip6 daddr { fc00::/7, ff00::/8 } counter drop'
+        "oifname \"${GCM_IF_INET}\" ip6 daddr { fc00::/7, ff00::/8 }" \
+        'counter drop'
     if [[ -n "${ws_inet_v6}" ]]; then
         _nft_rule "${table}" output \
-            'oifname { "ws-inet", "wg-p2p" } ct state' \
+            "oifname { \"${GCM_IF_INET}\", \"${GCM_IF_P2P}\" } ct state" \
             'established,related counter accept'
     else
         _nft_rule "${table}" output \
-            'oifname { "ws-inet", "wg-p2p" } meta nfproto ipv4' \
-            'ct state established,related counter accept'
+            "oifname { \"${GCM_IF_INET}\", \"${GCM_IF_P2P}\" }" \
+            'meta nfproto ipv4 ct state established,related counter accept'
     fi
     _nft_rule "${table}" output \
-        "ip daddr ${P2P_SUBNET} oifname != \"wg-p2p\" counter drop"
+        "ip daddr ${P2P_SUBNET} oifname != \"${GCM_IF_P2P}\" counter drop"
     _nft_rule "${table}" output \
-        "oifname \"wg-p2p\" ip daddr ${P2P_SUBNET} counter accept"
+        "oifname \"${GCM_IF_P2P}\" ip daddr ${P2P_SUBNET} counter accept"
     _nft_rule "${table}" output \
-        'oifname "ws-inet" meta nfproto ipv4 counter accept'
+        "oifname \"${GCM_IF_INET}\" meta nfproto ipv4 counter accept"
     if [[ -n "${ws_inet_v6}" ]]; then
         _nft_rule "${table}" output \
-            'oifname "ws-inet" meta nfproto ipv6 counter accept'
+            "oifname \"${GCM_IF_INET}\" meta nfproto ipv6 counter accept"
     fi
     _nft_rule "${table}" output \
-        'oifname != "ws-inet" meta l4proto { tcp, udp }' \
+        "oifname != \"${GCM_IF_INET}\" meta l4proto { tcp, udp }" \
         'th dport { 137, 138, 5355 } counter drop'
     _nft_rule "${table}" output \
         'meta nfproto ipv4 udp sport 68 udp dport 67 counter accept'
@@ -465,9 +473,9 @@ _fw_emit_output_rules() {
     _nft_rule "${table}" output \
         "meta skuid 0 ip daddr @api_ips tcp dport ${api_port} counter accept"
     _nft_rule "${table}" output \
-        'oifname != "ws-inet" ip daddr @excludes_v4 counter accept'
+        "oifname != \"${GCM_IF_INET}\" ip daddr @excludes_v4 counter accept"
     _nft_rule "${table}" output \
-        'oifname != "ws-inet" ip6 daddr @excludes_v6 counter accept'
+        "oifname != \"${GCM_IF_INET}\" ip6 daddr @excludes_v6 counter accept"
     _fw_emit_lan_bypass_rules "${table}" output oifname daddr "${rfc1918_v4}"
 }
 
@@ -616,13 +624,13 @@ rules_install() {
         return 0
     fi
 
-    _run_ip -4 route replace default dev ws-inet table "${TABLE_INET}" ||
-        return 1
+    _run_ip -4 route replace default dev "${GCM_IF_INET}" \
+        table "${TABLE_INET}" || return 1
     _run_ip -4 route replace blackhole default metric 10000 \
         table "${TABLE_INET}" || return 1
     if ((has_v6 == 1)); then
-        _run_ip -6 route replace default dev ws-inet table "${TABLE_INET}" ||
-            return 1
+        _run_ip -6 route replace default dev "${GCM_IF_INET}" \
+            table "${TABLE_INET}" || return 1
     else
         _run_ip -6 route del default table "${TABLE_INET}" 2>/dev/null || true
     fi
@@ -630,7 +638,7 @@ rules_install() {
         table "${TABLE_INET}" || return 1
 
     if ((has_wg_p2p == 1)); then
-        _run_ip -4 route replace "${P2P_SUBNET}" dev wg-p2p \
+        _run_ip -4 route replace "${P2P_SUBNET}" dev "${GCM_IF_P2P}" \
             table "${TABLE_P2P}" || return 1
     else
         _run_ip -4 route flush table "${TABLE_P2P}" 2>/dev/null || true
@@ -680,7 +688,7 @@ rules_install_p2p_only() {
     _run_ip -4 route flush table "${TABLE_INET}" 2>/dev/null || true
     _run_ip -6 route flush table "${TABLE_INET}" 2>/dev/null || true
     if ((has_wg_p2p == 1)); then
-        _run_ip -4 route replace "${P2P_SUBNET}" dev wg-p2p \
+        _run_ip -4 route replace "${P2P_SUBNET}" dev "${GCM_IF_P2P}" \
             table "${TABLE_P2P}" || return 1
     else
         _run_ip -4 route flush table "${TABLE_P2P}" 2>/dev/null || true

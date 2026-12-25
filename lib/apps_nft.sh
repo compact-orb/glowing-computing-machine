@@ -48,16 +48,16 @@ _app_nft_append_app_rules() {
 
     if [[ "${allow_p2p}" == "1" ]]; then
         _anar_batch+="add rule ${GCM_APPS_NFT_TABLE} forward"
-        _anar_batch+=" iifname \"${vp_if}\" oifname \"wg-p2p\""
+        _anar_batch+=" iifname \"${vp_if}\" oifname \"${GCM_IF_P2P}\""
         _anar_batch+=" ip saddr ${app_ip} ip daddr ${P2P_SUBNET}"
         _anar_batch+=" counter accept"$'\n'
         _anar_batch+="add rule ${GCM_APPS_NFT_TABLE} forward"
-        _anar_batch+=" iifname \"wg-p2p\" oifname \"${vp_if}\""
+        _anar_batch+=" iifname \"${GCM_IF_P2P}\" oifname \"${vp_if}\""
         _anar_batch+=" ip saddr ${P2P_SUBNET} ip daddr ${app_ip}"
         _anar_batch+=" counter accept"$'\n'
         if is_valid_ipv4 "${p2p_self}"; then
             _anar_batch+="add rule ${GCM_APPS_NFT_TABLE} nat_post"
-            _anar_batch+=" iifname \"${vp_if}\" oifname \"wg-p2p\""
+            _anar_batch+=" iifname \"${vp_if}\" oifname \"${GCM_IF_P2P}\""
             _anar_batch+=" ip saddr ${app_ip} ip daddr ${P2P_SUBNET}"
             _anar_batch+=" snat ip to ${p2p_self}"$'\n'
         fi
@@ -79,7 +79,7 @@ _app_nft_append_app_rules() {
             if [[ "${allow_p2p}" == "1" ]] &&
                 is_valid_ipv4 "${p2p_self}"; then
                 _anar_batch+="add rule ${GCM_APPS_NFT_TABLE} nat_pre"
-                _anar_batch+=" iifname \"wg-p2p\" ip daddr ${p2p_self}"
+                _anar_batch+=" iifname \"${GCM_IF_P2P}\" ip daddr ${p2p_self}"
                 _anar_batch+=" tcp dport ${port}"
                 _anar_batch+=" dnat ip to ${app_ip}:${port}"$'\n'
                 _anar_batch+="add rule ${GCM_APPS_NFT_TABLE} nat_out"

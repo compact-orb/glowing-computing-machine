@@ -37,6 +37,52 @@ EXCLUDED_CMDS = {
     "openssl", "resolvectl", "wg",
 }
 
+TUNNEL_LIT = (
+    r"(?<![A-Za-z0-9_-])"
+    r"(?:ws-inet|ws-p2p|wg-p2p|ns_p2p)"
+    r"(?![A-Za-z0-9_-])"
+)
+TUNNEL_FALLBACK_RE = re.compile(
+    r"\$\{(?:GCM_IF_[A-Z0-9_]+|GCM_P2P_NS):-[^}]*\}"
+)
+LOG_OR_DIE_RE = re.compile(r"^\s*(?:log_[a-z]+|die)\b")
+TUNNEL_EXEC_RES = (
+    re.compile(r"(?:[io]ifname|\$\{if_dir\}).*" + TUNNEL_LIT),
+    re.compile(
+        r"(?:^|[;&|(]\s*)(?:!\s+)?(?:_run_ip|_ns_ip|ip)\b"
+        r".*\b(?:dev|netns)\s+[\"']?" + TUNNEL_LIT
+    ),
+    re.compile(
+        r"(?:^|[;&|(]\s*)(?:!\s+)?(?:_run_wg|_run_wg_kind|_ns_wg_kind|"
+        r"wg|awg)\b.*\b(?:set|show|setconf|syncconf)\s+[\"']?"
+        + TUNNEL_LIT
+    ),
+    re.compile(
+        r"(?:^|[;&|(]\s*)(?:!\s+)?(?:"
+        r"_wg_link_exists|_wg_link_kind|_wg_link_kind_mtu|"
+        r"_wg_get_iface_mtu|dns_apply|dns_revert|resolvectl|nsenter|"
+        r"_doctor_check_awg_kind"
+        r")\b.*" + TUNNEL_LIT
+    ),
+    re.compile(r"/run/netns/ns_p2p(?![A-Za-z0-9_-])"),
+    re.compile(r"\[\[?.*(?:==|!=|=)\s*[\"']?" + TUNNEL_LIT),
+    re.compile(r"\[\[?.*" + TUNNEL_LIT + r"[\"']?\s*(?:==|!=|=)"),
+    re.compile(
+        r"^\s*(?:[^#\n]*\|\s*)?[\"']?" + TUNNEL_LIT
+        + r"[\"']?(?:\s*\|[^#\n]*)?\)"
+    ),
+    re.compile(r"\bcase\b.*\bin\b[^#\n]*" + TUNNEL_LIT + r"[^#\n]*\)"),
+    re.compile(
+        r"^\s*(?:[^#\n]*\|\s*)?[\"']?" + TUNNEL_LIT
+        + r"[\"']?\s*\|\s*\\?\s*$"
+    ),
+    re.compile(
+        r"^\s*(?:(?:local|readonly|export)\s+)*"
+        r"[A-Za-z_][A-Za-z0-9_]*=[\"']?" + TUNNEL_LIT
+        + r"[\"']?(?:\s|$|#)"
+    ),
+)
+
 errors = []
 for raw_path in sys.argv[1:]:
     p = pathlib.Path(raw_path)
@@ -79,6 +125,20 @@ for raw_path in sys.argv[1:]:
                     errors.append(
                         f"{p}:{idx}: hardcoded Robert DNS literal; "
                         "use GCM_ROBERT_DNS_* constants in lib/net_exec.sh"
+                    )
+                if TUNNEL_FALLBACK_RE.search(line):
+                    errors.append(
+                        f"{p}:{idx}: redundant tunnel constant fallback; "
+                        "use GCM_IF_*/GCM_P2P_NS directly from "
+                        "lib/net_exec.sh"
+                    )
+                elif not LOG_OR_DIE_RE.search(line) and any(
+                    rx.search(line) for rx in TUNNEL_EXEC_RES
+                ):
+                    errors.append(
+                        f"{p}:{idx}: hardcoded tunnel interface/netns "
+                        "literal; use GCM_IF_*/GCM_P2P_NS constants in "
+                        "lib/net_exec.sh"
                     )
 
     # Join backslash continuations for command flag order checks.
