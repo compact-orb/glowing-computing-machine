@@ -7,16 +7,15 @@
 #include <cctype>
 #include <chrono>
 #include <cstddef>
-#include <fcntl.h>
 #include <iostream>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
-#include <unistd.h>
 
 namespace {
 
+using gcm::test::ScopedReadFault;
 using gcm::test::StoreFixture;
 using gcm::test::make_cfg;
 using gcm::test::make_wg_pubkey;
@@ -558,24 +557,14 @@ void test_sse_cache_miss_retry_paths() {
         hub.note_revision(snap->revision + 1);
         poll_until_idle(io_ioc); // queues retry_sse_snapshot on db_ioc
 
-        // Hold exclusive OFD locks on SQLite WAL_READ_LOCK(0..4) bytes in the
-        // -shm file so retry_sse_snapshot's get_snapshot fails immediately.
-        int shm_fd = ::open((fx.db_path() + "-shm").c_str(), O_RDWR);
-        CHECK(shm_fd >= 0);
-        struct flock fl{};
-        fl.l_type = F_WRLCK;
-        fl.l_whence = SEEK_SET;
-        fl.l_start = 123;
-        fl.l_len = 5;
-        fl.l_pid = 0;
-        CHECK(::fcntl(shm_fd, F_OFD_SETLK, &fl) == 0);
+        // Inject a deterministic SQLite read error so retry_sse_snapshot's
+        // get_snapshot fails immediately.
+        ScopedReadFault fault(fx.db_path());
 
         poll_until_idle(db_ioc);
         poll_until_idle(io_ioc);
 
-        fl.l_type = F_UNLCK;
-        CHECK(::fcntl(shm_fd, F_OFD_SETLK, &fl) == 0);
-        ::close(shm_fd);
+        fault.release();
 
         CHECK(hub.client_count() == 0);
         auto resp = parse_http_response(read_available(client_sock));
@@ -706,17 +695,8 @@ void test_http_auth_db_error_returns_500() {
     auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), fx.store, cfg);
     auto &hub = *hub_ptr;
 
-    // Hold exclusive OFD locks on SQLite WAL_READ_LOCK(0..4) bytes in the -shm
-    // file to force lock contention errors during token auth.
-    int shm_fd = ::open((fx.db_path() + "-shm").c_str(), O_RDWR);
-    CHECK(shm_fd >= 0);
-    struct flock fl{};
-    fl.l_type = F_WRLCK;
-    fl.l_whence = SEEK_SET;
-    fl.l_start = 123;
-    fl.l_len = 5;
-    fl.l_pid = 0;
-    CHECK(::fcntl(shm_fd, F_OFD_SETLK, &fl) == 0);
+    // Inject a deterministic, recoverable SQLite read error during token auth.
+    ScopedReadFault fault(fx.db_path());
 
     // POST /v1/endpoint -> 500 db_error.
     std::string ep_body =
@@ -777,9 +757,9 @@ void test_http_auth_db_error_returns_500() {
     CHECK(empty_tok_resp.status == 401);
     CHECK(empty_tok_resp.json_body["error"] == "invalid_token");
 
-    ::close(shm_fd);
+    fault.release();
 
-    // After lock release, valid token succeeds and unknown token returns 401.
+    // After fault release, valid token succeeds and unknown token returns 401.
     auto ep_ok_resp =
         run_http_request(ioc, fx.store, hub, cfg, limiter, ep_req);
     CHECK(ep_ok_resp.status == 200);
