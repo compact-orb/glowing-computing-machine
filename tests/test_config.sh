@@ -56,11 +56,16 @@ printf 'EVIL_KEY=1\n' >"${cfg_dir}/bad_key.env"
 _assert_fails "disallowed key" \
     parse_env_allowlist "${cfg_dir}/bad_key.env" "${_GCM_CONFIG_KEYS_RE}"
 
-# Out-of-range P2P_SUBNET check.
-cat >"${cfg_dir}/config.env" <<'EOF'
-P2P_SUBNET=10.20.30.0/24
-EOF
-_assert_fails "out of range P2P_SUBNET" config_load "${cfg_dir}"
+# Out-of-range, host-bit, leading-zero, and overflow P2P_SUBNET checks.
+for bad_sub in \
+    "10.20.30.0/24" \
+    "198.19.240.1/24" \
+    "198.18.0.1/15" \
+    "198.19.240.0/024" \
+    "198.19.240.0/18446744073709551640"; do
+    printf 'P2P_SUBNET=%s\n' "${bad_sub}" >"${cfg_dir}/config.env"
+    _assert_fails "invalid P2P_SUBNET ${bad_sub}" config_load "${cfg_dir}"
+done
 
 # Duplicate fwmark check.
 cat >"${cfg_dir}/config.env" <<'EOF'
@@ -153,12 +158,37 @@ _assert_fails "cli_parse flag value" bash -c \
 # Adversarial validator & nftables injection guards.
 _assert_fails "invalid ipv4 octet" is_valid_ipv4 "192.0.2.256"
 _assert_fails "invalid port 0" is_valid_port "0"
+_assert_fails "invalid port 0000" is_valid_port "0000"
 _assert_fails "invalid port 65536" is_valid_port "65536"
+_assert_fails "invalid port u64 wrap" is_valid_port "18446744073709552469"
+is_valid_port "0853" || die "Should accept leading-zero port 0853"
+is_valid_port "00000065535" ||
+    die "Should accept leading-zero port 00000065535"
+_assert_fails "invalid dns upstream u64 wrap port" \
+    _validate_dns_upstream_entry \
+    "1.1.1.1@18446744073709552469#cloudflare-dns.com"
+is_valid_cidr "0.0.0.0/0" || die "Should accept IPv4 /0 CIDR"
+is_valid_cidr "::/0" || die "Should accept IPv6 /0 CIDR"
+_assert_fails "invalid ipv4 cidr /00" is_valid_cidr "0.0.0.0/00"
+_assert_fails "invalid ipv4 cidr /000" is_valid_cidr "0.0.0.0/000"
+_assert_fails "invalid ipv4 cidr /024" is_valid_cidr "198.19.240.0/024"
+_assert_fails "invalid ipv4 cidr u64 wrap" \
+    is_valid_cidr "198.19.240.0/18446744073709551640"
+_assert_fails "invalid ipv6 cidr /00" is_valid_cidr "::/00"
+_assert_fails "invalid ipv6 cidr /064" is_valid_cidr "2001:db8::/064"
+_assert_fails "invalid ipv6 cidr u64 wrap" \
+    is_valid_cidr "2001:db8::/18446744073709551680"
 "${REPO_ROOT}/bin/gcm" --help >/dev/null
 
 cat >"${cfg_dir}/config.env" <<'EOF'
 WS_P2P_ENABLED=0
 EOF
+printf '192.168.1.5/24\n' >"${cfg_dir}/excludes.cidr"
+config_load "${cfg_dir}"
+_assert_eq "192.168.1.5/24" "${GCM_EXCLUDES_V4[0]}" \
+    "excludes allows host-bit CIDR"
+printf '192.168.1.0/024\n' >"${cfg_dir}/excludes.cidr"
+_assert_fails "excludes rejects leading-zero CIDR" config_load "${cfg_dir}"
 printf '10.0.0.0/8; drop table inet gcm\n' >"${cfg_dir}/excludes.cidr"
 _assert_fails "excludes injection" config_load "${cfg_dir}"
 

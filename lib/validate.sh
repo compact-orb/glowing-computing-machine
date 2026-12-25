@@ -70,12 +70,13 @@ is_valid_ipv4() {
 
 is_valid_port() {
     local p="${1:-}"
-    [[ "${p}" =~ ^[0-9]+$ ]] && ((10#${p} >= 1 && 10#${p} <= 65535))
+    [[ "${p}" =~ ^0*([1-9][0-9]{0,4})$ ]] &&
+        ((BASH_REMATCH[1] >= 1 && BASH_REMATCH[1] <= 65535))
 }
 
 is_valid_b64_key() {
     local key="${1:-}"
-    [[ "${key}" =~ ^[A-Za-z0-9+/]{43}=$ ]]
+    [[ "${key}" =~ ^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$ ]]
 }
 
 is_valid_ws_token() {
@@ -179,16 +180,15 @@ is_valid_cidr() {
     fi
     local addr="${cidr%/*}"
     local prefix="${cidr#*/}"
-    if [[ ! "${prefix}" =~ ^[0-9]+$ ]]; then
-        return 1
-    fi
     if [[ "${addr}" == *:* ]]; then
-        ((10#${prefix} >= 0 && 10#${prefix} <= 128)) || return 1
+        [[ "${prefix}" =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 1
+        ((prefix >= 0 && prefix <= 128)) || return 1
         local _unused
         ipv6_expand_bytes "${addr}" _unused
         return $?
     fi
-    ((10#${prefix} >= 0 && 10#${prefix} <= 32)) || return 1
+    [[ "${prefix}" =~ ^(0|[1-9][0-9]?)$ ]] || return 1
+    ((prefix >= 0 && prefix <= 32)) || return 1
     is_valid_ipv4 "${addr}"
 }
 
@@ -219,7 +219,8 @@ readonly _GCM_JQ_VALIDATE_DEFS='
                 (tonumber | . >= 1 and . <= 65535))
         else false end;
     def valid_b64_key:
-        (type == "string") and test("\\A[A-Za-z0-9+/]{43}=\\z");
+        (type == "string") and
+        test("\\A[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=\\z");
     def valid_hostname_label:
         (type == "string") and
         test("\\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\z");
@@ -278,12 +279,10 @@ readonly _GCM_JQ_VALIDATE_DEFS='
         if (type == "string") and (test("[|\\r\\n]") | not) then
             (if contains("/") then . else . + "/32" end) |
             split("/") |
-            if length == 2 and (.[1] | test("\\A[0-9]+\\z")) then
+            if length == 2 and
+                (.[1] | test("\\A(0|[1-9][0-9]?)\\z")) then
                 (.[0] | parse_ipv4) as $o |
-                (.[1] | sub("\\A0+"; "") |
-                    if . == "" then 0
-                    elif length <= 2 then tonumber
-                    else -1 end) as $pref |
+                (.[1] | tonumber) as $pref |
                 if $o != null and $pref >= 0 and $pref <= 32 then
                     ($o | ipv4_int) as $ip |
                     pow(2; 32 - $pref) as $div |

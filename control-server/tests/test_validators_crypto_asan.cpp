@@ -287,9 +287,9 @@ void test_secret_string_and_guard_raii() {
     CHECK(released.empty());
 }
 
-std::filesystem::path resolve_dns_upstreams_fixture() {
+std::filesystem::path resolve_fixture(const char *filename) {
     namespace fs = std::filesystem;
-    const fs::path rel("tests/fixtures/dns_upstreams.json");
+    const fs::path rel = fs::path("tests/fixtures") / filename;
     if (fs::is_regular_file(rel)) {
         return rel;
     }
@@ -302,8 +302,9 @@ std::filesystem::path resolve_dns_upstreams_fixture() {
     return from_src;
 }
 
-void test_dns_upstreams_corpus() {
-    const std::filesystem::path path = resolve_dns_upstreams_fixture();
+template <typename Fn>
+void run_json_corpus(const char *filename, Fn &&validator) {
+    const std::filesystem::path path = resolve_fixture(filename);
     std::ifstream in(path);
     CHECK(in.is_open());
     nlohmann::json corpus = nlohmann::json::parse(in);
@@ -314,14 +315,45 @@ void test_dns_upstreams_corpus() {
         const std::string name = item.at("name").get<std::string>();
         const std::string input = item.at("input").get<std::string>();
         const bool expected = item.at("valid").get<bool>();
-        const bool actual = gcm::is_valid_dns_upstream(input);
+        const bool actual = validator(input);
         if (actual != expected) {
-            std::cerr << "FAIL: dns_upstreams corpus mismatch for '" << name
-                      << "' (input='" << input << "'): expected "
+            std::cerr << "FAIL: " << filename << " corpus mismatch for '"
+                      << name << "' (input='" << input << "'): expected "
                       << (expected ? "true" : "false") << ", got "
                       << (actual ? "true" : "false") << "\n";
             std::exit(1);
         }
+    }
+}
+
+void test_dns_upstreams_corpus() {
+    run_json_corpus("dns_upstreams.json", [](std::string_view input) {
+        return gcm::is_valid_dns_upstream(input);
+    });
+}
+
+void test_p2p_subnets_corpus() {
+    run_json_corpus("p2p_subnets.json", [](std::string_view input) {
+        gcm::SubnetRange r{};
+        std::string err;
+        return gcm::parse_rfc2544_subnet(input, &r, &err);
+    });
+}
+
+void test_wg_pubkeys_corpus() {
+    run_json_corpus("wg_pubkeys.json", [](std::string_view input) {
+        return gcm::is_valid_wg_pubkey(input);
+    });
+    constexpr std::string_view kAlpha =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    constexpr std::string_view kCanon = "AEIMQUYcgkosw048";
+    std::string key(42, 'A');
+    key.push_back('A');
+    key.push_back('=');
+    for (char ch : kAlpha) {
+        key[42] = ch;
+        const bool want = (kCanon.find(ch) != std::string_view::npos);
+        CHECK(gcm::is_valid_wg_pubkey(key) == want);
     }
 }
 
@@ -330,6 +362,8 @@ void test_dns_upstreams_corpus() {
 int main() {
     test_validators_and_crypto();
     test_dns_upstreams_corpus();
+    test_p2p_subnets_corpus();
+    test_wg_pubkeys_corpus();
     test_secret_digest_raii();
     test_secret_string_and_guard_raii();
     std::cout << "All test_validators_crypto_asan checks passed.\n";

@@ -107,7 +107,7 @@ ip)
 wg)
     if [[ "${1:-}" == "show" && "${3:-}" == "latest-handshakes" ]]; then
         now_s="$(date +%s)"
-        printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\t%s\n' \
+        printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=\t%s\n' \
             "$((now_s - 42))"
     fi
     exit 0
@@ -275,7 +275,7 @@ DEVICE_ID_INET=dev-torrent
 EOF
 printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n' \
     >"${app_dir}/wg_inet.key"
-printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\n' \
+printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=\n' \
     >"${app_dir}/wg_inet.pub"
 
 ws_prefetch_tunnel_api() {
@@ -285,7 +285,7 @@ ws_prefetch_tunnel_api() {
   "data": {
     "config": {
       "DNS": "10.255.255.1,10.255.255.2",
-      "PresharedKey": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=",
+      "PresharedKey": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=",
       "HashedCIDR": ["100.64.0.0/16"]
     }
   }
@@ -299,7 +299,7 @@ ws_select_node() {
 {
   "endpoint_ip": "198.51.100.20",
   "port": 443,
-  "wg_pubkey": "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD="
+  "wg_pubkey": "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA="
 }
 EOF
 }
@@ -1012,7 +1012,7 @@ for drift_case in "rm_auth" "chg_hash" "chg_pub"; do
                     >"${torrent_dir}/auth.env"
                 ;;
             chg_pub)
-                printf 'ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ=\n' \
+                printf 'ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZA=\n' \
                     >"${torrent_dir}/wg_inet.pub"
                 ;;
             esac

@@ -371,7 +371,7 @@ wg_dir="${tmp_dir}/wg"
 wg_rb="${wg_dir}/rb_wg.log"
 create_directory "${wg_dir}"
 printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n' >"${wg_dir}/priv.key"
-printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\n' >"${wg_dir}/psk.key"
+printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=\n' >"${wg_dir}/psk.key"
 
 bash -c '
     set -euo pipefail
@@ -391,14 +391,14 @@ bash -c '
     rc=0
     _apply_outer_wg_link "ws-inet" "wireguard" "0x51801" \
         "${wdir}/priv.key" "${wdir}/psk.key" \
-        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=" \
+        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=" \
         "198.51.100.1" "443" "0.0.0.0/0" "" 2>/dev/null || rc=$?
     ((rc == 7)) || exit 51
 
     gcm_run_rollback_step "wg-link" \
         _apply_outer_wg_link "ws-inet" "wireguard" "0x51801" \
         "${wdir}/priv.key" "${wdir}/psk.key" \
-        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=" \
+        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=" \
         "198.51.100.1" "443" "0.0.0.0/0" "" >"${rb_log}" 2>&1
 
     # 5b. amneziawg branch checks _awg_load_and_validate_params
@@ -411,7 +411,7 @@ bash -c '
     rc=0
     _apply_outer_wg_link "ws-inet" "amneziawg" "0x51801" \
         "${wdir}/priv.key" "${wdir}/psk.key" \
-        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=" \
+        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=" \
         "198.51.100.1" "443" "0.0.0.0/0" "{}" 2>/dev/null || rc=$?
     ((rc != 0)) || exit 52
     ((mktemp_called == 0)) || exit 53
@@ -427,7 +427,7 @@ bash -c '
     rc=0
     _apply_outer_wg_link "ws-inet" "amneziawg" "0x51801" \
         "${wdir}/priv.key" "${wdir}/psk.key" \
-        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=" \
+        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=" \
         "198.51.100.1" "443" "0.0.0.0/0" "{}" 2>/dev/null || rc=$?
     ((rc != 0)) || exit 54
     ((write_called == 0)) || exit 55

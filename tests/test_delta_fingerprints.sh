@@ -45,7 +45,7 @@ P2P_ASSIGNED_IP=198.19.240.1
 P2P_DEVICE_ID=host-a
 EOF
 
-printf 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=\n' \
+printf 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=\n' \
     >"${cfg_dir}/wg_p2p.key"
 chmod 0600 "${cfg_dir}/wg_p2p.key"
 
@@ -84,7 +84,7 @@ _write_peers_json() {
     "peers": [
         {
             "device_id": "peer-b",
-            "wg_p2p_pubkey": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+            "wg_p2p_pubkey": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=",
             "assigned_ip": "198.19.240.2",
             "endpoint_ip": "${ep_ip}",
             "endpoint_port": 51820
@@ -127,7 +127,7 @@ _p2p_sync_endpoint() {
 : >"${state_mock}/nft_gcm"
 : >"${state_mock}/nft_gcm_apps"
 : >"${state_mock}/unbound_active"
-printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\n' \
+printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=\n' \
     >"${state_mock}/wg_peers_live"
 printf 'eth0\n' >"${state_mock}/uplinks"
 
@@ -250,7 +250,7 @@ done
 : >"${state_mock}/nft_gcm"
 : >"${state_mock}/nft_gcm_apps"
 : >"${state_mock}/unbound_active"
-printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\n' \
+printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=\n' \
     >"${state_mock}/wg_peers_live"
 
 # === Test 7: P2P-only and direct_wan modes gate idle ticks ===

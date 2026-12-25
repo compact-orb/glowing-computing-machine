@@ -573,11 +573,11 @@ stage_dir="${tmp_dir}/node_validation"
 create_directory "${stage_dir}"
 # _ws_validate_selected_node: valid fields and sanitized rejections
 _ws_validate_selected_node "us-east.windscribe.com" "198.51.100.10" \
-    "51820" "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=" "1"
+    "51820" "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=" "1"
 
 st_val_err="${stage_dir}/node_val.err"
 if (_ws_validate_selected_node $'bad\033[31mhost' "198.51.100.10" \
-    "51820" "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=" "1") \
+    "51820" "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=" "1") \
     2>"${st_val_err}"; then
     die "_ws_validate_selected_node should reject invalid host"
 fi
@@ -585,12 +585,12 @@ fi
     die "_ws_validate_selected_node must sanitize ANSI escapes in host error"
 
 if (_ws_validate_selected_node "us-east.windscribe.com" "999.1.1.1" \
-    "51820" "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=" "1") \
+    "51820" "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=" "1") \
     2>/dev/null; then
     die "_ws_validate_selected_node should reject invalid endpoint_ip"
 fi
 if (_ws_validate_selected_node "us-east.windscribe.com" "198.51.100.10" \
-    "70000" "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=" "1") \
+    "70000" "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=" "1") \
     2>/dev/null; then
     die "_ws_validate_selected_node should reject invalid port"
 fi
@@ -599,7 +599,7 @@ if (_ws_validate_selected_node "us-east.windscribe.com" "198.51.100.10" \
     die "_ws_validate_selected_node should reject invalid wg_pubkey"
 fi
 if (_ws_validate_selected_node "us-east.windscribe.com" "198.51.100.10" \
-    "51820" "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=" "2") \
+    "51820" "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=" "2") \
     2>/dev/null; then
     die "_ws_validate_selected_node should reject invalid srv_ipv6"
 fi

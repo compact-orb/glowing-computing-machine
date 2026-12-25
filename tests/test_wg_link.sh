@@ -74,7 +74,7 @@ fi
     st_psk="${stage_dir}/psk.key"
     st_awg_json="${stage_dir}/awg_ok.json"
     printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n' >"${st_priv}"
-    printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\n' >"${st_psk}"
+    printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=\n' >"${st_psk}"
     printf '{"jc":4,"jmin":40,"jmax":70,"h1":"100-200","i1":"<t>"}\n' \
         >"${st_awg_json}"
 
@@ -84,7 +84,7 @@ fi
         "${st_awg_json}" got_priv got_psk got_awg
     _assert_eq "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" "${got_priv}" \
         "_awg_load_and_validate_params trims private key"
-    _assert_eq "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=" "${got_psk}" \
+    _assert_eq "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=" "${got_psk}" \
         "_awg_load_and_validate_params trims preshared key"
     _assert_eq "100-200" "${got_awg[h1]}" \
         "_awg_load_and_validate_params populates awg map"
@@ -125,14 +125,14 @@ fi
     stderr_log="${wg_dir}/stderr.log"
 
     own_pub="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-    priv_val="PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP="
-    k1="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
-    k2="CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC="
-    k3="DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD="
+    priv_val="PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPA="
+    k1="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA="
+    k2="CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA="
+    k3="DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA="
     k4="EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE="
-    k5="FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF="
-    k6="GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG="
-    k7="HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH="
+    k5="FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFA="
+    k6="GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGA="
+    k7="HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHA="
     k8="IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII="
 
     printf '%s\n' "${priv_val}" >"${wg_priv}"
@@ -488,8 +488,8 @@ EOF
             range(0; 200) as $i |
             {
                 wg_p2p_pubkey: (
-                    ("K" * 39) +
-                    (($i + 1000) | tostring) + "="
+                    ("K" * 38) +
+                    (($i + 1000) | tostring) + "A="
                 ),
                 assigned_ip: (
                     "198.19.\(($i / 250 | floor) + 1).\((($i % 250) + 2))"
@@ -569,13 +569,13 @@ EOF
       "endpoint_port": "051820"
     },
     {
-      "wg_p2p_pubkey": "I111111111111111111111111111111111111111111=",
+      "wg_p2p_pubkey": "I11111111111111111111111111111111111111111A=",
       "assigned_ip": "198.19.240.18",
       "endpoint_ip": "203.0.113.18",
       "endpoint_port": 51820.5
     },
     {
-      "wg_p2p_pubkey": "J111111111111111111111111111111111111111111=",
+      "wg_p2p_pubkey": "J11111111111111111111111111111111111111111A=",
       "assigned_ip": "198.19.240.19",
       "endpoint_ip": "203.0.113.19",
       "endpoint_port": 1e5

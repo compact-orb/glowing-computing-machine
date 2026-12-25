@@ -366,8 +366,8 @@ _assert_eq "<c>" "$("${real_jq}" -r '.i5' "${reg_out_ovr}")" \
 reg_priv="${awg_reg_dir}/priv.key"
 reg_psk="${awg_reg_dir}/psk.key"
 printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n' >"${reg_priv}"
-printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\n' >"${reg_psk}"
-reg_peer="CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC="
+printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=\n' >"${reg_psk}"
+reg_peer="CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA="
 reg_conf_cap="${awg_reg_dir}/captured.conf"
 
 (

@@ -1,0 +1,147 @@
+[
+  {
+    "name": "valid_default_slash24",
+    "input": "198.19.240.0/24",
+    "valid": true
+  },
+  {
+    "name": "valid_min_prefix_slash15",
+    "input": "198.18.0.0/15",
+    "valid": true
+  },
+  {
+    "name": "valid_max_prefix_slash29",
+    "input": "198.19.241.0/29",
+    "valid": true
+  },
+  {
+    "name": "valid_upper_half_slash16",
+    "input": "198.19.0.0/16",
+    "valid": true
+  },
+  {
+    "name": "valid_aligned_slash29_nonzero_host_octet",
+    "input": "198.19.241.8/29",
+    "valid": true
+  },
+  {
+    "name": "invalid_empty",
+    "input": "",
+    "valid": false
+  },
+  {
+    "name": "invalid_missing_prefix",
+    "input": "198.19.240.0",
+    "valid": false
+  },
+  {
+    "name": "invalid_host_bits_slash24",
+    "input": "198.19.240.1/24",
+    "valid": false
+  },
+  {
+    "name": "invalid_host_bits_slash15",
+    "input": "198.18.0.1/15",
+    "valid": false
+  },
+  {
+    "name": "invalid_host_bits_slash29",
+    "input": "198.19.241.1/29",
+    "valid": false
+  },
+  {
+    "name": "invalid_host_bits_slash16",
+    "input": "198.19.1.0/16",
+    "valid": false
+  },
+  {
+    "name": "invalid_leading_zero_prefix",
+    "input": "198.19.240.0/024",
+    "valid": false
+  },
+  {
+    "name": "invalid_leading_zero_double",
+    "input": "198.19.240.0/00",
+    "valid": false
+  },
+  {
+    "name": "invalid_leading_zero_triple",
+    "input": "198.19.240.0/000",
+    "valid": false
+  },
+  {
+    "name": "invalid_prefix_u64_wrap_24",
+    "input": "198.19.240.0/18446744073709551640",
+    "valid": false
+  },
+  {
+    "name": "invalid_prefix_u64_wrap_20",
+    "input": "198.19.240.0/18446744073709551636",
+    "valid": false
+  },
+  {
+    "name": "invalid_prefix_too_small",
+    "input": "198.18.0.0/14",
+    "valid": false
+  },
+  {
+    "name": "invalid_prefix_too_large",
+    "input": "198.19.240.0/30",
+    "valid": false
+  },
+  {
+    "name": "invalid_prefix_slash32",
+    "input": "198.19.240.0/32",
+    "valid": false
+  },
+  {
+    "name": "invalid_prefix_slash0",
+    "input": "198.18.0.0/0",
+    "valid": false
+  },
+  {
+    "name": "invalid_outside_rfc2544_low",
+    "input": "198.17.255.0/24",
+    "valid": false
+  },
+  {
+    "name": "invalid_outside_rfc2544_high",
+    "input": "198.20.0.0/24",
+    "valid": false
+  },
+  {
+    "name": "invalid_outside_rfc2544_private",
+    "input": "10.0.0.0/24",
+    "valid": false
+  },
+  {
+    "name": "invalid_ipv4_leading_zero_octet",
+    "input": "198.19.240.00/24",
+    "valid": false
+  },
+  {
+    "name": "invalid_ipv6_subnet",
+    "input": "2001:db8::/64",
+    "valid": false
+  },
+  {
+    "name": "invalid_non_numeric_prefix",
+    "input": "198.19.240.0/abc",
+    "valid": false
+  },
+  {
+    "name": "invalid_plus_prefix",
+    "input": "198.19.240.0/+24",
+    "valid": false
+  },
+  {
+    "name": "invalid_extra_slash",
+    "input": "198.19.240.0/24/24",
+    "valid": false
+  },
+  {
+    "name": "invalid_trailing_newline",
+    "input": "198.19.240.0/24\n",
+    "valid": false
+  }
+]
