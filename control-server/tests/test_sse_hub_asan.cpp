@@ -105,7 +105,8 @@ void test_http_events_cache_last_event_id_and_revoked_token() {
     CHECK(rev.has_value());
     CHECK(fx.store.get_snapshot_calls() == 0);
 
-    // Last-Event-ID match on empty cache -> ": connected\n\n" with 0 get_snapshot calls.
+    // Last-Event-ID match on empty cache -> ": connected\n\n" with 0
+    // get_snapshot calls.
     auto [sock_match, resp_match] = open_sse_client(
         ioc, fx.store, hub, cfg, limiter, tokens[3], std::to_string(*rev));
     CHECK(resp_match.find("HTTP/1.1 200 OK\r\n") == 0);
@@ -122,7 +123,8 @@ void test_http_events_cache_last_event_id_and_revoked_token() {
     auto cached = hub.cached_frame_for_revision(*rev);
     CHECK(cached != nullptr);
 
-    // Subsequent connects at same revision reuse cached frame (0 additional get_snapshot calls).
+    // Subsequent connects at same revision reuse cached frame (0 additional
+    // get_snapshot calls).
     auto [sock2, resp2] =
         open_sse_client(ioc, fx.store, hub, cfg, limiter, tokens[1]);
     auto [sock3, resp3] =
@@ -178,7 +180,8 @@ void test_zero_client_mutation_skip() {
     std::uint64_t calls_before = fx.store.get_snapshot_calls();
     CHECK(hub.client_count() == 0);
 
-    // POST /v1/endpoint with 0 SSE clients -> 200 OK, 0 get_snapshot calls, cache invalidated.
+    // POST /v1/endpoint with 0 SSE clients -> 200 OK, 0 get_snapshot calls,
+    // cache invalidated.
     std::string ep_body =
         R"({"endpoint_ip":"198.51.100.99","endpoint_port":55555})";
     std::string ep_req =
@@ -208,7 +211,8 @@ void test_zero_client_mutation_skip() {
     CHECK(unreg_resp.status == 200);
     CHECK(fx.store.get_snapshot_calls() == calls_before);
 
-    // Now connect 1 SSE client and send POST /v1/endpoint -> 1 get_snapshot call + broadcast delivered.
+    // Now connect 1 SSE client and send POST /v1/endpoint -> 1 get_snapshot
+    // call + broadcast delivered.
     auto [sse_sock, initial] = open_sse_client(
         ioc, fx.store, hub, cfg, limiter, r1.bearer_token.view());
     CHECK(initial.find("event: snapshot\n") != std::string::npos);
@@ -277,7 +281,8 @@ void test_broadcast_shares_single_frame_across_many_sessions() {
         CHECK(initial.find("event: snapshot\n") != std::string::npos);
         client_socks.push_back(std::move(sock));
     }
-    // Reconnect storm of 64 clients should have performed exactly 1 get_snapshot call!
+    // Reconnect storm of 64 clients should have performed exactly 1
+    // get_snapshot call!
     CHECK(fx.store.get_snapshot_calls() == 1);
 
     auto ep = fx.store.update_endpoint("peer-1", gcm::sha256_hex(tokens[0]),

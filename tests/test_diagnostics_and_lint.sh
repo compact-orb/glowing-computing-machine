@@ -244,6 +244,53 @@ SH
     done
     rm -f "${lint_repo}/lib/bad_lit.sh" "${lint_repo}/bin/gcm"
 
+    # 5e3) tests/lint.sh checks control-server/tests/*.{hpp,cpp} newlines & len.
+    printf '#pragma once' >"${lint_repo}/control-server/tests/bad_nl.hpp"
+    rc=0
+    out_cpp="$(PATH="${mini_bin}" "${lint_repo}/tests/lint.sh" 2>&1)" || rc=$?
+    _assert_eq "1" "${rc}" \
+        "lint rejects missing trailing newline in tests/*.hpp"
+    if [[ "${out_cpp}" != *"must end with a single trailing newline"* ]]; then
+        printf 'FAIL [lint tests/*.hpp missing nl]: %s\n' "${out_cpp}" >&2
+        exit 1
+    fi
+
+    printf '#pragma once\n\n' >"${lint_repo}/control-server/tests/bad_nl.hpp"
+    rc=0
+    out_cpp="$(PATH="${mini_bin}" "${lint_repo}/tests/lint.sh" 2>&1)" || rc=$?
+    _assert_eq "1" "${rc}" \
+        "lint rejects extra trailing newline in tests/*.hpp"
+    if [[ "${out_cpp}" != *"must end with a single trailing newline"* ]]; then
+        printf 'FAIL [lint tests/*.hpp extra nl]: %s\n' "${out_cpp}" >&2
+        exit 1
+    fi
+    rm -f "${lint_repo}/control-server/tests/bad_nl.hpp"
+
+    long_cpp="// $(printf '%78s' '' | tr ' ' 'x')"
+    for rel_f in control-server/tests/bad_len.hpp \
+        control-server/tests/bad_len.cpp; do
+        printf '%s\n' "${long_cpp}" >"${lint_repo}/${rel_f}"
+        rc=0
+        out_cpp="$(PATH="${mini_bin}" "${lint_repo}/tests/lint.sh" 2>&1)" ||
+            rc=$?
+        _assert_eq "1" "${rc}" "lint rejects >80-col line in ${rel_f}"
+        if [[ "${out_cpp}" != *"line length 81 > 80"* ]]; then
+            printf 'FAIL [lint %s len]: %s\n' "${rel_f}" "${out_cpp}" >&2
+            exit 1
+        fi
+        rm -f "${lint_repo}/${rel_f}"
+    done
+
+    printf '#pragma once\n' >"${lint_repo}/control-server/tests/good.hpp"
+    printf 'int ok = 1;\n' >"${lint_repo}/control-server/tests/good.cpp"
+    out_cpp="$(PATH="${mini_bin}" "${lint_repo}/tests/lint.sh" 2>&1)"
+    if [[ "${out_cpp}" != *"lint.sh finished cleanly."* ]]; then
+        printf 'FAIL [lint valid C++ test files]: %s\n' "${out_cpp}" >&2
+        exit 1
+    fi
+    rm -f "${lint_repo}/control-server/tests/good.hpp" \
+        "${lint_repo}/control-server/tests/good.cpp"
+
     # 5f) AGENTS.md fast unprivileged local checks match Makefile SHELL_TESTS.
     python3 - "${REPO_ROOT}/Makefile" "${REPO_ROOT}/AGENTS.md" <<'PY'
 import pathlib

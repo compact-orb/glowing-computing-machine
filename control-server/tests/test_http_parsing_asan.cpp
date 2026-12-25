@@ -28,7 +28,8 @@ void test_depth_guard_and_parse_json_bounded() {
     CHECK((*ok_flat)["device_id"] == "node-1");
 
     // Exact maximum nesting depth (16) succeeds.
-    auto ok_max = gcm::parse_json_bounded(make_nested_objects(gcm::kMaxJsonDepth));
+    auto ok_max =
+        gcm::parse_json_bounded(make_nested_objects(gcm::kMaxJsonDepth));
     CHECK(ok_max.has_value());
 
     // Depth 17 exceeds kMaxJsonDepth and is rejected.
@@ -77,7 +78,7 @@ void test_parse_optional_device_id_body() {
     CHECK(!out.json.has_value());
     CHECK(!out.device_id.has_value());
 
-    // Whitespace-only body is non-empty and rejected even when empty is allowed.
+    // Whitespace-only body is non-empty and rejected even if empty is allowed.
     err = gcm::parse_optional_device_id_body("   ", true, &out);
     CHECK(err.has_value());
     CHECK(err->status == gcm::http::status::bad_request);

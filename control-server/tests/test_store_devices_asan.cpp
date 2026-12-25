@@ -222,7 +222,8 @@ void test_endpoint_readonly_fast_path() {
         CHECK(ep_auth.ok);
         CHECK(ep_auth.device_id == "dev-1");
         CHECK(ep_auth.token_hash == tok_hash);
-        CHECK(ep_auth.endpoint_ip == std::optional<std::string>("203.0.113.10"));
+        CHECK(ep_auth.endpoint_ip ==
+              std::optional<std::string>("203.0.113.10"));
         CHECK(ep_auth.endpoint_port == std::optional<int>(51820));
         CHECK(ep_auth.endpoint_mode == "direct");
         CHECK(ep_auth.revision == std::optional<std::int64_t>(reg.revision));
@@ -344,7 +345,7 @@ void test_endpoint_readonly_fast_path() {
     }
 
     // Concurrent-writer races between read-only pre-check and BEGIN IMMEDIATE:
-    // use normal busy_timeout so update_endpoint waits for the writer to commit.
+    // use normal busy_timeout so update_endpoint waits for writer to commit.
     {
         gcm::Store store;
         CHECK(store.open(db_path, subnet, &err, 5000));
@@ -445,7 +446,8 @@ void test_device_prepared_statement_reuse() {
             "dev-b", h2, std::string("dev-b"), std::string("198.51.100.77"),
             44321, gcm::EndpointMode::kEpf);
         CHECK(u_set.ok && u_set.changed &&
-              u_set.resolved_ip == std::optional<std::string>("198.51.100.77") &&
+              u_set.resolved_ip ==
+                  std::optional<std::string>("198.51.100.77") &&
               u_set.resolved_port == std::optional<int>(44321));
         auto u_same = store.update_endpoint(
             "dev-b", h2, std::nullopt, std::string("198.51.100.77"), 44321,
