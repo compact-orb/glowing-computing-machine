@@ -89,6 +89,7 @@ _run_mocked_p2p_delta() {
     local link_flag="${11:-}"
     local exit_ip="${12:-198.51.100.55}"
     local fail_mode="${13:-0}"
+    local release_fifo="${14:-}"
     # shellcheck disable=SC2154
     local repo_root="${REPO_ROOT:?REPO_ROOT is not set}"
 
@@ -112,6 +113,7 @@ _run_mocked_p2p_delta() {
         link_flag="${12}"
         mock_exit_ip="${13}"
         fail_mode="${14}"
+        release_fifo="${15}"
         mock_peers_f="$4/peers.json"
 
         source "${repo}/lib/common.sh"
@@ -160,8 +162,12 @@ _run_mocked_p2p_delta() {
             if [[ -n "${log_f}" ]]; then
                 printf "myip:%s\n" "${GCM_FORCE_REFRESH}" >>"${log_f}"
             fi
-            sleep "${io_sleep}" &
-            wait "$!"
+            if [[ -n "${release_fifo}" ]]; then
+                read -r -t 30 <>"${release_fifo}" || true
+            else
+                sleep "${io_sleep}" &
+                wait "$!"
+            fi
             if [[ "${fail_mode}" == "myip" ]]; then
                 return 1
             fi
@@ -180,5 +186,6 @@ _run_mocked_p2p_delta() {
         gcm_cmd_reconcile --delta
     ' _ "${repo_root}" "${cfg_d}" "${st_d}" "${run_d}" "${rec_l}" \
         "${sync_l}" "${force_ep}" "${io_sleep}" "${entered_f}" "${log_f}" \
-        "${dns_done_f}" "${link_flag}" "${exit_ip}" "${fail_mode}"
+        "${dns_done_f}" "${link_flag}" "${exit_ip}" "${fail_mode}" \
+        "${release_fifo}"
 }
