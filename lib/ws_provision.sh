@@ -139,6 +139,94 @@ _ws_provision_die_field() {
     esac
 }
 
+_ws_provision_parse_node() {
+    local _wpn_out_name="${1:?missing node map var}"
+    local -n _wpn_kv="${_wpn_out_name}"
+    local _wpn_node="${2:?missing node json}"
+    local _wpn_allow_v6="${3:-0}"
+    local _wpn_ctx="${4:-inet}"
+
+    jq_read_kv_map "${_wpn_out_name}" '{
+        ep: (.endpoint_ip // ""),
+        port: (.port // ""),
+        key: (.wg_pubkey // ""),
+        srv_v6: (.srv_ipv6 // 0)
+    }' "${_wpn_node}" ||
+        _ws_provision_die_field "${_wpn_ctx}" "node JSON" "" 0
+
+    local _wpn_ep="${_wpn_kv["ep"]:-}"
+    local _wpn_port="${_wpn_kv["port"]:-}"
+    local _wpn_key="${_wpn_kv["key"]:-}"
+    is_valid_ipv4 "${_wpn_ep}" ||
+        _ws_provision_die_field "${_wpn_ctx}" "endpoint_ip" "${_wpn_ep}" 1
+    is_valid_port "${_wpn_port}" ||
+        _ws_provision_die_field "${_wpn_ctx}" "port" "${_wpn_port}" 1
+    is_valid_b64_key "${_wpn_key}" ||
+        _ws_provision_die_field "${_wpn_ctx}" "wg_pubkey" "" 0
+
+    if ((_wpn_allow_v6 == 1)); then
+        local _wpn_srv_v6="${_wpn_kv["srv_v6"]:-0}"
+        [[ "${_wpn_srv_v6}" =~ ^[01]$ ]] ||
+            _ws_provision_die_field "${_wpn_ctx}" "srv_ipv6" "${_wpn_srv_v6}" 1
+        _wpn_kv["srv_v6"]="${_wpn_srv_v6}"
+    else
+        _wpn_kv["srv_v6"]=0
+    fi
+}
+
+_ws_provision_validate_dns() {
+    local _wpd_out="${1:?missing dns out var}"
+    local _wpd_raw="${2:-}"
+    local _wpd_mode="${3:-none}"
+    local _wpd_ctx="${4:-inet}"
+
+    if [[ "${_wpd_mode}" == "none" ]]; then
+        printf -v "${_wpd_out}" '%s' ""
+        return 0
+    fi
+    local _wpd_dns="${_wpd_raw:-10.255.255.1}"
+    _wpd_dns="${_wpd_dns%%,*}"
+    [[ -n "${_wpd_dns}" ]] || _wpd_dns="10.255.255.1"
+    if [[ "${_wpd_mode}" == "any" && "${_wpd_dns}" == *:* ]]; then
+        local _wpd_u
+        ipv6_expand_bytes "${_wpd_dns}" _wpd_u ||
+            _ws_provision_die_field "${_wpd_ctx}" "DNS IPv6" "${_wpd_dns}" 1
+    elif [[ "${_wpd_mode}" == "any" ]]; then
+        is_valid_ipv4 "${_wpd_dns}" ||
+            _ws_provision_die_field "${_wpd_ctx}" "DNS IPv4" "${_wpd_dns}" 1
+    else
+        is_valid_ipv4 "${_wpd_dns}" ||
+            _ws_provision_die_field "${_wpd_ctx}" "DNS" "${_wpd_dns}" 1
+    fi
+    printf -v "${_wpd_out}" '%s' "${_wpd_dns}"
+}
+
+_ws_provision_resolve_ipv6() {
+    local _wp6_ip_var="${1:?missing ip_v6 out var}"
+    local _wp6_allowed_var="${2:?missing allowed_ips out var}"
+    local _wp6_eff_var="${3:?missing effective_v6 out var}"
+    local _wp6_allow="${4:-0}" _wp6_srv="${5:-0}" _wp6_mtu="${6:-0}"
+    local _wp6_s4="${7:-0}" _wp6_pub="${8:-}" _wp6_cidr="${9:-}"
+
+    printf -v "${_wp6_ip_var}" '%s' ""
+    printf -v "${_wp6_allowed_var}" '%s' "0.0.0.0/0"
+    printf -v "${_wp6_eff_var}" '%s' "0"
+    ((_wp6_allow == 1 && _wp6_srv == 1)) || return 0
+
+    if ((_wp6_mtu < _GCM_MIN_MTU)); then
+        log_warn "ws-inet outer MTU ${_wp6_mtu} < ${_GCM_MIN_MTU}" \
+            "(AWG S4=${_wp6_s4}); disabling IPv6 on ws-inet (RFC 8200)."
+        return 0
+    fi
+    if [[ -n "${_wp6_cidr}" ]]; then
+        local _wp6_ip
+        _wp6_ip="$(derive_hashed_ip "${_wp6_pub}" "${_wp6_cidr}")"
+        printf -v "${_wp6_ip_var}" '%s' "${_wp6_ip}"
+        printf -v "${_wp6_allowed_var}" '%s' "0.0.0.0/0, ::/0"
+        printf -v "${_wp6_eff_var}" '%s' "1"
+    fi
+}
+
 # Parse and validate Windscribe node/init/AWG JSON, derive hashed IPs and MTU.
 # Args:
 #   1: out_assoc_var 2: node_json 3: init_json 4: pub_key
@@ -156,40 +244,15 @@ ws_provision_parse_tunnel() {
     local _wsp_ctx="${9:-inet}"
 
     local _wsp_proto="${WS_PROTOCOL:-wireguard}"
-    local _wsp_ep _wsp_port _wsp_key _wsp_srv_v6 _wsp_dns="" _wsp_psk
-    local _wsp_cidr_v4 _wsp_cidr_v6="" _wsp_ip_v4 _wsp_ip_v6="" _wsp_s4=0
+    local _wsp_dns="" _wsp_psk _wsp_cidr_v4 _wsp_ip_v4 _wsp_ip_v6="" _wsp_s4=0
     local _wsp_mtu _wsp_allowed="0.0.0.0/0" _wsp_eff_v6=0
 
     local -A _wsp_node_kv=()
-    jq_read_kv_map _wsp_node_kv '{
-        ep: (.endpoint_ip // ""),
-        port: (.port // ""),
-        key: (.wg_pubkey // ""),
-        srv_v6: (.srv_ipv6 // 0)
-    }' "${_wsp_node}" ||
-        _ws_provision_die_field "${_wsp_ctx}" "node JSON" "" 0
-
-    _wsp_ep="${_wsp_node_kv[ep]:-}"
-    _wsp_port="${_wsp_node_kv[port]:-}"
-    _wsp_key="${_wsp_node_kv[key]:-}"
+    _ws_provision_parse_node _wsp_node_kv "${_wsp_node}" \
+        "${_wsp_allow_v6}" "${_wsp_ctx}"
     if [[ "${_wsp_proto}" == "amneziawg" && -n "${_wsp_awg}" &&
         -r "${_wsp_awg}" ]]; then
         _wsp_s4="$(jq -r '.s4 // 0' "${_wsp_awg}")"
-    fi
-
-    is_valid_ipv4 "${_wsp_ep}" ||
-        _ws_provision_die_field "${_wsp_ctx}" "endpoint_ip" "${_wsp_ep}" 1
-    is_valid_port "${_wsp_port}" ||
-        _ws_provision_die_field "${_wsp_ctx}" "port" "${_wsp_port}" 1
-    is_valid_b64_key "${_wsp_key}" ||
-        _ws_provision_die_field "${_wsp_ctx}" "wg_pubkey" "" 0
-
-    if ((_wsp_allow_v6 == 1)); then
-        _wsp_srv_v6="${_wsp_node_kv[srv_v6]:-0}"
-        [[ "${_wsp_srv_v6}" =~ ^[01]$ ]] ||
-            _ws_provision_die_field "${_wsp_ctx}" "srv_ipv6" "${_wsp_srv_v6}" 1
-    else
-        _wsp_srv_v6=0
     fi
 
     local -A _wsp_init_kv=()
@@ -201,22 +264,8 @@ ws_provision_parse_tunnel() {
     }' "${_wsp_init}" ||
         _ws_provision_die_field "${_wsp_ctx}" "WgConfigs/init JSON" "" 0
 
-    if [[ "${_wsp_dns_mode}" != "none" ]]; then
-        _wsp_dns="${_wsp_init_kv[dns]:-10.255.255.1}"
-        _wsp_dns="${_wsp_dns%%,*}"
-        [[ -n "${_wsp_dns}" ]] || _wsp_dns="10.255.255.1"
-        if [[ "${_wsp_dns_mode}" == "any" && "${_wsp_dns}" == *:* ]]; then
-            local _wsp_u
-            ipv6_expand_bytes "${_wsp_dns}" _wsp_u ||
-                _ws_provision_die_field "${_wsp_ctx}" "DNS IPv6" "${_wsp_dns}" 1
-        elif [[ "${_wsp_dns_mode}" == "any" ]]; then
-            is_valid_ipv4 "${_wsp_dns}" ||
-                _ws_provision_die_field "${_wsp_ctx}" "DNS IPv4" "${_wsp_dns}" 1
-        else
-            is_valid_ipv4 "${_wsp_dns}" ||
-                _ws_provision_die_field "${_wsp_ctx}" "DNS" "${_wsp_dns}" 1
-        fi
-    fi
+    _ws_provision_validate_dns _wsp_dns "${_wsp_init_kv[dns]:-}" \
+        "${_wsp_dns_mode}" "${_wsp_ctx}"
 
     _wsp_psk="${_wsp_init_kv[psk]:-}"
     is_valid_b64_key "${_wsp_psk}" ||
@@ -225,26 +274,17 @@ ws_provision_parse_tunnel() {
     [[ -n "${_wsp_pub}" ]] || die "Missing WireGuard public key."
     _wsp_cidr_v4="${_wsp_init_kv[cidr_v4]:-}"
     _wsp_ip_v4="$(derive_hashed_ip "${_wsp_pub}" "${_wsp_cidr_v4}")"
-    _wsp_mtu="$(wg_compute_outer_mtu "${_wsp_ep}" "${_wsp_mark}" "${_wsp_s4}")"
+    _wsp_mtu="$(wg_compute_outer_mtu "${_wsp_node_kv[ep]}" \
+        "${_wsp_mark}" "${_wsp_s4}")"
 
-    if ((_wsp_allow_v6 == 1 && _wsp_srv_v6 == 1)); then
-        if ((_wsp_mtu < _GCM_MIN_MTU)); then
-            log_warn "ws-inet outer MTU ${_wsp_mtu} < ${_GCM_MIN_MTU}" \
-                "(AWG S4=${_wsp_s4}); disabling IPv6 on ws-inet (RFC 8200)."
-        else
-            _wsp_cidr_v6="${_wsp_init_kv[cidr_v6]:-}"
-            if [[ -n "${_wsp_cidr_v6}" ]]; then
-                _wsp_ip_v6="$(derive_hashed_ip "${_wsp_pub}" "${_wsp_cidr_v6}")"
-                _wsp_allowed="0.0.0.0/0, ::/0"
-                _wsp_eff_v6=1
-            fi
-        fi
-    fi
+    _ws_provision_resolve_ipv6 _wsp_ip_v6 _wsp_allowed _wsp_eff_v6 \
+        "${_wsp_allow_v6}" "${_wsp_node_kv[srv_v6]}" "${_wsp_mtu}" \
+        "${_wsp_s4}" "${_wsp_pub}" "${_wsp_init_kv[cidr_v6]:-}"
 
     _wsp_out=(
-        ["ep_ip"]="${_wsp_ep}"
-        ["ep_port"]="${_wsp_port}"
-        ["peer_key"]="${_wsp_key}"
+        ["ep_ip"]="${_wsp_node_kv[ep]}"
+        ["ep_port"]="${_wsp_node_kv[port]}"
+        ["peer_key"]="${_wsp_node_kv[key]}"
         ["psk"]="${_wsp_psk}"
         ["dns"]="${_wsp_dns}"
         ["cidr_v4"]="${_wsp_cidr_v4}"
