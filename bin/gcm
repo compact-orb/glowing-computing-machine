@@ -141,7 +141,7 @@ main() {
         gcm_cmd_app "$@"
         ;;
     connect | disconnect | reconcile | switch)
-        _load_module "netns_wg"
+        _load_module "reconcile_cli"
         "gcm_cmd_${subcmd}" "$@"
         ;;
     doctor | status)
