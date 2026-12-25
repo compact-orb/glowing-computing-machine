@@ -40,12 +40,12 @@ _trace_sources() {
 
 # === Test 1: Zero redundant source calls and module isolation ===
 status_sources="$(
-    _trace_sources "lib/status_doctor.sh" 15 \
+    _trace_sources "lib/status_doctor.sh" 13 \
         env -u GCM_LIB_DIR bash -x -c \
         "source '${REPO_ROOT}/lib/status_doctor.sh'"
 )"
-for forbidden in apps_ p2p_ reconciler.sh reconcile_ \
-    wg_recover.sh ws_auth.sh netns_wg.sh; do
+for forbidden in apps_ p2p_ reconciler.sh reconcile_ routing_fw.sh \
+    wg_recover.sh ws_auth.sh ws_http.sh netns_wg.sh; do
     _assert_not_contains "${status_sources}" "${forbidden}" \
         "status_doctor.sh does not source ${forbidden}"
 done
@@ -208,12 +208,17 @@ _assert_not_contains "${app_sources}" "reconciler.sh" \
 _assert_not_contains "${app_sources}" "routing_fw.sh" \
     "gcm app does not source routing_fw.sh"
 
-_trace_sources "bin/gcm status --help" 14 \
-    env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" status --help \
-    >/dev/null
-_trace_sources "bin/gcm doctor --help" 14 \
-    env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" doctor --help \
-    >/dev/null
+for diag_cmd in status doctor; do
+    diag_sources="$(
+        _trace_sources "bin/gcm ${diag_cmd} --help" 12 \
+            env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" \
+            "${diag_cmd}" --help
+    )"
+    for forbidden in routing_fw.sh ws_http.sh; do
+        _assert_not_contains "${diag_sources}" "${forbidden}" \
+            "gcm ${diag_cmd} --help does not source ${forbidden}"
+    done
+done
 p2p_rot_sources="$(
     _trace_sources "bin/gcm p2p rotate-port --help" 18 \
         env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" \

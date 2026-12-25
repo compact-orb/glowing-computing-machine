@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Shared network wrappers, tunnel interface, fwmark, DNS, and app constants.
+# Shared network wrappers, tunnel, firewall, fwmark, DNS, and app constants.
 
 [[ -n "${_GCM_NET_EXEC_LOADED:-}" ]] && return 0
 readonly _GCM_NET_EXEC_LOADED=1
@@ -51,6 +51,13 @@ readonly GCM_APP_FWMARK_MAX
 readonly GCM_ROBERT_DNS_DEFAULT="10.255.255.1"
 # shellcheck disable=SC2034
 readonly GCM_ROBERT_DNS_SUBNET="10.255.255.0/24"
+
+# shellcheck disable=SC2034
+readonly GCM_NFT_TABLE="inet gcm"
+# Rule priorities: 50=DNS/10.255.255/24, 100-101=P2P, 200=main non-default,
+# 300-301=excludes, 500-501=fwmark bypass, 600=catchall.
+# shellcheck disable=SC2034
+readonly -a GCM_RULE_PREFS=(50 100 101 200 300 301 500 501 600)
 
 run_ip() {
     log_debug "ip $*"

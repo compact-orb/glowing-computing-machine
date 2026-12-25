@@ -28,11 +28,6 @@ if [[ -z "${_GCM_WS_HTTP_LOADED:-}" ]]; then
     source "${GCM_LIB_DIR}/ws_http.sh"
 fi
 
-readonly GCM_NFT_TABLE="inet gcm"
-# Rule priorities: 50=DNS/10.255.255/24, 100-101=P2P, 200=main non-default,
-# 300-301=excludes, 500-501=fwmark bypass, 600=catchall.
-readonly -a GCM_RULE_PREFS=(50 100 101 200 300 301 500 501 600)
-
 api_host_and_port() {
     local url
     url="$(ws_api_base)"
