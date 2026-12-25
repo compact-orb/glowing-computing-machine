@@ -5,7 +5,7 @@ IFS=$'\n\t'
 # shellcheck source=./test_helpers.sh
 source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 
-test_require_tools python3
+test_require_tools make python3
 
 test_init_sandbox
 
@@ -333,75 +333,119 @@ SH
     rm -f "${lint_repo}/control-server/tests/good.hpp" \
         "${lint_repo}/control-server/tests/good.cpp"
 
-    # 5f) AGENTS.md fast unprivileged local checks match Makefile SHELL_TESTS.
-    python3 - "${REPO_ROOT}/Makefile" "${REPO_ROOT}/AGENTS.md" <<'PY'
+    # 5f) Makefile SHELL_TESTS auto-discovery covers executable tests/*.sh.
+    _check_shell_test_discovery() {
+        local check_root="$1"
+        python3 - "${check_root}" <<'PY'
+import os
 import pathlib
-import re
+import subprocess
 import sys
 
-mk_text = pathlib.Path(sys.argv[1]).read_text()
-agents_text = pathlib.Path(sys.argv[2]).read_text()
+repo_root = pathlib.Path(sys.argv[1])
+tests_dir = repo_root / "tests"
+excluded_exec = {"./tests/lint.sh", "./tests/test_client_e2e_netns.sh"}
 
-mk_lines = mk_text.splitlines()
-mk_tests = []
-in_shell_tests = False
-for line in mk_lines:
-    if not in_shell_tests:
-        m = re.match(r"^SHELL_TESTS\s*:?=\s*(.*)$", line)
-        if not m:
-            continue
-        rest = m.group(1)
-        in_shell_tests = True
-    else:
-        rest = line
-    cont = rest.rstrip().endswith("\\")
-    chunk = rest.rstrip()[:-1] if cont else rest
-    mk_tests.extend(chunk.split())
-    if not cont:
-        break
+env = {
+    k: v
+    for k, v in os.environ.items()
+    if k not in {"MAKEFLAGS", "MFLAGS", "MAKELEVEL", "SHELL_TESTS"}
+}
+res = subprocess.run(
+    [
+        "make",
+        "--no-print-directory",
+        "-C",
+        str(repo_root),
+        "-f",
+        "Makefile",
+        "-f",
+        "-",
+        "__print_shell_tests",
+    ],
+    input="__print_shell_tests:\n\t@printf '%s\\n' $(SHELL_TESTS)\n",
+    text=True,
+    capture_output=True,
+    check=True,
+    env=env,
+)
+mk_tests = res.stdout.split()
 
 assert mk_tests, "Makefile SHELL_TESTS not found or empty"
 assert len(mk_tests) == len(set(mk_tests)), (
     f"Duplicate entries in Makefile SHELL_TESTS: {mk_tests}"
 )
 
-ag_lines = agents_text.splitlines()
-in_section = False
-in_block = False
-ag_tests = []
-for line in ag_lines:
-    s = line.strip()
-    if not in_section:
-        if "Fast unprivileged local checks:" in s:
-            in_section = True
-        continue
-    if not in_block:
-        if s.startswith("```"):
-            in_block = True
-        continue
-    if s == "```":
-        break
-    if not s or s.startswith("#"):
-        continue
-    if s == "./tests/lint.sh":
-        continue
-    ag_tests.append(s)
+non_exec = [
+    entry
+    for entry in mk_tests
+    if not (
+        (repo_root / entry).is_file()
+        and os.access(repo_root / entry, os.X_OK)
+    )
+]
+assert not non_exec, (
+    f"Non-executable or missing entries in Makefile SHELL_TESTS: {non_exec}"
+)
 
-assert ag_tests, "AGENTS.md Fast unprivileged local checks block empty"
-assert len(ag_tests) == len(set(ag_tests)), (
-    f"Duplicate entries in AGENTS.md local checks: {ag_tests}"
+disk_tests = sorted(
+    f"./tests/{p.name}"
+    for p in tests_dir.glob("*.sh")
+    if p.is_file()
+    and os.access(p, os.X_OK)
+    and f"./tests/{p.name}" not in excluded_exec
 )
 
 mk_set = set(mk_tests)
-ag_set = set(ag_tests)
-missing_in_agents = sorted(mk_set - ag_set)
-missing_in_makefile = sorted(ag_set - mk_set)
-assert not missing_in_agents and not missing_in_makefile, (
-    "AGENTS.md vs Makefile SHELL_TESTS drift: "
-    f"missing_in_agents={missing_in_agents}, "
-    f"missing_in_makefile={missing_in_makefile}"
+disk_set = set(disk_tests)
+missing_in_makefile = sorted(disk_set - mk_set)
+unexpected_in_makefile = sorted(mk_set - disk_set)
+assert not missing_in_makefile and not unexpected_in_makefile, (
+    "Makefile SHELL_TESTS vs tests/*.sh disk drift: "
+    f"missing_in_makefile={missing_in_makefile}, "
+    f"unexpected_in_makefile={unexpected_in_makefile}"
 )
 PY
+    }
+
+    _check_shell_test_discovery "${REPO_ROOT}"
+
+    mk_repo="${tmp_dir}/mk_repo"
+    create_directory "${mk_repo}/tests"
+    cp "${REPO_ROOT}/Makefile" "${mk_repo}/Makefile"
+    for f in lint.sh test_client_e2e_netns.sh test_ok.sh unit_ok.sh; do
+        printf '#!/usr/bin/env bash\nexit 0\n' >"${mk_repo}/tests/${f}"
+        chmod 0755 "${mk_repo}/tests/${f}"
+    done
+    for f in test_helpers.sh test_stubs.sh delta_test_helpers.sh; do
+        printf '# helper\n' >"${mk_repo}/tests/${f}"
+        chmod 0644 "${mk_repo}/tests/${f}"
+    done
+    _check_shell_test_discovery "${mk_repo}"
+
+    printf '#!/usr/bin/env bash\nexit 0\n' \
+        >"${mk_repo}/tests/unmatched_script.sh"
+    chmod 0755 "${mk_repo}/tests/unmatched_script.sh"
+    rc=0
+    out_mk="$(_check_shell_test_discovery "${mk_repo}" 2>&1)" || rc=$?
+    _assert_eq "1" "${rc}" \
+        "discovery check rejects unmatched executable script"
+    if [[ "${out_mk}" != *"unmatched_script.sh"* ]]; then
+        printf 'FAIL [unmatched script]: %s\n' "${out_mk}" >&2
+        exit 1
+    fi
+    rm -f "${mk_repo}/tests/unmatched_script.sh"
+
+    printf '# helper\n' >"${mk_repo}/tests/test_unexcluded_helper.sh"
+    chmod 0644 "${mk_repo}/tests/test_unexcluded_helper.sh"
+    rc=0
+    out_mk="$(_check_shell_test_discovery "${mk_repo}" 2>&1)" || rc=$?
+    _assert_eq "1" "${rc}" \
+        "discovery check rejects non-executable helper in SHELL_TESTS"
+    if [[ "${out_mk}" != *"test_unexcluded_helper.sh"* ]]; then
+        printf 'FAIL [non-exec helper]: %s\n' "${out_mk}" >&2
+        exit 1
+    fi
 )
 
 printf 'PASS: diagnostics and lint strict-mode tests verified.\n'
