@@ -34,7 +34,8 @@ Sibling checkouts may exist alongside this repo at `../<repo>`:
 
 - **One canonical way:** Prefer the smallest complete change. Avoid redundant fallbacks, duplicate code paths, compatibility shims, or speculative abstractions.
 - **Bash & systemd (`./tests/lint.sh --require-tools`):**
-  - `set -euo pipefail`, `IFS=$'\n\t'`, 4-space indentation, zero tabs, `<=80` columns (unless `# gcm-lint: long-line` is explicitly needed), sorted GNU `--long` flags (`awg`, `awk`, `flock`, `ip`, `jq`, `mawk`, `nft`, `nsenter`, `od`, `openssl`, `resolvectl`, `wg` exempt), single trailing newline, `shellcheck -S warning`, `shfmt -i 4 -d`.
+  - `set -euo pipefail`, `IFS=$'\n\t'`, 4-space indentation, zero tabs, `<=80` columns (unless `# gcm-lint: long-line` is explicitly needed), sorted GNU `--long` flags (`awg`, `awk`, `flock`, `ip`, `jq`, `mawk`, `nft`, `ns_ip`, `ns_nft`, `ns_wg_kind`, `nsenter`, `od`, `openssl`, `resolvectl`, `run_ip`, `run_nft`, `run_sysctl`, `run_wg`, `run_wg_kind`, `wg` exempt), single trailing newline, `shellcheck -S warning`, `shfmt -i 4 -d`.
+  - Underscore-prefixed (`_*`) functions defined in `lib/*.sh` are file-local; `tests/lint.sh` blocks cross-module calls and `declare -F` probes to them across `lib/*.sh` and `bin/gcm`.
   - Keep `[Section]` keys sorted alphabetically (`C` locale) in every `systemd/*` unit file with a single trailing newline.
 - **C++17 (`control-server/`):**
   - Zero warnings under `-Wall -Wextra -Werror` and clean under `-fsanitize=address,undefined -fno-sanitize-recover=all`.

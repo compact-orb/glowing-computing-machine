@@ -61,6 +61,7 @@ Contains all client-side implementation logic in 39 Bash modules (`lib_dir.sh`, 
   - Add config keys only through `parse_env_allowlist` + `config_validate`; keep validation non-sourcing.
   - Any new fwmark MUST stay inside `0x51800/0xfff00` and avoid `0x51811..0x5184f`.
   - `gcm_push_trap` auto-initializes a subshell-local trap stack via `gcm_init_traps` whenever `_GCM_TRAP_OWNER_PID != BASHPID` (replacing inherited `EXIT`/`INT`/`TERM` traps for that subshell while keeping parent traps isolated); callers that need custom signal handlers must register them through `gcm_push_trap` or after initialization.
+  - Underscore-prefixed (`_*`) functions in `lib/*.sh` are file-local and enforced by `tests/lint.sh` (blocking cross-module calls and `declare -F` probes across `lib/*.sh` and `bin/gcm`); shared helpers must use unprefixed names, and promoted command wrappers forwarding non-GNU flags must appear in `EXCLUDED_CMDS` in `tests/lint.sh`.
 
 ## Side Effects
 - Creates/deletes WireGuard links (`ws-inet`, `ws-p2p`, `wg-p2p`, `ws-pf`), network namespaces (`ns_p2p`, `ns_app_<name>`), `veth` pairs (`vp_<slot>`/`vp-host`), nftables tables (`inet gcm`, `inet gcm_apps`, `inet gcm_app`), `ip rule`/`ip route` tables (`51801`, `51802`), and sysctls (`src_valid_mark=1`, `vp_<slot>` `forwarding`/`route_localnet`, and `wg-p2p.forwarding=1`).
