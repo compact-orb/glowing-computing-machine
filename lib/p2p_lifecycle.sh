@@ -23,9 +23,9 @@ if [[ -z "${_GCM_CONFIG_LOADED:-}" ]]; then
     # shellcheck source=../lib/config.sh
     source "${GCM_LIB_DIR}/config.sh"
 fi
-if [[ -z "${_GCM_P2P_SYNC_LOADED:-}" ]]; then
-    # shellcheck source=../lib/p2p_sync.sh
-    source "${GCM_LIB_DIR}/p2p_sync.sh"
+if [[ -z "${_GCM_P2P_PROTO_LOADED:-}" ]]; then
+    # shellcheck source=../lib/p2p_proto.sh
+    source "${GCM_LIB_DIR}/p2p_proto.sh"
 fi
 if [[ -z "${_GCM_P2P_API_LOADED:-}" ]]; then
     # shellcheck source=../lib/p2p_api.sh
@@ -566,7 +566,13 @@ gcm_cmd_p2p() {
     refresh-endpoint) _p2p_cmd_refresh_endpoint "$@" ;;
     register) _p2p_cmd_register "$@" ;;
     rotate-port) _p2p_cmd_rotate_port "$@" ;;
-    sync) p2p_cmd_sync "$@" ;;
+    sync)
+        if [[ -z "${_GCM_P2P_SYNC_LOADED:-}" ]]; then
+            # shellcheck source=../lib/p2p_sync.sh
+            source "${GCM_LIB_DIR}/p2p_sync.sh"
+        fi
+        p2p_cmd_sync "$@"
+        ;;
     unregister) _p2p_cmd_unregister "$@" ;;
     -h | --help | help) _p2p_usage ;;
     *) die "Unknown p2p action '${action}'. Run 'gcm p2p --help'." ;;

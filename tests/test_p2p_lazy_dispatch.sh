@@ -30,10 +30,11 @@ test_init_sandbox
             "${REPO_ROOT}/lib/wg_keys.sh" \
             "${REPO_ROOT}/lib/config.sh" \
             "${REPO_ROOT}/lib/net_exec.sh" \
-            "${REPO_ROOT}/lib/p2p_sync.sh"
+            "${REPO_ROOT}/lib/p2p_sync.sh" \
+            "${REPO_ROOT}/lib/p2p_proto.sh"
     )"
     _assert_eq "${expected_sync_sources}" "${sync_sources}" \
-        "gcm p2p sync loads only common facade, config, net_exec, and p2p_sync"
+        "gcm p2p sync loads only common, config, net_exec, p2p_sync, p2p_proto"
 
     help_sources="$(
         bash -x "${REPO_ROOT}/bin/gcm" help 2>&1 >/dev/null |
@@ -113,18 +114,39 @@ test_init_sandbox
         [[ -z "${_GCM_FP_CACHE_LOADED:-}" ]]
     ' _ "${REPO_ROOT}"
 
-    # Isolated sourcing of lib/p2p_sync.sh requires only common and config.
+    # Isolated sourcing of lib/p2p_proto.sh requires only common and config.
+    bash -euo pipefail -c '
+        source "$1/lib/p2p_proto.sh"
+        for fn in p2p_read_secret_file p2p_parse_http_code p2p_parse_req_id \
+            p2p_validate_and_filter_snapshot p2p_seed_sync_dirs; do
+            declare -F "${fn}" >/dev/null
+        done
+        [[ -n "${_P2P_JQ_VALIDATE_SNAPSHOT:-}" ]]
+        [[ "${_GCM_P2P_PROTO_LOADED:-}" == "1" ]]
+        [[ -z "${_GCM_P2P_SYNC_LOADED:-}" ]]
+        [[ -z "${_GCM_P2P_API_LOADED:-}" ]]
+        [[ -z "${_GCM_P2P_ENDPOINT_LOADED:-}" ]]
+        [[ -z "${_GCM_P2P_LIFECYCLE_LOADED:-}" ]]
+        [[ -z "${_GCM_WINDSCRIBE_API_LOADED:-}" ]]
+        [[ -z "${_GCM_NETNS_WG_LOADED:-}" ]]
+    ' _ "${REPO_ROOT}"
+
+    # Isolated sourcing of lib/p2p_sync.sh loads p2p_proto without API/daemon
+    # callers.
     bash -euo pipefail -c '
         source "$1/lib/p2p_sync.sh"
         declare -F p2p_sync_loop >/dev/null
         declare -F p2p_cmd_sync >/dev/null
+        declare -F p2p_read_secret_file >/dev/null
+        [[ "${_GCM_P2P_SYNC_LOADED:-}" == "1" ]]
+        [[ "${_GCM_P2P_PROTO_LOADED:-}" == "1" ]]
         [[ -z "${_GCM_WINDSCRIBE_API_LOADED:-}" ]]
         [[ -z "${_GCM_P2P_API_LOADED:-}" ]]
         [[ -z "${_GCM_P2P_LIFECYCLE_LOADED:-}" ]]
         [[ -z "${_GCM_NETNS_WG_LOADED:-}" ]]
     ' _ "${REPO_ROOT}"
 
-    # Isolated sourcing of lib/p2p_api.sh loads only common, config, p2p_sync.
+    # Isolated sourcing of lib/p2p_api.sh loads common, config, p2p_proto.
     bash -euo pipefail -c '
         source "$1/lib/p2p_api.sh"
         for fn in p2p_is_valid_unicast_ipv4 p2p_ensure_direct_port \
@@ -132,14 +154,16 @@ test_init_sandbox
             declare -F "${fn}" >/dev/null
         done
         [[ "${_GCM_P2P_API_LOADED:-}" == "1" ]]
-        [[ "${_GCM_P2P_SYNC_LOADED:-}" == "1" ]]
+        [[ "${_GCM_P2P_PROTO_LOADED:-}" == "1" ]]
+        [[ -z "${_GCM_P2P_SYNC_LOADED:-}" ]]
         [[ -z "${_GCM_P2P_ENDPOINT_LOADED:-}" ]]
         [[ -z "${_GCM_WG_LINK_LOADED:-}" ]]
         [[ -z "${_GCM_WINDSCRIBE_API_LOADED:-}" ]]
         [[ -z "${_GCM_P2P_LIFECYCLE_LOADED:-}" ]]
     ' _ "${REPO_ROOT}"
 
-    # Isolated sourcing of lib/p2p_endpoint.sh loads p2p_api without lifecycle.
+    # Isolated sourcing of lib/p2p_endpoint.sh loads p2p_api without lifecycle
+    # or p2p_sync.
     bash -euo pipefail -c '
         source "$1/lib/p2p_endpoint.sh"
         for fn in _p2p_sync_endpoint p2p_ensure_direct_port \
@@ -148,7 +172,21 @@ test_init_sandbox
         done
         [[ "${_GCM_P2P_ENDPOINT_LOADED:-}" == "1" ]]
         [[ "${_GCM_P2P_API_LOADED:-}" == "1" ]]
+        [[ "${_GCM_P2P_PROTO_LOADED:-}" == "1" ]]
+        [[ -z "${_GCM_P2P_SYNC_LOADED:-}" ]]
         [[ -z "${_GCM_P2P_LIFECYCLE_LOADED:-}" ]]
+    ' _ "${REPO_ROOT}"
+
+    # Isolated sourcing of lib/p2p_lifecycle.sh skips p2p_sync until
+    # gcm_cmd_p2p sync is invoked.
+    bash -euo pipefail -c '
+        source "$1/lib/p2p_lifecycle.sh"
+        [[ "${_GCM_P2P_LIFECYCLE_LOADED:-}" == "1" ]]
+        [[ "${_GCM_P2P_PROTO_LOADED:-}" == "1" ]]
+        [[ -z "${_GCM_P2P_SYNC_LOADED:-}" ]]
+        GCM_DRY_RUN=1 gcm_cmd_p2p sync >/dev/null 2>&1
+        [[ "${_GCM_P2P_SYNC_LOADED:-}" == "1" ]]
+        declare -F p2p_cmd_sync >/dev/null
     ' _ "${REPO_ROOT}"
 
     # Isolated sourcing of lib/p2p_lifecycle.sh loads host dependencies

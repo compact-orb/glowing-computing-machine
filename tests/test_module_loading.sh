@@ -50,13 +50,13 @@ for forbidden in apps_ p2p_ reconciler.sh reconcile_ \
         "status_doctor.sh does not source ${forbidden}"
 done
 
-_trace_sources "lib/netns_wg.sh" 38 \
+_trace_sources "lib/netns_wg.sh" 39 \
     env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/netns_wg.sh'" \
     >/dev/null
 _trace_sources "lib/apps_pf.sh" 23 \
     env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/apps_pf.sh'" \
     >/dev/null
-_trace_sources "lib/p2p_control.sh" 20 \
+_trace_sources "lib/p2p_control.sh" 21 \
     env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/p2p_control.sh'" \
     >/dev/null
 _trace_sources "lib/windscribe_api.sh" 9 \
@@ -93,10 +93,12 @@ reconciler_sources="$(
         env -u GCM_LIB_DIR bash -x -c \
         "source '${REPO_ROOT}/lib/reconciler.sh'"
 )"
-_assert_not_contains "${reconciler_sources}" "p2p_control.sh" \
-    "reconciler.sh does not source p2p_control.sh"
-_assert_not_contains "${reconciler_sources}" "apps_pf.sh" \
-    "reconciler.sh does not source apps_pf.sh"
+_assert_contains "${reconciler_sources}" "p2p_proto.sh" \
+    "reconciler.sh sources p2p_proto.sh"
+for forbidden in p2p_control.sh p2p_sync.sh apps_pf.sh; do
+    _assert_not_contains "${reconciler_sources}" "${forbidden}" \
+        "reconciler.sh does not source ${forbidden}"
+done
 
 rec_td_sources="$(
     _trace_sources "lib/reconcile_teardown.sh" 15 \
@@ -118,7 +120,10 @@ rec_init_sources="$(
         env -u GCM_LIB_DIR bash -x -c \
         "source '${REPO_ROOT}/lib/reconcile_init.sh'"
 )"
-for forbidden in apps_ p2p_control.sh reconcile_delta.sh reconcile_cli.sh; do
+_assert_contains "${rec_init_sources}" "p2p_proto.sh" \
+    "reconcile_init.sh sources p2p_proto.sh"
+for forbidden in apps_ p2p_control.sh p2p_sync.sh reconcile_delta.sh \
+    reconcile_cli.sh; do
     _assert_not_contains "${rec_init_sources}" "${forbidden}" \
         "reconcile_init.sh does not source ${forbidden}"
 done
@@ -128,7 +133,9 @@ rec_delta_sources="$(
         env -u GCM_LIB_DIR bash -x -c \
         "source '${REPO_ROOT}/lib/reconcile_delta.sh'"
 )"
-for forbidden in apps_ p2p_control.sh reconcile_cli.sh; do
+_assert_contains "${rec_delta_sources}" "p2p_proto.sh" \
+    "reconcile_delta.sh sources p2p_proto.sh"
+for forbidden in apps_ p2p_control.sh p2p_sync.sh reconcile_cli.sh; do
     _assert_not_contains "${rec_delta_sources}" "${forbidden}" \
         "reconcile_delta.sh does not source ${forbidden}"
 done
@@ -145,21 +152,48 @@ for forbidden in routing_fw.sh wg_link.sh netns_wg.sh apps_ p2p_ \
         "reconcile_cli.sh does not source ${forbidden}"
 done
 
+p2p_proto_sources="$(
+    _trace_sources "lib/p2p_proto.sh" 11 \
+        env -u GCM_LIB_DIR bash -x -c \
+        "source '${REPO_ROOT}/lib/p2p_proto.sh'"
+)"
+for forbidden in p2p_sync.sh p2p_api.sh p2p_endpoint.sh p2p_lifecycle.sh \
+    windscribe_api.sh; do
+    _assert_not_contains "${p2p_proto_sources}" "${forbidden}" \
+        "p2p_proto.sh does not source ${forbidden}"
+done
+
+p2p_sync_sources="$(
+    _trace_sources "lib/p2p_sync.sh" 12 \
+        env -u GCM_LIB_DIR bash -x -c \
+        "source '${REPO_ROOT}/lib/p2p_sync.sh'"
+)"
+_assert_contains "${p2p_sync_sources}" "p2p_proto.sh" \
+    "p2p_sync.sh sources p2p_proto.sh"
+
 p2p_ep_sources="$(
     _trace_sources "lib/p2p_endpoint.sh" 17 \
         env -u GCM_LIB_DIR bash -x -c \
         "source '${REPO_ROOT}/lib/p2p_endpoint.sh'"
 )"
-_assert_not_contains "${p2p_ep_sources}" "windscribe_api.sh" \
-    "p2p_endpoint.sh does not source windscribe_api.sh"
+_assert_contains "${p2p_ep_sources}" "p2p_proto.sh" \
+    "p2p_endpoint.sh sources p2p_proto.sh"
+for forbidden in windscribe_api.sh p2p_sync.sh; do
+    _assert_not_contains "${p2p_ep_sources}" "${forbidden}" \
+        "p2p_endpoint.sh does not source ${forbidden}"
+done
 
 p2p_lc_sources="$(
     _trace_sources "lib/p2p_lifecycle.sh" 19 \
         env -u GCM_LIB_DIR bash -x -c \
         "source '${REPO_ROOT}/lib/p2p_lifecycle.sh'"
 )"
-_assert_not_contains "${p2p_lc_sources}" "windscribe_api.sh" \
-    "p2p_lifecycle.sh does not source windscribe_api.sh"
+_assert_contains "${p2p_lc_sources}" "p2p_proto.sh" \
+    "p2p_lifecycle.sh sources p2p_proto.sh"
+for forbidden in windscribe_api.sh p2p_sync.sh; do
+    _assert_not_contains "${p2p_lc_sources}" "${forbidden}" \
+        "p2p_lifecycle.sh does not source ${forbidden}"
+done
 
 app_sources="$(
     _trace_sources "bin/gcm app --help" 22 \
@@ -185,11 +219,28 @@ p2p_rot_sources="$(
         env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" \
         p2p rotate-port --help
 )"
-_assert_not_contains "${p2p_rot_sources}" "windscribe_api.sh" \
-    "gcm p2p rotate-port does not source windscribe_api.sh"
-_trace_sources "bin/gcm p2p register --help" 20 \
-    env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" p2p register --help \
-    >/dev/null
+_assert_contains "${p2p_rot_sources}" "p2p_proto.sh" \
+    "gcm p2p rotate-port sources p2p_proto.sh"
+for forbidden in windscribe_api.sh p2p_sync.sh; do
+    _assert_not_contains "${p2p_rot_sources}" "${forbidden}" \
+        "gcm p2p rotate-port does not source ${forbidden}"
+done
+p2p_reg_sources="$(
+    _trace_sources "bin/gcm p2p register --help" 20 \
+        env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" p2p register --help
+)"
+_assert_contains "${p2p_reg_sources}" "p2p_proto.sh" \
+    "gcm p2p register sources p2p_proto.sh"
+_assert_not_contains "${p2p_reg_sources}" "p2p_sync.sh" \
+    "gcm p2p register does not source p2p_sync.sh"
+p2p_sync_cli_sources="$(
+    _trace_sources "bin/gcm --dry-run p2p sync" 11 \
+        env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" --dry-run p2p sync
+)"
+_assert_contains "${p2p_sync_cli_sources}" "p2p_sync.sh" \
+    "gcm p2p sync sources p2p_sync.sh"
+_assert_contains "${p2p_sync_cli_sources}" "p2p_proto.sh" \
+    "gcm p2p sync sources p2p_proto.sh"
 for lc_cmd in reconcile disconnect switch connect; do
     lc_sources="$(
         _trace_sources "bin/gcm ${lc_cmd} --help" 10 \
@@ -269,7 +320,9 @@ init_cli_sources="$(
 )"
 _assert_contains "${init_cli_sources}" "reconcile_init.sh" \
     "gcm reconcile --init sources reconcile_init.sh"
-for forbidden in apps_pf.sh p2p_control.sh reconcile_delta.sh; do
+_assert_contains "${init_cli_sources}" "p2p_proto.sh" \
+    "gcm reconcile --init sources p2p_proto.sh"
+for forbidden in apps_pf.sh p2p_control.sh p2p_sync.sh reconcile_delta.sh; do
     _assert_not_contains "${init_cli_sources}" "${forbidden}" \
         "gcm reconcile --init does not source ${forbidden}"
 done
@@ -283,7 +336,9 @@ switch_cli_sources="$(
 )"
 _assert_contains "${switch_cli_sources}" "reconcile_init.sh" \
     "gcm switch sources reconcile_init.sh"
-for forbidden in apps_pf.sh p2p_control.sh reconcile_delta.sh; do
+_assert_contains "${switch_cli_sources}" "p2p_proto.sh" \
+    "gcm switch sources p2p_proto.sh"
+for forbidden in apps_pf.sh p2p_control.sh p2p_sync.sh reconcile_delta.sh; do
     _assert_not_contains "${switch_cli_sources}" "${forbidden}" \
         "gcm switch does not source ${forbidden}"
 done
@@ -297,8 +352,12 @@ delta_idle_sources="$(
 )"
 _assert_contains "${delta_idle_sources}" "reconcile_delta.sh" \
     "gcm reconcile --delta sources reconcile_delta.sh"
+_assert_contains "${delta_idle_sources}" "p2p_proto.sh" \
+    "gcm reconcile --delta sources p2p_proto.sh"
 _assert_not_contains "${delta_idle_sources}" "apps_pf.sh" \
     "gcm reconcile --delta skips apps_pf.sh when idle"
+_assert_not_contains "${delta_idle_sources}" "p2p_sync.sh" \
+    "gcm reconcile --delta skips p2p_sync.sh when idle"
 
 printf '{}\n' >"${lazy_run}/apps/app1.json"
 delta_json_sources="$(
@@ -310,6 +369,8 @@ delta_json_sources="$(
 )"
 _assert_contains "${delta_json_sources}" "apps_pf.sh" \
     "gcm reconcile --delta loads apps_pf.sh when app json exists"
+_assert_not_contains "${delta_json_sources}" "p2p_sync.sh" \
+    "gcm reconcile --delta skips p2p_sync.sh when app json exists"
 rm -f "${lazy_run}/apps/app1.json"
 
 printf 'stale\n' >"${lazy_run}/fp_apps_nft"
@@ -322,6 +383,8 @@ delta_fp_sources="$(
 )"
 _assert_contains "${delta_fp_sources}" "apps_pf.sh" \
     "gcm reconcile --delta loads apps_pf.sh when fp_apps_nft exists"
+_assert_not_contains "${delta_fp_sources}" "p2p_sync.sh" \
+    "gcm reconcile --delta skips p2p_sync.sh when fp_apps_nft exists"
 rm -f "${lazy_run}/fp_apps_nft"
 
 # === Test 2: Fast path skips realpath on absolute non-symlink paths ===

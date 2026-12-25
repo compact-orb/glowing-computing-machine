@@ -24,9 +24,9 @@ if [[ -z "${_GCM_CONFIG_LOADED:-}" ]]; then
     # shellcheck source=../lib/config.sh
     source "${GCM_LIB_DIR}/config.sh"
 fi
-if [[ -z "${_GCM_P2P_SYNC_LOADED:-}" ]]; then
-    # shellcheck source=../lib/p2p_sync.sh
-    source "${GCM_LIB_DIR}/p2p_sync.sh"
+if [[ -z "${_GCM_P2P_PROTO_LOADED:-}" ]]; then
+    # shellcheck source=../lib/p2p_proto.sh
+    source "${GCM_LIB_DIR}/p2p_proto.sh"
 fi
 
 p2p_is_valid_unicast_ipv4() {
