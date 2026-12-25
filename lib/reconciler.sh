@@ -188,7 +188,7 @@ _reconcile_init_p2p_only() {
     _reconcile_persist_state "${state_dir}" "${rt_mode}" "${cfg_hash}" \
         "${awg_json}" "null" "${ws_p2p_json}"
     if ((has_wg_p2p == 1)); then
-        dns_apply "${GCM_IF_P2P}" "10.255.255.1" 0 "${peers_f}"
+        dns_apply "${GCM_IF_P2P}" "${GCM_ROBERT_DNS_DEFAULT}" 0 "${peers_f}"
         _p2p_mark_refresh_pending "${state_dir}" \
             "${state_dir}/p2p_endpoint.refresh"
         _reconcile_queue_p2p_sync "${p2p_sync_var}" "${cfg_dir}" \
@@ -295,7 +295,8 @@ _reconcile_init_impl() {
     local -a api_ips=()
     # shellcheck disable=SC2034
     local -A rec_req=(
-        [has_wgp2p]=0 [prev_awg_dir]="${tmp_dir}" [prev_dns]="10.255.255.1"
+        [has_wgp2p]=0 [prev_awg_dir]="${tmp_dir}"
+        [prev_dns]="${GCM_ROBERT_DNS_DEFAULT}"
     )
     _recover_begin api_ips "${state_dir}" rec_req
 
@@ -380,7 +381,7 @@ _reconcile_inet_only_impl() {
     # shellcheck disable=SC2034
     local -A rec_req=(
         [has_wgp2p]="${prev_wgp2p}" [prev_awg_dir]="${tmp_dir}"
-        [prev_dns]="${prev_state[ws_inet_dns]:-10.255.255.1}"
+        [prev_dns]="${prev_state[ws_inet_dns]:-${GCM_ROBERT_DNS_DEFAULT}}"
         [prev_ep]="${prev_state[ws_inet_endpoint_ip]:-}"
         [prev_key]="${prev_state[ws_inet_wg_pubkey]:-}"
         [prev_mtu]="${prev_state[ws_inet_mtu]:-}"
@@ -463,7 +464,7 @@ _reconcile_delta_p2p_and_apps() {
     local mode="${1:?missing mode}" cfg_dir="${2:?missing cfg dir}"
     local state_dir="${3:?missing state dir}" restart_list_var="${4:-}"
     local p2p_sync_var="${5:-}" force_ep="${6:-0}" has_v6="${7:-0}"
-    local cur_dns="${8:-10.255.255.1}"
+    local cur_dns="${8:-${GCM_ROBERT_DNS_DEFAULT}}"
     local ws_inet_v4="${9:-}" ws_inet_v6="${10:-}"
 
     local peers_f="" p2p_reinit=0 p2p_ip_changed=0
@@ -623,7 +624,7 @@ _reconcile_delta_full_tunnel() {
     [[ -n "${prev_v6}" ]] && has_v6=1
     _reconcile_delta_p2p_and_apps "full_tunnel" "${cfg_dir}" "${state_dir}" \
         "${restart_var}" "${sync_var}" "${force_ep}" "${has_v6}" \
-        "${prev_state[ws_inet_dns]:-10.255.255.1}" \
+        "${prev_state[ws_inet_dns]:-${GCM_ROBERT_DNS_DEFAULT}}" \
         "${prev_state[ws_inet_ipv4]:-}" "${prev_v6}"
 }
 

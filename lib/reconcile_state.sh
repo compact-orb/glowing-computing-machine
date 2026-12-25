@@ -141,8 +141,7 @@ _reconcile_state_parse_json() {
         awg_s4: (.awg.s4 // 0),
         ws_inet_ipv4: (.ws_inet.ipv4 // ""),
         ws_inet_ipv6: (.ws_inet.ipv6 // ""),
-        ws_inet_dns: (if (.ws_inet.dns // "") == ""
-            then "10.255.255.1" else .ws_inet.dns end),
+        ws_inet_dns: (.ws_inet.dns // ""),
         ws_inet_endpoint_ip: (.ws_inet.endpoint_ip // ""),
         ws_inet_port: (.ws_inet.port // ""),
         ws_inet_wg_pubkey: (.ws_inet.wg_pubkey // ""),
@@ -153,7 +152,10 @@ _reconcile_state_parse_json() {
         ws_p2p_json: ((.ws_p2p // null) | tojson)
     }'
     jq_read_kv_map "${_rsp_out_name}" "${_rsp_filter}" \
-        <<<"${_rsp_json}" 2>/dev/null
+        <<<"${_rsp_json}" 2>/dev/null || return 1
+    if [[ -z "${_rsp_out[ws_inet_dns]:-}" ]]; then
+        _rsp_out[ws_inet_dns]="${GCM_ROBERT_DNS_DEFAULT}"
+    fi
 }
 
 _reconcile_state_load() {

@@ -59,7 +59,7 @@ _trace_sources "lib/apps_pf.sh" 22 \
 _trace_sources "lib/p2p_control.sh" 19 \
     env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/p2p_control.sh'" \
     >/dev/null
-_trace_sources "lib/windscribe_api.sh" 7 \
+_trace_sources "lib/windscribe_api.sh" 8 \
     env -u GCM_LIB_DIR bash -x -c \
     "source '${REPO_ROOT}/lib/windscribe_api.sh'" \
     >/dev/null

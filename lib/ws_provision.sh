@@ -184,9 +184,9 @@ _ws_provision_validate_dns() {
         printf -v "${_wpd_out}" '%s' ""
         return 0
     fi
-    local _wpd_dns="${_wpd_raw:-10.255.255.1}"
+    local _wpd_dns="${_wpd_raw:-${GCM_ROBERT_DNS_DEFAULT}}"
     _wpd_dns="${_wpd_dns%%,*}"
-    [[ -n "${_wpd_dns}" ]] || _wpd_dns="10.255.255.1"
+    [[ -n "${_wpd_dns}" ]] || _wpd_dns="${GCM_ROBERT_DNS_DEFAULT}"
     if [[ "${_wpd_mode}" == "any" && "${_wpd_dns}" == *:* ]]; then
         local _wpd_u
         ipv6_expand_bytes "${_wpd_dns}" _wpd_u ||
@@ -237,7 +237,7 @@ ws_provision_parse_tunnel() {
     local _wsp_node="${2:?missing node json}"
     local _wsp_init="${3:?missing init json}"
     local _wsp_pub="${4:-}"
-    local _wsp_mark="${5:-0x51801}"
+    local _wsp_mark="${5:-${GCM_FWMARK_INET_DEFAULT}}"
     local _wsp_awg="${6:-}"
     local _wsp_allow_v6="${7:-0}"
     local _wsp_dns_mode="${8:-none}"
@@ -257,7 +257,7 @@ ws_provision_parse_tunnel() {
 
     local -A _wsp_init_kv=()
     jq_read_kv_map _wsp_init_kv '{
-        dns: (.data.config.DNS // "10.255.255.1"),
+        dns: (.data.config.DNS // ""),
         psk: (.data.config.PresharedKey // ""),
         cidr_v4: (.data.config.HashedCIDR[0] // ""),
         cidr_v6: (.data.config.HashedCIDRv6[0] // "")

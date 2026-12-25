@@ -4,6 +4,24 @@
 [[ -n "${_GCM_UNBOUND_DNS_LOADED:-}" ]] && return 0
 readonly _GCM_UNBOUND_DNS_LOADED=1
 
+if [[ -z "${GCM_LIB_DIR:-}" ]]; then
+    _gcm_self="${BASH_SOURCE[0]}"
+    if [[ "${_gcm_self}" == /*/* && ! -L "${_gcm_self}" &&
+        "${_gcm_self}" != */../* && "${_gcm_self}" != */.. &&
+        "${_gcm_self}" != */./* && "${_gcm_self}" != */. &&
+        ! -L "${_gcm_self%/*}" ]]; then
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    else
+        _gcm_self="$(realpath "${_gcm_self}")"
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    fi
+    unset _gcm_self
+fi
+if [[ -z "${_GCM_NET_EXEC_LOADED:-}" ]]; then
+    # shellcheck source=../lib/net_exec.sh
+    source "${GCM_LIB_DIR}/net_exec.sh"
+fi
+
 readonly GCM_UNBOUND_ADDR="127.0.53.1"
 : "${GCM_UNBOUND_CONF:=${GCM_RUN_DIR:-/run/gcm}/unbound.conf}"
 : "${GCM_UPLINK_LINKS_FILE:=${GCM_RUN_DIR:-/run/gcm}/uplink_dns_links}"
@@ -134,7 +152,7 @@ _unbound_render_conf() {
     local domain="$2"
     local upstreams_csv="$3"
     local has_v6="${4:-0}"
-    local robert_dns="${5:-10.255.255.1}"
+    local robert_dns="${5:-${GCM_ROBERT_DNS_DEFAULT}}"
     local cfg_dir="${6:-${GCM_CONFIG_DIR:-/etc/gcm}}"
     local peers_f="${7:-}"
 
@@ -321,7 +339,7 @@ _dns_resolved_invocation_id() {
 
 _unbound_compute_input_fp() {
     local iface="${1:?missing iface}"
-    local robert_dns="${2:-10.255.255.1}"
+    local robert_dns="${2:-${GCM_ROBERT_DNS_DEFAULT}}"
     local has_v6="${3:-0}"
     local cfg_dir="${4:-/etc/gcm}"
     local peers_f="${5:-}"
@@ -391,7 +409,7 @@ _unbound_apply_resolvectl() {
 
 unbound_dns_apply() {
     local iface="${1:?missing iface}"
-    local robert_dns="${2:-10.255.255.1}"
+    local robert_dns="${2:-${GCM_ROBERT_DNS_DEFAULT}}"
     local has_v6="${3:-0}"
     local peers_f="${4:-}"
 

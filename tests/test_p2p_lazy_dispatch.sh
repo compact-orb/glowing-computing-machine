@@ -29,10 +29,11 @@ test_init_sandbox
             "${REPO_ROOT}/lib/fp_cache.sh" \
             "${REPO_ROOT}/lib/wg_keys.sh" \
             "${REPO_ROOT}/lib/config.sh" \
+            "${REPO_ROOT}/lib/net_exec.sh" \
             "${REPO_ROOT}/lib/p2p_sync.sh"
     )"
     _assert_eq "${expected_sync_sources}" "${sync_sources}" \
-        "gcm p2p sync loads only common facade, config, and p2p_sync"
+        "gcm p2p sync loads only common facade, config, net_exec, and p2p_sync"
 
     help_sources="$(
         bash -x "${REPO_ROOT}/bin/gcm" help 2>&1 >/dev/null |
@@ -47,7 +48,8 @@ test_init_sandbox
             "${REPO_ROOT}/lib/curl_helpers.sh" \
             "${REPO_ROOT}/lib/fp_cache.sh" \
             "${REPO_ROOT}/lib/wg_keys.sh" \
-            "${REPO_ROOT}/lib/config.sh"
+            "${REPO_ROOT}/lib/config.sh" \
+            "${REPO_ROOT}/lib/net_exec.sh"
     )"
     _assert_eq "${expected_help_sources}" "${help_sources}" \
         "gcm help does not eagerly load windscribe_api"

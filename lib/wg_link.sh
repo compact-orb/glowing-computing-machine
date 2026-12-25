@@ -407,7 +407,7 @@ _apply_outer_wg_link() {
 
 wg_compute_outer_mtu() {
     local _wco_ep_ip="${1:?missing endpoint ip}"
-    local _wco_mark="${2:-${MARK_INET:-0x51801}}"
+    local _wco_mark="${2:-${MARK_INET:-${GCM_FWMARK_INET_DEFAULT}}}"
     local _wco_extra="${3:-0}"
     local _wco_out="${4:-}"
     [[ "${_wco_extra}" =~ ^[0-9]+$ ]] || _wco_extra=0

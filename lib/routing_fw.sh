@@ -169,7 +169,7 @@ _fw_emit_dns_guard_rules() {
         fi
     else
         _nft_rule "${table}" dns_guard \
-            'oifname "ws-inet" ip daddr 10.255.255.0/24' \
+            "oifname \"ws-inet\" ip daddr ${GCM_ROBERT_DNS_SUBNET}" \
             'meta l4proto { tcp, udp } th dport 53 counter accept'
     fi
     _nft_rule "${table}" dns_guard \
@@ -338,18 +338,19 @@ _fw_emit_raw_mangle_rules() {
         "${ws_inet_v6}" "${wg_p2p_v4}"
 
     _nft_rule "${table}" wg_mangle_post \
-        "meta l4proto udp meta mark & 0xfff00 == 0x51800" \
-        "ct mark set meta mark"
+        "meta l4proto udp meta mark & ${GCM_FWMARK_MASK} ==" \
+        "${GCM_FWMARK_DOMAIN} ct mark set meta mark"
     _nft_rule "${table}" wg_mangle_pre \
-        "meta l4proto udp ct mark & 0xfff00 == 0x51800" \
-        "meta mark set ct mark"
+        "meta l4proto udp ct mark & ${GCM_FWMARK_MASK} ==" \
+        "${GCM_FWMARK_DOMAIN} meta mark set ct mark"
 }
 
 _fw_emit_lan_bypass_rules() {
     local table="$1" chain="$2" if_dir="$3" addr_dir="$4" rfc1918_v4="$5"
     ((ALLOW_LAN_BYPASS == 1)) || return 0
     _nft_rule "${table}" "${chain}" \
-        "${if_dir} != \"ws-inet\" ip ${addr_dir} 10.255.255.0/24 counter drop"
+        "${if_dir} != \"ws-inet\" ip ${addr_dir} ${GCM_ROBERT_DNS_SUBNET}" \
+        'counter drop'
     _nft_rule "${table}" "${chain}" \
         "${if_dir} != \"ws-inet\" ip daddr 224.0.0.251 udp dport 5353" \
         'counter accept'
@@ -382,7 +383,7 @@ _fw_emit_input_rules() {
         "iifname \"${GCM_APP_IF_PREFIX}*\" ip saddr ${GCM_APP_SUBNET}" \
         "ip daddr ${P2P_SUBNET} counter accept"
     _nft_rule "${table}" input \
-        'iifname "ws-inet" ip saddr 10.255.255.0/24 counter accept'
+        "iifname \"ws-inet\" ip saddr ${GCM_ROBERT_DNS_SUBNET} counter accept"
     _nft_rule "${table}" input \
         "iifname \"ws-inet\" ip saddr ${rfc1918_v4} counter drop"
     _nft_rule "${table}" input \
@@ -424,7 +425,7 @@ _fw_emit_output_rules() {
         "oifname \"${GCM_APP_IF_PREFIX}*\" ip daddr ${GCM_APP_SUBNET}" \
         'counter accept'
     _nft_rule "${table}" output \
-        'oifname "ws-inet" ip daddr 10.255.255.0/24 counter accept'
+        "oifname \"ws-inet\" ip daddr ${GCM_ROBERT_DNS_SUBNET} counter accept"
     _nft_rule "${table}" output \
         "oifname \"ws-inet\" ip daddr ${rfc1918_v4} counter drop"
     _nft_rule "${table}" output \
@@ -459,7 +460,8 @@ _fw_emit_output_rules() {
         "ip6 daddr { fe80::/10, ff02::/16 } meta l4proto ipv6-icmp" \
         "icmpv6 type ${icmp_out} counter accept"
     _nft_rule "${table}" output \
-        'meta l4proto udp meta mark & 0xfff00 == 0x51800 counter accept'
+        "meta l4proto udp meta mark & ${GCM_FWMARK_MASK} ==" \
+        "${GCM_FWMARK_DOMAIN} counter accept"
     _nft_rule "${table}" output \
         "meta skuid 0 ip daddr @api_ips tcp dport ${api_port} counter accept"
     _nft_rule "${table}" output \
@@ -637,7 +639,8 @@ rules_install() {
     local batch_v4="" batch_v6=""
     _clear_gcm_rules
 
-    batch_v4+="rule add to 10.255.255.0/24 lookup ${TABLE_INET} pref 50"$'\n'
+    batch_v4+="rule add to ${GCM_ROBERT_DNS_SUBNET}"
+    batch_v4+=" lookup ${TABLE_INET} pref 50"$'\n'
     batch_v4+="rule add to ${P2P_SUBNET} lookup ${TABLE_P2P} pref 100"$'\n'
     batch_v4+="rule add to ${P2P_SUBNET} blackhole pref 101"$'\n'
     batch_v4+="rule add suppress_prefixlength 0 lookup main pref 200"$'\n'
@@ -653,12 +656,12 @@ rules_install() {
         batch_v6+="rule add to ${cidr} blackhole pref 301"$'\n'
     done
 
-    batch_v4+="rule add fwmark 0x51800/0xfff00 lookup main pref 500"$'\n'
-    batch_v6+="rule add fwmark 0x51800/0xfff00 lookup main pref 501"$'\n'
-    batch_v4+="rule add not fwmark 0x51800/0xfff00 lookup ${TABLE_INET}"
+    batch_v4+="rule add fwmark ${GCM_FWMARK_SPEC} lookup main pref 500"$'\n'
+    batch_v6+="rule add fwmark ${GCM_FWMARK_SPEC} lookup main pref 501"$'\n'
+    batch_v4+="rule add not fwmark ${GCM_FWMARK_SPEC} lookup ${TABLE_INET}"
     batch_v4+=" pref 600"$'\n'
     # Keep IPv6 catchall so blackhole default catches leaks on v4-only.
-    batch_v6+="rule add not fwmark 0x51800/0xfff00 lookup ${TABLE_INET}"
+    batch_v6+="rule add not fwmark ${GCM_FWMARK_SPEC} lookup ${TABLE_INET}"
     batch_v6+=" pref 600"$'\n'
 
     _run_ip -4 -batch - <<<"${batch_v4}" || return 1
@@ -688,7 +691,8 @@ rules_install_p2p_only() {
     batch_v4+="rule add to ${P2P_SUBNET} lookup ${TABLE_P2P} pref 100"$'\n'
     batch_v4+="rule add to ${P2P_SUBNET} blackhole pref 101"$'\n'
     if ((has_ws_p2p == 1)); then
-        batch_v4+="rule add fwmark 0x51800/0xfff00 lookup main pref 500"$'\n'
+        batch_v4+="rule add fwmark ${GCM_FWMARK_SPEC}"
+        batch_v4+=" lookup main pref 500"$'\n'
     fi
     _run_ip -4 -batch - <<<"${batch_v4}" || return 1
 }
@@ -703,7 +707,7 @@ rules_teardown() {
 
 dns_apply() {
     local iface="${1:?missing iface}"
-    local robert_dns="${2:-10.255.255.1}"
+    local robert_dns="${2:-${GCM_ROBERT_DNS_DEFAULT}}"
     local has_v6="${3:-0}"
     local peers_f="${4:-}"
     unbound_dns_apply "${iface}" "${robert_dns}" "${has_v6}" "${peers_f}"
