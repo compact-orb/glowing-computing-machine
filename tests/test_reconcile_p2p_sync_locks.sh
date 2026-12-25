@@ -12,6 +12,28 @@ test_require_tools flock jq
 tmp_dir=""
 test_init_sandbox
 
+_wait_for_nonempty() {
+    local target="$1"
+    local err_msg="$2"
+    local _i=0
+    for ((_i = 0; _i < 200; _i++)); do
+        [[ -s "${target}" ]] && return 0
+        sleep 0.05
+    done
+    die "${err_msg}"
+}
+
+_wait_for_unlock() {
+    local lock_f="$1"
+    local err_msg="$2"
+    local _i=0
+    for ((_i = 0; _i < 100; _i++)); do
+        flock --nonblock "${lock_f}" true && return 0
+        sleep 0.05
+    done
+    die "${err_msg}"
+}
+
 # 11. gcm reconcile --delta releases GCM_RECONCILE_LOCK and runs
 #     fw_sync_dns_guard before slow deferred _p2p_sync_endpoint finishes.
 p2p_cfg="${tmp_dir}/p2p_cfg"
@@ -22,23 +44,22 @@ p2p_sync_l="${tmp_dir}/p2p_sync.lock"
 p2p_ent="${tmp_dir}/p2p.entered"
 p2p_dns="${tmp_dir}/p2p.dns"
 p2p_log="${tmp_dir}/p2p.log"
+p2p_rel="${tmp_dir}/p2p.rel"
 _setup_p2p_delta_env "${p2p_cfg}" "${p2p_st}" "${p2p_run}"
+mkfifo "${p2p_rel}"
 
 _run_mocked_p2p_delta "${p2p_cfg}" "${p2p_st}" "${p2p_run}" \
-    "${p2p_rec_l}" "${p2p_sync_l}" 1 "0.6" "${p2p_ent}" "${p2p_log}" \
-    "${p2p_dns}" >/dev/null 2>&1 &
+    "${p2p_rec_l}" "${p2p_sync_l}" 1 "0" "${p2p_ent}" "${p2p_log}" \
+    "${p2p_dns}" "" "198.51.100.55" "0" "${p2p_rel}" >/dev/null 2>&1 &
 p_p2p="$!"
 
-for ((_i = 0; _i < 60; _i++)); do
-    [[ -s "${p2p_ent}" ]] && break
-    sleep 0.05
-done
-[[ -s "${p2p_ent}" ]] || die "deferred _p2p_sync_endpoint did not enter I/O"
+_wait_for_nonempty "${p2p_ent}" "deferred _p2p_sync_endpoint did not enter I/O"
 [[ -s "${p2p_dns}" ]] ||
     die "fw_sync_dns_guard did not run before deferred P2P I/O"
 
 flock --nonblock "${p2p_rec_l}" true ||
     die "GCM_RECONCILE_LOCK was held during deferred _p2p_sync_endpoint I/O"
+printf 'go\n' >"${p2p_rel}"
 wait "${p_p2p}"
 _assert_eq "198.51.100.55:51820" "$(<"${p2p_st}/p2p_endpoint")" \
     "deferred sync wrote p2p_endpoint"
@@ -53,19 +74,17 @@ ovp_rec_l="${tmp_dir}/ovp_rec.lock"
 ovp_sync_l="${tmp_dir}/ovp_sync.lock"
 ovp_ent="${tmp_dir}/ovp.entered"
 ovp_log="${tmp_dir}/ovp.log"
+ovp_rel="${tmp_dir}/ovp.rel"
 ovp3_dns="${tmp_dir}/ovp3.dns"
 _setup_p2p_delta_env "${ovp_cfg}" "${ovp_st}" "${ovp_run}"
+mkfifo "${ovp_rel}"
 
 _run_mocked_p2p_delta "${ovp_cfg}" "${ovp_st}" "${ovp_run}" \
-    "${ovp_rec_l}" "${ovp_sync_l}" 0 "0.8" "${ovp_ent}" "${ovp_log}" \
-    "" "" "198.51.100.61" >/dev/null 2>&1 &
+    "${ovp_rec_l}" "${ovp_sync_l}" 0 "0" "${ovp_ent}" "${ovp_log}" \
+    "" "" "198.51.100.61" "0" "${ovp_rel}" >/dev/null 2>&1 &
 p_ovp1="$!"
 
-for ((_i = 0; _i < 60; _i++)); do
-    [[ -s "${ovp_ent}" ]] && break
-    sleep 0.05
-done
-[[ -s "${ovp_ent}" ]] || die "first routine P2P sync did not start"
+_wait_for_nonempty "${ovp_ent}" "first routine P2P sync did not start"
 
 # Second routine tick (force_refresh=0) must skip immediately.
 _run_mocked_p2p_delta "${ovp_cfg}" "${ovp_st}" "${ovp_run}" \
@@ -79,15 +98,12 @@ _run_mocked_p2p_delta "${ovp_cfg}" "${ovp_st}" "${ovp_run}" \
     "${ovp3_dns}" "" "198.51.100.63" >/dev/null 2>&1 &
 p_ovp3="$!"
 
-for ((_i = 0; _i < 60; _i++)); do
-    [[ -s "${ovp3_dns}" ]] && break
-    sleep 0.05
-done
-[[ -s "${ovp3_dns}" ]] || die "force_refresh=1 tick did not finish delta lock"
-sleep 0.05
-flock --nonblock "${ovp_rec_l}" true ||
-    die "GCM_RECONCILE_LOCK held while force_refresh=1 waited on sync lock"
+_wait_for_nonempty "${ovp3_dns}" \
+    "force_refresh=1 tick did not finish delta lock"
+_wait_for_unlock "${ovp_rec_l}" \
+    "GCM_RECONCILE_LOCK held while force_refresh=1 waited on sync lock"
 
+printf 'go\n' >"${ovp_rel}"
 wait "${p_ovp1}"
 wait "${p_ovp3}"
 _assert_eq "2" "$(grep -c '^myip:' "${ovp_log}")" \
@@ -133,23 +149,22 @@ td_rec_l="${tmp_dir}/td_rec.lock"
 td_sync_l="${tmp_dir}/td_sync.lock"
 td_ent="${tmp_dir}/td.entered"
 td_link="${tmp_dir}/td.wg_p2p.up"
+td_rel="${tmp_dir}/td.rel"
 _setup_p2p_delta_env "${td_cfg}" "${td_st}" "${td_run}"
 : >"${td_link}"
+mkfifo "${td_rel}"
 
 _run_mocked_p2p_delta "${td_cfg}" "${td_st}" "${td_run}" \
-    "${td_rec_l}" "${td_sync_l}" 1 "0.5" "${td_ent}" "" \
-    "" "${td_link}" "198.51.100.80" >/dev/null 2>&1 &
+    "${td_rec_l}" "${td_sync_l}" 1 "0" "${td_ent}" "" \
+    "" "${td_link}" "198.51.100.80" "0" "${td_rel}" >/dev/null 2>&1 &
 p_td="$!"
 
-for ((_i = 0; _i < 60; _i++)); do
-    [[ -s "${td_ent}" ]] && break
-    sleep 0.05
-done
-[[ -s "${td_ent}" ]] || die "teardown race sync did not enter I/O"
+_wait_for_nonempty "${td_ent}" "teardown race sync did not enter I/O"
 
 # Simulate gcm disconnect --system removing wg-p2p and p2p_endpoint.
 force_remove "${td_link}" "${td_st}/p2p_endpoint" \
     "${td_st}/p2p_endpoint.refresh"
+printf 'go\n' >"${td_rel}"
 wait "${p_td}"
 [[ ! -e "${td_st}/p2p_endpoint" && ! -e "${td_st}/p2p_endpoint.refresh" ]] ||
     die "stale p2p_endpoint written after concurrent wg-p2p removal"
@@ -158,6 +173,7 @@ printf 'PASS: concurrent wg-p2p removal prevents stale p2p_endpoint.\n'
 # 15. _p2p_detect_exit_ip bounds attempts and wall-clock deadline when
 #     fw_resolve_api_ips returns four failing IPs, passing timeout overrides.
 bnd_log="${tmp_dir}/p2p_probe_bounds.log"
+: >"${bnd_log}"
 bash -c '
     set -euo pipefail
     IFS=$'\''\n\t'\''
@@ -192,6 +208,7 @@ grep -q '|3|4$' "${bnd_log}" ||
     die "Expected per-call WS_CURL timeout overrides (3/4) in ws_myip"
 
 bnd_dl_log="${tmp_dir}/p2p_probe_deadline.log"
+: >"${bnd_dl_log}"
 bash -c '
     set -euo pipefail
     IFS=$'\''\n\t'\''
@@ -212,19 +229,26 @@ bash -c '
     ws_myip() {
         printf "%s|%s|%s\n" "${WS_CURL_RESOLVE:-}" \
             "${WS_CURL_CONNECT_TIMEOUT:-}" "${WS_CURL_MAX_TIME:-}" >>"${log_f}"
-        sleep 1.1
+        sleep 2.1
         return 1
     }
 
+    # Align to a fresh SECONDS integer boundary so budget=2 never ticks to 0
+    # between deadline computation and the first probe attempt under load.
+    _s="${SECONDS}"
+    while ((SECONDS == _s)); do
+        sleep 0.05
+    done
+
     GCM_P2P_PROBE_MAX_ATTEMPTS=4 \
-        GCM_P2P_PROBE_BUDGET_SEC=1 \
+        GCM_P2P_PROBE_BUDGET_SEC=2 \
         GCM_P2P_PROBE_CONNECT_TIMEOUT=5 \
         GCM_P2P_PROBE_MAX_TIME=8 \
         _p2p_detect_exit_ip "${st_d}" && exit 1 || true
 ' _ "${REPO_ROOT}" "${p2p_st}" "${bnd_dl_log}" >/dev/null 2>&1
-_assert_eq "1" "$(wc -l <"${bnd_dl_log}")" "deadline cap stopped after 1s"
-grep -q '|1|1$' "${bnd_dl_log}" ||
-    die "Expected remaining budget clamp (1/1) in ws_myip"
+_assert_eq "1" "$(wc -l <"${bnd_dl_log}")" "deadline cap stopped after 2s"
+grep -Eq '\|(1\|1|2\|2)$' "${bnd_dl_log}" ||
+    die "Expected remaining budget clamp (<=2s) in ws_myip"
 printf 'PASS: _p2p_detect_exit_ip bounds attempts, deadline, and timeouts.\n'
 
 printf 'All test_reconcile_p2p_sync_locks.sh tests passed.\n'
