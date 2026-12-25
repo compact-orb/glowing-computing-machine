@@ -17,23 +17,7 @@ DEPFLAGS := -MMD -MP
 BIN := gcm-control
 LIB_ARCHIVE := libgcm_control.a
 LIB_SAN_ARCHIVE := libgcm_control_asan.a
-RUNTIME_SRCS := \
-	src/cli_config.cpp \
-	src/crypto.cpp \
-	src/daemon_runtime.cpp \
-	src/http_parsing.cpp \
-	src/http_router.cpp \
-	src/http_session.cpp \
-	src/json_codec.cpp \
-	src/server_config.cpp \
-	src/sse_hub.cpp \
-	src/sse_upgrader.cpp \
-	src/store_auth.cpp \
-	src/store_devices.cpp \
-	src/store_lifecycle.cpp \
-	src/store_policy.cpp \
-	src/store_snapshots.cpp \
-	src/validators.cpp
+RUNTIME_SRCS := $(sort $(filter-out src/main.cpp,$(wildcard src/*.cpp)))
 SRCS := src/main.cpp $(RUNTIME_SRCS)
 TEST_SRCS := $(sort $(wildcard tests/test_*_asan.cpp))
 TEST_BINS := $(patsubst tests/%.cpp,%,$(TEST_SRCS))

@@ -20,18 +20,8 @@ SHELL_TEST_EXCLUDES := \
 	./tests/test_stubs.sh
 SHELL_TESTS := $(sort $(filter-out $(SHELL_TEST_EXCLUDES),\
 	$(wildcard ./tests/test_*.sh ./tests/unit_*.sh)))
-SYSTEMD_UNITS := \
-	systemd/gcm-app@.service \
-	systemd/gcm-boot-killswitch.service \
-	systemd/gcm-control.service \
-	systemd/gcm-reconcile-watchdog.timer \
-	systemd/gcm-reconcile.path \
-	systemd/gcm-reconcile.service \
-	systemd/gcm-resume.service \
-	systemd/gcm-sync.service \
-	systemd/gcm-tunnel.service \
-	systemd/gcm-unbound.service \
-	systemd/gcm-watchdog.service
+SYSTEMD_UNITS := $(sort $(wildcard \
+	systemd/*.service systemd/*.path systemd/*.timer))
 
 SHELL_TEST_TARGETS := $(addprefix run-shell-test/,$(SHELL_TESTS))
 
