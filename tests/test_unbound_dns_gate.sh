@@ -51,7 +51,7 @@ import sys
 peers = [
     {
         "device_id": f"peer-{i:03d}",
-        "wg_p2p_pubkey": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+        "wg_p2p_pubkey": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=",
         "assigned_ip": f"198.19.240.{(i % 200) + 2}",
         "endpoint_ip": "203.0.113.2",
         "endpoint_port": 51820,
@@ -193,8 +193,8 @@ fi
 # 12a: Explicit link_kind -> 0 ip_link_kind probes across 3 ticks + peer filter
 (
     sleep() { :; }
-    peer_ok="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
-    peer_other="CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC="
+    peer_ok="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA="
+    peer_other="CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA="
     cat >"${state_mock}/wg_hs_seq" <<EOF
 ${peer_other}\\t1700000001
 ${peer_ok}\\t0
@@ -212,7 +212,7 @@ EOF
 # 12b: Omitted link_kind -> exactly 1 ip_link_kind probe across 3 ticks
 (
     sleep() { :; }
-    peer_ok="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+    peer_ok="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA="
     cat >"${state_mock}/wg_hs_seq" <<EOF
 ${peer_ok}\\t0
 ${peer_ok}\\t0
@@ -230,7 +230,7 @@ EOF
 # 12c: Transient _wg_link_kind failure on tick 1 -> probes until non-empty
 (
     sleep() { :; }
-    peer_ok="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+    peer_ok="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA="
     cat >"${state_mock}/wg_hs_seq" <<EOF
 ${peer_ok}\\t0
 ${peer_ok}\\t0
@@ -261,7 +261,7 @@ rm -f "${state_mock}/ip_kind_fail_left"
             printf '%s\n' "${_mock_now}"
         fi
     }
-    peer_ok="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+    peer_ok="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA="
     cat >"${state_mock}/wg_hs_seq" <<EOF
 ${peer_ok}\\t0
 ${peer_ok}\\t0

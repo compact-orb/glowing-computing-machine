@@ -48,10 +48,11 @@ _p2p_is_valid_unicast_ipv4() {
 _p2p_ip_in_subnet() {
     local ip_str="${1:?missing ip}"
     local cidr="${2:?missing cidr}"
+    [[ "${cidr}" == */* && "${cidr}" != *:* ]] || return 1
     local net_str="${cidr%/*}"
     local prefix="${cidr#*/}"
-    [[ "${cidr}" == */* && "${prefix}" =~ ^[0-9]+$ ]] || return 1
-    ((10#${prefix} >= 0 && 10#${prefix} <= 32)) || return 1
+    [[ "${prefix}" =~ ^(0|[1-9][0-9]?)$ ]] || return 1
+    ((prefix >= 0 && prefix <= 32)) || return 1
     local ip_int net_int
     ipv4_to_int "${ip_str}" ip_int || return 1
     ipv4_to_int "${net_str}" net_int || return 1

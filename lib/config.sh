@@ -165,8 +165,10 @@ _validate_p2p_subnet() {
     local addr="${subnet%/*}"
     local prefix="${subnet#*/}"
     ((10#${prefix} >= 15 && 10#${prefix} <= 29)) || return 1
-    local ip_int
+    local ip_int host_mask
     ipv4_to_int "${addr}" ip_int || return 1
+    ipv4_host_mask "${prefix}" host_mask
+    (((ip_int & host_mask) == 0)) || return 1
     local rfc2544_base
     ipv4_to_int "198.18.0.0" rfc2544_base
     local rfc2544_mask=$((0xFFFE0000))

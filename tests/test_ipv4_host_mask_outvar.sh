@@ -85,7 +85,7 @@ cat >"${valid_excludes}" <<'EOF'
 198.51.100.7/32   # host route
 
 10.255.254.0/24
-192.0.0.0/08
+192.0.0.0/8
 2001:db8::/32
 EOF
 
@@ -98,20 +98,21 @@ _assert_eq "1" "${#GCM_EXCLUDES_V6[@]}" "GCM_EXCLUDES_V6 count"
 _assert_eq "192.0.2.0/24" "${GCM_EXCLUDES_V4[0]}" "v4[0]"
 _assert_eq "198.51.100.7/32" "${GCM_EXCLUDES_V4[1]}" "v4[1]"
 _assert_eq "10.255.254.0/24" "${GCM_EXCLUDES_V4[2]}" "v4[2]"
-_assert_eq "192.0.0.0/08" "${GCM_EXCLUDES_V4[3]}" "v4[3]"
+_assert_eq "192.0.0.0/8" "${GCM_EXCLUDES_V4[3]}" "v4[3]"
 _assert_eq "2001:db8::/32" "${GCM_EXCLUDES_V6[0]}" "v6[0]"
 
-# 2. config_load_excludes rejects /0, bare IPv4, and 10.255.255.0/24 overlaps.
+# 2. config_load_excludes rejects /0, bare IPv4, leading-zero, and DNS overlaps.
 _assert_excludes_die "0.0.0.0/0" "default-route CIDR" "excludes /0"
 _assert_excludes_die "192.0.2.1" "invalid CIDR" "excludes bare IPv4"
+_assert_excludes_die "192.0.0.0/08" "invalid CIDR" "excludes leading-zero /08"
 _assert_excludes_die "10.255.255.0/24" "overlaps 10.255.255.0/24" \
     "excludes exact DNS CIDR"
 _assert_excludes_die "10.255.255.10/32" "overlaps 10.255.255.0/24" \
     "excludes /32 inside DNS CIDR"
 _assert_excludes_die "10.255.0.0/16" "overlaps 10.255.255.0/24" \
     "excludes supernet overlapping DNS CIDR"
-_assert_excludes_die "10.0.0.0/08" "overlaps 10.255.255.0/24" \
-    "excludes leading-zero /08 overlapping DNS CIDR"
+_assert_excludes_die "10.0.0.0/8" "overlaps 10.255.255.0/24" \
+    "excludes /8 overlapping DNS CIDR"
 
 # 3. _ipv4_cidrs_overlap on valid CIDRs, /0, /32, bare IPv4, and DNS overlaps.
 _HM_CALLS=0

@@ -124,6 +124,7 @@ port_str_cases=(
     "51820"
     "65535"
     "01"
+    "0853"
     "051820"
     "00000065535"
     ""
@@ -132,6 +133,8 @@ port_str_cases=(
     "65536"
     "99999"
     "100000"
+    "18446744073709552469"
+    "00018446744073709552469"
     "-1"
     "+80"
     "51820.0"
@@ -164,21 +167,37 @@ _assert_eq "false" "$(_jq_json_bool 'valid_port' 'true')" "valid_port bool"
 _assert_eq "false" "$(_jq_json_bool 'valid_port' '[]')" "valid_port array"
 _assert_eq "false" "$(_jq_json_bool 'valid_port' '{}')" "valid_port object"
 
-# === 4. valid_b64_key parity ===
-key_cases=(
-    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-    "abcdefghijklmnopqrstuvwxyz0123456789+/ABCDE="
-    ""
-    "short="
-    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
-    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!"
-    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-    $'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n'
-)
-for k in "${key_cases[@]}"; do
+# === 4. valid_b64_key parity (shared JSON corpus + all 64 padding chars) ===
+wg_fixture="${REPO_ROOT}/tests/fixtures/wg_pubkeys.json"
+[[ -r "${wg_fixture}" ]] || die "Missing fixture: ${wg_fixture}"
+mapfile -t wg_rows < <(jq -c '.[]' "${wg_fixture}")
+((${#wg_rows[@]} > 0)) || die "Empty fixture: ${wg_fixture}"
+for row in "${wg_rows[@]}"; do
+    k_name="$(jq -r '.name' <<<"${row}")"
+    k_exp="$(jq -r '.valid' <<<"${row}")"
+    k_raw="$(jq -r '.input + "x"' <<<"${row}")"
+    k="${k_raw%x}"
+    b_res="$(_bash_bool is_valid_b64_key "${k}")"
+    j_res="$(
+        jq -r "${_GCM_JQ_VALIDATE_DEFS}"'.input | valid_b64_key' <<<"${row}"
+    )"
+    _assert_eq "${k_exp}" "${b_res}" "bash valid_b64_key (${k_name})"
+    _assert_eq "${k_exp}" "${j_res}" "jq valid_b64_key (${k_name})"
+    _assert_eq "${b_res}" "${j_res}" "valid_b64_key parity (${k_name})"
+done
+
+b64_alpha="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+b64_canon="AEIMQUYcgkosw048"
+b64_prefix="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+for ((idx = 0; idx < ${#b64_alpha}; idx++)); do
+    ch="${b64_alpha:idx:1}"
+    k="${b64_prefix}${ch}="
+    want="false"
+    [[ "${b64_canon}" == *"${ch}"* ]] && want="true"
     b_res="$(_bash_bool is_valid_b64_key "${k}")"
     j_res="$(_jq_bool 'valid_b64_key' "${k}")"
-    _assert_eq "${b_res}" "${j_res}" "valid_b64_key parity for ${k}"
+    _assert_eq "${want}" "${b_res}" "bash b64 padding char '${ch}'"
+    _assert_eq "${want}" "${j_res}" "jq b64 padding char '${ch}'"
 done
 
 # === 5. valid_hostname_label parity ===
@@ -280,7 +299,7 @@ for row in "${ups_rows[@]}"; do
     _assert_eq "${b_res}" "${j_res}" "valid_dns_upstream parity (${u_name})"
 done
 
-# === 9. parse_subnet parity against _p2p_ip_in_subnet ===
+# === 9. parse_subnet parity against _p2p_ip_in_subnet & CIDR edge cases ===
 subnet_pairs=(
     "198.19.240.0/24|198.19.240.5"
     "198.19.240.0/24|198.19.241.5"
@@ -288,9 +307,14 @@ subnet_pairs=(
     "198.19.240.9/32|198.19.240.10"
     "0.0.0.0/0|0.0.0.0"
     "0.0.0.0/0|255.255.255.255"
+    "0.0.0.0/00|0.0.0.0"
+    "0.0.0.0/000|0.0.0.0"
+    "198.19.240.0/024|198.19.240.1"
+    "198.19.240.0/18446744073709551640|198.19.240.1"
     "198.19.240.0/33|198.19.240.1"
     "198.19.240.0/bad|198.19.240.1"
     "198.19.240.01/24|198.19.240.1"
+    "2001:db8::/64|198.19.240.1"
 )
 for pair in "${subnet_pairs[@]}"; do
     sub="${pair%%|*}"
@@ -308,9 +332,63 @@ for pair in "${subnet_pairs[@]}"; do
     _assert_eq "${b_res}" "${j_res}" "parse_subnet parity for ${pair}"
 done
 
+cidr_cases=(
+    "0.0.0.0/0|true"
+    "198.19.240.0/24|true"
+    "0.0.0.0/00|false"
+    "0.0.0.0/000|false"
+    "198.19.240.0/024|false"
+    "198.19.240.0/18446744073709551640|false"
+    "::/0|true"
+    "2001:db8::/64|true"
+    "2001:db8::/128|true"
+    "::/00|false"
+    "::/000|false"
+    "2001:db8::/064|false"
+    "2001:db8::/129|false"
+    "2001:db8::/18446744073709551680|false"
+)
+for cspec in "${cidr_cases[@]}"; do
+    c_val="${cspec%%|*}"
+    c_exp="${cspec#*|}"
+    b_res="$(_bash_bool is_valid_cidr "${c_val}")"
+    _assert_eq "${c_exp}" "${b_res}" "is_valid_cidr for ${c_val}"
+done
+
+# === 9b. P2P subnet parity (shared JSON corpus) ===
+p2p_fixture="${REPO_ROOT}/tests/fixtures/p2p_subnets.json"
+[[ -r "${p2p_fixture}" ]] || die "Missing fixture: ${p2p_fixture}"
+mapfile -t p2p_rows < <(jq -c '.[]' "${p2p_fixture}")
+((${#p2p_rows[@]} > 0)) || die "Empty fixture: ${p2p_fixture}"
+for row in "${p2p_rows[@]}"; do
+    s_name="$(jq -r '.name' <<<"${row}")"
+    s_exp="$(jq -r '.valid' <<<"${row}")"
+    s_raw="$(jq -r '.input + "x"' <<<"${row}")"
+    s="${s_raw%x}"
+    b_res="$(_bash_bool _validate_p2p_subnet "${s}")"
+    j_res="$(
+        jq -r "${_GCM_JQ_VALIDATE_DEFS}"'
+            .input |
+            (type == "string") and contains("/") and
+            ((parse_subnet) as $sub |
+                if $sub == null then false
+                else
+                    (split("/") | .[0] | parse_ipv4) as $o |
+                    (split("/") | .[1] | tonumber) as $pref |
+                    ($o != null) and ($pref >= 15) and ($pref <= 29) and
+                    (($o | ipv4_int) % $sub.div == 0) and
+                    ($o[0] == 198 and ($o[1] == 18 or $o[1] == 19))
+                end)
+        ' <<<"${row}"
+    )"
+    _assert_eq "${s_exp}" "${b_res}" "bash _validate_p2p_subnet (${s_name})"
+    _assert_eq "${s_exp}" "${j_res}" "jq p2p_subnet (${s_name})"
+    _assert_eq "${b_res}" "${j_res}" "p2p_subnet parity (${s_name})"
+done
+
 # === 10. Cross-module agreement (p2p_sync, wg_link, unbound_dns) ===
-peer_k="K111111111111111111111111111111111111111111="
-own_k="O111111111111111111111111111111111111111111="
+peer_k="K11111111111111111111111111111111111111111A="
+own_k="O11111111111111111111111111111111111111111A="
 empty_cfg="${tmp_dir}/empty-cfg"
 create_directory "${empty_cfg}"
 

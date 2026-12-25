@@ -23,7 +23,7 @@ source "${REPO_ROOT}/lib/p2p_control.sh"
 
 ctrl_sec="mock-ctrl-secret-999"
 boot_sec="mock-boot-secret-888"
-peer_b_pub="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+peer_b_pub="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA="
 port_file="${tmp_dir}/mock.port"
 log_file="${tmp_dir}/mock.jsonl"
 mock_port=""

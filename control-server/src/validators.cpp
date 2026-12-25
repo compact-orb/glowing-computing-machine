@@ -140,6 +140,10 @@ bool parse_rfc2544_subnet(std::string_view cidr, SubnetRange *out,
     }
     int prefix = -1;
     auto psv = cidr.substr(slash + 1);
+    if (psv.size() > 1 && psv.front() == '0') {
+        if (err_msg) *err_msg = "Subnet prefix must be /15../29";
+        return false;
+    }
     auto res = std::from_chars(psv.data(), psv.data() + psv.size(), prefix);
     if (res.ec != std::errc() || res.ptr != psv.data() + psv.size() ||
         prefix < 15 || prefix > 29) {

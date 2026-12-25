@@ -1,0 +1,167 @@
+[
+  {
+    "name": "valid_canonical_A",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "valid": true
+  },
+  {
+    "name": "valid_canonical_E_mixed",
+    "input": "abcdefghijklmnopqrstuvwxyz0123456789+/ABCDE=",
+    "valid": true
+  },
+  {
+    "name": "valid_canonical_I",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI=",
+    "valid": true
+  },
+  {
+    "name": "valid_canonical_M",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM=",
+    "valid": true
+  },
+  {
+    "name": "valid_canonical_Q",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQ=",
+    "valid": true
+  },
+  {
+    "name": "valid_canonical_U",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAU=",
+    "valid": true
+  },
+  {
+    "name": "valid_canonical_Y",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY=",
+    "valid": true
+  },
+  {
+    "name": "valid_canonical_c",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAc=",
+    "valid": true
+  },
+  {
+    "name": "valid_canonical_g",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAg=",
+    "valid": true
+  },
+  {
+    "name": "valid_canonical_k",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAk=",
+    "valid": true
+  },
+  {
+    "name": "valid_canonical_o",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAo=",
+    "valid": true
+  },
+  {
+    "name": "valid_canonical_s",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAs=",
+    "valid": true
+  },
+  {
+    "name": "valid_canonical_w",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAw=",
+    "valid": true
+  },
+  {
+    "name": "valid_canonical_0",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA0=",
+    "valid": true
+  },
+  {
+    "name": "valid_canonical_4",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4=",
+    "valid": true
+  },
+  {
+    "name": "valid_canonical_8",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA8=",
+    "valid": true
+  },
+  {
+    "name": "invalid_empty",
+    "input": "",
+    "valid": false
+  },
+  {
+    "name": "invalid_short",
+    "input": "short=",
+    "valid": false
+  },
+  {
+    "name": "invalid_too_long",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "valid": false
+  },
+  {
+    "name": "invalid_double_pad",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+    "valid": false
+  },
+  {
+    "name": "invalid_missing_pad",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "valid": false
+  },
+  {
+    "name": "invalid_bad_pad_char",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!",
+    "valid": false
+  },
+  {
+    "name": "invalid_urlsafe_dash",
+    "input": "------------------------------------------A=",
+    "valid": false
+  },
+  {
+    "name": "invalid_urlsafe_underscore",
+    "input": "__________________________________________A=",
+    "valid": false
+  },
+  {
+    "name": "invalid_non_canonical_B",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB=",
+    "valid": false
+  },
+  {
+    "name": "invalid_non_canonical_C",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC=",
+    "valid": false
+  },
+  {
+    "name": "invalid_non_canonical_D",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD=",
+    "valid": false
+  },
+  {
+    "name": "invalid_non_canonical_Z",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAZ=",
+    "valid": false
+  },
+  {
+    "name": "invalid_non_canonical_1",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1=",
+    "valid": false
+  },
+  {
+    "name": "invalid_non_canonical_9",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA9=",
+    "valid": false
+  },
+  {
+    "name": "invalid_non_canonical_plus",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+=",
+    "valid": false
+  },
+  {
+    "name": "invalid_non_canonical_slash",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/=",
+    "valid": false
+  },
+  {
+    "name": "invalid_trailing_newline",
+    "input": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n",
+    "valid": false
+  }
+]

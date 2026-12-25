@@ -240,14 +240,14 @@ show)
             fi
         else
             now="$(date +%s)"
-            printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\t%s\n' \
+            printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=\t%s\n' \
                 "$((now - 5))"
         fi
         ;;
     esac
     ;;
 setconf | syncconf)
-    printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\n' \
+    printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=\n' \
         >"${MOCK_STATE_DIR}/wg_peers_live"
     ;;
 esac
