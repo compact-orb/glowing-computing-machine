@@ -59,7 +59,7 @@ test_init_sandbox
     _assert_eq "1" "$(grep -c '^select|gcm app login demo$' "${fwd_log}")" \
         "ws_provision_fetch_tunnel forwards login_cmd to select_node"
 
-    # 5b) _reconcile_inet_only_impl reports actual gcm_runtime_mode.
+    # 5b) reconcile_inet_only_impl reports actual gcm_runtime_mode.
     cfg_dir="${tmp_dir}/cfg"
     create_directory "${cfg_dir}"
     export GCM_CONFIG_DIR="${cfg_dir}"
@@ -67,8 +67,8 @@ test_init_sandbox
 
     printf 'WS_INET_ENABLED=0\nWS_P2P_ENABLED=0\nP2P_DIRECT_WAN=1\n' \
         >"${cfg_dir}/config.env"
-    if (_reconcile_inet_only_impl) 2>"${err_f}"; then
-        printf 'FAIL: expected _reconcile_inet_only_impl to fail\n' >&2
+    if (reconcile_inet_only_impl) 2>"${err_f}"; then
+        printf 'FAIL: expected reconcile_inet_only_impl to fail\n' >&2
         exit 1
     fi
     err_txt="$(<"${err_f}")"
@@ -79,8 +79,8 @@ test_init_sandbox
     fi
 
     printf 'WS_INET_ENABLED=0\nWS_P2P_ENABLED=1\n' >"${cfg_dir}/config.env"
-    if (_reconcile_inet_only_impl) 2>"${err_f}"; then
-        printf 'FAIL: expected _reconcile_inet_only_impl to fail\n' >&2
+    if (reconcile_inet_only_impl) 2>"${err_f}"; then
+        printf 'FAIL: expected reconcile_inet_only_impl to fail\n' >&2
         exit 1
     fi
     err_txt="$(<"${err_f}")"
@@ -268,9 +268,9 @@ SH
         "_nft_rule t fwd 'iifname { \"ws-inet\", \"wg-p2p\" } drop'" \
         "${msg_tun}"
     _assert_lint_rejects lib/bad_lit.sh \
-        '_run_ip -4 route replace default dev ws-inet' "${msg_tun}"
+        'run_ip -4 route replace default dev ws-inet' "${msg_tun}"
     _assert_lint_rejects lib/bad_lit.sh \
-        '_run_wg set wg-p2p listen-port 1234' "${msg_tun}"
+        'run_wg set wg-p2p listen-port 1234' "${msg_tun}"
     _assert_lint_rejects lib/bad_lit.sh \
         'nsenter --net=/run/netns/ns_p2p -- ip link' "${msg_tun}"
     _assert_lint_rejects lib/bad_lit.sh \
@@ -332,6 +332,43 @@ SH
     fi
     rm -f "${lint_repo}/control-server/tests/good.hpp" \
         "${lint_repo}/control-server/tests/good.cpp"
+
+    # 5e4) tests/lint.sh enforces file-local visibility for private helpers.
+    cat >"${lint_repo}/lib/priv_mod.sh" <<'SH'
+# shellcheck shell=bash
+_priv_helper() {
+    printf 'ok\n'
+}
+pub_caller() {
+    _priv_helper
+}
+SH
+    cat >"${lint_repo}/lib/ok_caller.sh" <<'SH'
+# shellcheck shell=bash
+# Comment mentioning _priv_helper is ignored.
+ok_fn() {
+    local _GCM_PRIV_VAR="1"
+    printf '%s\n' "${_GCM_PRIV_VAR}"
+    cat <<'EOF'
+_priv_helper inside heredoc is ignored
+EOF
+    pub_caller # inline comment _priv_helper is ignored
+}
+SH
+    out_priv="$(PATH="${mini_bin}" "${lint_repo}/tests/lint.sh" 2>&1)"
+    if [[ "${out_priv}" != *"lint.sh finished cleanly."* ]]; then
+        printf 'FAIL [lint valid private visibility]: %s\n' \
+            "${out_priv}" >&2
+        exit 1
+    fi
+
+    msg_priv="cross-module call to private function '_priv_helper'"
+    _assert_lint_rejects lib/bad_lit.sh '_priv_helper' "${msg_priv}"
+    _assert_lint_rejects lib/bad_lit.sh \
+        'declare -F _priv_helper >/dev/null' "${msg_priv}"
+    _assert_lint_rejects bin/gcm '_priv_helper' "${msg_priv}"
+    rm -f "${lint_repo}/lib/priv_mod.sh" "${lint_repo}/lib/ok_caller.sh" \
+        "${lint_repo}/lib/bad_lit.sh" "${lint_repo}/bin/gcm"
 
     # 5f) Makefile SHELL_TESTS auto-discovery covers executable tests/*.sh.
     _check_shell_test_discovery() {

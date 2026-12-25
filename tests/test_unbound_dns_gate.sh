@@ -71,7 +71,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
     json.dump(doc, fh)
 PY
 
-_gcm_fp_clear dns_apply
+gcm_fp_clear dns_apply
 _reset_log
 unbound_dns_apply "ws-inet" "10.255.255.1" 0 "${peers_file}"
 _assert_gt 0 "$(_count_calls '^jq_peers$')" \
@@ -82,7 +82,7 @@ _assert_gt 0 "$(_count_calls '^resolvectl ')" \
 _reset_log
 unbound_dns_apply "ws-inet" "10.255.255.1" 0 "${peers_file}"
 _assert_eq 0 "$(_count_calls '^jq_peers$')" \
-    "no-op unbound_dns_apply skips _dns_effective_policy and render"
+    "no-op unbound_dns_apply skips dns_effective_policy and render"
 _assert_eq 0 "$(_count_calls '^cmp ')" \
     "no-op unbound_dns_apply skips cmp"
 _assert_eq 0 "$(_count_calls '^resolvectl ')" \
@@ -162,18 +162,18 @@ rm -f "${state_mock}/resolved_invocation_id" \
 
 # === Test 11: Backward-compatible legacy function signatures ===
 _reset_log
-_wg_latest_handshakes "ws-inet" >/dev/null
+wg_latest_handshakes "ws-inet" >/dev/null
 _assert_eq 1 "$(_count_calls '^ip_link_kind ws-inet$')" \
-    "legacy _wg_latest_handshakes probes link kind when omitted"
+    "legacy wg_latest_handshakes probes link kind when omitted"
 _reset_log
 wg_has_stale_handshake 180 "ws-inet" && exit 1 || true
 _assert_eq 1 "$(_count_calls '^ip_link_kind ws-inet$')" \
     "legacy wg_has_stale_handshake probes link kind when omitted"
 _reset_log
 prev_sample="$(<"${state_dir}/tunnels.json")"
-_refresh_ws_p2p_mtu "${prev_sample}"
+refresh_ws_p2p_mtu "${prev_sample}"
 _assert_eq 1 "$(_count_calls '^jq_prev_json$')" \
-    "legacy 1-arg _refresh_ws_p2p_mtu parses prev_json in one jq call"
+    "legacy 1-arg refresh_ws_p2p_mtu parses prev_json in one jq call"
 
 # === Test 12: _monotonic_sec outvar & wg_wait_handshake link kind hoisting ===
 mono_stdout="$(_monotonic_sec)"
@@ -204,7 +204,7 @@ EOF
     _reset_log
     wg_wait_handshake "ws-inet" 5 "" "${peer_ok}" "wireguard"
     _assert_eq 0 "$(_count_calls '^ip_link_kind ws-inet$')" \
-        "explicit link_kind skips _wg_link_kind probes"
+        "explicit link_kind skips wg_link_kind probes"
     _assert_eq 3 "$(_count_calls '^wg show ws-inet latest-handshakes$')" \
         "peer filter ignores unrelated peer until expected_peer handshakes"
 )
@@ -222,12 +222,12 @@ EOF
     _reset_log
     wg_wait_handshake "ws-inet" 5 "" "${peer_ok}"
     _assert_eq 1 "$(_count_calls '^ip_link_kind ws-inet$')" \
-        "omitted link_kind probes _wg_link_kind once across 3 ticks"
+        "omitted link_kind probes wg_link_kind once across 3 ticks"
     _assert_eq 3 "$(_count_calls '^wg show ws-inet latest-handshakes$')" \
         "omitted link_kind polls wg 3 times until handshake"
 )
 
-# 12c: Transient _wg_link_kind failure on tick 1 -> probes until non-empty
+# 12c: Transient wg_link_kind failure on tick 1 -> probes until non-empty
 (
     sleep() { :; }
     peer_ok="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA="

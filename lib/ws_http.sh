@@ -7,7 +7,7 @@ readonly _GCM_WS_HTTP_LOADED=1
 readonly WS_APP_VER="2.26.4"
 readonly WS_PLATFORM="linux_deb_x64_cli"
 
-_ws_extract_err_field() {
+ws_extract_err_field() {
     local file="$1"
     local expr="$2"
     local fallback="$3"
@@ -23,7 +23,7 @@ _ws_extract_err_field() {
     sanitize_log_value "${raw}" 256
 }
 
-_ws_api_base() {
+ws_api_base() {
     printf '%s' "${WS_API_BASE:-https://api.windscribe.com}"
 }
 
@@ -36,7 +36,7 @@ ws_http_call() {
 
     [[ -n "${auth_token}" ]] || auth_token="0"
     local base_url
-    base_url="$(_ws_api_base)"
+    base_url="$(ws_api_base)"
     [[ "${base_url}" != *[$'\r\n"']* ]] || die "Invalid WS_API_BASE."
     [[ "${endpoint}" != *[$'\r\n"']* ]] || die "Invalid API endpoint."
     is_valid_ws_token "${auth_token}" || die "Invalid auth token format."
@@ -92,7 +92,7 @@ ws_http_call() {
         --data-urlencode "app_version=${WS_APP_VER}"
 }
 
-_ws_login_cmd_for_dir() {
+ws_login_cmd_for_dir() {
     local dir="${1:-}"
     dir="${dir%/}"
     case "${dir}" in
@@ -114,12 +114,12 @@ _ws_login_cmd_for_dir() {
     esac
 }
 
-_ws_check_api_json() {
+ws_check_api_json() {
     local f="$1"
     local endpoint="${2:-${f##*/}}"
     local login_cmd="${3:-gcm login}"
     local ec
-    ec="$(_ws_extract_err_field "${f}" '.errorCode // 0' 'bad')"
+    ec="$(ws_extract_err_field "${f}" '.errorCode // 0' 'bad')"
     [[ "${ec}" != "bad" ]] || die "Invalid JSON returned from ${endpoint}"
     if [[ "${ec}" == "701" ]]; then
         die "Windscribe session expired (701);" \
@@ -127,7 +127,7 @@ _ws_check_api_json() {
     fi
     if [[ "${ec}" != "0" ]]; then
         local em
-        em="$(_ws_extract_err_field "${f}" \
+        em="$(ws_extract_err_field "${f}" \
             '.errorMessage // "error"' 'error')"
         die "Inventory fetch failed on ${endpoint} (${ec}): ${em}"
     fi
@@ -162,7 +162,7 @@ ws_wg_init() {
                 "HTTP ${http_code:-000}); check connectivity."
         fi
         local err_code
-        err_code="$(_ws_extract_err_field "${out_file}" \
+        err_code="$(ws_extract_err_field "${out_file}" \
             '.errorCode // 0' 'parse_err')"
         if [[ "${err_code}" == "parse_err" ]]; then
             die "WgConfigs/init returned invalid JSON (HTTP ${http_code});" \
@@ -195,7 +195,7 @@ ws_wg_init() {
                 "run '${login_cmd}' to re-authenticate."
         fi
         local msg
-        msg="$(_ws_extract_err_field "${out_file}" \
+        msg="$(ws_extract_err_field "${out_file}" \
             '.errorMessage // "unknown error"' 'unknown error')"
         die "WgConfigs/init failed (${err_code}): ${msg}"
     done

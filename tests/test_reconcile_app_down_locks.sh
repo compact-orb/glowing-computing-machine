@@ -58,7 +58,7 @@ _run_app_down_race() {
             fi
             force_remove "${GCM_APPS_RUN_DIR}/$1.json"
         }
-        _run_nft() {
+        run_nft() {
             if [[ "$1" == "list" ]]; then
                 [[ -e "${nft_f}" ]]
                 return $?
@@ -91,8 +91,8 @@ _run_delta_real_apps() {
         require_root() { return 0; }
         require_commands() { return 0; }
         find_peers_json() { return 0; }
-        _wg_link_exists() { [[ "$1" == "ws-inet" ]]; }
-        _wg_link_kind() { printf "wireguard\n"; }
+        wg_link_exists() { [[ "$1" == "ws-inet" ]]; }
+        wg_link_kind() { printf "wireguard\n"; }
         wg_has_stale_handshake() { return 1; }
         wg_compute_outer_mtu() {
             if [[ -n "${4:-}" ]]; then
@@ -101,17 +101,17 @@ _run_delta_real_apps() {
                 printf "1420\n"
             fi
         }
-        _wg_host_links_snapshot() { :; }
-        _wg_host_links_clear() { :; }
-        _wg_link_kind_mtu() {
+        wg_host_links_snapshot() { :; }
+        wg_host_links_clear() { :; }
+        wg_link_kind_mtu() {
             printf -v "$3" "%s" "wireguard"
             printf -v "$4" "%s" "1420"
         }
         fw_sync_dns_guard() { return 0; }
         dns_apply() { return 0; }
-        _run_ip() { return 0; }
-        _ns_ip() { return 0; }
-        _run_nft() {
+        run_ip() { return 0; }
+        ns_ip() { return 0; }
+        run_nft() {
             if [[ -n "${nft_log}" ]]; then
                 printf "%s\n" "$1" >>"${nft_log}"
             fi
@@ -154,7 +154,7 @@ wait "${p_ad_down}"
     ! -e "${ad_run}/fp_apps_nft" ]] ||
     die "reconcile --delta resurrected inet gcm_apps after gcm app down"
 
-# 16b: reconcile --delta holds apps.lock in _app_sync_root_nft while
+# 16b: reconcile --delta holds apps.lock in app_sync_root_nft while
 #      gcm app down waits and then removes table inet gcm_apps cleanly.
 _write_active_app_json "${ad_apps}" "app1" 21 "9151"
 _run_delta_real_apps "${ad_cfg}" "${ad_st}" "${ad_run}" "${ad_apps}" \
@@ -196,7 +196,7 @@ _assert_eq "0" "$(wc -l <"${orph_nft_log}")" \
     "idle host with no apps and no fp_apps_nft skips nft spawns"
 printf 'PASS: orphaned fp_apps_nft cleaned and idle host avoids nft spawns.\n'
 
-# 18. _app_reconcile_active tolerates missing namespace/device on ws-pf MTU set.
+# 18. app_reconcile_active tolerates missing namespace/device on ws-pf MTU set.
 van_run="${tmp_dir}/van_run"
 create_directory "${van_run}"
 _write_active_app_json "${van_run}" "vanish" 22 "9152"
@@ -209,17 +209,17 @@ bash -c '
     source "${repo}/lib/common.sh"
     source "${repo}/lib/config.sh"
     source "${repo}/lib/apps_pf.sh"
-    _wg_host_links_snapshot() { :; }
-    _wg_host_links_clear() { :; }
-    _wg_link_kind_mtu() {
+    wg_host_links_snapshot() { :; }
+    wg_host_links_clear() { :; }
+    wg_link_kind_mtu() {
         printf -v "$3" "%s" "wireguard"
         printf -v "$4" "%s" "1400"
     }
     wg_has_stale_handshake() { return 1; }
     wg_compute_outer_mtu() { printf -v "$4" "%s" "1420"; }
-    _ns_ip() { return 1; }
-    _app_reconcile_active
+    ns_ip() { return 1; }
+    app_reconcile_active
 ' _ "${REPO_ROOT}" "${van_run}" >/dev/null 2>&1
-printf 'PASS: _app_reconcile_active tolerates missing ws-pf namespace.\n'
+printf 'PASS: app_reconcile_active tolerates missing ws-pf namespace.\n'
 
 printf 'All test_reconcile_app_down_locks.sh tests passed.\n'

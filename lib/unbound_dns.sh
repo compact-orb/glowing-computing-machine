@@ -25,7 +25,7 @@ readonly GCM_UNBOUND_ADDR="127.0.53.1"
 : "${GCM_UPLINK_LINKS_FILE:=${GCM_RUN_DIR:-/run/gcm}/uplink_dns_links}"
 readonly GCM_UNBOUND_CONF GCM_UPLINK_LINKS_FILE
 
-_dns_effective_policy() {
+dns_effective_policy() {
     local _dep_peers="${1:-}"
     local _dep_out_mode="${2:?missing mode var}"
     local _dep_out_dom="${3:?missing dom var}"
@@ -51,7 +51,7 @@ _dns_effective_policy() {
             _dep_dom="${_dep_srv_dom}"
         fi
         if [[ -n "${_dep_srv_ups}" ]]; then
-            _validate_dns_upstreams "${_dep_srv_ups}" ||
+            validate_dns_upstreams "${_dep_srv_ups}" ||
                 die "Invalid .dns.upstreams" \
                     "'$(sanitize_log_value "${_dep_srv_ups}")'" \
                     "in ${_dep_peers}"
@@ -91,7 +91,7 @@ _dns_parse_upstreams() {
     local _dpu_e _dpu_hp _dpu_ip _dpu_u _dpu_bracketed
     for _dpu_e in "${_dpu_entries[@]}"; do
         [[ -n "${_dpu_e}" ]] || continue
-        _validate_dns_upstream_entry "${_dpu_e}" || continue
+        validate_dns_upstream_entry "${_dpu_e}" || continue
         _dpu_hp="${_dpu_e%%#*}"
         _dpu_ip="${_dpu_hp%%@*}"
         _dpu_bracketed=0
@@ -130,7 +130,7 @@ dns_upstream_ips() {
     _dui_v6=()
 
     local _dui_mode="" _dui_dom="" _dui_raw=""
-    _dns_effective_policy "${_dui_peers}" _dui_mode _dui_dom _dui_raw
+    dns_effective_policy "${_dui_peers}" _dui_mode _dui_dom _dui_raw
     [[ "${_dui_mode}" == "dot" && -n "${_dui_raw}" ]] || return 0
     _dns_parse_upstreams "${_dui_raw}" 1 "${_dui_v4_name}" "${_dui_v6_name}"
 }
@@ -358,7 +358,7 @@ _unbound_compute_input_fp() {
     elif [[ -r "${GCM_UNBOUND_CONF}" ]]; then
         conf_tag="1:$(<"${GCM_UNBOUND_CONF}")"
     fi
-    _gcm_fp_hash "${iface}" "${robert_dns}" "${has_v6}" \
+    gcm_fp_hash "${iface}" "${robert_dns}" "${has_v6}" \
         "${WS_INET_ENABLED:-1}" "${uplinks_list}" "${p2p_env_tag}" \
         "${peers_tag}" "${conf_tag}" "${resolved_id}"
 }
@@ -432,7 +432,7 @@ unbound_dns_apply() {
             was_active=1
         fi
         local fp_path stored_fp=""
-        fp_path="$(_gcm_fp_path "dns_apply")"
+        fp_path="$(gcm_fp_path "dns_apply")"
         if ((${GCM_FORCE_REFRESH:-0} == 0)) && [[ -r "${fp_path}" ]]; then
             stored_fp="$(<"${fp_path}")"
             stored_fp="${stored_fp//[$'\n\r ']/}"
@@ -449,7 +449,7 @@ unbound_dns_apply() {
     fi
 
     local mode="" domain="" upstreams=""
-    _dns_effective_policy "${peers_f}" mode domain upstreams || return 1
+    dns_effective_policy "${peers_f}" mode domain upstreams || return 1
 
     local conf_body changed=0
     conf_body="$(
@@ -473,12 +473,12 @@ unbound_dns_apply() {
     fi
 
     local render_fp
-    render_fp="$(_gcm_fp_hash "${iface}" "${domain}" "${conf_body}" \
+    render_fp="$(gcm_fp_hash "${iface}" "${domain}" "${conf_body}" \
         "${uplinks_list}" "${resolved_id}" "1")" || return 1
     if ((changed == 0 && was_active == 1 && ${GCM_FORCE_REFRESH:-0} == 0)) &&
         [[ -n "${resolved_id}" && -n "${stored_out_fp}" &&
             "${stored_out_fp}" == "${render_fp}" ]]; then
-        _gcm_fp_write "dns_apply" "${input_fp}:${render_fp}" || return 1
+        gcm_fp_write "dns_apply" "${input_fp}:${render_fp}" || return 1
         log_debug "DNS/uplink fingerprint unchanged; skipping resolvectl."
         return 0
     fi
@@ -494,7 +494,7 @@ unbound_dns_apply() {
             "${resolved_id}" "${conf_body}")" || return 1
     fi
     if [[ -n "${resolved_id}" ]]; then
-        _gcm_fp_write "dns_apply" "${input_fp}:${render_fp}" || return 1
+        gcm_fp_write "dns_apply" "${input_fp}:${render_fp}" || return 1
     fi
 }
 
@@ -506,5 +506,5 @@ unbound_dns_revert() {
     if [[ "${iface}" != "${GCM_IF_P2P}" ]]; then
         _dns_set_uplinks_default_route "yes"
     fi
-    _gcm_fp_clear dns_apply
+    gcm_fp_clear dns_apply
 }

@@ -85,7 +85,7 @@ for name, data in [
     ("ws_list_locations", loc_b),
     ("ws_list_awg_presets", awg_b),
     ("awg_warn", warn_b),
-    ("_ws_check_api_json", inv_err_b),
+    ("ws_check_api_json", inv_err_b),
     ("ws_fetch_awg_params_err", awg_err_b),
 ]:
     assert b"\x1b" not in data, f"{name} contained ESC byte: {data!r}"
@@ -400,17 +400,17 @@ JSON
         fi
     }
 
-    _assert_eq "gcm login" "$(_ws_login_cmd_for_dir "/etc/gcm")" \
+    _assert_eq "gcm login" "$(ws_login_cmd_for_dir "/etc/gcm")" \
         "slot hint default"
-    _assert_eq "gcm p2p login" "$(_ws_login_cmd_for_dir "/etc/gcm/p2p")" \
+    _assert_eq "gcm p2p login" "$(ws_login_cmd_for_dir "/etc/gcm/p2p")" \
         "slot hint p2p"
-    _assert_eq "gcm p2p login" "$(_ws_login_cmd_for_dir "/etc/gcm/p2p/")" \
+    _assert_eq "gcm p2p login" "$(ws_login_cmd_for_dir "/etc/gcm/p2p/")" \
         "slot hint p2p trailing slash"
     _assert_eq "gcm app login torrent" \
-        "$(_ws_login_cmd_for_dir "/etc/gcm/apps.d/torrent")" \
+        "$(ws_login_cmd_for_dir "/etc/gcm/apps.d/torrent")" \
         "slot hint app"
     _assert_eq "gcm app login torrent" \
-        "$(_ws_login_cmd_for_dir "/etc/gcm/apps.d/torrent/")" \
+        "$(ws_login_cmd_for_dir "/etc/gcm/apps.d/torrent/")" \
         "slot hint app trailing slash"
 
     slot_dir="${tmp_dir}/slot_hints"
@@ -423,41 +423,41 @@ JSON
     printf '{"errorCode":701,"errorMessage":"expired"}\n' >"${err701_f}"
     printf '{"errorCode":500,"errorMessage":"boom"}\n' >"${err500_f}"
 
-    if (_ws_check_api_json "${bad_f}" "PortMap") 2>"${err_f}"; then
-        die "Expected _ws_check_api_json invalid JSON to fail"
+    if (ws_check_api_json "${bad_f}" "PortMap") 2>"${err_f}"; then
+        die "Expected ws_check_api_json invalid JSON to fail"
     fi
     _assert_contains "$(<"${err_f}")" "Invalid JSON returned from PortMap" \
-        "_ws_check_api_json reports PortMap on invalid JSON"
+        "ws_check_api_json reports PortMap on invalid JSON"
 
-    if (_ws_check_api_json "${err500_f}" "Inventory/servers") 2>"${err_f}"; then
-        die "Expected _ws_check_api_json error 500 to fail"
+    if (ws_check_api_json "${err500_f}" "Inventory/servers") 2>"${err_f}"; then
+        die "Expected ws_check_api_json error 500 to fail"
     fi
     _assert_contains "$(<"${err_f}")" \
         "Inventory fetch failed on Inventory/servers (500): boom" \
-        "_ws_check_api_json reports Inventory/servers on error 500"
+        "ws_check_api_json reports Inventory/servers on error 500"
 
-    if (_ws_check_api_json "${err701_f}" "Inventory/locations") \
+    if (ws_check_api_json "${err701_f}" "Inventory/locations") \
         2>"${err_f}"; then
-        die "Expected _ws_check_api_json 701 default to fail"
+        die "Expected ws_check_api_json 701 default to fail"
     fi
     _assert_contains "$(<"${err_f}")" "run 'gcm login' to re-authenticate." \
-        "_ws_check_api_json 701 default hint"
+        "ws_check_api_json 701 default hint"
 
-    if (_ws_check_api_json "${err701_f}" "Inventory/locations" \
+    if (ws_check_api_json "${err701_f}" "Inventory/locations" \
         "gcm p2p login") 2>"${err_f}"; then
-        die "Expected _ws_check_api_json 701 p2p to fail"
+        die "Expected ws_check_api_json 701 p2p to fail"
     fi
     _assert_contains "$(<"${err_f}")" \
         "run 'gcm p2p login' to re-authenticate." \
-        "_ws_check_api_json 701 p2p hint"
+        "ws_check_api_json 701 p2p hint"
 
-    if (_ws_check_api_json "${err701_f}" "Inventory/locations" \
+    if (ws_check_api_json "${err701_f}" "Inventory/locations" \
         "gcm app login torrent") 2>"${err_f}"; then
-        die "Expected _ws_check_api_json 701 app to fail"
+        die "Expected ws_check_api_json 701 app to fail"
     fi
     _assert_contains "$(<"${err_f}")" \
         "run 'gcm app login torrent' to re-authenticate." \
-        "_ws_check_api_json 701 app hint"
+        "ws_check_api_json 701 app hint"
 
     # Mock ws_http_call to test ws_wg_init (701/1313), ws_login_interactive
     # (708/1313), and ws_list_locations (p2p fallback 701).

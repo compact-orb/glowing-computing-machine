@@ -124,18 +124,18 @@ _run_mocked_p2p_delta() {
         require_root() { return 0; }
         require_commands() { return 0; }
         find_peers_json() { printf "%s\n" "${mock_peers_f}"; }
-        _wg_link_exists() {
+        wg_link_exists() {
             if [[ -n "${link_flag}" && "$1" == "${GCM_IF_P2P}" ]]; then
                 [[ -e "${link_flag}" ]]
                 return $?
             fi
             return 0
         }
-        _wg_link_kind() { printf "wireguard\n"; }
+        wg_link_kind() { printf "wireguard\n"; }
         wg_has_stale_handshake() { return 1; }
         wg_compute_outer_mtu() { printf "1420\n"; }
         wg_compute_inner_mtu() { printf "1340\n"; }
-        _run_ip() {
+        run_ip() {
             if [[ "${1:-}" == "-o" && "${2:-}" == "-4" &&
                 "${3:-}" == "addr" && "${4:-}" == "show" &&
                 "${5:-}" == "dev" && "${6:-}" == "wg-p2p" ]]; then
@@ -143,8 +143,8 @@ _run_mocked_p2p_delta() {
             fi
             return 0
         }
-        _wg_get_iface_mtu() { printf -v "$3" "%s" "1420"; }
-        _refresh_ws_p2p_mtu() { return 0; }
+        wg_get_iface_mtu() { printf -v "$3" "%s" "1420"; }
+        refresh_ws_p2p_mtu() { return 0; }
         wg_apply_peers() { return 0; }
         fw_sync_dns_guard() {
             if [[ -n "${dns_done_f}" ]]; then
@@ -153,7 +153,7 @@ _run_mocked_p2p_delta() {
             return 0
         }
         dns_apply() { return 0; }
-        _app_reconcile_active() { return 0; }
+        app_reconcile_active() { return 0; }
         fw_resolve_api_ips() { printf "203.0.113.10\n"; }
         ws_myip() {
             if [[ -n "${entered_f}" ]]; then

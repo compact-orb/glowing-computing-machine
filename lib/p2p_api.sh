@@ -29,7 +29,7 @@ if [[ -z "${_GCM_P2P_SYNC_LOADED:-}" ]]; then
     source "${GCM_LIB_DIR}/p2p_sync.sh"
 fi
 
-_p2p_is_valid_unicast_ipv4() {
+p2p_is_valid_unicast_ipv4() {
     local ip_str="${1:-}"
     local ip_int
     ipv4_to_int "${ip_str}" ip_int || return 1
@@ -60,7 +60,7 @@ _p2p_ip_in_subnet() {
     (((ip_int & mask) == (net_int & mask)))
 }
 
-_p2p_is_valid_device_id() {
+p2p_is_valid_device_id() {
     is_valid_hostname_label "${1:-}"
 }
 
@@ -90,7 +90,7 @@ _p2p_port_reserved_kernel() {
     read -r -a _pr_toks <<<"${_pr_raw}"
     local _pr_t
     for _pr_t in "${_pr_toks[@]}"; do
-        _trim_ws "${_pr_t}" _pr_t
+        trim_ws "${_pr_t}" _pr_t
         [[ -n "${_pr_t}" ]] || continue
         if [[ "${_pr_t}" =~ ^([0-9]+)-([0-9]+)$ ]]; then
             if ((_pr_port >= 10#${BASH_REMATCH[1]} && \
@@ -282,7 +282,7 @@ _p2p_http_post() {
         --silent <<<"${payload}" || return 1
 }
 
-_p2p_post_json() {
+p2p_post_json() {
     local -n _pj_res="${1:?missing result assoc var}"
     local _pj_url="${2:?missing url}"
     local _pj_ctrl="${3:?missing control secret}"
@@ -307,8 +307,8 @@ _p2p_post_json() {
     _p2p_http_post "${_pj_url}" "${_pj_ctrl}" "${_pj_bearer}" "${_pj_payload}" \
         "${_pj_resp}" "${_pj_hdr}" "${_pj_req_id}" || _pj_rc=$?
     if ((_pj_rc == 0)); then
-        _p2p_parse_http_code "${_pj_hdr}" _pj_hc
-        _p2p_parse_req_id "${_pj_hdr}" "${_pj_req_id}" _pj_srid
+        p2p_parse_http_code "${_pj_hdr}" _pj_hc
+        p2p_parse_req_id "${_pj_hdr}" "${_pj_req_id}" _pj_srid
         if [[ -r "${_pj_resp}" ]]; then
             if [[ "${_pj_hc}" == "200" ]]; then
                 _pj_body="$(<"${_pj_resp}")"
@@ -371,14 +371,14 @@ _p2p_parse_endpoint_response() {
         return 1
     fi
     if [[ "${_per_mode}" == "direct" ]]; then
-        if ! _p2p_is_valid_unicast_ipv4 "${_per_res_ip}"; then
+        if ! p2p_is_valid_unicast_ipv4 "${_per_res_ip}"; then
             log_warn "Direct endpoint response missing valid endpoint_ip" \
                 "(req=${_per_srid})."
             return 1
         fi
     else
         _per_res_ip="${_per_res_ip:-${_per_ep_ip}}"
-        if ! _p2p_is_valid_unicast_ipv4 "${_per_res_ip}"; then
+        if ! p2p_is_valid_unicast_ipv4 "${_per_res_ip}"; then
             log_warn "EPF endpoint response missing valid endpoint_ip" \
                 "(req=${_per_srid})."
             return 1
@@ -406,7 +406,7 @@ p2p_publish_endpoint() {
         # shellcheck disable=SC2034
         GCM_CURL_FORCE_IPV4=1
     elif [[ "${_pe_mode}" == "epf" ]]; then
-        _p2p_is_valid_unicast_ipv4 "${_pe_ep_ip}" || {
+        p2p_is_valid_unicast_ipv4 "${_pe_ep_ip}" || {
             log_warn "Skipping P2P endpoint publish: invalid IP" \
                 "'${_pe_ep_ip}'."
             return 1
@@ -424,9 +424,9 @@ p2p_publish_endpoint() {
     fi
 
     local _pe_ctrl_sec _pe_tok
-    _p2p_read_secret_file "${_pe_cfg_dir}/control.secret" _pe_ctrl_sec ||
+    p2p_read_secret_file "${_pe_cfg_dir}/control.secret" _pe_ctrl_sec ||
         return 1
-    _p2p_read_secret_file "${_pe_cfg_dir}/p2p.token" _pe_tok || return 1
+    p2p_read_secret_file "${_pe_cfg_dir}/p2p.token" _pe_tok || return 1
 
     if ((${GCM_DRY_RUN:-0} == 1)); then
         log_info "Dry-run: would POST mode=${_pe_mode}" \
@@ -444,7 +444,7 @@ p2p_publish_endpoint() {
     )" || return 1
     local _pe_url="${CONTROL_URL%/}/v1/endpoint"
     local -A _pe_res=()
-    if ! _p2p_post_json _pe_res "${_pe_url}" "${_pe_ctrl_sec}" "${_pe_tok}" \
+    if ! p2p_post_json _pe_res "${_pe_url}" "${_pe_ctrl_sec}" "${_pe_tok}" \
         "${_pe_payload}"; then
         log_warn "POST ${_pe_url} failed; will retry."
         return 1
@@ -470,7 +470,7 @@ p2p_publish_endpoint() {
         "${_pe_res_ip}:${_pe_ep_port} (rev=${_pe_rev}, req=${_pe_srid})"
 }
 
-_p2p_build_register_payload() {
+p2p_build_register_payload() {
     local did="${1:?missing device id}"
     local pub="${2:?missing wg pubkey}"
     local emode="${3:?missing endpoint mode}"
@@ -488,7 +488,7 @@ _p2p_build_register_payload() {
         }'
 }
 
-_p2p_register_parse_response() {
+p2p_register_parse_response() {
     local _rpr_body="${1:?missing response body}"
     local _rpr_pub="${2:?missing wg pubkey}"
     local -n _rpr_out="${3:?missing out assoc var}"
@@ -525,7 +525,7 @@ _p2p_register_parse_response() {
 
     local _rpr_filtered=""
     _rpr_filtered="$(
-        _p2p_validate_and_filter_snapshot "${_rpr_kv["raw_snap"]}" \
+        p2p_validate_and_filter_snapshot "${_rpr_kv["raw_snap"]}" \
             "${_rpr_pub}" "${P2P_SUBNET}"
     )" || die "Registration peer snapshot failed validation."
 
@@ -535,7 +535,7 @@ _p2p_register_parse_response() {
     _rpr_out["filtered_snap"]="${_rpr_filtered}"
 }
 
-_p2p_unregister_remote() {
+p2p_unregister_remote() {
     local control_url="${1:?missing control url}"
     local dev_label="${2:?missing device label}"
     local ctrl_sec="${3:?missing control secret}"
@@ -551,7 +551,7 @@ _p2p_unregister_remote() {
 
     local url="${control_url%/}/v1/unregister"
     local -A res=()
-    if ! _p2p_post_json res "${url}" "${ctrl_sec}" "${bearer_tok}" '{}'; then
+    if ! p2p_post_json res "${url}" "${ctrl_sec}" "${bearer_tok}" '{}'; then
         die "POST ${url} failed; local credentials preserved." \
             "Use '--local-only' for offline cleanup."
     fi

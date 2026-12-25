@@ -25,7 +25,7 @@ test_start_mock_server WS_PORT_NUM "" "${ws_port_file}" \
 export WS_API_BASE="http://127.0.0.1:${WS_PORT_NUM}"
 export WS_RETRY_SLEEP_SEC=0
 
-# Helper harness for running _app_up/_app_restart_one/_app_logout unprivileged.
+# Helper harness for running app_up/_app_restart_one/app_logout unprivileged.
 _run_mocked_app_up() {
     local cfg_d="$1" st_d="$2" run_d="$3" lock_f="$4" app_name="$5"
     local hs_sleep="$6" hs_log="$7" hs_entered="$8" cleanup_log="$9"
@@ -109,11 +109,11 @@ _run_mocked_app_up() {
         }
         sysctl() { return 0; }
         nft() { return 0; }
-        _ns_ip() { return 0; }
-        _apply_outer_wg_link() { return 0; }
-        _app_apply_ns_nft() { return 0; }
-        _app_sync_root_nft() { return 0; }
-        _ws_logout_revoke_remote() { return 0; }
+        ns_ip() { return 0; }
+        apply_outer_wg_link() { return 0; }
+        app_apply_ns_nft() { return 0; }
+        app_sync_root_nft() { return 0; }
+        ws_logout_revoke_remote() { return 0; }
         wg_compute_outer_mtu() { printf "1420\n"; }
         wg_wait_handshake() {
             local ns="$3"
@@ -147,10 +147,10 @@ _run_mocked_app_up() {
         }
 
         case "${action}" in
-        up) _app_up "${app_n}" ;;
-        up_restart) _app_up "${app_n}" 1 ;;
+        up) app_up "${app_n}" ;;
+        up_restart) app_up "${app_n}" 1 ;;
         restart) _app_restart_one "${app_n}" ;;
-        logout) _app_logout "${app_n}" ;;
+        logout) app_logout "${app_n}" ;;
         *) die "Unknown test action: ${action}" ;;
         esac
     ' _ "${REPO_ROOT}" "${cfg_d}" "${st_d}" "${run_d}" "${lock_f}" \
@@ -158,7 +158,7 @@ _run_mocked_app_up() {
         "${cleanup_log}" "${action}"
 }
 
-# 1. Two concurrent _app_up invocations overlap wg_wait_handshake waits.
+# 1. Two concurrent app_up invocations overlap wg_wait_handshake waits.
 app_cfg="${tmp_dir}/app_cfg"
 app_st="${tmp_dir}/app_st"
 app_run="${tmp_dir}/app_run"
@@ -229,7 +229,7 @@ done <"${hs_log}"
 overlap_start=$((start1 > start2 ? start1 : start2))
 overlap_end=$((end1 < end2 ? end1 : end2))
 if ((overlap_start >= overlap_end)); then
-    overlap_msg="Concurrent _app_up serialized"
+    overlap_msg="Concurrent app_up serialized"
     overlap_msg+=" (app1=${start1}..${end1}, app2=${start2}..${end2})"
     die "${overlap_msg}"
 fi
@@ -240,7 +240,7 @@ overlap_ms=$((overlap_end - overlap_start))
 [[ ! -e "${app_run}/app1.pending" && ! -e "${app_run}/app2.pending" ]] ||
     die "Pending markers should be removed after commit"
 _assert_eq "644" "$(_mode_of "${app_run}/app1.json")" "app1.json mode"
-printf 'PASS: concurrent _app_up overlapped handshakes (%dms overlap).\n' \
+printf 'PASS: concurrent app_up overlapped handshakes (%dms overlap).\n' \
     "${overlap_ms}"
 
 # 2. Concurrent collision on APP_SLOT and APP_LOCAL_PORTS via pending marker.
@@ -281,7 +281,7 @@ wait "${p_alpha}"
     die "alpha should commit cleanly after colliding starts fail"
 printf 'PASS: pending reservation rejects duplicate APP_SLOT and ports.\n'
 
-# 3. Interrupting _app_up during wg_wait_handshake cleans up pending + netns.
+# 3. Interrupting app_up during wg_wait_handshake cleans up pending + netns.
 sig_run="${tmp_dir}/sig_run"
 sig_lock="${tmp_dir}/sig.lock"
 sig_cfg="${tmp_dir}/sig_cfg"
@@ -319,7 +319,7 @@ grep -q "ip netns del ns_app_delta" "${sig_log}" ||
 _run_mocked_app_up "${sig_cfg}" "${app_st}" "${sig_run}" "${sig_lock}" \
     "delta" "0.1" "" "" "" >/dev/null 2>&1
 [[ -r "${sig_run}/delta.json" && ! -e "${sig_run}/delta.pending" ]] ||
-    die "Retry after interrupted _app_up should succeed cleanly"
+    die "Retry after interrupted app_up should succeed cleanly"
 printf 'PASS: SIGTERM during handshake cleans up and retry succeeds.\n'
 
 # 4. Overriding GCM_RUN_DIR with GCM_APPS_LOCK/GCM_RECONCILE_LOCK unset routes
@@ -351,11 +351,11 @@ env -u GCM_APPS_LOCK -u GCM_RECONCILE_LOCK -u GCM_APPS_RUN_DIR \
 
     require_root() { return 0; }
     require_commands() { return 0; }
-    _run_ip() { return 0; }
-    _ns_exists() { return 1; }
-    _app_sync_root_nft() { return 0; }
-    _ws_logout_local_cleanup() { return 0; }
-    _ws_logout_revoke_remote() { return 0; }
+    run_ip() { return 0; }
+    ns_exists() { return 1; }
+    app_sync_root_nft() { return 0; }
+    ws_logout_local_cleanup() { return 0; }
+    ws_logout_revoke_remote() { return 0; }
 
     # Wrap with_flock to verify every lock path resolves under GCM_RUN_DIR
     # and never touches /run/gcm/*.lock.
@@ -385,13 +385,13 @@ env -u GCM_APPS_LOCK -u GCM_RECONCILE_LOCK -u GCM_APPS_RUN_DIR \
     ws_cmd_login "u" "d" "${cfg_d}" "${st_d}" "${st_d}" "none"
     ws_cmd_logout "u" "d" "${cfg_d}" "${st_d}"
 
-    # 3) _app_login
-    _app_login demo
+    # 3) app_login
+    app_login demo
 
-    # 4) _app_logout
-    _app_logout demo
+    # 4) app_logout
+    app_logout demo
 
-    # 5) gcm_cmd_app down -> _app_down -> _app_teardown_ns re-entrancy +
+    # 5) gcm_cmd_app down -> app_down -> _app_teardown_ns re-entrancy +
     #    <name>.pending cleanup.
     printf "{\"name\":\"demo\"}\n" >"${GCM_APPS_RUN_DIR}/demo.json"
     printf "{\"name\":\"demo\"}\n" >"${GCM_APPS_RUN_DIR}/demo.pending"
@@ -410,7 +410,7 @@ env -u GCM_APPS_LOCK -u GCM_RECONCILE_LOCK -u GCM_APPS_RUN_DIR \
     [[ ! -e "${GCM_APPS_RUN_DIR}/demo.pending" ]] ||
         die "_app_up_cleanup left demo.pending behind"
 
-    # 7) _app_up (mocked provisioning/network)
+    # 7) app_up (mocked provisioning/network)
     ws_provision_fetch_tunnel() { return 0; }
     ws_provision_parse_tunnel() {
         local -n _p="$1"
@@ -419,7 +419,7 @@ env -u GCM_APPS_LOCK -u GCM_RECONCILE_LOCK -u GCM_APPS_RUN_DIR \
             [psk]="psk")
     }
     _app_up_configure_net() { return 0; }
-    _app_up demo
+    app_up demo
     [[ -r "${GCM_APPS_RUN_DIR}/demo.json" ]]
     [[ ! -e "${GCM_APPS_RUN_DIR}/demo.pending" ]]
 ' _ "${REPO_ROOT}" "${rd_lc_cfg}" "${rd_lc_st}" "${rd_lc_run}" "${rd_lc_log}" \
@@ -433,12 +433,12 @@ grep -q "^logout:${rd_lc_run}/reconcile.lock|${rd_lc_st}/state.lock$" \
     die "ws_cmd_logout did not pass reconcile.lock then state.lock"
 grep -q "^login:${rd_lc_run}/apps/demo.lock|${rd_lc_run}/apps.lock$" \
     "${rd_lc_log}" ||
-    die "_app_login did not pass demo.lock before apps.lock"
+    die "app_login did not pass demo.lock before apps.lock"
 [[ -e "${rd_lc_run}/reconcile.lock" && -e "${rd_lc_run}/apps.lock" ]] ||
     die "expected reconcile.lock and apps.lock under GCM_RUN_DIR"
 printf 'PASS: GCM_RUN_DIR routes app/auth locks and cleans .pending.\n'
 
-# 5. SIGKILL during wg_wait_handshake leaves <name>.pending; subsequent _app_up
+# 5. SIGKILL during wg_wait_handshake leaves <name>.pending; subsequent app_up
 #    reclaims the stale marker and pre-commit artifacts and succeeds.
 ku_run="${tmp_dir}/ku_run"
 ku_lock="${tmp_dir}/ku.lock"
@@ -473,7 +473,7 @@ flock --nonblock "${ku_run}/killup.lock" true ||
 _run_mocked_app_up "${ku_cfg}" "${app_st}" "${ku_run}" "${ku_lock}" \
     "killup" "0.1" "" "" "${ku_log}" "up" >/dev/null 2>"${ku_err}"
 [[ -r "${ku_run}/killup.json" && ! -e "${ku_run}/killup.pending" ]] ||
-    die "Recovery _app_up should commit killup.json and remove killup.pending"
+    die "Recovery app_up should commit killup.json and remove killup.pending"
 _assert_eq "killup" "$(jq -r '.name' "${ku_run}/killup.json")" \
     "killup.json name after SIGKILL recovery"
 grep -q "ip link del app_tmp_8" "${ku_log}" ||
@@ -484,7 +484,7 @@ grep -q "ip netns del ns_app_killup" "${ku_log}" ||
     die "Expected ns_app_killup cleanup during stale pending reclamation"
 grep -q "Reclaiming stale pending marker" "${ku_err}" ||
     die "Expected warning log during stale pending reclamation"
-printf 'PASS: SIGKILL during _app_up is reclaimed cleanly on retry.\n'
+printf 'PASS: SIGKILL during app_up is reclaimed cleanly on retry.\n'
 
 # 6. SIGKILL during restart leaves <name>.json + <name>.pending; subsequent
 #    _app_restart_one reclaims <name>.pending and executes the restart.
@@ -541,8 +541,8 @@ grep -q "Reclaiming stale pending marker" "${kr_err}" ||
     die "Expected warning log during restart stale pending reclamation"
 printf 'PASS: SIGKILL during restart is reclaimed by _app_restart_one.\n'
 
-# 7. SIGKILL during initial _app_up leaves <name>.pending without <name>.json;
-#    subsequent _app_logout reclaims stale artifacts and clears credentials.
+# 7. SIGKILL during initial app_up leaves <name>.pending without <name>.json;
+#    subsequent app_logout reclaims stale artifacts and clears credentials.
 kl_run="${tmp_dir}/kl_run"
 kl_lock="${tmp_dir}/kl.lock"
 kl_cfg="${tmp_dir}/kl_cfg"
@@ -583,7 +583,7 @@ _run_mocked_app_up "${kl_cfg}" "${app_st}" "${kl_run}" "${kl_lock}" \
     ! -e "${kl_run}/killout.resolv.conf" &&
     ! -e "${kl_run}/fake_etc_netns/ns_app_killout" &&
     ! -e "${kl_cfg}/apps.d/killout/auth.env" ]] ||
-    die "_app_logout did not reclaim stale artifacts and clear auth.env"
+    die "app_logout did not reclaim stale artifacts and clear auth.env"
 grep -q "ip link del app_tmp_10" "${kl_log}" ||
     die "Expected app_tmp_10 cleanup during logout reclamation"
 grep -q "ip link del vp_10" "${kl_log}" ||
@@ -592,6 +592,6 @@ grep -q "ip netns del ns_app_killout" "${kl_log}" ||
     die "Expected ns_app_killout cleanup during logout reclamation"
 grep -q "Reclaiming stale pending marker" "${kl_err}" ||
     die "Expected warning log during logout stale pending reclamation"
-printf 'PASS: SIGKILL during _app_up is reclaimed by _app_logout.\n'
+printf 'PASS: SIGKILL during app_up is reclaimed by app_logout.\n'
 
 printf 'All test_app_up_locks.sh tests passed.\n'

@@ -24,7 +24,7 @@ if [[ -z "${_GCM_APPS_NFT_LOADED:-}" ]]; then
     source "${GCM_LIB_DIR}/apps_nft.sh"
 fi
 
-_app_login() {
+app_login() {
     local name="${1:-}" force_init=0 username=""
     shift || true
     if [[ "${name}" == -h || "${name}" == --help || "${name}" == help ]]; then
@@ -33,7 +33,7 @@ _app_login() {
             '[-f|--force-init] [-u|--username <user>]'
         return 0
     fi
-    _app_validate_name "${name}"
+    app_validate_name "${name}"
     cli_reset
     cli_set_help "Usage: gcm app login <name> [options]"
     cli_define_flag "force_init" "-f|--force-init" \
@@ -59,11 +59,11 @@ _app_logout_impl() {
     local name="$1" purge_keys="$2" tok_out="${3:-}"
     if [[ -e "${GCM_APPS_RUN_DIR}/${name}.json" ]] ||
         [[ -e "${GCM_APPS_RUN_DIR}/${name}.pending" ]] ||
-        _ns_exists "ns_app_${name}"; then
+        ns_exists "ns_app_${name}"; then
         die "App '${name}' is still active; run 'gcm app down ${name}' first."
     fi
     local captured_tok=""
-    _ws_logout_local_cleanup "${GCM_CONFIG_DIR:-/etc/gcm}/apps.d/${name}" \
+    ws_logout_local_cleanup "${GCM_CONFIG_DIR:-/etc/gcm}/apps.d/${name}" \
         "${purge_keys}" captured_tok
     if [[ -n "${tok_out}" ]]; then
         printf -v "${tok_out}" '%s' "${captured_tok}"
@@ -72,18 +72,18 @@ _app_logout_impl() {
 
 _app_logout_locked() {
     local name="$1" purge_keys="$2" tok_out="${3:-}"
-    _app_reclaim_stale_pending "${name}"
+    app_reclaim_stale_pending "${name}"
     _app_logout_impl "${name}" "${purge_keys}" "${tok_out}"
 }
 
-_app_logout() {
+app_logout() {
     local name="${1:-}" purge_keys=0
     shift || true
     if [[ "${name}" == -h || "${name}" == --help || "${name}" == help ]]; then
         printf 'Usage: gcm app logout <name> [-p|--purge-keys]\n'
         return 0
     fi
-    _app_validate_name "${name}"
+    app_validate_name "${name}"
     cli_reset
     cli_set_help "Usage: gcm app logout <name> [options]"
     cli_define_flag "purge_keys" "-p|--purge-keys" \
@@ -108,7 +108,7 @@ _app_logout() {
         with_flock "${GCM_STATE_DIR:-/var/lib/gcm}/state.lock" \
         with_flock "${apps_lock}" \
         _app_logout_locked "${name}" "${purge_keys}" session_hash
-    _ws_logout_revoke_remote "${session_hash}"
+    ws_logout_revoke_remote "${session_hash}"
     log_info "Windscribe session cleared from ${app_dir}."
 }
 
@@ -161,16 +161,16 @@ _app_up_cleanup_racing_teardown() {
     [[ -n "${slot}" ]] && tmp_if="app_tmp_${slot}"
     _app_teardown_ns "${name}" "${ns}" "${vp_if}" "${tmp_if}" "" 1
     if ((sync_nft == 1)) && [[ -n "${cfg_dir}" ]]; then
-        _app_sync_root_nft "${cfg_dir}" || true
+        app_sync_root_nft "${cfg_dir}" || true
     fi
 }
 
 _app_teardown_ns() {
     local name="${1:-}" ns="${2:-}" vp_if="${3:-}"
     local tmp_if="${4:-}" pending="${5:-}" keep_json="${6:-0}"
-    [[ -n "${tmp_if}" ]] && _run_ip link del "${tmp_if}" 2>/dev/null || true
-    [[ -n "${vp_if}" ]] && _run_ip link del "${vp_if}" 2>/dev/null || true
-    [[ -n "${ns}" ]] && _run_ip netns del "${ns}" 2>/dev/null || true
+    [[ -n "${tmp_if}" ]] && run_ip link del "${tmp_if}" 2>/dev/null || true
+    [[ -n "${vp_if}" ]] && run_ip link del "${vp_if}" 2>/dev/null || true
+    [[ -n "${ns}" ]] && run_ip netns del "${ns}" 2>/dev/null || true
     ((keep_json == 0)) && [[ -n "${name}" && -n "${ns}" ]] &&
         force_remove "${GCM_APPS_RUN_DIR}/${name}.json"
     [[ -n "${name}" ]] && force_remove "${GCM_APPS_RUN_DIR}/${name}.resolv.conf"
@@ -182,13 +182,13 @@ _app_teardown_ns() {
     fi
 }
 
-_app_reclaim_stale_pending() {
+app_reclaim_stale_pending() {
     local name="$1" fallback_slot="${2:-}"
     local app_lock="${GCM_APPS_RUN_DIR}/${name}.lock" apps_lock=""
     gcm_apps_lock_path apps_lock
     if ! gcm_lock_is_held "${app_lock}" ||
         ! gcm_lock_is_held "${apps_lock}"; then
-        die "Internal error: _app_reclaim_stale_pending requires" \
+        die "Internal error: app_reclaim_stale_pending requires" \
             "${app_lock} and ${apps_lock}."
     fi
     local pending_file="${GCM_APPS_RUN_DIR}/${name}.pending"
@@ -205,7 +205,7 @@ _app_reclaim_stale_pending() {
         tmp_if="app_tmp_${vp_if#"${GCM_APP_IF_PREFIX}"}"
     if [[ -e "${st_file}" ]]; then
         log_warn "Reclaiming stale pending marker for active app '${name}'."
-        [[ -n "${tmp_if}" ]] && _run_ip link del "${tmp_if}" 2>/dev/null || true
+        [[ -n "${tmp_if}" ]] && run_ip link del "${tmp_if}" 2>/dev/null || true
         force_remove "${pending_file}"
         return 0
     fi
@@ -223,15 +223,15 @@ _app_up_cleanup_restart() {
             "${vp_if}" "${pending}" "${cfg_dir}"
         return 0
     fi
-    [[ -n "${slot}" ]] && _run_ip link del "app_tmp_${slot}" 2>/dev/null || true
+    [[ -n "${slot}" ]] && run_ip link del "app_tmp_${slot}" 2>/dev/null || true
     if [[ -n "${name}" && -r "${GCM_APPS_RUN_DIR}/${name}.json" ]]; then
-        [[ -n "${ns}" ]] && _ns_ip "${ns}" link del ws-pf 2>/dev/null || true
+        [[ -n "${ns}" ]] && ns_ip "${ns}" link del ws-pf 2>/dev/null || true
         [[ -n "${pending}" ]] && force_remove "${pending}"
         return 0
     fi
     _app_teardown_ns "${name}" "${ns}" "${vp_if}" "" "" 1
     [[ -n "${pending}" ]] && force_remove "${pending}"
-    [[ -n "${cfg_dir}" ]] && _app_sync_root_nft "${cfg_dir}" || true
+    [[ -n "${cfg_dir}" ]] && app_sync_root_nft "${cfg_dir}" || true
 }
 
 _app_up_cleanup_initial() {
@@ -252,7 +252,7 @@ _app_up_cleanup_initial() {
     fi
     [[ -n "${pending}" ]] && force_remove "${pending}"
     ((removed == 1)) && [[ -n "${cfg_dir}" ]] &&
-        _app_sync_root_nft "${cfg_dir}" || true
+        app_sync_root_nft "${cfg_dir}" || true
 }
 
 _app_up_cleanup() {
@@ -311,7 +311,7 @@ _app_up_reserve() {
         die "App '${name}' credentials changed or removed during startup;" \
             "retry 'gcm app up ${name}'."
     fi
-    _app_check_unique_slot "${cfg_dir}" "${name}" "${slot}" "${ports_csv}"
+    app_check_unique_slot "${cfg_dir}" "${name}" "${slot}" "${ports_csv}"
     create_directory "${GCM_APPS_RUN_DIR}"
     local pending_json
     pending_json="$(jq --null-input --arg name "${name}" \
@@ -336,46 +336,46 @@ _app_up_configure_net() {
             "${app_dir}/wg_inet.key."
     write_file_atomic "${app_dir}/wg_inet.psk" "0600" "${_ap[psk]}"$'\n'
     create_directory "${ns_run}" "${GCM_APPS_RUN_DIR}" "${ns_etc}/${ns}"
-    if ! _ns_exists "${ns}"; then
+    if ! ns_exists "${ns}"; then
         force_remove "${ns_run}/${ns}"
-        _run_ip netns add "${ns}"
+        run_ip netns add "${ns}"
     fi
-    _ns_ip "${ns}" link set lo up
-    _ns_ip "${ns}" link del ws-pf 2>/dev/null || true
-    _run_ip link del "app_tmp_${slot}" 2>/dev/null || true
-    _run_ip link add "app_tmp_${slot}" type "${proto}"
-    _apply_outer_wg_link "app_tmp_${slot}" "${proto}" "${_an[app_mark]}" \
+    ns_ip "${ns}" link set lo up
+    ns_ip "${ns}" link del ws-pf 2>/dev/null || true
+    run_ip link del "app_tmp_${slot}" 2>/dev/null || true
+    run_ip link add "app_tmp_${slot}" type "${proto}"
+    apply_outer_wg_link "app_tmp_${slot}" "${proto}" "${_an[app_mark]}" \
         "${app_dir}/wg_inet.key" "${app_dir}/wg_inet.psk" "${_ap[peer_key]}" \
         "${_ap[ep_ip]}" "${_ap[ep_port]}" "0.0.0.0/0" "${_an[awg_json]}"
-    _run_ip link set "app_tmp_${slot}" netns "${ns}" name ws-pf
-    _ns_ip "${ns}" addr add "${_ap[ip_v4]}" dev ws-pf
-    _ns_ip "${ns}" link set ws-pf mtu "${_ap[outer_mtu]}" up
-    _ns_ip "${ns}" route replace default dev ws-pf
+    run_ip link set "app_tmp_${slot}" netns "${ns}" name ws-pf
+    ns_ip "${ns}" addr add "${_ap[ip_v4]}" dev ws-pf
+    ns_ip "${ns}" link set ws-pf mtu "${_ap[outer_mtu]}" up
+    ns_ip "${ns}" route replace default dev ws-pf
     # Fail-closed fallback: drop traffic if ws-pf goes down or loses its route.
-    _ns_ip "${ns}" route replace blackhole default metric 10000
-    if _run_ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
-        _wg_get_iface_mtu "${GCM_IF_P2P}" "" vp_mtu
-        ((allow_p2p == 1)) && _run_sysctl -w \
+    ns_ip "${ns}" route replace blackhole default metric 10000
+    if run_ip link show dev "${GCM_IF_P2P}" >/dev/null 2>&1; then
+        wg_get_iface_mtu "${GCM_IF_P2P}" "" vp_mtu
+        ((allow_p2p == 1)) && run_sysctl -w \
             "net.ipv4.conf.${GCM_IF_P2P}.forwarding=1" >/dev/null
     fi
     local -a vp_up_args=(up)
     [[ -n "${vp_mtu}" ]] && vp_up_args=(mtu "${vp_mtu}" up)
-    _run_ip link del "${vp_if}" 2>/dev/null || true
-    _run_ip link add "${vp_if}" type veth peer name vp-host netns "${ns}"
-    _run_ip addr add "${host_ip}/30" dev "${vp_if}"
-    _run_ip link set "${vp_if}" "${vp_up_args[@]}"
-    _run_sysctl -w "net.ipv4.conf.${vp_if}.forwarding=1" >/dev/null
+    run_ip link del "${vp_if}" 2>/dev/null || true
+    run_ip link add "${vp_if}" type veth peer name vp-host netns "${ns}"
+    run_ip addr add "${host_ip}/30" dev "${vp_if}"
+    run_ip link set "${vp_if}" "${vp_up_args[@]}"
+    run_sysctl -w "net.ipv4.conf.${vp_if}.forwarding=1" >/dev/null
     # Allow host loopback (127.0.0.1) DNAT traffic to traverse vp_<slot>.
-    _run_sysctl -w "net.ipv4.conf.${vp_if}.route_localnet=1" >/dev/null
-    _ns_ip "${ns}" addr add "${_an[app_ip]}/30" dev vp-host
-    _ns_ip "${ns}" link set vp-host "${vp_up_args[@]}"
-    ((allow_p2p == 1)) && _ns_ip "${ns}" route replace "${P2P_SUBNET}" \
+    run_sysctl -w "net.ipv4.conf.${vp_if}.route_localnet=1" >/dev/null
+    ns_ip "${ns}" addr add "${_an[app_ip]}/30" dev vp-host
+    ns_ip "${ns}" link set vp-host "${vp_up_args[@]}"
+    ((allow_p2p == 1)) && ns_ip "${ns}" route replace "${P2P_SUBNET}" \
         via "${host_ip}" dev vp-host
     local resolv_body="nameserver ${_ap[dns]}"$'\n'
     write_file_atomic "${ns_etc}/${ns}/resolv.conf" "0644" "${resolv_body}"
     write_file_atomic "${GCM_APPS_RUN_DIR}/${_an[name]}.resolv.conf" \
         "0644" "${resolv_body}"
-    _app_apply_ns_nft "${ns}" "${allow_p2p}" "${host_ip}" \
+    app_apply_ns_nft "${ns}" "${allow_p2p}" "${host_ip}" \
         "${_an[ports_csv]}" "${_ap[ip_v4]}"
     wg_wait_handshake_or_die ws-pf "${HANDSHAKE_WAIT_SEC}" "${ns}" \
         "${_ap[peer_key]}" "${proto}" "ws-pf handshake for app '${_an[name]}'"
@@ -413,7 +413,7 @@ _app_up_commit() {
     fi
     _GCM_APP_UP_CTX[pending]=""
     _GCM_APP_UP_CTX[token]=""
-    _app_sync_root_nft "${cfg_dir}"
+    app_sync_root_nft "${cfg_dir}"
     _GCM_APP_UP_CTX[committed]=1
 }
 
@@ -430,9 +430,9 @@ _app_up_locked() {
     gcm_apps_lock_path apps_lock
     if ((${GCM_DRY_RUN:-0} == 0)) &&
         [[ -e "${GCM_APPS_RUN_DIR}/${name}.pending" ]]; then
-        with_flock "${apps_lock}" _app_reclaim_stale_pending "${name}" "${slot}"
+        with_flock "${apps_lock}" app_reclaim_stale_pending "${name}" "${slot}"
     fi
-    _app_check_unique_slot "${cfg_dir}" "${name}" "${slot}" "${ports_csv}"
+    app_check_unique_slot "${cfg_dir}" "${name}" "${slot}" "${ports_csv}"
     if ((${GCM_DRY_RUN:-0} == 1)); then
         log_info "Dry-run: would start ns_app_${name} (slot=${slot})"
         return 0
@@ -448,8 +448,8 @@ _app_up_locked() {
     gcm_push_trap "_app_up_cleanup" app_trap
     gcm_mktemp_dir tmp_dir tmp_trap
     cfg_hash="$(config_awg_fingerprint)"
-    _app_fwmark "${slot}" app_mark
-    _app_slot_ips "${slot}" host_ip app_ip
+    app_fwmark "${slot}" app_mark
+    app_slot_ips "${slot}" host_ip app_ip
     app_pub="$(<"${app_dir}/wg_inet.pub")"
     local -A fetch_req=([awg_json]="" [device_id]="${app_auth[DEVICE_ID_INET]}"
         [init_out]="${tmp_dir}/init.json" [inv_dir]="${tmp_dir}/inv"
@@ -510,17 +510,17 @@ _app_up_locked() {
         "ws-pf=${prov[ip_v4]})."
 }
 
-_app_up() {
+app_up() {
     local name="$1" is_restart="${2:-0}"
-    _app_validate_name "${name}"
+    app_validate_name "${name}"
     ((${GCM_DRY_RUN:-0} == 1)) || require_root
     local app_lock="${GCM_APPS_RUN_DIR}/${name}.lock"
     with_flock "${app_lock}" _app_up_locked "${name}" "${is_restart}"
 }
 
-_app_down() {
+app_down() {
     local name="$1"
-    _app_validate_name "${name}"
+    app_validate_name "${name}"
     ((${GCM_DRY_RUN:-0} == 1)) || require_root
     require_commands ip nft
     if ((${GCM_DRY_RUN:-0} == 1)); then
@@ -537,6 +537,6 @@ _app_down() {
     [[ "${vp_if}" == vp_* ]] && tmp_if="app_tmp_${vp_if#vp_}"
     _app_teardown_ns "${name}" "${ns}" "${vp_if}" "${tmp_if}" \
         "${pending_file}"
-    _app_sync_root_nft "${GCM_CONFIG_DIR:-/etc/gcm}"
+    app_sync_root_nft "${GCM_CONFIG_DIR:-/etc/gcm}"
     log_info "Stopped app namespace ns_app_${name}."
 }

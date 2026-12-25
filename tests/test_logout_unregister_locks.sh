@@ -66,7 +66,7 @@ flock --nonblock "${lo_st_l}" true ||
 wait "${p_lo}"
 printf 'PASS: ws_cmd_logout keeps reconcile/state locks free during HTTP.\n'
 
-# 2. _app_logout holds none of its 4 locks during DELETE Session HTTP.
+# 2. app_logout holds none of its 4 locks during DELETE Session HTTP.
 alo_cfg="${tmp_dir}/alo_cfg"
 alo_st="${tmp_dir}/alo_st"
 alo_run="${tmp_dir}/alo_run"
@@ -98,8 +98,8 @@ bash -c '
     gcm_init_traps
     require_root() { return 0; }
     require_commands() { return 0; }
-    _ns_exists() { return 1; }
-    _app_logout box -p
+    ns_exists() { return 1; }
+    app_logout box -p
 ' _ "${REPO_ROOT}" "${alo_cfg}" "${alo_st}" "${alo_run}" "${alo_rec_l}" \
     "${alo_app_l}" "${lu_url}" >/dev/null 2>&1 &
 p_alo="$!"
@@ -108,21 +108,21 @@ for ((_i = 0; _i < 60; _i++)); do
     [[ -e "${lu_inflight}" ]] && break
     sleep 0.05
 done
-[[ -e "${lu_inflight}" ]] || die "_app_logout did not reach DELETE Session"
+[[ -e "${lu_inflight}" ]] || die "app_logout did not reach DELETE Session"
 flock --nonblock "${alo_run}/box.lock" true ||
-    die "box.lock was held during _app_logout DELETE Session"
+    die "box.lock was held during app_logout DELETE Session"
 flock --nonblock "${alo_rec_l}" true ||
-    die "reconcile.lock was held during _app_logout DELETE Session"
+    die "reconcile.lock was held during app_logout DELETE Session"
 flock --nonblock "${alo_st_l}" true ||
-    die "state.lock was held during _app_logout DELETE Session"
+    die "state.lock was held during app_logout DELETE Session"
 flock --nonblock "${alo_app_l}" true ||
-    die "apps.lock was held during _app_logout DELETE Session"
+    die "apps.lock was held during app_logout DELETE Session"
 [[ ! -e "${alo_cfg}/apps.d/box/auth.env" &&
     ! -e "${alo_cfg}/apps.d/box/wg_inet.key" ]] ||
-    die "_app_logout did not clear local app files before HTTP call"
+    die "app_logout did not clear local app files before HTTP call"
 wait "${p_alo}"
 
-# Active app must still fail _app_logout without touching auth.env.
+# Active app must still fail app_logout without touching auth.env.
 printf 'SESSION_AUTH_HASH=1001:3:1700000000:active-tok\n' \
     >"${alo_cfg}/apps.d/box/auth.env"
 : >"${alo_run}/box.json"
@@ -143,15 +143,15 @@ bash -c '
     gcm_init_traps
     require_root() { return 0; }
     require_commands() { return 0; }
-    _ns_exists() { return 1; }
-    _app_logout box
+    ns_exists() { return 1; }
+    app_logout box
 ' _ "${REPO_ROOT}" "${alo_cfg}" "${alo_st}" "${alo_run}" "${alo_rec_l}" \
     "${alo_app_l}" "${lu_url}" >/dev/null 2>&1 &
 wait "$!" || alo_active_rc=$?
-((alo_active_rc != 0)) || die "Expected _app_logout to fail for active app"
+((alo_active_rc != 0)) || die "Expected app_logout to fail for active app"
 [[ -e "${alo_cfg}/apps.d/box/auth.env" ]] ||
-    die "Active app _app_logout removed auth.env"
-printf 'PASS: _app_logout keeps all 4 locks free during HTTP.\n'
+    die "Active app app_logout removed auth.env"
+printf 'PASS: app_logout keeps all 4 locks free during HTTP.\n'
 
 # 3. _p2p_cmd_unregister holds none of the 4 locks during /v1/unregister,
 #    preserves local credentials on remote failure, and aborts teardown if
@@ -192,9 +192,9 @@ _run_mocked_p2p_unregister() {
         gcm_init_traps
         require_root() { return 0; }
         require_commands() { return 0; }
-        _wg_link_exists() { return 1; }
-        _run_ip() { return 0; }
-        _del_rules_for_prefs() { return 0; }
+        wg_link_exists() { return 1; }
+        run_ip() { return 0; }
+        del_rules_for_prefs() { return 0; }
         dns_revert() { return 0; }
         systemctl() { return 0; }
         _p2p_cmd_unregister

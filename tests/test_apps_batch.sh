@@ -45,7 +45,7 @@ export GCM_PROC_SYS_DIR="${proc_sys_mock}"
 : >"${state_mock}/nft_gcm_apps"
 printf 'eth0\n' >"${state_mock}/uplinks"
 
-# === Test 13: Batched _app_reconcile_active & outer MTU caching ===
+# === Test 13: Batched app_reconcile_active & outer MTU caching ===
 for slot in 2 3 4; do
     cat >"${apps_dir}/app${slot}.json" <<EOF
 {
@@ -64,7 +64,7 @@ EOF
 done
 
 _reset_log
-_app_reconcile_active
+app_reconcile_active
 _assert_eq 1 "$(_count_calls '^jq_app_exec$')" \
     "multi-app reconcile parses all *.json in one jq invocation"
 _assert_eq 1 "$(_count_calls '^ip_o_link_show all$')" \
@@ -77,19 +77,19 @@ _assert_eq 0 "$(_count_calls '^ip_link_show_dev ')" \
 # Malformed JSON falls back to per-file jq without aborting valid apps
 printf '{malformed json\n' >"${apps_dir}/zz_broken.json"
 _reset_log
-_app_reconcile_active
+app_reconcile_active
 _assert_eq 4 "$(_count_calls '^ip_link_kind ws-pf$')" \
     "malformed app json does not abort valid app reconciliation"
 rm -f "${apps_dir}/zz_broken.json"
 
-# === Test 14: Batched _app_sync_root_nft & _app_check_unique_slot ===
-_gcm_fp_clear apps_nft
+# === Test 14: Batched app_sync_root_nft & app_check_unique_slot ===
+gcm_fp_clear apps_nft
 _reset_log
-_app_sync_root_nft "${cfg_dir}"
+app_sync_root_nft "${cfg_dir}"
 _assert_eq 1 "$(_count_calls '^jq_app_exec$')" \
-    "multi-app _app_sync_root_nft parses all 4 *.json in one jq call"
+    "multi-app app_sync_root_nft parses all 4 *.json in one jq call"
 _assert_eq 1 "$(_count_calls '^nft_apps_flush$')" \
-    "multi-app _app_sync_root_nft applies nft batch once"
+    "multi-app app_sync_root_nft applies nft batch once"
 
 # Verify byte-for-byte nft -f - batch parity across all 4 apps in LC_ALL=C order
 expected_nft="${tmp_dir}/expected_apps_nft"
@@ -148,40 +148,40 @@ expected_nft="${tmp_dir}/expected_apps_nft"
     exit 1
 }
 
-# _app_check_unique_slot parses all 4 runtime files in 1 jq call
+# app_check_unique_slot parses all 4 runtime files in 1 jq call
 _reset_log
-_app_check_unique_slot "${cfg_dir}" "app5" 5 "8005"
+app_check_unique_slot "${cfg_dir}" "app5" 5 "8005"
 _assert_eq 1 "$(_count_calls '^jq_app_exec$')" \
-    "multi-app _app_check_unique_slot parses 4 runtime files in one jq call"
+    "multi-app app_check_unique_slot parses 4 runtime files in one jq call"
 
-# _app_sync_root_nft fails fast on delimiter injection without calling nft
+# app_sync_root_nft fails fast on delimiter injection without calling nft
 printf '{"vp_if":"vp_9|bad","app_ip":"169.254.240.38","allow_p2p":1}\n' \
     >"${apps_dir}/zz_delim.json"
-_gcm_fp_clear apps_nft
+gcm_fp_clear apps_nft
 _reset_log
 delim_rc=0
-(_app_sync_root_nft "${cfg_dir}") >/dev/null 2>&1 &
+(app_sync_root_nft "${cfg_dir}") >/dev/null 2>&1 &
 wait "$!" || delim_rc=$?
 _assert_gt 0 "${delim_rc}" \
-    "_app_sync_root_nft exits non-zero on delimiter injection"
+    "app_sync_root_nft exits non-zero on delimiter injection"
 _assert_eq 0 "$(_count_calls '^nft_apps_flush$')" \
-    "_app_sync_root_nft aborts before nft -f - on delimiter error"
+    "app_sync_root_nft aborts before nft -f - on delimiter error"
 rm -f "${apps_dir}/zz_delim.json" "${apps_dir}/app2.json" \
     "${apps_dir}/app3.json" "${apps_dir}/app4.json"
 
 # wg_compute_outer_mtu reuses host MTU map and memoizes (endpoint, mark)
 _reset_log
-_wg_host_links_snapshot
+wg_host_links_snapshot
 m1="" m2=""
 wg_compute_outer_mtu "198.51.100.20" "0x51811" 0 m1
 wg_compute_outer_mtu "198.51.100.20" "0x51811" 15 m2
-_wg_host_links_clear
+wg_host_links_clear
 _assert_eq "1420" "${m1}" "cached outer MTU with extra_overhead=0"
 _assert_eq "1405" "${m2}" "cached outer MTU applies extra_overhead=15"
 _assert_eq 1 "$(_count_calls '^ip_route_get 198\.51\.100\.20 0x51811$')" \
     "repeated (endpoint, mark) route lookup memoized within tick"
 _assert_eq 0 "$(_count_calls '^ip_link_show_dev eth0$')" \
-    "wg_compute_outer_mtu skips _wg_get_iface_mtu when WAN in host map"
+    "wg_compute_outer_mtu skips wg_get_iface_mtu when WAN in host map"
 
 _reset_log
 m3="$(wg_compute_outer_mtu "198.51.100.20" "0x51811" 0)"
@@ -218,7 +218,7 @@ EOF
 EOF
 
     probe_count_file="${tmp_dir}/status_probe_count"
-    _wg_link_kind_mtu() {
+    wg_link_kind_mtu() {
         local _dev="$1" ns="$2" _kvar="$3" _mvar="$4"
         printf '1\n' >>"${probe_count_file}"
         case "${ns}" in
@@ -236,7 +236,7 @@ EOF
             ;;
         esac
     }
-    _wg_latest_handshakes() {
+    wg_latest_handshakes() {
         local _dev="$1" ns="$2"
         case "${ns}" in
         ns_app_10) printf 'peer10\t%s\n' "$((base_now - 42))" ;;

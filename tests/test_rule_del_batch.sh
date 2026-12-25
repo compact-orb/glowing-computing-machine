@@ -137,13 +137,13 @@ _seed_system_rules() {
 # === Test 1: Empty argument list spawns 0 ip processes ===
 _reset_mock
 _seed_system_rules
-_del_rules_for_prefs
+del_rules_for_prefs
 _assert_eq 0 "$(_count_ip_calls)" "empty prefs spawns 0 ip"
 
 # === Test 2: Empty tables (system rules only) spawn <= 2 ip processes ===
 _reset_mock
 _seed_system_rules
-_clear_gcm_rules
+clear_gcm_rules
 _assert_le 2 "$(_count_ip_calls)" "empty table spawns <= 2 ip"
 _assert_eq 0 "$(grep -c -- '-batch' "${call_log}" || true)" \
     "empty table skips -batch"
@@ -181,7 +181,7 @@ _seed_system_rules
     printf '600:\tfrom all not fwmark 0x51800/0xfff00 lookup 51801\n'
 } >>"${mock_state}/rules_6"
 
-_clear_gcm_rules
+clear_gcm_rules
 _assert_eq 4 "$(_count_ip_calls)" "200 excludes spawns exactly 4 ip"
 _assert_eq 2 "$(grep -c -- '-force -batch -' "${call_log}" || true)" \
     "200 excludes uses -force -batch - for both families"
@@ -211,7 +211,7 @@ _seed_system_rules
     printf '600:\tfrom all not fwmark 0x51800/0xfff00 lookup 51801\n'
 } >>"${mock_state}/rules_4"
 
-_del_rules_for_prefs 100 101
+del_rules_for_prefs 100 101
 _assert_eq 3 "$(_count_ip_calls)" "v4-only match spawns 3 ip"
 _assert_eq 1 "$(grep -c -- '^ip -4 -force -batch -$' "${call_log}" || true)" \
     "v4-only match batches v4"
@@ -250,7 +250,7 @@ _seed_system_rules
 } >>"${mock_state}/rules_4"
 printf '50\n' >"${mock_state}/drop_on_list"
 
-_del_rules_for_prefs 50 600
+del_rules_for_prefs 50 600
 _assert_eq 3 "$(_count_ip_calls)" "concurrent drop spawns 3 ip"
 _assert_eq 0 "$(grep -cE '^(50|600):' "${mock_state}/rules_4" || true)" \
     "concurrent drop still deletes remaining pref 600"

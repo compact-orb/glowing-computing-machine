@@ -249,24 +249,24 @@ _wg_iface_json() {
     printf '{"interface":"%s","up":true,"kind":"wireguard",' "$1"
     printf '"mtu":1420,"listen_port":51820,"peers":[]}'
 }
-_wg_link_exists() { return 1; }
-_run_nft() {
+wg_link_exists() { return 1; }
+run_nft() {
     if [[ "${1:-}" == "-j" ]]; then
         printf '%s\n' "${MOCK_NFT_JSON}"
     fi
     return 0
 }
-_run_ip() {
+run_ip() {
     printf '50: from all lookup 51801\n'
     printf '600: from all lookup 51801\n'
 }
-# Save original find_peers_json and _dns_effective_policy before Test 6 stubs.
+# Save original find_peers_json and dns_effective_policy before Test 6 stubs.
 eval "$(declare -f find_peers_json |
     sed '1s/^find_peers_json/_orig_find_peers_json/')"
-eval "$(declare -f _dns_effective_policy |
-    sed '1s/^_dns_effective_policy/_orig_dns_effective_policy/')"
+eval "$(declare -f dns_effective_policy |
+    sed '1s/^dns_effective_policy/_orig_dns_effective_policy/')"
 find_peers_json() { return 1; }
-_dns_effective_policy() { printf -v "$2" '%s' "dot"; }
+dns_effective_policy() { printf -v "$2" '%s' "dot"; }
 gcm_runtime_mode() { printf 'full_tunnel\n'; }
 
 MOCK_NFT_JSON='{
@@ -319,9 +319,9 @@ export GCM_SYNC_STATE_DIR="${sync_state}"
 export GCM_RESOLV_CONF="${resolv_f}"
 export GCM_SYS_MODULE_DIR="${sys_mod}"
 
-# Restore real find_peers_json and _dns_effective_policy for fixture tests.
+# Restore real find_peers_json and dns_effective_policy for fixture tests.
 find_peers_json() { _orig_find_peers_json "$@"; }
-_dns_effective_policy() { _orig_dns_effective_policy "$@"; }
+dns_effective_policy() { _orig_dns_effective_policy "$@"; }
 
 cat >"${sync_run}/state.json" <<'EOF'
 {"schema_version":1,"status":"ok","revision":42,"http_code":200}

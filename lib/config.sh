@@ -80,7 +80,7 @@ config_set_defaults() {
     done
 }
 
-_trim_ws() {
+trim_ws() {
     local _tw_s="$1"
     local _tw_out="${2:?missing outvar}"
     _tw_s="${_tw_s#"${_tw_s%%[![:space:]]*}"}"
@@ -121,7 +121,7 @@ parse_env_allowlist() {
         _pea_lineno=$((_pea_lineno + 1))
         _pea_line="${_pea_line%$'\r'}"
         local _pea_trimmed
-        _trim_ws "${_pea_line}" _pea_trimmed
+        trim_ws "${_pea_line}" _pea_trimmed
         if [[ -z "${_pea_trimmed}" || "${_pea_trimmed}" == \#* ]]; then
             continue
         fi
@@ -130,7 +130,7 @@ parse_env_allowlist() {
         fi
         local _pea_key="${_pea_trimmed%%=*}"
         local _pea_raw="${_pea_trimmed#*=}"
-        _trim_ws "${_pea_key}" _pea_key
+        trim_ws "${_pea_key}" _pea_key
         if [[ "${_pea_key}" == "MARK_API" ]]; then
             log_warn "${_pea_file}:${_pea_lineno}: deprecated key" \
                 "'${_pea_key}' ignored"
@@ -144,7 +144,7 @@ parse_env_allowlist() {
         if [[ ! "${_pea_key}" =~ ${_pea_re} ]]; then
             die "${_pea_file}:${_pea_lineno}: disallowed key '${_pea_key}'"
         fi
-        _trim_ws "${_pea_raw}" _pea_raw
+        trim_ws "${_pea_raw}" _pea_raw
         local _pea_val
         _strip_matching_quotes "${_pea_raw}" _pea_val
         if [[ -n "${_pea_map_name}" ]]; then
@@ -174,7 +174,7 @@ _parse_mark_u32() {
     return 1
 }
 
-_validate_p2p_subnet() {
+validate_p2p_subnet() {
     local subnet="${1:-}"
     is_valid_cidr "${subnet}" || return 1
     [[ "${subnet}" != *:* ]] || return 1
@@ -191,7 +191,7 @@ _validate_p2p_subnet() {
     (((ip_int & rfc2544_mask) == rfc2544_base))
 }
 
-_validate_dns_upstream_entry() {
+validate_dns_upstream_entry() {
     local LC_ALL=C
     local entry="${1:-}"
     ((${#entry} >= 1 && ${#entry} <= 256)) || return 1
@@ -216,7 +216,7 @@ _validate_dns_upstream_entry() {
     fi
 }
 
-_validate_dns_upstreams() {
+validate_dns_upstreams() {
     local raw="${1:-}"
     [[ -n "${raw}" ]] || return 1
     local normalized="${raw//,/ }"
@@ -225,7 +225,7 @@ _validate_dns_upstreams() {
     local s count=0
     for s in "${specs[@]}"; do
         [[ -n "${s}" ]] || continue
-        _validate_dns_upstream_entry "${s}" || return 1
+        validate_dns_upstream_entry "${s}" || return 1
         count=$((count + 1))
     done
     ((count > 0))
@@ -313,7 +313,7 @@ config_validate() {
         "${WS_AWG_I4}" "${WS_AWG_I5}"
     [[ "${ALLOW_LAN_BYPASS}" =~ ^[01]$ ]] ||
         die "Invalid ALLOW_LAN_BYPASS '${ALLOW_LAN_BYPASS}'; must be 0 or 1."
-    _validate_p2p_subnet "${P2P_SUBNET}" ||
+    validate_p2p_subnet "${P2P_SUBNET}" ||
         die "Invalid P2P_SUBNET '${P2P_SUBNET}'; must sit in" \
             "198.18.0.0/15 with prefix /15../29."
     [[ "${HANDSHAKE_STALE_SEC}" =~ ^[0-9]+$ ]] &&
@@ -377,7 +377,7 @@ config_load_excludes() {
         lineno=$((lineno + 1))
         line="${line%$'\r'}"
         line="${line%%#*}"
-        _trim_ws "${line}" line
+        trim_ws "${line}" line
         [[ -z "${line}" ]] && continue
         if ! is_valid_cidr "${line}"; then
             die "${file_path}:${lineno}: invalid CIDR '${line}'"
@@ -481,7 +481,7 @@ config_load_app() {
         IFS=',' read -r -a _cla_plist <<<"${_cla_ports}"
         local _cla_p
         for _cla_p in "${_cla_plist[@]}"; do
-            _trim_ws "${_cla_p}" _cla_p
+            trim_ws "${_cla_p}" _cla_p
             is_valid_port "${_cla_p}" ||
                 die "${_cla_conf}: invalid APP_LOCAL_PORTS entry '${_cla_p}'."
             if [[ -z "${_cla_seen[${_cla_p}]:-}" ]]; then
@@ -562,7 +562,7 @@ config_load_p2p() {
     fi
 }
 
-_sanitize_host_label() {
+sanitize_host_label() {
     local _sh_out="${1:?missing outvar}"
     local _sh_raw="${HOSTNAME:-}"
     if [[ -z "${_sh_raw}" && -r /proc/sys/kernel/hostname ]]; then
@@ -583,7 +583,7 @@ _sanitize_host_label() {
 
 config_ensure_device_ids() {
     local suffix host_tag
-    _sanitize_host_label host_tag
+    sanitize_host_label host_tag
     if [[ -z "${DEVICE_ID_INET:-}" ]]; then
         generate_uuid suffix
         DEVICE_ID_INET="gcm-${host_tag}-${suffix:0:8}"

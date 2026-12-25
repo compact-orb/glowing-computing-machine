@@ -192,7 +192,7 @@ bad_delim_snap="$(
         wg_p2p_pubkey:$k,assigned_ip:"198.19.240.9",
         endpoint_ip:null,endpoint_port:null}]}'
 )"
-if _p2p_validate_and_filter_snapshot "${bad_delim_snap}" "" \
+if p2p_validate_and_filter_snapshot "${bad_delim_snap}" "" \
     "198.19.240.0/24" >/dev/null 2>&1; then
     die "Should reject pipe delimiter smuggling in snapshot"
 fi
@@ -203,7 +203,7 @@ bad_rev_snap="$(
         wg_p2p_pubkey:$k,assigned_ip:"198.19.240.9",
         endpoint_ip:null,endpoint_port:null}]}'
 )"
-if _p2p_validate_and_filter_snapshot "${bad_rev_snap}" "" \
+if p2p_validate_and_filter_snapshot "${bad_rev_snap}" "" \
     "198.19.240.0/24" >/dev/null 2>&1; then
     die "Should reject non-integer revision in snapshot"
 fi
@@ -233,7 +233,7 @@ dns_snap="$(
         assigned_ip:"198.19.240.9",endpoint_ip:null,endpoint_port:null}]}'
 )"
 clean_dns_snap="$(
-    _p2p_validate_and_filter_snapshot "${dns_snap}" "" "198.19.240.0/24"
+    p2p_validate_and_filter_snapshot "${dns_snap}" "" "198.19.240.0/24"
 )" || die "Should accept valid dns_snap"
 _assert_eq "corp.internal" "$(jq -r '.dns.domain' <<<"${clean_dns_snap}")" \
     "snapshot dns.domain preserved"
@@ -243,7 +243,7 @@ _assert_eq "41234" "$(jq -r '.p2p_port' <<<"${clean_dns_snap}")" \
 bad_port_snap="$(
     jq -n -c '{schema_version:1,revision:6,p2p_port:99999,peers:[]}'
 )"
-if _p2p_validate_and_filter_snapshot "${bad_port_snap}" "" \
+if p2p_validate_and_filter_snapshot "${bad_port_snap}" "" \
     "198.19.240.0/24" >/dev/null 2>&1; then
     die "Should reject out-of-range p2p_port in snapshot"
 fi
@@ -253,7 +253,7 @@ bad_dns_snap="$(
         '{schema_version:1,revision:6,dns:{domain:"mesh.local",
         upstreams:["1.1.1.1@853#cloudflare-dns.com"]},peers:[]}'
 )"
-if _p2p_validate_and_filter_snapshot "${bad_dns_snap}" "" \
+if p2p_validate_and_filter_snapshot "${bad_dns_snap}" "" \
     "198.19.240.0/24" >/dev/null 2>&1; then
     die "Should reject .local domain in snapshot dns"
 fi
@@ -288,7 +288,7 @@ slash0_snap="$(
              endpoint_ip:null,endpoint_port:null}
         ]}'
 )"
-_p2p_validate_and_filter_snapshot "${slash0_snap}" "" "0.0.0.0/0" >/dev/null ||
+p2p_validate_and_filter_snapshot "${slash0_snap}" "" "0.0.0.0/0" >/dev/null ||
     die "Should accept /0 subnet snapshot"
 
 slash32_ok="$(
@@ -298,7 +298,7 @@ slash32_ok="$(
              endpoint_ip:"198.51.100.44",endpoint_port:11135}
         ]}'
 )"
-_p2p_validate_and_filter_snapshot "${slash32_ok}" "" \
+p2p_validate_and_filter_snapshot "${slash32_ok}" "" \
     "198.19.240.9/32" >/dev/null ||
     die "Should accept matching /32 subnet snapshot"
 
@@ -309,7 +309,7 @@ slash32_bad="$(
              endpoint_ip:null,endpoint_port:null}
         ]}'
 )"
-if _p2p_validate_and_filter_snapshot "${slash32_bad}" "" \
+if p2p_validate_and_filter_snapshot "${slash32_bad}" "" \
     "198.19.240.9/32" >/dev/null 2>&1; then
     die "Should reject non-matching /32 subnet snapshot"
 fi
@@ -324,7 +324,7 @@ for bad_ep in 0.1.2.3 127.0.0.1 169.254.1.1 224.0.0.1 255.255.255.255; do
                  endpoint_port:11135}
             ]}'
     )"
-    if _p2p_validate_and_filter_snapshot "${bad_ep_snap}" "" \
+    if p2p_validate_and_filter_snapshot "${bad_ep_snap}" "" \
         "198.19.240.0/24" >/dev/null 2>&1; then
         die "Should reject non-unicast endpoint_ip ${bad_ep}"
     fi
@@ -332,7 +332,7 @@ done
 
 # Reject leading-zero octets, non-object dns, newlines, and partial endpoints.
 while IFS= read -r bad_case; do
-    if _p2p_validate_and_filter_snapshot "${bad_case}" "" \
+    if p2p_validate_and_filter_snapshot "${bad_case}" "" \
         "198.19.240.0/24" >/dev/null 2>&1; then
         die "Should reject invalid snapshot edge case: ${bad_case}"
     fi
@@ -364,7 +364,7 @@ done < <(
 
 # DNS domain and upstream parity checks against Bash validators.
 while IFS= read -r ok_dns_case; do
-    _p2p_validate_and_filter_snapshot "${ok_dns_case}" "" \
+    p2p_validate_and_filter_snapshot "${ok_dns_case}" "" \
         "198.19.240.0/24" >/dev/null ||
         die "Should accept null/empty DNS case: ${ok_dns_case}"
 done < <(
@@ -377,7 +377,7 @@ done < <(
 )
 
 while IFS= read -r bad_dns_type; do
-    if _p2p_validate_and_filter_snapshot "${bad_dns_type}" "" \
+    if p2p_validate_and_filter_snapshot "${bad_dns_type}" "" \
         "198.19.240.0/24" >/dev/null 2>&1; then
         die "Should reject non-string DNS field: ${bad_dns_type}"
     fi
@@ -425,7 +425,7 @@ for dom_case in \
             '{schema_version:1,revision:8,dns:{domain:$d},peers:[]}'
     )"
     dom_jq=0
-    if _p2p_validate_and_filter_snapshot "${dom_snap}" "" \
+    if p2p_validate_and_filter_snapshot "${dom_snap}" "" \
         "198.19.240.0/24" >/dev/null 2>&1; then
         dom_jq=1
     fi
@@ -480,17 +480,17 @@ for up_case in \
     up_exp="${up_case%%|*}"
     up_val="${up_case#*|}"
     up_bash=0
-    if _validate_dns_upstream_entry "${up_val}"; then
+    if validate_dns_upstream_entry "${up_val}"; then
         up_bash=1
     fi
     _assert_eq "${up_exp}" "${up_bash}" \
-        "bash _validate_dns_upstream_entry '${up_val}'"
+        "bash validate_dns_upstream_entry '${up_val}'"
     up_snap="$(
         jq -n -c --arg u "${up_val}" \
             '{schema_version:1,revision:8,dns:{upstreams:[$u]},peers:[]}'
     )"
     up_jq=0
-    if _p2p_validate_and_filter_snapshot "${up_snap}" "" \
+    if p2p_validate_and_filter_snapshot "${up_snap}" "" \
         "198.19.240.0/24" >/dev/null 2>&1; then
         up_jq=1
     fi
@@ -526,7 +526,7 @@ print(json.dumps({
 )"
 bench_t0="${EPOCHREALTIME}"
 bench_out="$(
-    _p2p_validate_and_filter_snapshot "${bench_snap}" "" "198.18.0.0/15"
+    p2p_validate_and_filter_snapshot "${bench_snap}" "" "198.18.0.0/15"
 )" || die "Should accept 200-peer bench_snap"
 bench_t1="${EPOCHREALTIME}"
 _assert_eq "200" "$(jq -r '.peers | length' <<<"${bench_out}")" \
@@ -551,7 +551,7 @@ if command -v strace >/dev/null 2>&1 &&
             set -euo pipefail
             source "$1"
             raw="$(<"$2")"
-            _p2p_validate_and_filter_snapshot \
+            p2p_validate_and_filter_snapshot \
                 "${raw}" "" "198.18.0.0/15" >/dev/null
         ' _ "${REPO_ROOT}/lib/p2p_sync.sh" "${bench_snap_file}"; then
         bench_strace_out="$(cat "${bench_strace_log}" 2>/dev/null || true)"
@@ -608,7 +608,7 @@ if command -v strace >/dev/null 2>&1 &&
         die "Too many read(2) syscalls in SSE framing: ${sse_reads}"
 fi
 
-# 11) Unit tests: SSE overflow reset, _p2p_post_json cleanup, register commit.
+# 11) Unit tests: SSE overflow reset, p2p_post_json cleanup, register commit.
 (
     gcm_init_traps
     unit_dir=""
@@ -631,7 +631,7 @@ fi
         "${ovf_log}" ||
         die "Expected overflow warning in log: $(<"${ovf_log}")"
 
-    # 11b) _p2p_post_json cleans temp dir and disarms trap on error paths.
+    # 11b) p2p_post_json cleans temp dir and disarms trap on error paths.
     post_tmp="${unit_dir}/post-tmp"
     create_directory "${post_tmp}"
     (
@@ -642,14 +642,14 @@ fi
         # Transport failure path (_p2p_http_post returns 1).
         _p2p_http_post() { return 1; }
         declare -A post_res=()
-        if _p2p_post_json post_res "http://127.0.0.1:1/v1/endpoint" \
+        if p2p_post_json post_res "http://127.0.0.1:1/v1/endpoint" \
             "ctrl" "tok" '{}'; then
-            die "Expected _p2p_post_json to fail on transport error"
+            die "Expected p2p_post_json to fail on transport error"
         fi
         _assert_eq "${traps_before}" "${#_GCM_TRAP_ORDER[@]}" \
-            "_p2p_post_json disarms trap on transport failure"
+            "p2p_post_json disarms trap on transport failure"
         if compgen -G "${post_tmp}/*" >/dev/null; then
-            die "_p2p_post_json leaked temp dir on transport failure"
+            die "p2p_post_json leaked temp dir on transport failure"
         fi
 
         # Non-200 HTTP error path.
@@ -662,20 +662,20 @@ fi
             return 0
         }
         post_res=()
-        _p2p_post_json post_res "http://127.0.0.1:1/v1/endpoint" \
+        p2p_post_json post_res "http://127.0.0.1:1/v1/endpoint" \
             "ctrl" "tok" '{}'
         _assert_eq "500" "${post_res[http_code]}" \
-            "_p2p_post_json parses HTTP 500"
+            "p2p_post_json parses HTTP 500"
         _assert_eq "req-err-500" "${post_res[req_id]}" \
-            "_p2p_post_json parses X-Request-Id"
+            "p2p_post_json parses X-Request-Id"
         _assert_eq "boom" "${post_res[err_code]}" \
-            "_p2p_post_json extracts err_code"
+            "p2p_post_json extracts err_code"
         _assert_eq "server exploded" "${post_res[err_msg]}" \
-            "_p2p_post_json extracts err_msg"
+            "p2p_post_json extracts err_msg"
         _assert_eq "${traps_before}" "${#_GCM_TRAP_ORDER[@]}" \
-            "_p2p_post_json disarms trap on HTTP 500"
+            "p2p_post_json disarms trap on HTTP 500"
         if compgen -G "${post_tmp}/*" >/dev/null; then
-            die "_p2p_post_json leaked temp dir on HTTP 500"
+            die "p2p_post_json leaked temp dir on HTTP 500"
         fi
     )
 

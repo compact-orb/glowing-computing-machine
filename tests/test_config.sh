@@ -105,16 +105,16 @@ fi
 if _parse_mark_u32 "4294967296" _bad_mark 2>/dev/null; then
     die "Should reject >32-bit decimal mark"
 fi
-if _validate_dns_upstream_entry "1.1.1.1:853#cloudflare-dns.com"; then
+if validate_dns_upstream_entry "1.1.1.1:853#cloudflare-dns.com"; then
     die "Should reject ip:port#sni upstream syntax"
 fi
-if _validate_dns_upstream_entry \
+if validate_dns_upstream_entry \
     "[2606:4700:4700::1111]:853#cloudflare-dns.com"; then
     die "Should reject [ipv6]:port#sni upstream syntax"
 fi
-_validate_dns_upstream_entry "1.1.1.1@853#cloudflare-dns.com" ||
+validate_dns_upstream_entry "1.1.1.1@853#cloudflare-dns.com" ||
     die "Should accept canonical IPv4@port#sni"
-_validate_dns_upstream_entry \
+validate_dns_upstream_entry \
     "2606:4700:4700::1111@853#cloudflare-dns.com" ||
     die "Should accept canonical IPv6@port#sni"
 
@@ -165,7 +165,7 @@ is_valid_port "0853" || die "Should accept leading-zero port 0853"
 is_valid_port "00000065535" ||
     die "Should accept leading-zero port 00000065535"
 _assert_fails "invalid dns upstream u64 wrap port" \
-    _validate_dns_upstream_entry \
+    validate_dns_upstream_entry \
     "1.1.1.1@18446744073709552469#cloudflare-dns.com"
 is_valid_cidr "0.0.0.0/0" || die "Should accept IPv4 /0 CIDR"
 is_valid_cidr "::/0" || die "Should accept IPv6 /0 CIDR"
@@ -289,7 +289,7 @@ fi
 eff_mode=""
 eff_dom=""
 eff_ups=""
-_dns_effective_policy "" eff_mode eff_dom eff_ups
+dns_effective_policy "" eff_mode eff_dom eff_ups
 _assert_eq "robert" "${eff_mode}" "unenrolled dns fallback mode"
 _assert_eq "gcm.internal" "${eff_dom}" "unenrolled dns domain"
 
@@ -299,13 +299,13 @@ cat >"${tmp_dir}/peers.json" <<'EOF'
 "wg_p2p_pubkey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
 "assigned_ip":"198.19.240.3","endpoint_ip":null,"endpoint_port":null}]}
 EOF
-_dns_effective_policy "${tmp_dir}/peers.json" eff_mode eff_dom eff_ups
+dns_effective_policy "${tmp_dir}/peers.json" eff_mode eff_dom eff_ups
 _assert_eq "dot" "${eff_mode}" "enrolled dns policy mode"
 _assert_eq "srv.internal" "${eff_dom}" "enrolled dns policy domain"
 _assert_eq "9.9.9.9@853#dns.quad9.net" "${eff_ups}" "enrolled dns upstreams"
 _test_policy_shadow() {
     local mode="" domain="" upstreams=""
-    _dns_effective_policy "${tmp_dir}/peers.json" mode domain upstreams
+    dns_effective_policy "${tmp_dir}/peers.json" mode domain upstreams
     _assert_eq "dot" "${mode}" "shadow-safe policy mode"
     _assert_eq "srv.internal" "${domain}" "shadow-safe policy domain"
     _assert_eq "9.9.9.9@853#dns.quad9.net" "${upstreams}" \
@@ -332,7 +332,7 @@ EOF
 config_load_app "${cfg_dir}/apps.d/qbittorrent.conf"
 h_ip=""
 a_ip=""
-_app_slot_ips "${APP_SLOT}" h_ip a_ip
+app_slot_ips "${APP_SLOT}" h_ip a_ip
 _assert_eq "169.254.240.5" "${h_ip}" "app slot host IP"
 _assert_eq "169.254.240.6" "${a_ip}" "app slot app IP"
 PATH="${dry_run_path}" GCM_CONFIG_DIR="${cfg_dir}" "${REPO_ROOT}/bin/gcm" \
@@ -346,13 +346,13 @@ APP_SLOT=1
 APP_LOCAL_PORTS=1080
 EOF
 _assert_fails "reject duplicate APP_SLOT across apps.d" \
-    _app_check_unique_slot "${cfg_dir}" "other" 1 "1080"
+    app_check_unique_slot "${cfg_dir}" "other" 1 "1080"
 cat >"${cfg_dir}/apps.d/other.conf" <<'EOF'
 APP_SLOT=2
 APP_LOCAL_PORTS=8080
 EOF
 _assert_fails "reject duplicate APP_LOCAL_PORTS across apps.d" \
-    _app_check_unique_slot "${cfg_dir}" "other" 2 "8080"
+    app_check_unique_slot "${cfg_dir}" "other" 2 "8080"
 rm -f -- "${cfg_dir}/apps.d/other.conf"
 printf '{"vp_if":"vp_2","ports":"1080"}\n' \
     >"${apps_run_d}/stale.json"
@@ -361,14 +361,14 @@ _assert_fails "reject duplicate vp_slot in GCM_APPS_RUN_DIR" bash -c '
     source "$1/lib/common.sh"
     source "$1/lib/config.sh"
     source "$1/lib/apps_pf.sh"
-    _app_check_unique_slot "$3" "other" 2 "3000"
+    app_check_unique_slot "$3" "other" 2 "3000"
 ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
 _assert_fails "reject duplicate port in GCM_APPS_RUN_DIR" bash -c '
     export GCM_APPS_RUN_DIR="$2"
     source "$1/lib/common.sh"
     source "$1/lib/config.sh"
     source "$1/lib/apps_pf.sh"
-    _app_check_unique_slot "$3" "other" 3 "1080"
+    app_check_unique_slot "$3" "other" 3 "1080"
 ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
 
 # Caller APP_* and WS_* variables are preserved across apps.d/*.conf scans.
@@ -384,7 +384,7 @@ APP_LOCAL_PORTS="8080,9090"
 APP_SLOT="1"
 WS_LOCATION="CA"
 WS_PORT="1194"
-_app_check_unique_slot "${cfg_dir}" "qbittorrent" 1 "8080,9090"
+app_check_unique_slot "${cfg_dir}" "qbittorrent" 1 "8080,9090"
 _assert_eq "1" "${APP_ALLOW_P2P}" "preserve caller APP_ALLOW_P2P"
 _assert_eq "8080,9090" "${APP_LOCAL_PORTS}" "preserve caller APP_LOCAL_PORTS"
 _assert_eq "1" "${APP_SLOT}" "preserve caller APP_SLOT"
@@ -412,10 +412,10 @@ _assert_fails_msg() {
 
 _assert_fails_msg "exact .conf slot msg" \
     "Duplicate APP_SLOT=1 in ${cfg_dir}/apps.d/qbittorrent.conf" \
-    _app_check_unique_slot "${cfg_dir}" "other" 1 "3000"
+    app_check_unique_slot "${cfg_dir}" "other" 1 "3000"
 _assert_fails_msg "exact .conf port msg" \
     "Duplicate APP_LOCAL_PORTS=8080 in ${cfg_dir}/apps.d/qbittorrent.conf" \
-    _app_check_unique_slot "${cfg_dir}" "other" 3 "8080"
+    app_check_unique_slot "${cfg_dir}" "other" 3 "8080"
 
 printf '{"name":"inflight","vp_if":"vp_4","ports":"4040"}\n' \
     >"${apps_run_d}/inflight.pending"
@@ -426,7 +426,7 @@ _assert_fails_msg "exact .json slot msg" \
         source "$1/lib/common.sh"
         source "$1/lib/config.sh"
         source "$1/lib/apps_pf.sh"
-        _app_check_unique_slot "$3" "other" 2 "3000"
+        app_check_unique_slot "$3" "other" 2 "3000"
     ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
 _assert_fails_msg "exact .json port msg" \
     "Duplicate APP_LOCAL_PORTS=1080 in ${apps_run_d}/stale.json" \
@@ -435,7 +435,7 @@ _assert_fails_msg "exact .json port msg" \
         source "$1/lib/common.sh"
         source "$1/lib/config.sh"
         source "$1/lib/apps_pf.sh"
-        _app_check_unique_slot "$3" "other" 3 "1080"
+        app_check_unique_slot "$3" "other" 3 "1080"
     ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
 _assert_fails_msg "exact .pending slot msg" \
     "Duplicate APP_SLOT=4 in ${apps_run_d}/inflight.pending" \
@@ -444,7 +444,7 @@ _assert_fails_msg "exact .pending slot msg" \
         source "$1/lib/common.sh"
         source "$1/lib/config.sh"
         source "$1/lib/apps_pf.sh"
-        _app_check_unique_slot "$3" "other" 4 "3000"
+        app_check_unique_slot "$3" "other" 4 "3000"
     ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
 _assert_fails_msg "exact .pending port msg" \
     "Duplicate APP_LOCAL_PORTS=4040 in ${apps_run_d}/inflight.pending" \
@@ -453,7 +453,7 @@ _assert_fails_msg "exact .pending port msg" \
         source "$1/lib/common.sh"
         source "$1/lib/config.sh"
         source "$1/lib/apps_pf.sh"
-        _app_check_unique_slot "$3" "other" 3 "4040"
+        app_check_unique_slot "$3" "other" 3 "4040"
     ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
 
 # Malformed JSON falls back to per-file jq without skipping valid files.
@@ -465,7 +465,7 @@ _assert_fails_msg "malformed fallback preserves .json collision" \
         source "$1/lib/common.sh"
         source "$1/lib/config.sh"
         source "$1/lib/apps_pf.sh"
-        _app_check_unique_slot "$3" "other" 2 "3000"
+        app_check_unique_slot "$3" "other" 2 "3000"
     ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
 _assert_fails_msg "malformed fallback preserves .pending collision" \
     "Duplicate APP_LOCAL_PORTS=4040 in ${apps_run_d}/inflight.pending" \
@@ -474,14 +474,14 @@ _assert_fails_msg "malformed fallback preserves .pending collision" \
         source "$1/lib/common.sh"
         source "$1/lib/config.sh"
         source "$1/lib/apps_pf.sh"
-        _app_check_unique_slot "$3" "other" 3 "4040"
+        app_check_unique_slot "$3" "other" 3 "4040"
     ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
 bash -c '
     export GCM_APPS_RUN_DIR="$2"
     source "$1/lib/common.sh"
     source "$1/lib/config.sh"
     source "$1/lib/apps_pf.sh"
-    _app_check_unique_slot "$3" "fresh" 9 "9999"
+    app_check_unique_slot "$3" "fresh" 9 "9999"
 ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
 rm -f -- "${apps_run_d}/zz_broken.json" "${apps_run_d}/inflight.pending"
 

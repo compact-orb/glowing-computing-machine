@@ -62,7 +62,7 @@ wg_check_p2p_collision() {
             log_error "P2P_SUBNET ${p2p_subnet} overlaps main route ${dst}"
             return 1
         fi
-    done < <(_run_ip -4 route show table main 2>/dev/null || true)
+    done < <(run_ip -4 route show table main 2>/dev/null || true)
     return 0
 }
 
@@ -70,13 +70,13 @@ declare -gA _GCM_HOST_LINK_MTU=()
 declare -gA _GCM_OUTER_WAN_MTU_CACHE=()
 _GCM_HOST_LINK_MTU_LOADED=0
 
-_wg_host_links_snapshot() {
+wg_host_links_snapshot() {
     _GCM_HOST_LINK_MTU=()
     _GCM_OUTER_WAN_MTU_CACHE=()
     _GCM_HOST_LINK_MTU_LOADED=1
     local _hl_raw="" _hl_line _hl_name
     local _hl_mtu_re='[[:space:]]mtu[[:space:]]+([0-9]+)'
-    _hl_raw="$(_run_ip -o link show 2>/dev/null || true)"
+    _hl_raw="$(run_ip -o link show 2>/dev/null || true)"
     while IFS= read -r _hl_line; do
         [[ "${_hl_line}" == *": "* ]] || continue
         _hl_name="${_hl_line#*: }"
@@ -91,34 +91,34 @@ _wg_host_links_snapshot() {
     done <<<"${_hl_raw}"
 }
 
-_wg_host_links_clear() {
+wg_host_links_clear() {
     _GCM_HOST_LINK_MTU=()
     _GCM_OUTER_WAN_MTU_CACHE=()
     _GCM_HOST_LINK_MTU_LOADED=0
 }
 
-_ns_ip() {
+ns_ip() {
     local ns="${1:?missing netns}"
     shift
     log_debug "netns(${ns}): ip $*"
     nsenter --net="${GCM_NETNS_RUN_DIR:-/run/netns}/${ns}" -- ip "$@"
 }
 
-_run_wg() {
+run_wg() {
     log_debug "wg $*"
     wg "$@"
 }
 
-_wg_get_iface_mtu() {
+wg_get_iface_mtu() {
     local _gm_iface="$1"
     local _gm_ns="${2:-}"
     local _gm_out="${3:-}"
     local _gm_info="" _gm_mtu=""
     if [[ -n "${_gm_ns}" ]]; then
-        _gm_info="$(_ns_ip "${_gm_ns}" link show dev "${_gm_iface}" \
+        _gm_info="$(ns_ip "${_gm_ns}" link show dev "${_gm_iface}" \
             2>/dev/null || true)"
     else
-        _gm_info="$(_run_ip link show dev "${_gm_iface}" 2>/dev/null || true)"
+        _gm_info="$(run_ip link show dev "${_gm_iface}" 2>/dev/null || true)"
     fi
     if [[ "${_gm_info}" =~ [[:space:]]mtu[[:space:]]+([0-9]+) ]]; then
         _gm_mtu="${BASH_REMATCH[1]}"
@@ -130,17 +130,17 @@ _wg_get_iface_mtu() {
     fi
 }
 
-_wg_link_exists() {
+wg_link_exists() {
     local iface="${1:?missing iface}"
     local ns="${2:-}"
     if [[ -n "${ns}" ]]; then
-        _ns_ip "${ns}" link show dev "${iface}" >/dev/null 2>&1
+        ns_ip "${ns}" link show dev "${iface}" >/dev/null 2>&1
     else
-        _run_ip link show dev "${iface}" >/dev/null 2>&1
+        run_ip link show dev "${iface}" >/dev/null 2>&1
     fi
 }
 
-_wg_link_kind_mtu() {
+wg_link_kind_mtu() {
     local _lkm_iface="${1:?missing iface}"
     local _lkm_ns="${2:-}"
     local _lkm_kind_out="${3:-}"
@@ -148,12 +148,12 @@ _wg_link_kind_mtu() {
     local _lkm_raw="" _lkm_kind="" _lkm_mtu=""
     if [[ -n "${_lkm_ns}" ]]; then
         _lkm_raw="$(
-            _ns_ip "${_lkm_ns}" -j -d link show dev "${_lkm_iface}" \
+            ns_ip "${_lkm_ns}" -j -d link show dev "${_lkm_iface}" \
                 2>/dev/null || true
         )"
     else
         _lkm_raw="$(
-            _run_ip -j -d link show dev "${_lkm_iface}" 2>/dev/null || true
+            run_ip -j -d link show dev "${_lkm_iface}" 2>/dev/null || true
         )"
     fi
     if [[ -n "${_lkm_raw}" ]]; then
@@ -177,14 +177,14 @@ _wg_link_kind_mtu() {
     fi
 }
 
-_wg_link_kind() {
+wg_link_kind() {
     local _lk_kind=""
-    _wg_link_kind_mtu "${1:?missing iface}" "${2:-}" _lk_kind
+    wg_link_kind_mtu "${1:?missing iface}" "${2:-}" _lk_kind
     [[ -n "${_lk_kind}" ]] && printf '%s\n' "${_lk_kind}"
     return 0
 }
 
-_wg_tool_for_kind() {
+wg_tool_for_kind() {
     local kind="${1:-wireguard}"
     if [[ "${kind}" == "amneziawg" ]]; then
         printf 'awg\n'
@@ -193,26 +193,26 @@ _wg_tool_for_kind() {
     fi
 }
 
-_run_wg_kind() {
+run_wg_kind() {
     local kind="${1:?missing kind}"
     shift
     local tool
-    tool="$(_wg_tool_for_kind "${kind}")"
+    tool="$(wg_tool_for_kind "${kind}")"
     log_debug "${tool} $*"
     "${tool}" "$@"
 }
 
-_ns_wg_kind() {
+ns_wg_kind() {
     local ns="${1:?missing netns}"
     local kind="${2:?missing kind}"
     shift 2
     local tool
-    tool="$(_wg_tool_for_kind "${kind}")"
+    tool="$(wg_tool_for_kind "${kind}")"
     log_debug "netns(${ns}): ${tool} $*"
     nsenter --net="${GCM_NETNS_RUN_DIR:-/run/netns}/${ns}" -- "${tool}" "$@"
 }
 
-_awg_preflight() {
+awg_preflight() {
     command -v awg >/dev/null 2>&1 ||
         die "WS_PROTOCOL=amneziawg requires 'awg' (net-vpn/amneziawg-tools)."
     if [[ ! -d /sys/module/amneziawg ]]; then
@@ -221,8 +221,8 @@ _awg_preflight() {
     if [[ ! -d /sys/module/amneziawg ]]; then
         local probe
         printf -v probe 'awg_%x' "${BASHPID}"
-        if _run_ip link add "${probe}" type amneziawg 2>/dev/null; then
-            _run_ip link del "${probe}" 2>/dev/null || true
+        if run_ip link add "${probe}" type amneziawg 2>/dev/null; then
+            run_ip link del "${probe}" 2>/dev/null || true
         fi
     fi
     if [[ ! -d /sys/module/amneziawg ]]; then
@@ -239,7 +239,7 @@ _awg_emit_kv_if_set() {
     printf '%s = %s\n' "${key}" "${val}"
 }
 
-_awg_summary_json() {
+awg_summary_json() {
     local awg_json="${1:-}"
     if [[ -z "${awg_json}" || ! -r "${awg_json}" ]]; then
         printf 'null\n'
@@ -351,7 +351,7 @@ _awg_write_conf_file() {
     return "${_awc_rc}"
 }
 
-_apply_outer_wg_link() {
+apply_outer_wg_link() {
     local iface="${1:?missing iface}"
     local kind="${2:?missing kind}"
     local fwmark="${3:?missing fwmark}"
@@ -364,7 +364,7 @@ _apply_outer_wg_link() {
     local awg_json="${10:-}"
 
     if [[ "${kind}" == "wireguard" ]]; then
-        _run_wg set "${iface}" \
+        run_wg set "${iface}" \
             fwmark "${fwmark}" \
             private-key "${priv_key_file}" \
             peer "${peer_key}" \
@@ -389,7 +389,7 @@ _apply_outer_wg_link() {
     _awg_write_conf_file "${conf_f}" "${priv_key}" "${fwmark}" "${peer_key}" \
         "${psk_val}" "${ep_ip}" "${ep_port}" "${allowed_ips}" awg || rc=$?
     if ((rc == 0)); then
-        _run_wg_kind amneziawg setconf "${iface}" "${conf_f}" || rc=$?
+        run_wg_kind amneziawg setconf "${iface}" "${conf_f}" || rc=$?
     fi
     gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
     return "${rc}"
@@ -410,7 +410,7 @@ wg_compute_outer_mtu() {
         local _wco_route_line=""
         _wco_wan_mtu=1500
         IFS= read -r _wco_route_line < <(
-            _run_ip route get "${_wco_ep_ip}" mark "${_wco_mark}" \
+            run_ip route get "${_wco_ep_ip}" mark "${_wco_mark}" \
                 2>/dev/null || true
         ) || true
         local _wco_mtu_re='(^|[[:space:]])mtu[[:space:]]+([0-9]+)'
@@ -423,7 +423,7 @@ wg_compute_outer_mtu() {
                 [[ -n "${_GCM_HOST_LINK_MTU[${_wco_dev}]:-}" ]]; then
                 _wco_found="${_GCM_HOST_LINK_MTU[${_wco_dev}]}"
             else
-                _wg_get_iface_mtu "${_wco_dev}" "" _wco_found
+                wg_get_iface_mtu "${_wco_dev}" "" _wco_found
             fi
             [[ -n "${_wco_found}" ]] && _wco_wan_mtu="${_wco_found}"
         fi
@@ -448,14 +448,14 @@ wg_compute_outer_mtu() {
 wg_compute_direct_wan_mtu() {
     local route_line="" wan_mtu=1500
     IFS= read -r route_line < <(
-        _run_ip -4 route get 1.1.1.1 2>/dev/null || true
+        run_ip -4 route get 1.1.1.1 2>/dev/null || true
     ) || true
     local dev_re='[[:space:]]dev[[:space:]]+([^[:space:]]+)'
     if [[ "${route_line}" =~ (^|[[:space:]])mtu[[:space:]]+([0-9]+) ]]; then
         wan_mtu="${BASH_REMATCH[2]}"
     elif [[ "${route_line}" =~ ${dev_re} ]]; then
         local found_mtu=""
-        _wg_get_iface_mtu "${BASH_REMATCH[1]}" "" found_mtu
+        wg_get_iface_mtu "${BASH_REMATCH[1]}" "" found_mtu
         [[ -n "${found_mtu}" ]] && wan_mtu="${found_mtu}"
     fi
     local mtu=$((wan_mtu - _GCM_WG_OVERHEAD))
@@ -469,7 +469,7 @@ wg_compute_inner_mtu() {
     local outer_iface="${1:?missing outer iface}"
     local netns_name="${2:-}"
     local outer_mtu=""
-    _wg_get_iface_mtu "${outer_iface}" "${netns_name}" outer_mtu
+    wg_get_iface_mtu "${outer_iface}" "${netns_name}" outer_mtu
     outer_mtu="${outer_mtu:-1420}"
     local mtu=$((outer_mtu - _GCM_WG_OVERHEAD))
     printf '%d\n' "${mtu}"
@@ -525,8 +525,8 @@ wg_apply_peers() {
     local peers_json_file="${4:-}"
 
     local own_pub cur_peers_raw cur_count=0
-    own_pub="$(_run_wg pubkey <"${priv_key_file}")"
-    cur_peers_raw="$(_run_wg show "${iface}" peers 2>/dev/null || true)"
+    own_pub="$(run_wg pubkey <"${priv_key_file}")"
+    cur_peers_raw="$(run_wg show "${iface}" peers 2>/dev/null || true)"
     if [[ -n "${cur_peers_raw}" ]]; then
         local _p
         while IFS= read -r _p; do
@@ -542,9 +542,9 @@ wg_apply_peers() {
         peers_hash="$(openssl dgst -sha256 -r "${peers_json_file}")"
         peers_hash="${peers_hash%% *}"
     fi
-    fp="$(_gcm_fp_hash "${iface}" "${own_pub}" "${norm_port}" \
+    fp="$(gcm_fp_hash "${iface}" "${own_pub}" "${norm_port}" \
         "${P2P_SUBNET:-}" "${peers_hash}")"
-    if ((cur_count > 0)) && _gcm_fp_matches "wg_peers" "${fp}"; then
+    if ((cur_count > 0)) && gcm_fp_matches "wg_peers" "${fp}"; then
         log_debug "wg_peers fingerprint unchanged; skipping wg syncconf."
         return 0
     fi
@@ -578,26 +578,26 @@ wg_apply_peers() {
     fi
 
     if ((cur_count == 0 || target_has_peers == 0)); then
-        _run_wg setconf "${iface}" "${cfg_file}"
+        run_wg setconf "${iface}" "${cfg_file}"
     else
-        _run_wg syncconf "${iface}" "${cfg_file}"
+        run_wg syncconf "${iface}" "${cfg_file}"
     fi
-    _gcm_fp_write "wg_peers" "${fp}"
+    gcm_fp_write "wg_peers" "${fp}"
     gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
 }
 
-_wg_latest_handshakes() {
+wg_latest_handshakes() {
     local iface="$1"
     local netns_name="${2:-}"
     local kind="${3:-}"
     if [[ -z "${kind}" ]]; then
-        kind="$(_wg_link_kind "${iface}" "${netns_name}")"
+        kind="$(wg_link_kind "${iface}" "${netns_name}")"
     fi
     if [[ -n "${netns_name}" ]]; then
-        _ns_wg_kind "${netns_name}" "${kind:-wireguard}" \
+        ns_wg_kind "${netns_name}" "${kind:-wireguard}" \
             show "${iface}" latest-handshakes 2>/dev/null || true
     else
-        _run_wg_kind "${kind:-wireguard}" \
+        run_wg_kind "${kind:-wireguard}" \
             show "${iface}" latest-handshakes 2>/dev/null || true
     fi
 }
@@ -630,7 +630,7 @@ wg_has_stale_handshake() {
         if ((ts == 0 || now - ts >= stale_sec)); then
             return 0
         fi
-    done < <(_wg_latest_handshakes "${iface}" "${netns_name}" "${link_kind}")
+    done < <(wg_latest_handshakes "${iface}" "${netns_name}" "${link_kind}")
     return 1
 }
 
@@ -645,7 +645,7 @@ wg_wait_handshake() {
     local deadline=$((now_sec + wait_sec))
     while true; do
         if [[ -z "${link_kind}" ]]; then
-            link_kind="$(_wg_link_kind "${iface}" "${netns_name}")"
+            link_kind="$(wg_link_kind "${iface}" "${netns_name}")"
         fi
         local pub ts
         while IFS=$'\t' read -r pub ts; do
@@ -655,7 +655,7 @@ wg_wait_handshake() {
             if ((ts > 0)); then
                 return 0
             fi
-        done < <(_wg_latest_handshakes "${iface}" "${netns_name}" \
+        done < <(wg_latest_handshakes "${iface}" "${netns_name}" \
             "${link_kind:-wireguard}")
         _monotonic_sec now_sec
         if ((now_sec >= deadline)); then

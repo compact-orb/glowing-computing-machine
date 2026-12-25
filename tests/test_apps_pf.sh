@@ -143,11 +143,11 @@ P2P_DEVICE_ID=host-a
 P2P_ASSIGNED_IP=198.18.0.10
 EOF
 
-# === Test 1: _app_apply_ns_nft ===
+# === Test 1: app_apply_ns_nft ===
 # shellcheck disable=SC2034
 P2P_SUBNET="198.18.0.0/16"
 _reset_log
-_app_apply_ns_nft "ns_app_web" 1 "169.254.240.5" "8080,8443" "100.64.0.2"
+app_apply_ns_nft "ns_app_web" 1 "169.254.240.5" "8080,8443" "100.64.0.2"
 ns_nft_body="$(<"${nft_ns_batch}")"
 log_body="$(<"${call_log}")"
 _assert_contains "${log_body}" "nsenter ${netns_run}/ns_app_web nft -f -" \
@@ -164,23 +164,23 @@ _assert_contains "${ns_nft_body}" \
     'ip saddr 169.254.240.5 tcp dport { 8080,8443 } counter accept' \
     "apply_ns_nft allows local ports"
 
-_app_apply_ns_nft "ns_app_web" 0 "169.254.240.5" "" "100.64.0.2"
+app_apply_ns_nft "ns_app_web" 0 "169.254.240.5" "" "100.64.0.2"
 ns_nft_body="$(<"${nft_ns_batch}")"
 _assert_not_contains "${ns_nft_body}" "ip saddr 198.18.0.0/16" \
     "apply_ns_nft omits p2p rule when allow_p2p=0"
 _assert_not_contains "${ns_nft_body}" "tcp dport" \
     "apply_ns_nft omits port rule when ports_csv empty"
 
-# === Test 2: _app_sync_root_nft ===
+# === Test 2: app_sync_root_nft ===
 # Empty apps dir deletes existing table and clears fingerprint
 : >"${mock_state}/nft_apps_table"
-_gcm_fp_write "apps_nft" "old-fp"
+gcm_fp_write "apps_nft" "old-fp"
 _reset_log
-_app_sync_root_nft "${cfg_dir}"
+app_sync_root_nft "${cfg_dir}"
 log_body="$(<"${call_log}")"
 _assert_contains "${log_body}" "nft delete inet gcm_apps" \
     "sync_root_nft deletes table when no apps active"
-if [[ -e "$(_gcm_fp_path "apps_nft")" ]]; then
+if [[ -e "$(gcm_fp_path "apps_nft")" ]]; then
     printf 'FAIL: sync_root_nft did not clear apps_nft fp\n' >&2
     exit 1
 fi
@@ -197,7 +197,7 @@ cat >"${apps_dir}/web.json" <<'EOF'
 }
 EOF
 _reset_log
-_app_sync_root_nft "${cfg_dir}"
+app_sync_root_nft "${cfg_dir}"
 root_nft_body="$(<"${nft_root_batch}")"
 _assert_contains "${root_nft_body}" \
     'iifname "vp_1" oifname "wg-p2p" ip saddr 169.254.240.6' \
@@ -218,14 +218,14 @@ _assert_contains "${root_nft_body}" "masquerade" \
 
 # Second call with unchanged state skips nft -f -
 _reset_log
-_app_sync_root_nft "${cfg_dir}"
+app_sync_root_nft "${cfg_dir}"
 _assert_not_contains "$(<"${call_log}")" "nft -f -" \
     "sync_root_nft skips flush when fingerprint matches"
 rm -f "${apps_dir}/web.json"
 
 # === Test 3: _app_logout_impl ===
 logout_called=""
-_ws_logout_local_cleanup() {
+ws_logout_local_cleanup() {
     logout_called="$1|$2"
     printf -v "$3" '%s' "captured-tok"
 }
@@ -251,15 +251,15 @@ rc=0
 _assert_eq 1 "${rc}" "logout_impl blocks when netns exists"
 rm -f "${netns_run}/ns_app_box"
 
-# Succeeds and invokes _ws_logout_local_cleanup when inactive
+# Succeeds and invokes ws_logout_local_cleanup when inactive
 captured_box_tok=""
 _app_logout_impl "box" 1 captured_box_tok
 _assert_eq "${cfg_dir}/apps.d/box|1" "${logout_called}" \
-    "logout_impl calls _ws_logout_local_cleanup when inactive"
+    "logout_impl calls ws_logout_local_cleanup when inactive"
 _assert_eq "captured-tok" "${captured_box_tok}" \
     "logout_impl returns captured session token"
 
-# === Test 4: _app_up and _app_down ===
+# === Test 4: app_up and app_down ===
 app_dir="${cfg_dir}/apps.d/torrent"
 create_directory "${app_dir}"
 cat >"${cfg_dir}/apps.d/torrent.conf" <<'EOF'
@@ -306,7 +306,7 @@ EOF
 
 derive_hashed_ip() { printf '100.64.1.2/32\n'; }
 wg_compute_outer_mtu() { printf '1360\n'; }
-_apply_outer_wg_link() {
+apply_outer_wg_link() {
     printf 'apply_outer_wg_link %s\n' "$*" >>"${MOCK_CALL_LOG}"
 }
 MOCK_HS_FAIL=0
@@ -320,13 +320,13 @@ wg_wait_handshake() {
 
 # Dry-run path does not touch netns or state
 _reset_log
-GCM_DRY_RUN=1 _app_up "torrent"
+GCM_DRY_RUN=1 app_up "torrent"
 _assert_eq "" "$(<"${call_log}")" "app_up dry-run runs no commands"
 
-# Full _app_up lifecycle under temp GCM_NETNS_RUN_DIR / GCM_NETNS_ETC_DIR
+# Full app_up lifecycle under temp GCM_NETNS_RUN_DIR / GCM_NETNS_ETC_DIR
 : >"${mock_state}/has_wg_p2p"
 _reset_log
-_app_up "torrent"
+app_up "torrent"
 log_body="$(<"${call_log}")"
 _assert_contains "${log_body}" "ip netns add ns_app_torrent" \
     "app_up creates netns"
@@ -370,9 +370,9 @@ if [[ ! "${hs_age}" =~ ^[0-9]+$ ]] || ((hs_age < 40 || hs_age > 60)); then
     exit 1
 fi
 
-# === Test 6: _app_down cleans up state, resolv.conf, etc/netns, and nft ===
+# === Test 6: app_down cleans up state, resolv.conf, etc/netns, and nft ===
 _reset_log
-_app_down "torrent"
+app_down "torrent"
 log_body="$(<"${call_log}")"
 _assert_contains "${log_body}" "ip link del vp_2" "app_down deletes veth"
 _assert_contains "${log_body}" "ip netns del ns_app_torrent" \
@@ -388,13 +388,13 @@ fi
 _assert_eq "No active app namespaces." "$(_app_status)" \
     "app_status reports empty after app_down"
 
-# === Test 7: _app_up cleanup trap on handshake failure ===
+# === Test 7: app_up cleanup trap on handshake failure ===
 MOCK_HS_FAIL=1
 hs_err_f="${tmp_dir}/hs_err.txt"
 rc=0
 (
     gcm_init_traps
-    _app_up "torrent"
+    app_up "torrent"
 ) 2>"${hs_err_f}" &
 wait "$!" || rc=$?
 _assert_eq 1 "${rc}" "app_up fails on handshake timeout"
@@ -411,10 +411,10 @@ if [[ -e "${apps_dir}/torrent.pending" ||
     exit 1
 fi
 
-# === Test 7b: _app_restart_batch failure preserves active app state ===
+# === Test 7b: app_restart_batch failure preserves active app state ===
 MOCK_HS_FAIL=0
 MOCK_REMOVE_JSON_ON_HS=0
-_app_up "torrent"
+app_up "torrent"
 if [[ ! -e "${apps_dir}/torrent.json" ||
     ! -e "${mock_state}/link_vp_2" ||
     ! -e "${mock_state}/ws_pf_ns_app_torrent" ]]; then
@@ -424,7 +424,7 @@ fi
 
 MOCK_HS_FAIL=1
 _reset_log
-_app_restart_batch "torrent" 2>/dev/null
+app_restart_batch "torrent" 2>/dev/null
 log_body="$(<"${call_log}")"
 _assert_not_contains "${log_body}" "ip netns del ns_app_torrent" \
     "restart_fail preserves ns_app_torrent"
@@ -444,7 +444,7 @@ if [[ -e "${apps_dir}/torrent.pending" ||
 fi
 
 queued_restarts=()
-_app_reconcile_active queued_restarts
+app_reconcile_active queued_restarts
 _assert_eq "torrent" "${queued_restarts[*]:-}" \
     "reconcile_active queues torrent after failed restart"
 
@@ -452,7 +452,7 @@ _assert_eq "torrent" "${queued_restarts[*]:-}" \
 MOCK_HS_FAIL=1
 MOCK_REMOVE_JSON_ON_HS=1
 _reset_log
-_app_restart_batch "torrent" 2>/dev/null
+app_restart_batch "torrent" 2>/dev/null
 log_body="$(<"${call_log}")"
 _assert_contains "${log_body}" "ip link del vp_2" \
     "concurrent app down cleanup deletes vp_2"
@@ -517,20 +517,20 @@ _assert_eq 1 "${rc}" "gcm app login rejects leading-hyphen name"
 _assert_contains "${bad_name_err}" "starting and ending with [a-z0-9]." \
     "gcm app login invalid name mentions start/end [a-z0-9]"
 
-# === Test 9: _app_load_run_records batch + corrupted-file fallback ===
+# === Test 9: app_load_run_records batch + corrupted-file fallback ===
 lr_dir="${tmp_dir}/load-records"
 create_directory "${lr_dir}"
 printf '{"name":"alpha","ns":"ns_app_alpha"}\n' >"${lr_dir}/a.json"
 printf '{broken-json\n' >"${lr_dir}/b.json"
 printf '{"name":"gamma","ns":"ns_app_gamma"}\n' >"${lr_dir}/c.json"
 declare -a lr_out=()
-_app_load_run_records lr_out '[(.name // ""), (.ns // "")] | join("|")' \
+app_load_run_records lr_out '[(.name // ""), (.ns // "")] | join("|")' \
     "${lr_dir}/a.json" "${lr_dir}/c.json"
 _assert_eq "2" "${#lr_out[@]}" "load_run_records batch count"
 _assert_eq "alpha|ns_app_alpha" "${lr_out[0]}" "load_run_records batch[0]"
 _assert_eq "gamma|ns_app_gamma" "${lr_out[1]}" "load_run_records batch[1]"
 
-_app_load_run_records lr_out '[(.name // ""), (.ns // "")] | join("|")' \
+app_load_run_records lr_out '[(.name // ""), (.ns // "")] | join("|")' \
     "${lr_dir}/a.json" "${lr_dir}/b.json" "${lr_dir}/c.json"
 _assert_eq "2" "${#lr_out[@]}" "load_run_records fallback skips corrupt file"
 _assert_eq "alpha|ns_app_alpha" "${lr_out[0]}" "load_run_records fallback[0]"
@@ -564,11 +564,11 @@ if declare -F _app_json_escape >/dev/null 2>&1; then
 fi
 printf '{"name":"esc","ns":"ns_app_esc"}\n' >"${apps_dir}/esc.json"
 esc_status="$(
-    _wg_link_kind_mtu() {
+    wg_link_kind_mtu() {
         printf -v "$3" '%s' $'amnezia"wg\\\t1'
         printf -v "$4" '%s' "1350"
     }
-    _wg_latest_handshakes() { return 0; }
+    wg_latest_handshakes() { return 0; }
     _app_status
 )"
 _assert_eq $'amnezia"wg\\\t1' "$(jq -r '.kind' <<<"${esc_status}")" \
@@ -579,7 +579,7 @@ _assert_eq "null" "$(jq -r '.latest_handshake_age_sec' <<<"${esc_status}")" \
     "app_status sets null handshake age when absent"
 rm -f "${apps_dir}/esc.json"
 
-# === Test 12: apps_nft.sh isolation & _app_list_state_files ===
+# === Test 12: apps_nft.sh isolation & app_list_state_files ===
 bash -c '
     set -euo pipefail
     source "$1/lib/apps_nft.sh"
@@ -595,7 +595,7 @@ bash -c '
 printf '{"name":"z"}\n' >"${apps_dir}/z.json"
 printf '{"name":"a"}\n' >"${apps_dir}/a.json"
 listed_files=()
-_app_list_state_files listed_files
+app_list_state_files listed_files
 _assert_eq "2" "${#listed_files[@]}" "list_state_files count"
 _assert_eq "${apps_dir}/a.json" "${listed_files[0]}" "list_state_files[0]"
 _assert_eq "${apps_dir}/z.json" "${listed_files[1]}" "list_state_files[1]"
@@ -611,23 +611,23 @@ printf '{"name":"torrent","vp_if":"vp_2","ports":"9091","token":"tok-1"}\n' \
     >"${apps_dir}/torrent.pending"
 pend_err="${tmp_dir}/pend_col.err"
 rc=0
-(_app_check_unique_slot "${cfg_dir}" "torrent" 2 "9091") \
+(app_check_unique_slot "${cfg_dir}" "torrent" 2 "9091") \
     2>"${pend_err}" || rc=$?
 _assert_eq 1 "${rc}" "same-name .pending rejected without owner token"
 _assert_contains "$(<"${pend_err}")" \
     "App 'torrent' start already pending in ${apps_dir}/torrent.pending" \
     "same-name .pending error message"
 rc=0
-(_app_check_unique_slot "${cfg_dir}" "torrent" 2 "9091" "tok-other") \
+(app_check_unique_slot "${cfg_dir}" "torrent" 2 "9091" "tok-other") \
     2>"${pend_err}" || rc=$?
 _assert_eq 1 "${rc}" "same-name .pending rejected with mismatched token"
-_app_check_unique_slot "${cfg_dir}" "torrent" 2 "9091" "tok-1"
+app_check_unique_slot "${cfg_dir}" "torrent" 2 "9091" "tok-1"
 rm -f "${apps_dir}/torrent.pending"
 
-# === Test 14: concurrent _app_up vs _app_restart_one serialization ===
+# === Test 14: concurrent app_up vs _app_restart_one serialization ===
 MOCK_HS_FAIL=0
 MOCK_REMOVE_JSON_ON_HS=0
-_app_up "torrent"
+app_up "torrent"
 if [[ ! -e "${apps_dir}/torrent.json" ||
     ! -e "${netns_run}/ns_app_torrent" ||
     ! -e "${mock_state}/link_vp_2" ||
@@ -680,26 +680,26 @@ if flock --nonblock "${apps_dir}/torrent.lock" true; then
     die "Expected torrent.lock to be held during _app_restart_one"
 fi
 
-# Launch concurrent failing _app_up while _app_restart_one holds torrent.lock.
+# Launch concurrent failing app_up while _app_restart_one holds torrent.lock.
 (
     gcm_init_traps
     ws_provision_fetch_tunnel() {
         die "simulated api failure"
     }
-    _app_up "torrent"
+    app_up "torrent"
 ) >/dev/null 2>&1 &
 p_up_fail="$!"
 
 sleep 0.15
 if ! kill -0 "${p_up_fail}" 2>/dev/null; then
-    die "Expected _app_up to block on torrent.lock while restart is active"
+    die "Expected app_up to block on torrent.lock while restart is active"
 fi
 
 : >"${restart_release}"
 wait "${p_restart}"
 rc_up=0
 wait "${p_up_fail}" || rc_up=$?
-_assert_eq 1 "${rc_up}" "failing _app_up exits non-zero after restart finishes"
+_assert_eq 1 "${rc_up}" "failing app_up exits non-zero after restart finishes"
 if [[ -e "${net_overlap_flag}" ]]; then
     die "Concurrent workers entered _app_up_configure_net simultaneously"
 fi
@@ -707,13 +707,13 @@ if [[ ! -e "${apps_dir}/torrent.json" ||
     ! -e "${netns_run}/ns_app_torrent" ||
     ! -e "${mock_state}/link_vp_2" ||
     ! -e "${mock_state}/ws_pf_ns_app_torrent" ]]; then
-    die "Failing _app_up damaged healthy live namespace after restart"
+    die "Failing app_up damaged healthy live namespace after restart"
 fi
 if [[ -e "${apps_dir}/torrent.pending" ]]; then
     die "Unexpected torrent.pending left after serialized restart/up"
 fi
 
-# Reverse direction: _app_restart_one skips cleanly while _app_up holds lock.
+# Reverse direction: _app_restart_one skips cleanly while app_up holds lock.
 up_entered="${tmp_dir}/up_entered"
 up_release="${tmp_dir}/up_release"
 skip_log="${tmp_dir}/restart_skip.log"
@@ -728,7 +728,7 @@ rm -f "${up_entered}" "${up_release}" "${skip_log}"
         done
         return 0
     }
-    _app_up "torrent"
+    app_up "torrent"
 ) >/dev/null 2>&1 &
 p_up_hold="$!"
 
@@ -736,12 +736,12 @@ for ((_i = 0; _i < 100; _i++)); do
     [[ -e "${up_entered}" ]] && break
     sleep 0.05
 done
-[[ -e "${up_entered}" ]] || die "_app_up did not enter wg_wait_handshake"
+[[ -e "${up_entered}" ]] || die "app_up did not enter wg_wait_handshake"
 
 _app_restart_one "torrent" >"${skip_log}" 2>&1
 _assert_contains "$(<"${skip_log}")" \
     "App 'torrent' startup or restart already in progress; skipping." \
-    "_app_restart_one skips cleanly when _app_up holds per-app lock"
+    "_app_restart_one skips cleanly when app_up holds per-app lock"
 
 : >"${up_release}"
 wait "${p_up_hold}"
@@ -773,9 +773,9 @@ fi
 
 # Restore original _app_up_configure_net and stop torrent cleanly.
 eval "${_orig_cfg_net}"
-_app_down "torrent"
+app_down "torrent"
 
-# === Test 15: gcm app down during initial _app_up (is_restart=0) ===
+# === Test 15: gcm app down during initial app_up (is_restart=0) ===
 init_entered="${tmp_dir}/init_entered"
 init_release="${tmp_dir}/init_release"
 init_out="${tmp_dir}/init_up.out"
@@ -791,7 +791,7 @@ rm -f "${init_entered}" "${init_release}" "${init_out}"
         done
         return 0
     }
-    _app_up "torrent"
+    app_up "torrent"
 ) >"${init_out}" 2>&1 &
 p_init_up="$!"
 
@@ -799,10 +799,10 @@ for ((_i = 0; _i < 100; _i++)); do
     [[ -e "${init_entered}" ]] && break
     sleep 0.05
 done
-[[ -e "${init_entered}" ]] || die "initial _app_up did not enter handshake"
+[[ -e "${init_entered}" ]] || die "initial app_up did not enter handshake"
 
 if [[ ! -r "${apps_dir}/torrent.pending" ]]; then
-    die "Expected torrent.pending during initial _app_up"
+    die "Expected torrent.pending during initial app_up"
 fi
 _assert_eq "vp_2" "$(jq -r '.vp_if' "${apps_dir}/torrent.pending")" \
     "torrent.pending records vp_if"
@@ -813,7 +813,7 @@ if [[ -e "${apps_dir}/torrent.json" ]]; then
     die "torrent.json should not exist before commit"
 fi
 
-# Run gcm app down while initial _app_up is blocked in handshake.
+# Run gcm app down while initial app_up is blocked in handshake.
 _reset_log
 gcm_cmd_app down torrent >/dev/null
 down_log="$(<"${call_log}")"
@@ -830,20 +830,20 @@ if [[ -e "${apps_dir}/torrent.pending" ||
     die "pre-commit app down left pending, json, netns, or vp_2 behind"
 fi
 
-# Release handshake and verify in-flight _app_up aborts commit cleanly.
+# Release handshake and verify in-flight app_up aborts commit cleanly.
 : >"${init_release}"
 wait "${p_init_up}"
 _assert_contains "$(<"${init_out}")" \
     "App 'torrent' stopped during startup; cleaned up." \
-    "in-flight initial _app_up logs startup abort after app down"
+    "in-flight initial app_up logs startup abort after app down"
 if [[ -e "${apps_dir}/torrent.json" ||
     -e "${apps_dir}/torrent.pending" ||
     -e "${netns_run}/ns_app_torrent" ||
     -e "${mock_state}/link_vp_2" ]]; then
-    die "in-flight initial _app_up revived app or left artifacts after down"
+    die "in-flight initial app_up revived app or left artifacts after down"
 fi
 
-# === Test 16: concurrent _app_logout (default and -p) vs _app_up ===
+# === Test 16: concurrent app_logout (default and -p) vs app_up ===
 # test_init_sandbox sources lib/cli.sh in a function; re-declare global maps.
 # shellcheck disable=SC2034
 declare -gA _cli_opt_map=() _cli_short_map=() _cli_long_map=() _cli_desc_map=()
@@ -875,7 +875,7 @@ for lo_mode in "default" "purge"; do
             done
             _real_ws_provision_fetch_tunnel "$@"
         }
-        _app_up "torrent"
+        app_up "torrent"
     ) >/dev/null 2>&1 &
     p_up_race="$!"
 
@@ -884,38 +884,38 @@ for lo_mode in "default" "purge"; do
         sleep 0.05
     done
     [[ -e "${fetch_entered}" ]] ||
-        die "_app_up did not enter ws_provision_fetch_tunnel (${lo_mode})"
+        die "app_up did not enter ws_provision_fetch_tunnel (${lo_mode})"
 
     (
         gcm_init_traps
-        _ws_logout_revoke_remote() { return 0; }
+        ws_logout_revoke_remote() { return 0; }
         if [[ "${lo_mode}" == "purge" ]]; then
-            _app_logout "torrent" -p
+            app_logout "torrent" -p
         else
-            _app_logout "torrent"
+            app_logout "torrent"
         fi
     ) >"${lo_err}" 2>&1 &
     p_lo_race="$!"
 
     sleep 0.15
     if ! kill -0 "${p_lo_race}" 2>/dev/null; then
-        die "Expected _app_logout (${lo_mode}) to block on torrent.lock"
+        die "Expected app_logout (${lo_mode}) to block on torrent.lock"
     fi
 
     : >"${fetch_release}"
     wait "${p_up_race}"
     lo_rc=0
     wait "${p_lo_race}" || lo_rc=$?
-    _assert_eq 1 "${lo_rc}" "_app_logout (${lo_mode}) fails once app is active"
+    _assert_eq 1 "${lo_rc}" "app_logout (${lo_mode}) fails once app is active"
     _assert_contains "$(<"${lo_err}")" "App 'torrent' is still active;" \
-        "_app_logout (${lo_mode}) reports active app"
+        "app_logout (${lo_mode}) reports active app"
     [[ -r "${torrent_dir}/auth.env" && -r "${torrent_dir}/wg_inet.key" &&
         -r "${torrent_dir}/wg_inet.pub" && -r "${torrent_dir}/wg_inet.psk" ]] ||
-        die "_app_logout (${lo_mode}) removed credentials of active app"
-    _app_down "torrent"
+        die "app_logout (${lo_mode}) removed credentials of active app"
+    app_down "torrent"
 done
 
-# === Test 17: concurrent _app_login commit serialized with _app_up ===
+# === Test 17: concurrent app_login commit serialized with app_up ===
 login_fetch_in="${tmp_dir}/login_fetch_in"
 login_fetch_go="${tmp_dir}/login_fetch_go"
 login_staged="${tmp_dir}/login_staged"
@@ -936,7 +936,7 @@ printf '%s\n' "${saved_pub}" >"${torrent_dir}/wg_inet.pub"
         done
         _real_ws_provision_fetch_tunnel "$@"
     }
-    _app_up "torrent"
+    app_up "torrent"
 ) >/dev/null 2>&1 &
 p_up_login="$!"
 
@@ -945,7 +945,7 @@ for ((_i = 0; _i < 100; _i++)); do
     sleep 0.05
 done
 [[ -e "${login_fetch_in}" ]] ||
-    die "_app_up did not enter ws_provision_fetch_tunnel (login race)"
+    die "app_up did not enter ws_provision_fetch_tunnel (login race)"
 
 (
     gcm_init_traps
@@ -963,7 +963,7 @@ DEVICE_ID_INET=11111111-2222-3333-4444-555555555555
 EOF
         : >"${login_staged}"
     }
-    GCM_FORCE_STDIN=1 _app_login "torrent" -u alice <<<'secretpass'
+    GCM_FORCE_STDIN=1 app_login "torrent" -u alice <<<'secretpass'
 ) >/dev/null 2>&1 &
 p_login_race="$!"
 
@@ -971,20 +971,20 @@ for ((_i = 0; _i < 100; _i++)); do
     [[ -e "${login_staged}" ]] && break
     sleep 0.05
 done
-[[ -e "${login_staged}" ]] || die "_app_login did not reach commit stage"
+[[ -e "${login_staged}" ]] || die "app_login did not reach commit stage"
 sleep 0.15
 if ! kill -0 "${p_login_race}" 2>/dev/null; then
-    die "Expected _app_login commit to block on torrent.lock"
+    die "Expected app_login commit to block on torrent.lock"
 fi
 
 : >"${login_fetch_go}"
 wait "${p_up_login}"
 wait "${p_login_race}"
 _assert_eq "NEW-LOGIN-PSK-VALUE=" "$(<"${torrent_dir}/wg_inet.psk")" \
-    "_app_up did not clobber newly committed login wg_inet.psk"
+    "app_up did not clobber newly committed login wg_inet.psk"
 _assert_contains "$(<"${torrent_dir}/auth.env")" "new-login-hash" \
-    "_app_login committed updated auth.env after _app_up released lock"
-_app_down "torrent"
+    "app_login committed updated auth.env after app_up released lock"
+app_down "torrent"
 
 # === Test 18: _app_up_reserve credential drift & missing wg_inet.key ===
 printf '%s\n' "${saved_auth}" >"${torrent_dir}/auth.env"
@@ -1017,10 +1017,10 @@ for drift_case in "rm_auth" "chg_hash" "chg_pub"; do
                 ;;
             esac
         }
-        _app_up "torrent"
+        app_up "torrent"
     ) >"${drift_err}" 2>&1 &
     wait "$!" || drift_rc=$?
-    _assert_eq 1 "${drift_rc}" "credential drift (${drift_case}) aborts _app_up"
+    _assert_eq 1 "${drift_rc}" "credential drift (${drift_case}) aborts app_up"
     _assert_contains "$(<"${drift_err}")" \
         "credentials changed or removed during startup;" \
         "credential drift (${drift_case}) logs retry message"

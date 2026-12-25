@@ -22,17 +22,17 @@ fi
 
 _reconcile_delta_apps_locked() {
     local mode="$1" cfg_dir="$2" restart_list_var="${3:-}"
-    if declare -F _app_reconcile_active >/dev/null 2>&1; then
-        _app_reconcile_active "${restart_list_var}"
+    if declare -F app_reconcile_active >/dev/null 2>&1; then
+        app_reconcile_active "${restart_list_var}"
     fi
     if [[ "${mode}" == "full_tunnel" ]] &&
-        declare -F _app_sync_root_nft >/dev/null 2>&1; then
+        declare -F app_sync_root_nft >/dev/null 2>&1; then
         local apps_fp="" apps_run_dir=""
-        apps_fp="$(_gcm_fp_path apps_nft)"
+        apps_fp="$(gcm_fp_path apps_nft)"
         gcm_apps_run_dir_path apps_run_dir
         if compgen -G "${apps_run_dir}/*.json" >/dev/null ||
             [[ -e "${apps_fp}" ]]; then
-            _app_sync_root_nft "${cfg_dir}"
+            app_sync_root_nft "${cfg_dir}"
         fi
     fi
 }
@@ -47,16 +47,16 @@ _reconcile_delta_p2p_and_apps() {
     local peers_f="" p2p_reinit=0 p2p_ip_changed=0
     peers_f="$(find_peers_json || true)"
     config_load_p2p "${cfg_dir}"
-    _reconcile_delta_sync_wg_p2p "${mode}" "${cfg_dir}" "${state_dir}" \
+    reconcile_delta_sync_wg_p2p "${mode}" "${cfg_dir}" "${state_dir}" \
         "${peers_f}" "${p2p_sync_var}" "${force_ep}" p2p_reinit \
         p2p_ip_changed
     if ((p2p_reinit == 1)) ||
         { [[ "${mode}" == "full_tunnel" ]] && ((p2p_ip_changed == 1)) &&
             [[ -z "${ws_inet_v4}" ]]; }; then
         if [[ "${mode}" == "full_tunnel" ]]; then
-            _reconcile_init_impl "${p2p_sync_var}"
+            reconcile_init_impl "${p2p_sync_var}"
         else
-            _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}" \
+            reconcile_init_p2p_only "${cfg_dir}" "${state_dir}" \
                 "${p2p_sync_var}"
         fi
         return 0
@@ -73,9 +73,9 @@ _reconcile_delta_p2p_and_apps() {
         fi
         dns_apply "${GCM_IF_INET}" "${cur_dns}" "${has_v6}" "${peers_f}"
     fi
-    if declare -F _app_reconcile_active >/dev/null 2>&1 ||
+    if declare -F app_reconcile_active >/dev/null 2>&1 ||
         { [[ "${mode}" == "full_tunnel" ]] &&
-            declare -F _app_sync_root_nft >/dev/null 2>&1; }; then
+            declare -F app_sync_root_nft >/dev/null 2>&1; }; then
         local apps_lock=""
         gcm_apps_lock_path apps_lock
         with_flock "${apps_lock}" \
@@ -96,11 +96,11 @@ _reconcile_delta_direct_wan() {
     local cfg_dir="$1" state_dir="$2" restart_var="$3" sync_var="$4"
     local force_ep="$5"
     local -A prev_state=()
-    _reconcile_state_load prev_state "${state_dir}" || true
+    reconcile_state_load prev_state "${state_dir}" || true
     if [[ "${prev_state[p2p_mode]:-}" != "direct_wan" ]] ||
-        _wg_link_exists "${GCM_IF_INET}" ||
-        _wg_link_exists "${GCM_IF_WSP2P}" "${GCM_P2P_NS}"; then
-        _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}" "${sync_var}"
+        wg_link_exists "${GCM_IF_INET}" ||
+        wg_link_exists "${GCM_IF_WSP2P}" "${GCM_P2P_NS}"; then
+        reconcile_init_p2p_only "${cfg_dir}" "${state_dir}" "${sync_var}"
         return 0
     fi
     _reconcile_delta_p2p_and_apps "direct_wan" "${cfg_dir}" "${state_dir}" \
@@ -111,17 +111,17 @@ _reconcile_delta_ws_p2p_only() {
     local cfg_dir="$1" state_dir="$2" want_proto="$3" want_hash="$4"
     local restart_var="$5" sync_var="$6" force_ep="$7"
     local -A prev_state=()
-    _reconcile_state_load prev_state "${state_dir}" || true
+    reconcile_state_load prev_state "${state_dir}" || true
     local wsp2p_kind=""
-    wsp2p_kind="$(_wg_link_kind "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
+    wsp2p_kind="$(wg_link_kind "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
     if _reconcile_protocol_drifted "${wsp2p_kind}" "${want_proto}" \
         "${prev_state[config_hash]:-}" "${want_hash}" ||
         wg_has_stale_handshake "${HANDSHAKE_STALE_SEC}" \
             "${GCM_IF_WSP2P}" "${GCM_P2P_NS}" "" "${wsp2p_kind}"; then
-        _reconcile_init_p2p_only "${cfg_dir}" "${state_dir}" "${sync_var}"
+        reconcile_init_p2p_only "${cfg_dir}" "${state_dir}" "${sync_var}"
         return 0
     fi
-    _refresh_ws_p2p_mtu "" "${prev_state[ws_p2p_endpoint_ip]:-}" \
+    refresh_ws_p2p_mtu "" "${prev_state[ws_p2p_endpoint_ip]:-}" \
         "${prev_state[ws_p2p_awg_s4]:-0}"
     _reconcile_delta_p2p_and_apps "ws_p2p_only" "${cfg_dir}" "${state_dir}" \
         "${restart_var}" "${sync_var}" "${force_ep}"
@@ -131,19 +131,19 @@ _reconcile_delta_full_tunnel() {
     local cfg_dir="$1" state_dir="$2" want_proto="$3" want_hash="$4"
     local restart_var="$5" sync_var="$6" force_ep="$7"
 
-    if ! _wg_link_exists "${GCM_IF_INET}"; then
-        _reconcile_init_impl "${sync_var}"
+    if ! wg_link_exists "${GCM_IF_INET}"; then
+        reconcile_init_impl "${sync_var}"
         return 0
     fi
 
     local -A prev_state=()
     local has_prev=0 inet_kind="" wsp2p_kind=""
-    _reconcile_state_load prev_state "${state_dir}" && has_prev=1 || true
-    inet_kind="$(_wg_link_kind "${GCM_IF_INET}")"
+    reconcile_state_load prev_state "${state_dir}" && has_prev=1 || true
+    inet_kind="$(wg_link_kind "${GCM_IF_INET}")"
     if _reconcile_protocol_drifted "${inet_kind}" "${want_proto}" \
         "${prev_state[config_hash]:-}" "${want_hash}"; then
         log_info "Protocol/AWG config changed; re-initializing tunnels."
-        _reconcile_init_impl "${sync_var}"
+        reconcile_init_impl "${sync_var}"
         return 0
     fi
 
@@ -153,7 +153,7 @@ _reconcile_delta_full_tunnel() {
         stale_inet=1
     fi
     if ((WS_P2P_ENABLED == 1)); then
-        wsp2p_kind="$(_wg_link_kind "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
+        wsp2p_kind="$(wg_link_kind "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
         if [[ -z "${wsp2p_kind}" || "${wsp2p_kind}" != "${want_proto}" ]] ||
             wg_has_stale_handshake "${HANDSHAKE_STALE_SEC}" \
                 "${GCM_IF_WSP2P}" "${GCM_P2P_NS}" "" "${wsp2p_kind}"; then
@@ -164,12 +164,12 @@ _reconcile_delta_full_tunnel() {
     if ((stale_p2p == 1)); then
         log_warn "ws-p2p missing, wrong kind, or stale;" \
             "re-initializing tunnels."
-        _reconcile_init_impl "${sync_var}"
+        reconcile_init_impl "${sync_var}"
         return 0
     elif ((stale_inet == 1)); then
         log_warn "ws-inet handshake age exceeded ${HANDSHAKE_STALE_SEC}s;" \
             "recovering ws-inet."
-        _reconcile_inet_only_impl "${sync_var}"
+        reconcile_inet_only_impl "${sync_var}"
         return 0
     fi
 
@@ -183,17 +183,17 @@ _reconcile_delta_full_tunnel() {
             if [[ -n "${prev_v6}" ]] && ((wan_mtu_inet < _GCM_MIN_MTU)); then
                 log_warn "ws-inet MTU ${wan_mtu_inet} < ${_GCM_MIN_MTU};" \
                     "re-initializing ws-inet without IPv6."
-                _reconcile_inet_only_impl "${sync_var}"
+                reconcile_inet_only_impl "${sync_var}"
                 return 0
             fi
-            _wg_get_iface_mtu "${GCM_IF_INET}" "" cur_mtu_inet
+            wg_get_iface_mtu "${GCM_IF_INET}" "" cur_mtu_inet
             if [[ -n "${cur_mtu_inet}" &&
                 "${cur_mtu_inet}" != "${wan_mtu_inet}" ]]; then
-                _run_ip link set "${GCM_IF_INET}" mtu "${wan_mtu_inet}"
+                run_ip link set "${GCM_IF_INET}" mtu "${wan_mtu_inet}"
             fi
         fi
         if ((WS_P2P_ENABLED == 1)); then
-            _refresh_ws_p2p_mtu "" "${prev_state[ws_p2p_endpoint_ip]:-}" \
+            refresh_ws_p2p_mtu "" "${prev_state[ws_p2p_endpoint_ip]:-}" \
                 "${prev_state[ws_p2p_awg_s4]:-0}"
         fi
     fi
@@ -205,7 +205,7 @@ _reconcile_delta_full_tunnel() {
         "${prev_state[ws_inet_ipv4]:-}" "${prev_v6}"
 }
 
-_reconcile_delta_impl() {
+reconcile_delta_impl() {
     local restart_list_var="${1:-}" p2p_sync_var="${2:-}"
     local cfg_dir="${GCM_CONFIG_DIR}" state_dir="${GCM_STATE_DIR}"
 

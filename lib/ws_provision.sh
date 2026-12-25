@@ -58,7 +58,7 @@ ws_provision_fetch_tunnel() {
     local _wpf_need_awg=0 _wpf_awg_st="" _wpf_awg_pre="" _wpf_awg_meta=""
     if [[ "${_wpf_proto}" == "amneziawg" &&
         (-z "${_wpf_awg_path}" || ! -r "${_wpf_awg_path}") ]]; then
-        _awg_preflight
+        awg_preflight
         _wpf_need_awg=1
         [[ -n "${_wpf_awg_path}" ]] ||
             _wpf_awg_path="${_wpf_tmp_dir}/next_awg.json"
@@ -295,7 +295,7 @@ ws_provision_parse_tunnel() {
     )
 }
 
-_configure_ws_inet_dev() {
+configure_ws_inet_dev() {
     local _cwi_out_name="${1:?missing out assoc var}"
     local -n _cwi_out="${_cwi_out_name}"
     local _cwi_cfg="$2"
@@ -319,37 +319,37 @@ _configure_ws_inet_dev() {
         sysctl -w net.ipv4.conf.all.src_valid_mark=1 >/dev/null 2>&1 || true
     fi
 
-    if _wg_link_exists "${GCM_IF_INET}"; then
+    if wg_link_exists "${GCM_IF_INET}"; then
         local _cwi_cur_kind
-        _cwi_cur_kind="$(_wg_link_kind "${GCM_IF_INET}")"
+        _cwi_cur_kind="$(wg_link_kind "${GCM_IF_INET}")"
         if [[ "${_cwi_cur_kind}" != "${_cwi_proto}" ]]; then
-            _run_ip link del "${GCM_IF_INET}"
-            _run_ip link add "${GCM_IF_INET}" type "${_cwi_proto}"
+            run_ip link del "${GCM_IF_INET}"
+            run_ip link add "${GCM_IF_INET}" type "${_cwi_proto}"
         elif [[ "${_cwi_proto}" == "wireguard" ]]; then
             local _cwi_old_peer
             while IFS= read -r _cwi_old_peer; do
                 [[ -n "${_cwi_old_peer}" &&
                     "${_cwi_old_peer}" != "${_cwi_out[peer_key]}" ]] &&
-                    _run_wg set "${GCM_IF_INET}" peer "${_cwi_old_peer}" \
+                    run_wg set "${GCM_IF_INET}" peer "${_cwi_old_peer}" \
                         remove || true
-            done < <(_run_wg show "${GCM_IF_INET}" peers 2>/dev/null || true)
+            done < <(run_wg show "${GCM_IF_INET}" peers 2>/dev/null || true)
         fi
     else
-        _run_ip link add "${GCM_IF_INET}" type "${_cwi_proto}"
+        run_ip link add "${GCM_IF_INET}" type "${_cwi_proto}"
     fi
-    _apply_outer_wg_link "${GCM_IF_INET}" "${_cwi_proto}" "${MARK_INET}" \
+    apply_outer_wg_link "${GCM_IF_INET}" "${_cwi_proto}" "${MARK_INET}" \
         "${_cwi_cfg}/wg_inet.key" "${_cwi_psk_file}" "${_cwi_out[peer_key]}" \
         "${_cwi_out[ep_ip]}" "${_cwi_out[ep_port]}" \
         "${_cwi_out[allowed_ips]}" "${_cwi_awg}"
 
-    _run_ip -4 addr flush dev "${GCM_IF_INET}" 2>/dev/null || true
-    _run_ip -6 addr flush dev "${GCM_IF_INET}" scope global \
+    run_ip -4 addr flush dev "${GCM_IF_INET}" 2>/dev/null || true
+    run_ip -6 addr flush dev "${GCM_IF_INET}" scope global \
         2>/dev/null || true
-    _run_ip -4 addr add "${_cwi_out[ip_v4]}" dev "${GCM_IF_INET}"
+    run_ip -4 addr add "${_cwi_out[ip_v4]}" dev "${GCM_IF_INET}"
     if [[ -n "${_cwi_out[ip_v6]}" ]]; then
-        _run_ip -6 addr add "${_cwi_out[ip_v6]}" dev "${GCM_IF_INET}"
+        run_ip -6 addr add "${_cwi_out[ip_v6]}" dev "${GCM_IF_INET}"
     fi
-    _run_ip link set "${GCM_IF_INET}" mtu "${_cwi_out[outer_mtu]}" up
+    run_ip link set "${GCM_IF_INET}" mtu "${_cwi_out[outer_mtu]}" up
 }
 
 _configure_ws_p2p_dev() {
@@ -375,24 +375,24 @@ _configure_ws_p2p_dev() {
     create_directory /run/netns
     if ! nsenter --net="/run/netns/${GCM_P2P_NS}" -- true 2>/dev/null; then
         force_remove "/run/netns/${GCM_P2P_NS}"
-        _run_ip netns add "${GCM_P2P_NS}"
+        run_ip netns add "${GCM_P2P_NS}"
     fi
-    _ns_ip "${GCM_P2P_NS}" link set lo up
+    ns_ip "${GCM_P2P_NS}" link set lo up
 
-    _ns_ip "${GCM_P2P_NS}" link del "${GCM_IF_WSP2P}" 2>/dev/null || true
-    _run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
-    _run_ip link add "${GCM_IF_WSP2P}" type "${_cwp_proto}"
-    _apply_outer_wg_link "${GCM_IF_WSP2P}" "${_cwp_proto}" "${MARK_P2P}" \
+    ns_ip "${GCM_P2P_NS}" link del "${GCM_IF_WSP2P}" 2>/dev/null || true
+    run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
+    run_ip link add "${GCM_IF_WSP2P}" type "${_cwp_proto}"
+    apply_outer_wg_link "${GCM_IF_WSP2P}" "${_cwp_proto}" "${MARK_P2P}" \
         "${_cwp_cfg}/wg_inet.key" "${_cwp_psk_file}" "${_cwp_out[peer_key]}" \
         "${_cwp_out[ep_ip]}" "${_cwp_out[ep_port]}" "0.0.0.0/0" "${_cwp_awg}"
-    _run_ip link set "${GCM_IF_WSP2P}" netns "${GCM_P2P_NS}"
-    _ns_ip "${GCM_P2P_NS}" addr add "${_cwp_out[ip_v4]}" dev "${GCM_IF_WSP2P}"
-    _ns_ip "${GCM_P2P_NS}" link set "${GCM_IF_WSP2P}" \
+    run_ip link set "${GCM_IF_WSP2P}" netns "${GCM_P2P_NS}"
+    ns_ip "${GCM_P2P_NS}" addr add "${_cwp_out[ip_v4]}" dev "${GCM_IF_WSP2P}"
+    ns_ip "${GCM_P2P_NS}" link set "${GCM_IF_WSP2P}" \
         mtu "${_cwp_out[outer_mtu]}" up
-    _ns_ip "${GCM_P2P_NS}" route replace default dev "${GCM_IF_WSP2P}"
+    ns_ip "${GCM_P2P_NS}" route replace default dev "${GCM_IF_WSP2P}"
 }
 
-_init_ws_p2p_transport() {
+init_ws_p2p_transport() {
     local _iwp_out_name="${1:?missing out assoc var}"
     local -n _iwp_out="${_iwp_out_name}"
     local _iwp_cfg_dir="$2"

@@ -92,8 +92,8 @@ assert_unset() {
         "p2p_api.sh must not source reconciler.sh"
     _assert_eq "" "${_GCM_RECONCILE_STATE_LOADED:-}" \
         "p2p_api.sh must not source reconcile_state.sh"
-    for fn in _p2p_is_valid_unicast_ipv4 p2p_ensure_direct_port \
-        _p2p_post_json p2p_publish_endpoint; do
+    for fn in p2p_is_valid_unicast_ipv4 p2p_ensure_direct_port \
+        p2p_post_json p2p_publish_endpoint; do
         if ! declare -F "${fn}" >/dev/null 2>&1; then
             printf 'FAIL: p2p_api.sh must define %s\n' "${fn}" >&2
             exit 1
@@ -114,7 +114,7 @@ assert_unset() {
     _assert_eq "" "${_GCM_RECONCILE_STATE_LOADED:-}" \
         "p2p_endpoint.sh must not source reconcile_state.sh"
     for fn in _p2p_sync_endpoint p2p_ensure_direct_port \
-        _p2p_is_valid_unicast_ipv4 p2p_publish_endpoint; do
+        p2p_is_valid_unicast_ipv4 p2p_publish_endpoint; do
         if ! declare -F "${fn}" >/dev/null 2>&1; then
             printf 'FAIL: p2p_endpoint.sh must define %s\n' "${fn}" >&2
             exit 1
@@ -151,8 +151,8 @@ assert_unset() {
         "reconcile_state.sh loaded"
     _assert_eq "" "${_GCM_RECONCILER_LOADED:-}" \
         "reconcile_state.sh must not source reconciler.sh"
-    if ! declare -F _reconcile_state_load >/dev/null 2>&1; then
-        printf 'FAIL: reconcile_state.sh must define _reconcile_state_load\n' \
+    if ! declare -F reconcile_state_load >/dev/null 2>&1; then
+        printf 'FAIL: reconcile_state.sh must define reconcile_state_load\n' \
             >&2
         exit 1
     fi
@@ -175,7 +175,7 @@ assert_unset() {
 
     # Mock outer MTU calculation to test deterministic values and AWG S4.
     _mock_wan_mtu=1500
-    _run_ip() {
+    run_ip() {
         if [[ "$1" == "route" && "$2" == "get" ]]; then
             printf '198.51.100.10 dev eth0 mtu %s\n' "${_mock_wan_mtu}"
             return 0
@@ -375,7 +375,7 @@ EOF
     gcm_mktemp_dir tmp_dir
     call_log="${tmp_dir}/calls.log"
 
-    _awg_preflight() { printf 'awg_preflight\n' >>"${call_log}"; }
+    awg_preflight() { printf 'awg_preflight\n' >>"${call_log}"; }
     ws_prefetch_tunnel_api() {
         printf 'prefetch|%s|%s|%s\n' "$2" "$5" "${9:-}" >>"${call_log}"
         create_directory "$2"
@@ -419,7 +419,7 @@ EOF
     _assert_eq "${tmp_dir}/next_awg.json" "${req1[awg_json]}" \
         "fresh awg_json path"
     _assert_eq "1" "$(grep -c '^awg_preflight$' "${call_log}")" \
-        "fresh calls _awg_preflight"
+        "fresh calls awg_preflight"
     _assert_eq "1" \
         "$(grep -c "^prefetch|${tmp_dir}/inv1|${tmp_dir}/init1.json|99999$" \
             "${call_log}")" "fresh calls ws_prefetch_tunnel_api with extra pid"
@@ -452,7 +452,7 @@ EOF
     )
     ws_provision_fetch_tunnel req2
     _assert_eq "0" "$(grep -c '^awg_preflight$' "${call_log}")" \
-        "reuse skips _awg_preflight when awg_json readable"
+        "reuse skips awg_preflight when awg_json readable"
     _assert_eq "0" "$(grep -c '^prefetch|' "${call_log}")" \
         "reuse skips ws_prefetch_tunnel_api"
     _assert_eq "0" "$(grep -c '^wg_init|' "${call_log}")" \
@@ -487,7 +487,7 @@ EOF
 
     ops_log="${tmp_dir}/ops.log"
     wg_p2p_live_ips="198.19.240.2/32"
-    _run_ip() {
+    run_ip() {
         local IFS=' '
         if [[ "${1:-}" == "-o" && "${2:-}" == "-4" && "${3:-}" == "addr" &&
             "${4:-}" == "show" && "${5:-}" == "dev" &&
@@ -507,34 +507,34 @@ EOF
         return 0
     }
 
-    # 4a) _reconcile_check_p2p_collision: non-overlapping passes, no link del.
+    # 4a) reconcile_check_p2p_collision: non-overlapping passes, no link del.
     : >"${ops_log}"
-    _reconcile_check_p2p_collision "198.19.240.0/24" "100.64.0.0/16"
+    reconcile_check_p2p_collision "198.19.240.0/24" "100.64.0.0/16"
     _assert_eq "0" "$(grep -c 'ip|link del wg-p2p' "${ops_log}")" \
         "no collision does not delete wg-p2p"
 
-    # 4b) _reconcile_check_p2p_collision: overlapping deletes wg-p2p.
+    # 4b) reconcile_check_p2p_collision: overlapping deletes wg-p2p.
     : >"${ops_log}"
     rc=0
-    _reconcile_check_p2p_collision "198.19.240.0/24" "198.19.0.0/16" \
+    reconcile_check_p2p_collision "198.19.240.0/24" "198.19.0.0/16" \
         2>/dev/null || rc=$?
     _assert_eq "1" "${rc}" "collision returns 1"
     _assert_eq "1" "$(grep -c '^ip|link del wg-p2p$' "${ops_log}")" \
         "collision deletes wg-p2p fail-closed"
 
-    # 4c) _reconcile_delta_sync_wg_p2p: missing wg-p2p sets reinit=1.
+    # 4c) reconcile_delta_sync_wg_p2p: missing wg-p2p sets reinit=1.
     export P2P_ASSIGNED_IP="198.19.240.2"
-    _wg_link_exists() { return 1; }
+    wg_link_exists() { return 1; }
     reinit_flag=0
     declare -a sync_q=()
-    _reconcile_delta_sync_wg_p2p "direct_wan" "${cfg_dir}" "${state_dir}" \
+    reconcile_delta_sync_wg_p2p "direct_wan" "${cfg_dir}" "${state_dir}" \
         "${peers_f}" sync_q 0 reinit_flag
     _assert_eq "1" "${reinit_flag}" "missing wg-p2p sets reinit=1"
     _assert_eq "0" "${#sync_q[@]}" "missing wg-p2p does not queue sync"
 
-    # 4d) _reconcile_delta_sync_wg_p2p across all three modes when link up
+    # 4d) reconcile_delta_sync_wg_p2p across all three modes when link up
     #     and live IPv4 matches P2P_ASSIGNED_IP/32 (zero addr/route mutations).
-    _wg_link_exists() { return 0; }
+    wg_link_exists() { return 0; }
     p2p_ensure_direct_port() { printf '51999\n'; }
     wg_compute_direct_wan_mtu() { printf '1380\n'; }
     wg_compute_inner_mtu() {
@@ -545,7 +545,7 @@ EOF
             printf '1340\n'
         fi
     }
-    _wg_get_iface_mtu() { printf -v "$3" '%s' "1400"; }
+    wg_get_iface_mtu() { printf -v "$3" '%s' "1400"; }
     wg_apply_peers() {
         printf 'apply_peers|%s|%s\n' "$1" "$3" >>"${ops_log}"
     }
@@ -555,7 +555,7 @@ EOF
     : >"${ops_log}"
     sync_q=()
     ip_changed=0
-    _reconcile_delta_sync_wg_p2p "direct_wan" "${cfg_dir}" "${state_dir}" \
+    reconcile_delta_sync_wg_p2p "direct_wan" "${cfg_dir}" "${state_dir}" \
         "${peers_f}" sync_q 1 reinit_flag ip_changed
     _assert_eq "0" "${reinit_flag}" "direct_wan reinit=0"
     _assert_eq "0" "${ip_changed}" "direct_wan unchanged IP ip_changed=0"
@@ -576,7 +576,7 @@ EOF
     : >"${ops_log}"
     sync_q=()
     ip_changed=0
-    _reconcile_delta_sync_wg_p2p "ws_p2p_only" "${cfg_dir}" "${state_dir}" \
+    reconcile_delta_sync_wg_p2p "ws_p2p_only" "${cfg_dir}" "${state_dir}" \
         "${peers_f}" sync_q 0 reinit_flag ip_changed
     _assert_eq "0" "${reinit_flag}" "ws_p2p_only reinit=0"
     _assert_eq "0" "${ip_changed}" "ws_p2p_only unchanged IP ip_changed=0"
@@ -600,7 +600,7 @@ EOF
     : >"${ops_log}"
     sync_q=()
     ip_changed=0
-    _reconcile_delta_sync_wg_p2p "full_tunnel" "${cfg_dir}" "${state_dir}" \
+    reconcile_delta_sync_wg_p2p "full_tunnel" "${cfg_dir}" "${state_dir}" \
         "${peers_f}" sync_q 0 reinit_flag ip_changed
     _assert_eq "0" "${reinit_flag}" "full_tunnel reinit=0"
     _assert_eq "0" "${ip_changed}" "full_tunnel unchanged IP ip_changed=0"
@@ -626,7 +626,7 @@ EOF
         : >"${ops_log}"
         sync_q=()
         ip_changed=0
-        _reconcile_delta_sync_wg_p2p "${mode}" "${cfg_dir}" "${state_dir}" \
+        reconcile_delta_sync_wg_p2p "${mode}" "${cfg_dir}" "${state_dir}" \
             "${peers_f}" sync_q 0 reinit_flag ip_changed
         _assert_eq "0" "${reinit_flag}" "${mode} IP drift reinit=0"
         _assert_eq "1" "${ip_changed}" "${mode} IP drift sets ip_changed=1"
@@ -648,14 +648,14 @@ EOF
     : >"${ops_log}"
     sync_q=()
     ip_changed=0
-    _reconcile_delta_sync_wg_p2p "full_tunnel" "${cfg_dir}" "${state_dir}" \
+    reconcile_delta_sync_wg_p2p "full_tunnel" "${cfg_dir}" "${state_dir}" \
         "${peers_f}" sync_q 0 reinit_flag ip_changed
     _assert_eq "1" "${ip_changed}" "multi-IP drift sets ip_changed=1"
     _assert_eq "1" "$(grep -c '^ip|-4 addr flush dev wg-p2p$' "${ops_log}")" \
         "multi-IP drift flushes wg-p2p"
 
     # 4f) _reconcile_delta_p2p_and_apps full_tunnel: fw_sync_wg_raw_pre when
-    #     ws_inet_v4 is present, and _reconcile_init_impl fallback when missing
+    #     ws_inet_v4 is present, and reconcile_init_impl fallback when missing
     #     on IP drift (preserving ws-inet anti-spoofing rules).
     printf 'P2P_ASSIGNED_IP=198.19.240.25\n' >"${cfg_dir}/p2p.env"
     find_peers_json() { printf '%s\n' "${peers_f}"; }
@@ -663,7 +663,7 @@ EOF
     fw_sync_wg_raw_pre() {
         printf 'wg_raw_pre|%s|%s|%s\n' "$1" "$2" "$3" >>"${ops_log}"
     }
-    _reconcile_init_impl() {
+    reconcile_init_impl() {
         printf 'init_impl|%s\n' "${1:-}" >>"${ops_log}"
     }
 
@@ -681,14 +681,14 @@ EOF
     _assert_eq "1" "${sync_q[3]}" \
         "full_tunnel IP drift forces deferred p2p endpoint sync"
 
-    # Missing ws_inet_v4 + IP drift -> falls back to _reconcile_init_impl.
+    # Missing ws_inet_v4 + IP drift -> falls back to reconcile_init_impl.
     wg_p2p_live_ips="198.19.240.10/32"
     : >"${ops_log}"
     sync_q=()
     _reconcile_delta_p2p_and_apps "full_tunnel" "${cfg_dir}" "${state_dir}" \
         "" sync_q 0 0 "10.255.255.1" "" ""
     _assert_eq "1" "$(grep -c '^init_impl|sync_q$' "${ops_log}")" \
-        "missing ws_inet_v4 on IP drift falls back to _reconcile_init_impl"
+        "missing ws_inet_v4 on IP drift falls back to reconcile_init_impl"
     _assert_eq "0" "$(grep -c '^wg_raw_pre|' "${ops_log}")" \
         "missing ws_inet_v4 on IP drift skips fw_sync_wg_raw_pre"
 
@@ -725,7 +725,7 @@ EOF
     nft_log="${tmp_dir}/nft.log"
     nft_body="${tmp_dir}/nft.body"
     nft_table_present=1
-    _run_nft() {
+    run_nft() {
         if [[ "${1:-}" == "list" && "${2:-}" == "table" ]]; then
             ((nft_table_present == 1))
             return $?
@@ -859,13 +859,13 @@ EOF
     _assert_eq "1" "$(grep -cFx "start gcm-sync.service" "${sc_log}")" \
         "gcm_cmd_connect still starts gcm-sync.service after warning"
 
-    # 8b) _reconcile_delta_impl warns when gcm-tunnel.service fails to queue
+    # 8b) reconcile_delta_impl warns when gcm-tunnel.service fails to queue
     # on failed state, preserves systemctl stderr, returns 0, and skips init.
     export GCM_STATE_DIR="${state_dir}"
     _reconcile_delta_full_tunnel() {
         printf 'dispatch_full_tunnel\n' >>"${sc_log}"
     }
-    _reconcile_init_impl() {
+    reconcile_init_impl() {
         printf 'init_called\n' >>"${sc_log}"
     }
     systemctl() {
@@ -884,10 +884,10 @@ EOF
 
     : >"${sc_log}"
     rc=0
-    INVOCATION_ID="test-inv" _reconcile_delta_impl "reinit" "sync" \
+    INVOCATION_ID="test-inv" reconcile_delta_impl "reinit" "sync" \
         >/dev/null 2>"${err_f}" || rc=$?
     _assert_eq "0" "${rc}" \
-        "_reconcile_delta_impl returns 0 on failed-recovery start error"
+        "reconcile_delta_impl returns 0 on failed-recovery start error"
     err_txt="$(<"${err_f}")"
     [[ "${err_txt}" == *"WARNING:"* &&
         "${err_txt}" == *"gcm-tunnel.service"* &&
@@ -900,9 +900,9 @@ EOF
         exit 1
     }
     _assert_eq "0" "$(grep -cFx "dispatch_full_tunnel" "${sc_log}")" \
-        "_reconcile_delta_impl does not dispatch on failed state"
+        "reconcile_delta_impl does not dispatch on failed state"
     _assert_eq "0" "$(grep -cFx "init_called" "${sc_log}")" \
-        "_reconcile_delta_impl does not fall through to init"
+        "reconcile_delta_impl does not fall through to init"
 
     # 8c) gcm_cmd_disconnect stops watchdog and resume units alongside timer
     # and sync before disabling gcm-tunnel.service.
@@ -925,7 +925,7 @@ EOF
     )" "gcm_cmd_disconnect stops gcm-boot-killswitch.service"
 )
 
-# === Test 9: Centralized systemd state gate in _reconcile_delta_impl ===
+# === Test 9: Centralized systemd state gate in reconcile_delta_impl ===
 (
     # shellcheck source=../lib/common.sh
     source "${REPO_ROOT}/lib/common.sh"
@@ -1001,7 +1001,7 @@ EOF
         mock_state="active"
         : >"${sc_log}"
         : >"${ops_log}"
-        INVOCATION_ID="test-inv" _reconcile_delta_impl "reinit" "sync" \
+        INVOCATION_ID="test-inv" reconcile_delta_impl "reinit" "sync" \
             >"${out_f}" 2>"${err_f}"
         _assert_eq "1" "$(
             grep -cFx \
@@ -1020,7 +1020,7 @@ EOF
         : >"${sc_log}"
         : >"${ops_log}"
         rc=0
-        INVOCATION_ID="test-inv" _reconcile_delta_impl "reinit" "sync" \
+        INVOCATION_ID="test-inv" reconcile_delta_impl "reinit" "sync" \
             >"${out_f}" 2>"${err_f}" || rc=$?
         _assert_eq "0" "${rc}" "${mode} failed returns 0"
         _assert_eq "1" "$(
@@ -1035,7 +1035,7 @@ EOF
             : >"${sc_log}"
             : >"${ops_log}"
             rc=0
-            INVOCATION_ID="test-inv" _reconcile_delta_impl "reinit" "sync" \
+            INVOCATION_ID="test-inv" reconcile_delta_impl "reinit" "sync" \
                 >"${out_f}" 2>"${err_f}" || rc=$?
             _assert_eq "0" "${rc}" "${mode} ${st} returns 0"
             _assert_eq "0" "$(
@@ -1058,7 +1058,7 @@ EOF
         : >"${ops_log}"
         (
             unset INVOCATION_ID
-            _reconcile_delta_impl "reinit" "sync" >"${out_f}" 2>"${err_f}"
+            reconcile_delta_impl "reinit" "sync" >"${out_f}" 2>"${err_f}"
         )
         _assert_eq "0" "$(grep -c '^show ' "${sc_log}")" \
             "${mode} foreground bypasses systemctl show"
@@ -1068,7 +1068,7 @@ EOF
     done
 )
 
-# === Test 11: _reconcile_teardown_ws_links & _reconcile_preserve_p2p ===
+# === Test 11: reconcile_teardown_ws_links & _reconcile_preserve_p2p ===
 (
     # shellcheck source=../lib/reconcile_init.sh
     source "${REPO_ROOT}/lib/reconcile_init.sh"
@@ -1079,17 +1079,17 @@ EOF
     ops_log="${tmp_dir}/ops.log"
 
     dns_revert() { printf 'dns_revert|%s\n' "$1" >>"${ops_log}"; }
-    _run_ip() {
+    run_ip() {
         local IFS=' '
         printf 'ip|%s\n' "$*" >>"${ops_log}"
     }
-    _ns_ip() {
+    ns_ip() {
         local IFS=' '
         printf 'ns_ip|%s\n' "$*" >>"${ops_log}"
     }
 
     : >"${ops_log}"
-    _reconcile_teardown_ws_links 0
+    reconcile_teardown_ws_links 0
     _assert_eq "0" "$(grep -c '^dns_revert|' "${ops_log}")" \
         "teardown_ws_links 0 skips dns_revert"
     _assert_eq "1" "$(grep -cFx "ip|link del ${GCM_IF_INET}" "${ops_log}")" \
@@ -1101,7 +1101,7 @@ EOF
         "teardown_ws_links deletes GCM_P2P_NS"
 
     : >"${ops_log}"
-    _reconcile_teardown_ws_links 1
+    reconcile_teardown_ws_links 1
     _assert_eq "1" "$(grep -cFx "dns_revert|${GCM_IF_INET}" "${ops_log}")" \
         "teardown_ws_links 1 reverts GCM_IF_INET DNS"
 
@@ -1112,10 +1112,10 @@ EOF
     P2P_SUBNET="198.19.240.0/24"
     P2P_ASSIGNED_IP="198.19.240.10"
     WS_P2P_ENABLED=0
-    _reconcile_check_p2p_collision() { return 0; }
-    _wg_link_exists() { [[ "$1" == "${GCM_IF_P2P}" ]]; }
+    reconcile_check_p2p_collision() { return 0; }
+    wg_link_exists() { [[ "$1" == "${GCM_IF_P2P}" ]]; }
     wg_compute_inner_mtu() { printf '1340\n'; }
-    _wg_get_iface_mtu() { printf -v "$3" '%s' "1300"; }
+    wg_get_iface_mtu() { printf -v "$3" '%s' "1300"; }
 
     : >"${ops_log}"
     has_p2p=0
@@ -1129,7 +1129,7 @@ EOF
         "preserve_p2p updates inner MTU on switch"
 
     # Collision clears wg_p2p_v4 and sets has_wg_p2p=0.
-    _reconcile_check_p2p_collision() { return 1; }
+    reconcile_check_p2p_collision() { return 1; }
     _reconcile_preserve_p2p_on_switch has_p2p v4_p2p "${cfg_d}" \
         "198.19.240.0/24" ""
     _assert_eq "0" "${has_p2p}" "preserve_p2p clears has_wg_p2p on collision"
@@ -1138,7 +1138,7 @@ EOF
     # WS_P2P_ENABLED=1 passes both inet and ws-p2p CIDRs.
     WS_P2P_ENABLED=1
     v4_p2p="198.19.240.10/32"
-    _reconcile_check_p2p_collision() {
+    reconcile_check_p2p_collision() {
         printf 'coll|%s|%s|%s\n' "$1" "$2" "$3" >>"${ops_log}"
         return 0
     }

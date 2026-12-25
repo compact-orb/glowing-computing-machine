@@ -56,9 +56,9 @@ printf '{}\n' >"${sync_run}/peers.json"
 _assert_eq "${sync_run}/peers.json" "$(find_peers_json)" \
     "find_peers_json prefers GCM_SYNC_RUN_DIR"
 
-# === Test 2: _dns_effective_policy ===
+# === Test 2: dns_effective_policy ===
 mode="" dom="" ups=""
-_dns_effective_policy "" mode dom ups
+dns_effective_policy "" mode dom ups
 _assert_eq "robert" "${mode}" "policy default mode"
 _assert_eq "gcm.internal" "${dom}" "policy default domain"
 _assert_eq "" "${ups}" "policy default upstreams"
@@ -80,7 +80,7 @@ cat >"${peers_dot}" <<'EOF'
   ]
 }
 EOF
-_dns_effective_policy "${peers_dot}" mode dom ups
+dns_effective_policy "${peers_dot}" mode dom ups
 _assert_eq "dot" "${mode}" "policy dot mode"
 _assert_eq "mesh.example" "${dom}" "policy custom domain"
 _assert_contains "${ups}" "1.1.1.1@853#cloudflare-dns.com" "policy upstreams"
@@ -89,7 +89,7 @@ peers_bad_dom="${tmp_dir}/peers_bad_dom.json"
 printf '{"dns":{"domain":"bad..domain"}}\n' >"${peers_bad_dom}"
 rc=0
 (
-    _dns_effective_policy "${peers_bad_dom}" mode dom ups
+    dns_effective_policy "${peers_bad_dom}" mode dom ups
 ) 2>/dev/null || rc=$?
 _assert_eq 1 "${rc}" "policy rejects invalid domain"
 
@@ -97,7 +97,7 @@ peers_bad_ups="${tmp_dir}/peers_bad_ups.json"
 printf '{"dns":{"upstreams":["not_an_ip@853"]}}\n' >"${peers_bad_ups}"
 rc=0
 (
-    _dns_effective_policy "${peers_bad_ups}" mode dom ups
+    dns_effective_policy "${peers_bad_ups}" mode dom ups
 ) 2>/dev/null || rc=$?
 _assert_eq 1 "${rc}" "policy rejects invalid upstreams"
 
@@ -106,7 +106,7 @@ printf '{"dns":{"domain":"\\u001b]0;gcm-title\\u0007"}}\n' >"${peers_osc_dom}"
 dns_err_f="${tmp_dir}/dns_san_err.txt"
 rc=0
 (
-    _dns_effective_policy "${peers_osc_dom}" mode dom ups
+    dns_effective_policy "${peers_osc_dom}" mode dom ups
 ) 2>"${dns_err_f}" || rc=$?
 _assert_eq 1 "${rc}" "policy rejects OSC domain"
 dns_err_txt="$(<"${dns_err_f}")"
@@ -122,7 +122,7 @@ printf '{"dns":{"domain":"\\u001b[31mbad\\tdom\\u001b[0m"}}\n' \
     >"${peers_csi_dom}"
 rc=0
 (
-    _dns_effective_policy "${peers_csi_dom}" mode dom ups
+    dns_effective_policy "${peers_csi_dom}" mode dom ups
 ) 2>"${dns_err_f}" || rc=$?
 _assert_eq 1 "${rc}" "policy rejects CSI domain"
 dns_err_txt="$(<"${dns_err_f}")"
@@ -136,7 +136,7 @@ printf '{"dns":{"upstreams":["\\u001b]0;gcm-title\\u0007"]}}\n' \
     >"${peers_osc_ups}"
 rc=0
 (
-    _dns_effective_policy "${peers_osc_ups}" mode dom ups
+    dns_effective_policy "${peers_osc_ups}" mode dom ups
 ) 2>"${dns_err_f}" || rc=$?
 _assert_eq 1 "${rc}" "policy rejects OSC upstreams"
 dns_err_txt="$(<"${dns_err_f}")"
@@ -152,7 +152,7 @@ printf '{"dns":{"upstreams":["\\u001b[31mbad\\r\\tups\\u001b[0m"]}}\n' \
     >"${peers_csi_ups}"
 rc=0
 (
-    _dns_effective_policy "${peers_csi_ups}" mode dom ups
+    dns_effective_policy "${peers_csi_ups}" mode dom ups
 ) 2>"${dns_err_f}" || rc=$?
 _assert_eq 1 "${rc}" "policy rejects CSI upstreams"
 dns_err_txt="$(<"${dns_err_f}")"
@@ -548,8 +548,8 @@ rm -f "${mock_state}/resolved_invocation_id"
 
 # Config change while active reloads gcm-unbound, falls back to restart, and
 # fails without touching resolvectl or fingerprint if listen still times out
-_gcm_fp_clear dns_apply
-fp_file="$(_gcm_fp_path "dns_apply")"
+gcm_fp_clear dns_apply
+fp_file="$(gcm_fp_path "dns_apply")"
 _reset_log
 rm -f "${mock_state}/restarted_gcm-unbound.service"
 printf 'never\n' >"${mock_state}/ss_mode"
@@ -612,7 +612,7 @@ if [[ ! -r "${fp_file}" ]]; then
 fi
 
 # Config change while active recovers when reload times out but restart binds
-_gcm_fp_clear dns_apply
+gcm_fp_clear dns_apply
 _reset_log
 rm -f "${mock_state}/restarted_gcm-unbound.service"
 printf 'after_restart\n' >"${mock_state}/ss_mode"
@@ -632,7 +632,7 @@ if [[ ! -r "${fp_file}" ]]; then
 fi
 
 # Inactive service start bind timeout fails without restart or resolvectl
-_gcm_fp_clear dns_apply
+gcm_fp_clear dns_apply
 rm -f "${mock_state}/active_gcm-unbound.service" \
     "${mock_state}/restarted_gcm-unbound.service"
 _reset_log
@@ -654,7 +654,7 @@ if [[ -e "${fp_file}" ]]; then
 fi
 
 # Healthy bind on wg-p2p configures split-DNS domain and disables default-route
-_gcm_fp_clear dns_apply
+gcm_fp_clear dns_apply
 _reset_log
 printf 'match\n' >"${mock_state}/ss_mode"
 unbound_dns_apply "wg-p2p" "10.255.255.1" 0 ""
@@ -690,7 +690,7 @@ if [[ ! -f "${GCM_UPLINK_LINKS_FILE}" ]]; then
 fi
 
 # ws-inet revert restores uplinks and clears dns_apply fingerprint
-_gcm_fp_write "dns_apply" "dummy:fp"
+gcm_fp_write "dns_apply" "dummy:fp"
 _reset_log
 unbound_dns_revert "ws-inet"
 log_body="$(<"${call_log}")"
@@ -698,7 +698,7 @@ _assert_contains "${log_body}" "resolvectl revert ws-inet" \
     "revert calls resolvectl revert on ws-inet"
 _assert_contains "${log_body}" "resolvectl default-route eth0 yes" \
     "revert restores uplinks on ws-inet"
-fp_file="$(_gcm_fp_path "dns_apply")"
+fp_file="$(gcm_fp_path "dns_apply")"
 if [[ -e "${fp_file}" ]]; then
     printf 'FAIL: revert did not clear dns_apply fingerprint\n' >&2
     exit 1

@@ -33,31 +33,31 @@ if [[ -z "${GCM_APPS_RUN_DIR:-}" ]]; then
 fi
 readonly GCM_APPS_RUN_DIR
 
-_run_sysctl() {
+run_sysctl() {
     log_debug "sysctl $*"
     sysctl "$@"
 }
 
-_ns_nft() {
+ns_nft() {
     local ns="${1:?missing netns}"
     shift
     log_debug "netns(${ns}): nft $*"
     nsenter --net="${GCM_NETNS_RUN_DIR:-/run/netns}/${ns}" -- nft "$@"
 }
 
-_ns_exists() {
+ns_exists() {
     local ns="${1:?missing netns}"
     nsenter --net="${GCM_NETNS_RUN_DIR:-/run/netns}/${ns}" -- true 2>/dev/null
 }
 
-_app_validate_name() {
+app_validate_name() {
     local name="${1:-}"
     [[ "${name}" =~ ^[a-z0-9]([a-z0-9_-]{0,30}[a-z0-9])?$ ]] ||
         die "Invalid app name '${name}'; use 1..32 lowercase [a-z0-9_-]," \
             "starting and ending with [a-z0-9]."
 }
 
-_app_slot_ips() {
+app_slot_ips() {
     local slot="$1"
     local out_host="${2:?missing out_host}"
     local out_app="${3:?missing out_app}"
@@ -66,13 +66,13 @@ _app_slot_ips() {
     printf -v "${out_app}" "${GCM_APP_SUBNET_PREFIX}.%d" $((oct4 + 2))
 }
 
-_app_fwmark() {
+app_fwmark() {
     local slot="$1"
     local out_mark="${2:?missing out_mark}"
     printf -v "${out_mark}" '0x%x' $((GCM_APP_FWMARK_BASE + 10#${slot}))
 }
 
-_app_list_state_files() {
+app_list_state_files() {
     local -n _alsf_out="${1:?missing out array}"
     _alsf_out=()
     [[ -d "${GCM_APPS_RUN_DIR}" ]] || return 0
@@ -87,7 +87,7 @@ _app_list_state_files() {
     fi
 }
 
-_app_load_run_records() {
+app_load_run_records() {
     local -n _alrr_out="${1:?missing out array}"
     local _alrr_filter="${2:?missing jq filter}"
     shift 2
@@ -141,7 +141,7 @@ _app_check_collision_entry() {
     fi
 }
 
-_app_check_unique_slot() {
+app_check_unique_slot() {
     local cfg_dir="$1"
     local target_name="$2"
     local target_slot="$3"
@@ -183,7 +183,7 @@ _app_check_unique_slot() {
             jq_filter+=' (.vp_if // ""), (.ports // ""),'
             jq_filter+=' (.token // "")] | join("|")'
             local -a run_records=()
-            _app_load_run_records run_records "${jq_filter}" "${run_files[@]}"
+            app_load_run_records run_records "${jq_filter}" "${run_files[@]}"
             local src vp_if prev_token
             for prev_info in "${run_records[@]}"; do
                 IFS='|' read -r src app_n vp_if prev_ports prev_token \

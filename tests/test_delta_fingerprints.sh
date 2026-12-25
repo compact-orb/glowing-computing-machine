@@ -133,17 +133,17 @@ printf 'eth0\n' >"${state_mock}/uplinks"
 
 # === Test 2: First delta run applies all 4; second idle run skips all 4 ===
 _reset_log
-_reconcile_delta_impl
+reconcile_delta_impl
 _assert_eq 1 "$(_count_calls '^wg syncconf ')" "run1 wg syncconf"
 _assert_eq 1 "$(_count_calls '^nft_dns_guard_flush$')" "run1 dns_guard nft"
 _assert_gt 0 "$(_count_calls '^resolvectl ')" "run1 resolvectl"
 _assert_eq 1 "$(_count_calls '^nft_apps_flush$')" "run1 apps nft"
-# _app_reconcile_active reads app1.json once, _app_sync_root_nft once (total 2)
+# app_reconcile_active reads app1.json once, app_sync_root_nft once (total 2)
 _assert_eq 2 "$(_count_calls '^jq_app app1\.json$')" \
-    "run1 single jq call per app in _app_sync_root_nft"
+    "run1 single jq call per app in app_sync_root_nft"
 
 _reset_log
-_reconcile_delta_impl
+reconcile_delta_impl
 _assert_eq 0 "$(_count_calls '^wg (syncconf|setconf) ')" "run2 idle wg skip"
 _assert_eq 0 "$(_count_calls '^nft_dns_guard_flush$')" "run2 idle dns_guard"
 _assert_eq 0 "$(_count_calls '^resolvectl ')" "run2 idle resolvectl skip"
@@ -153,7 +153,7 @@ _assert_eq 0 "$(_count_calls '^nft_apps_flush$')" "run2 idle apps nft skip"
 # 3a: Peer endpoint change -> only wg syncconf
 _write_peers_json "203.0.113.99" '["1.1.1.1@853#cloudflare-dns.com"]'
 _reset_log
-_reconcile_delta_impl
+reconcile_delta_impl
 _assert_eq 1 "$(_count_calls '^wg syncconf ')" "peer change wg syncconf"
 _assert_eq 0 "$(_count_calls '^nft_dns_guard_flush$')" \
     "peer change skips dns_guard"
@@ -164,7 +164,7 @@ _assert_eq 0 "$(_count_calls '^nft_apps_flush$')" "peer change skips apps nft"
 # changed), apps skipped
 _write_peers_json "203.0.113.99" '["9.9.9.9@853#dns.quad9.net"]'
 _reset_log
-_reconcile_delta_impl
+reconcile_delta_impl
 _assert_eq 1 "$(_count_calls '^nft_dns_guard_flush$')" \
     "dns upstream change updates dns_guard"
 _assert_gt 0 "$(_count_calls '^resolvectl ')" \
@@ -175,7 +175,7 @@ _assert_eq 0 "$(_count_calls '^nft_apps_flush$')" \
 # 3c: Active uplinks change -> only resolvectl
 printf 'eth0\nwlan0\n' >"${state_mock}/uplinks"
 _reset_log
-_reconcile_delta_impl
+reconcile_delta_impl
 _assert_eq 0 "$(_count_calls '^wg (syncconf|setconf) ')" \
     "uplink change skips wg"
 _assert_eq 0 "$(_count_calls '^nft_dns_guard_flush$')" \
@@ -188,7 +188,7 @@ _assert_eq 0 "$(_count_calls '^nft_apps_flush$')" \
 # 3d: App JSON change -> only apps nft
 _write_app_json "8080,8443"
 _reset_log
-_reconcile_delta_impl
+reconcile_delta_impl
 _assert_eq 0 "$(_count_calls '^wg (syncconf|setconf) ')" "app change skips wg"
 _assert_eq 0 "$(_count_calls '^nft_dns_guard_flush$')" \
     "app change skips dns_guard"
@@ -199,13 +199,13 @@ _assert_eq 1 "$(_count_calls '^nft_apps_flush$')" "app change updates apps nft"
 # 4a: Missing inet gcm_apps table
 rm -f "${state_mock}/nft_gcm_apps"
 _reset_log
-_reconcile_delta_impl
+reconcile_delta_impl
 _assert_eq 1 "$(_count_calls '^nft_apps_flush$')" "missing apps table rebuilt"
 
 # 4b: Inactive gcm-unbound.service
 rm -f "${state_mock}/unbound_active"
 _reset_log
-_reconcile_delta_impl
+reconcile_delta_impl
 _assert_eq 1 "$(_count_calls '^systemctl start gcm-unbound\.service$')" \
     "inactive unbound restarted"
 _assert_gt 0 "$(_count_calls '^resolvectl ')" \
@@ -214,12 +214,12 @@ _assert_gt 0 "$(_count_calls '^resolvectl ')" \
 # 4c: Zero live WG peers
 rm -f "${state_mock}/wg_peers_live"
 _reset_log
-_reconcile_delta_impl
+reconcile_delta_impl
 _assert_eq 1 "$(_count_calls '^wg setconf ')" "zero live peers reapplies wg"
 
 # === Test 5: GCM_FORCE_REFRESH=1 bypasses all fingerprint caches ===
 _reset_log
-GCM_FORCE_REFRESH=1 _reconcile_delta_impl
+GCM_FORCE_REFRESH=1 reconcile_delta_impl
 _assert_eq 1 "$(_count_calls '^wg syncconf ')" "force refresh wg"
 _assert_eq 1 "$(_count_calls '^nft_dns_guard_flush$')" \
     "force refresh dns_guard"
@@ -234,7 +234,7 @@ for fp_name in wg_peers dns_guard dns_apply apps_nft; do
         exit 1
     fi
 done
-_teardown_system_impl >/dev/null
+teardown_system_impl >/dev/null
 for fp_name in wg_peers dns_guard dns_apply apps_nft; do
     if [[ -e "${run_dir}/fp_${fp_name}" ]]; then
         printf 'FAIL: expected %s/fp_%s cleared on teardown\n' \
@@ -275,12 +275,12 @@ cat >"${state_dir}/tunnels.json" <<EOF
 EOF
 _write_app_json "8080"
 _reset_log
-_reconcile_delta_impl
+reconcile_delta_impl
 _assert_eq 1 "$(_count_calls '^wg syncconf ')" "p2p_only run1 wg"
 _assert_gt 0 "$(_count_calls '^resolvectl ')" "p2p_only run1 resolvectl"
 
 _reset_log
-_reconcile_delta_impl
+reconcile_delta_impl
 _assert_eq 0 "$(_count_calls '^wg (syncconf|setconf) ')" "p2p_only run2 skip wg"
 _assert_eq 0 "$(_count_calls '^resolvectl ')" "p2p_only run2 skip resolvectl"
 
@@ -308,14 +308,14 @@ cat >"${state_dir}/tunnels.json" <<EOF
 }
 EOF
 _write_app_json "8080"
-_gcm_fp_clear wg_peers dns_guard dns_apply apps_nft
+gcm_fp_clear wg_peers dns_guard dns_apply apps_nft
 _reset_log
-_reconcile_delta_impl
+reconcile_delta_impl
 _assert_eq 1 "$(_count_calls '^wg syncconf ')" "direct_wan run1 wg"
 _assert_gt 0 "$(_count_calls '^resolvectl ')" "direct_wan run1 resolvectl"
 
 _reset_log
-_reconcile_delta_impl
+reconcile_delta_impl
 _assert_eq 0 "$(_count_calls '^wg (syncconf|setconf) ')" \
     "direct_wan run2 skip wg"
 _assert_eq 0 "$(_count_calls '^resolvectl ')" \
@@ -347,13 +347,13 @@ cat >"${state_dir}/tunnels.json" <<EOF
 }
 EOF
 _write_app_json "8080"
-_reconcile_delta_impl
+reconcile_delta_impl
 
 iters=5
 _reset_log
 t0="$(python3 -c 'import time; print(int(time.monotonic() * 1000))')"
 for ((i = 0; i < iters; i++)); do
-    GCM_FORCE_REFRESH=1 _reconcile_delta_impl
+    GCM_FORCE_REFRESH=1 reconcile_delta_impl
 done
 t1="$(python3 -c 'import time; print(int(time.monotonic() * 1000))')"
 uncached_ms=$((t1 - t0))
@@ -362,7 +362,7 @@ uncached_calls="$(wc -l <"${call_log}")"
 _reset_log
 t2="$(python3 -c 'import time; print(int(time.monotonic() * 1000))')"
 for ((i = 0; i < iters; i++)); do
-    _reconcile_delta_impl
+    reconcile_delta_impl
 done
 t3="$(python3 -c 'import time; print(int(time.monotonic() * 1000))')"
 cached_ms=$((t3 - t2))
@@ -424,13 +424,13 @@ cat >"${apps_dir}/app2.json" <<EOF
     "config_hash": "${cfg_hash}"
 }
 EOF
-_reconcile_delta_impl
+reconcile_delta_impl
 _reset_log
-_reconcile_delta_impl
+reconcile_delta_impl
 _assert_eq 1 "$(_count_calls '^jq_prev_json$')" \
     "single jq parse on prev_json"
 _assert_eq 4 "$(_count_calls '^ip_link_kind ')" \
-    "single _wg_link_kind probe per interface (ws-inet, ws-p2p, 2 apps)"
+    "single wg_link_kind probe per interface (ws-inet, ws-p2p, 2 apps)"
 _assert_eq 0 "$(_count_calls '^sysctl ')" \
     "zero sysctl calls when wg-p2p forwarding is already 1"
 _assert_eq 0 "$(_count_calls '^awk ')" \
@@ -438,7 +438,7 @@ _assert_eq 0 "$(_count_calls '^awk ')" \
 
 printf '0\n' >"${proc_sys_mock}/net/ipv4/conf/wg-p2p/forwarding"
 _reset_log
-_app_reconcile_active
+app_reconcile_active
 _assert_eq 1 "$(_count_calls '^sysctl ')" \
     "single sysctl call per tick across multiple apps when forwarding is 0"
 printf '1\n' >"${proc_sys_mock}/net/ipv4/conf/wg-p2p/forwarding"

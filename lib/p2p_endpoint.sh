@@ -75,7 +75,7 @@ _p2p_detect_exit_ip() {
 
     if ((WS_P2P_ENABLED == 1)); then
         local host port resolved="" ip=""
-        IFS='|' read -r host port < <(_api_host_and_port)
+        IFS='|' read -r host port < <(api_host_and_port)
         if [[ -z "${WS_CURL_RESOLVE:-}" ]] && ! is_valid_ipv4 "${host}"; then
             resolved="$(fw_resolve_api_ips "${state_dir}")" || resolved=""
             local deadline=$((SECONDS + budget))
@@ -132,10 +132,10 @@ _p2p_detect_exit_ip() {
     fi
 }
 
-_p2p_mark_refresh_pending() {
+p2p_mark_refresh_pending() {
     local state_dir="$1"
     local refresh_marker="$2"
-    if _wg_link_exists "${GCM_IF_P2P}"; then
+    if wg_link_exists "${GCM_IF_P2P}"; then
         create_directory "${state_dir}" || return 1
         write_file_atomic "${refresh_marker}" "0600" "1"$'\n'
     else
@@ -153,15 +153,15 @@ _p2p_resolve_epf_exit_ip() {
 
     local _rei_ip=""
     _rei_ip="$(_p2p_detect_exit_ip "${_rei_state_dir}")" || _rei_ip=""
-    if ! _p2p_is_valid_unicast_ipv4 "${_rei_ip}"; then
+    if ! p2p_is_valid_unicast_ipv4 "${_rei_ip}"; then
         log_warn "Unable to detect P2P tunnel exit IP via Windscribe" \
             "MyIp; will retry."
         if ((_rei_force == 1)); then
-            _p2p_mark_refresh_pending "${_rei_state_dir}" "${_rei_marker}"
+            p2p_mark_refresh_pending "${_rei_state_dir}" "${_rei_marker}"
         fi
         return 1
     fi
-    if ! _wg_link_exists "${GCM_IF_P2P}"; then
+    if ! wg_link_exists "${GCM_IF_P2P}"; then
         force_remove "${_rei_marker}"
         return 2
     fi
@@ -180,7 +180,7 @@ _p2p_sync_endpoint() {
     local force_refresh="${4:-0}"
 
     ((GCM_DRY_RUN == 1)) && return 0
-    _wg_link_exists "${GCM_IF_P2P}" || return 0
+    wg_link_exists "${GCM_IF_P2P}" || return 0
     [[ -r "${cfg_dir}/control.secret" && -r "${cfg_dir}/p2p.token" ]] ||
         return 0
     config_load_p2p "${cfg_dir}" || return 1
@@ -234,7 +234,7 @@ _p2p_sync_endpoint() {
             pub_rc=$?
     fi
     if ((pub_rc == 0)); then
-        if ! _wg_link_exists "${GCM_IF_P2P}"; then
+        if ! wg_link_exists "${GCM_IF_P2P}"; then
             force_remove "${refresh_marker}"
             return 0
         fi
@@ -245,12 +245,12 @@ _p2p_sync_endpoint() {
         return 0
     fi
     if ((effective_force == 1)); then
-        _p2p_mark_refresh_pending "${state_dir}" "${refresh_marker}"
+        p2p_mark_refresh_pending "${state_dir}" "${refresh_marker}"
     fi
     return 1
 }
 
-_p2p_sync_endpoint_deferred() {
+p2p_sync_endpoint_deferred() {
     local cfg_dir="$1"
     local state_dir="$2"
     local peers_f="${3:-}"
@@ -271,7 +271,7 @@ _p2p_sync_endpoint_deferred() {
     fi
 }
 
-_reconcile_queue_p2p_sync() {
+reconcile_queue_p2p_sync() {
     local out_var="$1"
     local cfg_dir="$2"
     local state_dir="$3"
@@ -282,27 +282,27 @@ _reconcile_queue_p2p_sync() {
         local -n _rqps_out="${out_var}"
         _rqps_out=("${cfg_dir}" "${state_dir}" "${peers_f}" "${force_ep}")
     else
-        _p2p_sync_endpoint_deferred "${cfg_dir}" "${state_dir}" \
+        p2p_sync_endpoint_deferred "${cfg_dir}" "${state_dir}" \
             "${peers_f}" "${force_ep}" || true
     fi
 }
 
 # Check P2P_SUBNET collision and delete wg-p2p fail-closed on overlap.
-_reconcile_check_p2p_collision() {
+reconcile_check_p2p_collision() {
     local p2p_subnet="${1:?missing p2p subnet}"
     shift || true
     if wg_check_p2p_collision "${p2p_subnet}" "$@"; then
         return 0
     fi
     log_warn "Disabling wg-p2p (fail-closed) due to P2P_SUBNET collision."
-    _run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
+    run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
     return 1
 }
 
 # Reconcile wg-p2p IPv4, peers, inner MTU, split-DNS (P2P-only), and sync.
 # Sets out_needs_reinit=1 when wg-p2p is configured but missing.
 # Sets optional out_ip_changed=1 when wg-p2p IPv4 address is updated in place.
-_reconcile_delta_sync_wg_p2p() {
+reconcile_delta_sync_wg_p2p() {
     local _rdp_mode="${1:?missing mode}"
     local _rdp_cfg="${2:?missing cfg dir}"
     local _rdp_state="${3:?missing state dir}"
@@ -318,7 +318,7 @@ _reconcile_delta_sync_wg_p2p() {
     fi
     [[ -r "${_rdp_cfg}/wg_p2p.key" ]] &&
         is_valid_ipv4 "${P2P_ASSIGNED_IP}" || return 0
-    if ! _wg_link_exists "${GCM_IF_P2P}"; then
+    if ! wg_link_exists "${GCM_IF_P2P}"; then
         _rdp_reinit=1
         return 0
     fi
@@ -327,7 +327,7 @@ _reconcile_delta_sync_wg_p2p() {
     local _rdp_addr_out="" _rdp_line="" _rdp_cur_ips=""
     local _rdp_fam="" _rdp_addr=""
     _rdp_addr_out="$(
-        _run_ip -o -4 addr show dev "${GCM_IF_P2P}" 2>/dev/null || true
+        run_ip -o -4 addr show dev "${GCM_IF_P2P}" 2>/dev/null || true
     )"
     while IFS= read -r _rdp_line; do
         [[ -n "${_rdp_line}" ]] || continue
@@ -339,10 +339,10 @@ _reconcile_delta_sync_wg_p2p() {
         fi
     done <<<"${_rdp_addr_out}"
     if [[ "${_rdp_cur_ips}" != "${_rdp_want_ip}" ]]; then
-        _run_ip -4 addr flush dev "${GCM_IF_P2P}" 2>/dev/null || true
-        _run_ip -4 addr add "${_rdp_want_ip}" dev "${GCM_IF_P2P}" || return 1
-        _run_ip link set "${GCM_IF_P2P}" up || return 1
-        _run_ip -4 route replace "${P2P_SUBNET}" dev "${GCM_IF_P2P}" \
+        run_ip -4 addr flush dev "${GCM_IF_P2P}" 2>/dev/null || true
+        run_ip -4 addr add "${_rdp_want_ip}" dev "${GCM_IF_P2P}" || return 1
+        run_ip link set "${GCM_IF_P2P}" up || return 1
+        run_ip -4 route replace "${P2P_SUBNET}" dev "${GCM_IF_P2P}" \
             table "${TABLE_P2P}" || return 1
         _rdp_force_ep=1
         if [[ -n "${_rdp_ip_changed_var}" ]]; then
@@ -367,20 +367,20 @@ _reconcile_delta_sync_wg_p2p() {
 
     wg_apply_peers "${GCM_IF_P2P}" "${_rdp_cfg}/wg_p2p.key" \
         "${_rdp_port}" "${_rdp_peers}"
-    _wg_get_iface_mtu "${GCM_IF_P2P}" "" _rdp_cur_mtu
+    wg_get_iface_mtu "${GCM_IF_P2P}" "" _rdp_cur_mtu
     if [[ -n "${_rdp_cur_mtu}" &&
         "${_rdp_cur_mtu}" != "${_rdp_inner_mtu}" ]]; then
-        _run_ip link set "${GCM_IF_P2P}" mtu "${_rdp_inner_mtu}"
+        run_ip link set "${GCM_IF_P2P}" mtu "${_rdp_inner_mtu}"
     fi
     if [[ "${_rdp_mode}" == "direct_wan" ||
         "${_rdp_mode}" == "ws_p2p_only" ]]; then
         dns_apply "${GCM_IF_P2P}" "${GCM_ROBERT_DNS_DEFAULT}" 0 "${_rdp_peers}"
     fi
-    _reconcile_queue_p2p_sync "${_rdp_sync_var}" "${_rdp_cfg}" \
+    reconcile_queue_p2p_sync "${_rdp_sync_var}" "${_rdp_cfg}" \
         "${_rdp_state}" "${_rdp_peers}" "${_rdp_force_ep}"
 }
 
-_setup_wg_p2p_overlay() {
+setup_wg_p2p_overlay() {
     local cfg_dir="$1"
     local state_dir="$2"
     local p2p_json="${3:-}"
@@ -394,29 +394,29 @@ _setup_wg_p2p_overlay() {
     if [[ "${rt_mode}" == "direct_wan" ]]; then
         inner_mtu="$(wg_compute_direct_wan_mtu)"
         listen_port="$(p2p_ensure_direct_port "${state_dir}")"
-        if ! _wg_link_exists "${GCM_IF_P2P}"; then
-            _run_ip link add "${GCM_IF_P2P}" type wireguard
+        if ! wg_link_exists "${GCM_IF_P2P}"; then
+            run_ip link add "${GCM_IF_P2P}" type wireguard
         fi
     elif [[ "${rt_mode}" == "ws_p2p_only" || "${WS_P2P_ENABLED}" == "1" ]]; then
         inner_mtu="$(wg_compute_inner_mtu "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
         listen_port="$(_p2p_port_from_peers "${p2p_json}")"
         # Create wg-p2p inside GCM_P2P_NS and move it to $$ (root netns) so its
         # outer encrypted UDP socket stays anchored in GCM_P2P_NS.
-        _run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
-        _ns_ip "${GCM_P2P_NS}" link del "${GCM_IF_P2P}" 2>/dev/null || true
-        _ns_ip "${GCM_P2P_NS}" link add "${GCM_IF_P2P}" type wireguard
-        _ns_ip "${GCM_P2P_NS}" link set "${GCM_IF_P2P}" netns "$$"
+        run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
+        ns_ip "${GCM_P2P_NS}" link del "${GCM_IF_P2P}" 2>/dev/null || true
+        ns_ip "${GCM_P2P_NS}" link add "${GCM_IF_P2P}" type wireguard
+        ns_ip "${GCM_P2P_NS}" link set "${GCM_IF_P2P}" netns "$$"
     else
         inner_mtu="$(wg_compute_inner_mtu "${GCM_IF_INET}")"
         listen_port="$(_p2p_port_from_peers "${p2p_json}")"
-        if ! _wg_link_exists "${GCM_IF_P2P}"; then
-            _run_ip link add "${GCM_IF_P2P}" type wireguard
+        if ! wg_link_exists "${GCM_IF_P2P}"; then
+            run_ip link add "${GCM_IF_P2P}" type wireguard
         fi
     fi
 
-    _run_ip -4 addr flush dev "${GCM_IF_P2P}" 2>/dev/null || true
-    _run_ip -4 addr add "${P2P_ASSIGNED_IP}/32" dev "${GCM_IF_P2P}"
-    _run_ip link set "${GCM_IF_P2P}" mtu "${inner_mtu}" up
+    run_ip -4 addr flush dev "${GCM_IF_P2P}" 2>/dev/null || true
+    run_ip -4 addr add "${P2P_ASSIGNED_IP}/32" dev "${GCM_IF_P2P}"
+    run_ip link set "${GCM_IF_P2P}" mtu "${inner_mtu}" up
 
     wg_apply_peers "${GCM_IF_P2P}" "${cfg_dir}/wg_p2p.key" \
         "${listen_port}" "${p2p_json}"

@@ -363,7 +363,7 @@ _assert_eq "<r 8>" "$("${real_jq}" -r '.i1' "${reg_out_ovr}")" \
 _assert_eq "<c>" "$("${real_jq}" -r '.i5' "${reg_out_ovr}")" \
     "overridden i5 preserved"
 
-# _apply_outer_wg_link jq spawn count, config output, and combined counts.
+# apply_outer_wg_link jq spawn count, config output, and combined counts.
 reg_priv="${awg_reg_dir}/priv.key"
 reg_psk="${awg_reg_dir}/psk.key"
 printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n' >"${reg_priv}"
@@ -375,18 +375,18 @@ reg_conf_cap="${awg_reg_dir}/captured.conf"
     gcm_init_traps
     # shellcheck source=../lib/netns_wg.sh
     source "${REPO_ROOT}/lib/netns_wg.sh"
-    _run_wg_kind() {
+    run_wg_kind() {
         cp -- "${4}" "${reg_conf_cap}"
         return 0
     }
 
     : >"${jq_count_file}"
     PATH="${jq_wrap_dir}:${PATH}" \
-        _apply_outer_wg_link "ws-inet" "amneziawg" "0x51801" \
+        apply_outer_wg_link "ws-inet" "amneziawg" "0x51801" \
         "${reg_priv}" "${reg_psk}" "${reg_peer}" \
         "198.51.100.1" "51820" "0.0.0.0/0" "${reg_out_ovr}"
     apply_cnt="$(wc -l <"${jq_count_file}")"
-    _assert_eq "1" "${apply_cnt}" "_apply_outer_wg_link spawns exactly 1 jq"
+    _assert_eq "1" "${apply_cnt}" "apply_outer_wg_link spawns exactly 1 jq"
 
     : >"${jq_count_file}"
     PATH="${jq_wrap_dir}:${PATH}" \
@@ -394,14 +394,14 @@ reg_conf_cap="${awg_reg_dir}/captured.conf"
         ws_resolve_awg_preset "${SESSION_AUTH_HASH}" "${awg_reg_dir}" \
         "p_edge" "" "${reg_out_ovr}" 1 "${reg_presets}" "${reg_meta}"
     PATH="${jq_wrap_dir}:${PATH}" \
-        _apply_outer_wg_link "ws-inet" "amneziawg" "0x51801" \
+        apply_outer_wg_link "ws-inet" "amneziawg" "0x51801" \
         "${reg_priv}" "${reg_psk}" "${reg_peer}" \
         "198.51.100.1" "51820" "0.0.0.0/0" "${reg_out_ovr}"
     single_cnt="$(wc -l <"${jq_count_file}")"
     _assert_eq "3" "${single_cnt}" "single-tunnel bringup spawns 3 jq"
 
     PATH="${jq_wrap_dir}:${PATH}" \
-        _apply_outer_wg_link "ws-p2p" "amneziawg" "0x51802" \
+        apply_outer_wg_link "ws-p2p" "amneziawg" "0x51802" \
         "${reg_priv}" "${reg_psk}" "${reg_peer}" \
         "198.51.100.2" "51820" "0.0.0.0/0" "${reg_out_ovr}"
     dual_cnt="$(wc -l <"${jq_count_file}")"
@@ -469,7 +469,7 @@ fi
 [[ "$(<"${reg_err_log}")" == *"NUL byte in field"* ]] ||
     die "Unexpected error for NUL byte: $(<"${reg_err_log}")"
 
-# _apply_outer_wg_link rejects embedded/trailing newlines & NUL before mktemp.
+# apply_outer_wg_link rejects embedded/trailing newlines & NUL before mktemp.
 reg_apply_tmp="${awg_reg_dir}/apply_tmp"
 create_directory "${reg_apply_tmp}"
 reg_apply_nl="${awg_reg_dir}/apply_nl.json"
@@ -479,18 +479,18 @@ if (
     gcm_init_traps
     # shellcheck source=../lib/netns_wg.sh
     source "${REPO_ROOT}/lib/netns_wg.sh"
-    _run_wg_kind() { return 0; }
+    run_wg_kind() { return 0; }
     TMPDIR="${reg_apply_tmp}" \
-        _apply_outer_wg_link "ws-inet" "amneziawg" "0x51801" \
+        apply_outer_wg_link "ws-inet" "amneziawg" "0x51801" \
         "${reg_priv}" "${reg_psk}" "${reg_peer}" \
         "198.51.100.1" "51820" "0.0.0.0/0" "${reg_apply_nl}"
 ) 2>"${reg_err_log}"; then
-    die "_apply_outer_wg_link should reject embedded newline in i2"
+    die "apply_outer_wg_link should reject embedded newline in i2"
 fi
 [[ "$(<"${reg_err_log}")" == *"Non-printable AmneziaWG field I2"* ]] ||
-    die "Unexpected _apply_outer_wg_link NL error: $(<"${reg_err_log}")"
+    die "Unexpected apply_outer_wg_link NL error: $(<"${reg_err_log}")"
 _assert_eq "" "$(ls -A "${reg_apply_tmp}")" \
-    "no temp dir leaked on _apply_outer_wg_link NL error"
+    "no temp dir leaked on apply_outer_wg_link NL error"
 
 reg_apply_nul="${awg_reg_dir}/apply_nul.json"
 printf '{"jc":4,"jmin":40,"jmax":70,"i3":"abc\\u0000def"}\n' \
@@ -499,18 +499,18 @@ if (
     gcm_init_traps
     # shellcheck source=../lib/netns_wg.sh
     source "${REPO_ROOT}/lib/netns_wg.sh"
-    _run_wg_kind() { return 0; }
+    run_wg_kind() { return 0; }
     TMPDIR="${reg_apply_tmp}" \
-        _apply_outer_wg_link "ws-inet" "amneziawg" "0x51801" \
+        apply_outer_wg_link "ws-inet" "amneziawg" "0x51801" \
         "${reg_priv}" "${reg_psk}" "${reg_peer}" \
         "198.51.100.1" "51820" "0.0.0.0/0" "${reg_apply_nul}"
 ) 2>"${reg_err_log}"; then
-    die "_apply_outer_wg_link should reject embedded NUL byte"
+    die "apply_outer_wg_link should reject embedded NUL byte"
 fi
 [[ "$(<"${reg_err_log}")" == *"NUL byte in AWG field"* ]] ||
-    die "Unexpected _apply_outer_wg_link NUL error: $(<"${reg_err_log}")"
+    die "Unexpected apply_outer_wg_link NUL error: $(<"${reg_err_log}")"
 _assert_eq "" "$(ls -A "${reg_apply_tmp}")" \
-    "no temp dir leaked on _apply_outer_wg_link NUL error"
+    "no temp dir leaked on apply_outer_wg_link NUL error"
 
 # 15. Stage helper unit tests (AWG, wg_link pre-mktemp, node validation).
 stage_dir="${tmp_dir}/stage_helpers"
@@ -597,7 +597,7 @@ if [[ -e "${norm_bad_out}" || -e "${norm_bad_out}.parsed.tmp" ]]; then
     die "_ws_awg_normalize_params_json wrote output or tmp on malformed JSON"
 fi
 
-# _ws_load_any_auth: primary auth.env, p2p fallback, missing/empty errors
+# ws_load_any_auth: primary auth.env, p2p fallback, missing/empty errors
 la_dir="${stage_dir}/load_any_auth"
 create_directory "${la_dir}/primary" "${la_dir}/p2p_only/p2p" \
     "${la_dir}/empty_tok" "${la_dir}/none"
@@ -610,41 +610,41 @@ printf 'SESSION_AUTH_HASH=\nWS_IS_PREMIUM=0\n' \
 
 declare -A la_auth=()
 la_cmd=""
-_ws_load_any_auth "${la_dir}/primary" la_auth la_cmd
+ws_load_any_auth "${la_dir}/primary" la_auth la_cmd
 _assert_eq "${SESSION_AUTH_HASH}" "${la_auth[SESSION_AUTH_HASH]}" \
-    "_ws_load_any_auth loads primary auth.env"
+    "ws_load_any_auth loads primary auth.env"
 _assert_eq "1" "${la_auth[WS_IS_PREMIUM]}" \
-    "_ws_load_any_auth loads primary WS_IS_PREMIUM"
+    "ws_load_any_auth loads primary WS_IS_PREMIUM"
 _assert_eq "gcm login" "${la_cmd}" \
-    "_ws_load_any_auth sets login_cmd for primary auth.env"
+    "ws_load_any_auth sets login_cmd for primary auth.env"
 
 la_auth=()
-_ws_load_any_auth "${la_dir}/primary" la_auth
+ws_load_any_auth "${la_dir}/primary" la_auth
 _assert_eq "${SESSION_AUTH_HASH}" "${la_auth[SESSION_AUTH_HASH]}" \
-    "_ws_load_any_auth works without optional login_cmd outvar"
+    "ws_load_any_auth works without optional login_cmd outvar"
 
 la_auth=()
 la_cmd=""
-_ws_load_any_auth "${la_dir}/p2p_only" la_auth la_cmd
+ws_load_any_auth "${la_dir}/p2p_only" la_auth la_cmd
 _assert_eq "${SESSION_AUTH_HASH}" "${la_auth[SESSION_AUTH_HASH]}" \
-    "_ws_load_any_auth falls back to p2p/auth.env"
+    "ws_load_any_auth falls back to p2p/auth.env"
 _assert_eq "gcm p2p login" "${la_cmd}" \
-    "_ws_load_any_auth sets login_cmd for p2p fallback"
+    "ws_load_any_auth sets login_cmd for p2p fallback"
 
 la_err_f="${la_dir}/err.txt"
 la_exp="Not logged in; run 'gcm login' or 'gcm p2p login'."
-if (_ws_load_any_auth "${la_dir}/none" la_auth la_cmd) 2>"${la_err_f}"; then
-    die "_ws_load_any_auth should fail when no auth.env exists"
+if (ws_load_any_auth "${la_dir}/none" la_auth la_cmd) 2>"${la_err_f}"; then
+    die "ws_load_any_auth should fail when no auth.env exists"
 fi
 [[ "$(<"${la_err_f}")" == *"${la_exp}"* ]] ||
-    die "_ws_load_any_auth unexpected missing-auth error"
+    die "ws_load_any_auth unexpected missing-auth error"
 
-if (_ws_load_any_auth "${la_dir}/empty_tok" la_auth la_cmd) \
+if (ws_load_any_auth "${la_dir}/empty_tok" la_auth la_cmd) \
     2>"${la_err_f}"; then
-    die "_ws_load_any_auth should fail on empty SESSION_AUTH_HASH"
+    die "ws_load_any_auth should fail on empty SESSION_AUTH_HASH"
 fi
 [[ "$(<"${la_err_f}")" == *"${la_exp}"* ]] ||
-    die "_ws_load_any_auth unexpected empty-token error"
+    die "ws_load_any_auth unexpected empty-token error"
 
 # _ws_awg_apply_env_overrides and _ws_awg_validate_merged_preset
 declare -A st_preset=(

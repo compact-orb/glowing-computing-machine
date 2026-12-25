@@ -44,30 +44,30 @@ _wg_iface_json() {
     local link_info=""
     if [[ -n "${netns_name}" ]]; then
         link_info="$(
-            _ns_ip "${netns_name}" link show dev "${iface}" \
+            ns_ip "${netns_name}" link show dev "${iface}" \
                 2>/dev/null || true
         )"
     else
-        link_info="$(_run_ip link show dev "${iface}" 2>/dev/null || true)"
+        link_info="$(run_ip link show dev "${iface}" 2>/dev/null || true)"
     fi
     if [[ -n "${link_info}" ]]; then
         link_up=1
         if [[ "${link_info}" =~ [[:space:]]mtu[[:space:]]+([0-9]+) ]]; then
             mtu="${BASH_REMATCH[1]}"
         fi
-        kind="$(_wg_link_kind "${iface}" "${netns_name}")"
+        kind="$(wg_link_kind "${iface}" "${netns_name}")"
     fi
 
     local tool
-    tool="$(_wg_tool_for_kind "${kind:-wireguard}")"
+    tool="$(wg_tool_for_kind "${kind:-wireguard}")"
     if ((link_up == 1)) && command -v "${tool}" >/dev/null 2>&1; then
         local now dump_lines=""
         printf -v now '%(%s)T' -1
         if [[ -n "${netns_name}" ]]; then
-            dump_lines="$(_ns_wg_kind "${netns_name}" "${kind:-wireguard}" \
+            dump_lines="$(ns_wg_kind "${netns_name}" "${kind:-wireguard}" \
                 show "${iface}" dump 2>/dev/null || true)"
         else
-            dump_lines="$(_run_wg_kind "${kind:-wireguard}" \
+            dump_lines="$(run_wg_kind "${kind:-wireguard}" \
                 show "${iface}" dump 2>/dev/null || true)"
         fi
         if [[ -n "${dump_lines}" ]]; then
@@ -128,10 +128,10 @@ _status_collect_sync_json() {
 _status_collect_fw_json() {
     local nft_present=0 api_count=0 dns_drops=0
     if command -v nft >/dev/null 2>&1 &&
-        _run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1; then
+        run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1; then
         nft_present=1
         local nft_json _api_cnt="" _dns_drops="" _nft_ok=0 _nft_rc=0
-        nft_json="$(_run_nft -j list table "${GCM_NFT_TABLE}" 2>/dev/null ||
+        nft_json="$(run_nft -j list table "${GCM_NFT_TABLE}" 2>/dev/null ||
             printf '{}')"
         if {
             IFS= read -r -d '' _api_cnt &&
@@ -164,7 +164,7 @@ _status_collect_fw_json() {
         [[ "${_r_line}" =~ ${_rule_re} ]] &&
             rule_count=$((rule_count + 1))
         [[ "${_r_line}" == 600:* ]] && has_pref600=1
-    done < <(_run_ip rule list 2>/dev/null || true)
+    done < <(run_ip rule list 2>/dev/null || true)
 
     jq --null-input \
         --argjson active "${nft_present}" \
@@ -200,7 +200,7 @@ _status_collect_dns_json() {
     fi
     local peers_f="" dns_mode="" _dns_dom="" _dns_ups=""
     peers_f="$(find_peers_json || true)"
-    _dns_effective_policy "${peers_f}" dns_mode _dns_dom _dns_ups
+    dns_effective_policy "${peers_f}" dns_mode _dns_dom _dns_ups
     jq --null-input \
         --argjson stub "${stub_ok}" \
         --arg res "${res_status}" \
@@ -273,7 +273,7 @@ _collect_status_json() {
     local inet_j p2p_tr_j wg_p2p_j sync_j fw_j dns_j meta_j direct_j
     inet_j="$(_wg_iface_json "${GCM_IF_INET}")"
     if ((WS_P2P_ENABLED == 1)) ||
-        _wg_link_exists "${GCM_IF_WSP2P}" "${GCM_P2P_NS}"; then
+        wg_link_exists "${GCM_IF_WSP2P}" "${GCM_P2P_NS}"; then
         p2p_tr_j="$(_wg_iface_json "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
     else
         p2p_tr_j="null"

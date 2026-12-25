@@ -109,7 +109,7 @@ unicast_cases=(
     "255.255.255.255"
 )
 for ip in "${unicast_cases[@]}"; do
-    b_res="$(_bash_bool _p2p_is_valid_unicast_ipv4 "${ip}")"
+    b_res="$(_bash_bool p2p_is_valid_unicast_ipv4 "${ip}")"
     j_res="$(_jq_bool '(parse_ipv4) as $o | $o != null and ($o | is_unicast)' \
         "${ip}")"
     _assert_eq "${b_res}" "${j_res}" "is_unicast parity for ${ip}"
@@ -289,7 +289,7 @@ for row in "${ups_rows[@]}"; do
     u_exp="$(jq -r '.valid' <<<"${row}")"
     u_raw="$(jq -r '.input + "x"' <<<"${row}")"
     u="${u_raw%x}"
-    b_res="$(_bash_bool _validate_dns_upstream_entry "${u}")"
+    b_res="$(_bash_bool validate_dns_upstream_entry "${u}")"
     j_res="$(
         jq -r "${_GCM_JQ_VALIDATE_DEFS}"'.input | valid_dns_upstream' \
             <<<"${row}"
@@ -365,7 +365,7 @@ for row in "${p2p_rows[@]}"; do
     s_exp="$(jq -r '.valid' <<<"${row}")"
     s_raw="$(jq -r '.input + "x"' <<<"${row}")"
     s="${s_raw%x}"
-    b_res="$(_bash_bool _validate_p2p_subnet "${s}")"
+    b_res="$(_bash_bool validate_p2p_subnet "${s}")"
     j_res="$(
         jq -r "${_GCM_JQ_VALIDATE_DEFS}"'
             .input |
@@ -381,7 +381,7 @@ for row in "${p2p_rows[@]}"; do
                 end)
         ' <<<"${row}"
     )"
-    _assert_eq "${s_exp}" "${b_res}" "bash _validate_p2p_subnet (${s_name})"
+    _assert_eq "${s_exp}" "${b_res}" "bash validate_p2p_subnet (${s_name})"
     _assert_eq "${s_exp}" "${j_res}" "jq p2p_subnet (${s_name})"
     _assert_eq "${b_res}" "${j_res}" "p2p_subnet parity (${s_name})"
 done
@@ -402,7 +402,7 @@ for bad_ep in 0.1.2.3 127.0.0.1 169.254.1.1 224.0.0.1 255.255.255.255; do
                  endpoint_port:51820}
             ]}'
     )"
-    if _p2p_validate_and_filter_snapshot "${snap}" "${own_k}" \
+    if p2p_validate_and_filter_snapshot "${snap}" "${own_k}" \
         "198.19.240.0/24" >/dev/null 2>&1; then
         die "p2p_sync should reject non-unicast endpoint ${bad_ep}"
     fi
@@ -430,7 +430,7 @@ for port_spec in "51820:true:51820" "51820.0:true:51820" "1e4:true:10000" \
                  endpoint_port:$p}
             ]}'
     )"
-    p2p_ok="$(_bash_bool _p2p_validate_and_filter_snapshot \
+    p2p_ok="$(_bash_bool p2p_validate_and_filter_snapshot \
         "${snap}" "${own_k}" "198.19.240.0/24")"
     _assert_eq "${want_ok}" "${p2p_ok}" \
         "p2p_sync port agreement for ${raw_p}"
@@ -460,7 +460,7 @@ for aip_spec in "198.19.240.3:true" "198.19.240.3/32:true" \
                  assigned_ip:$aip,endpoint_ip:null,endpoint_port:null}
             ]}'
     )"
-    p2p_ok="$(_bash_bool _p2p_validate_and_filter_snapshot \
+    p2p_ok="$(_bash_bool p2p_validate_and_filter_snapshot \
         "${snap}" "${own_k}" "198.19.240.0/24")"
     _assert_eq "${want_ok}" "${p2p_ok}" \
         "p2p_sync assigned_ip agreement for ${aip}"

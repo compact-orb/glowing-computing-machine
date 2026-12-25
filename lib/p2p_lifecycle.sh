@@ -66,7 +66,7 @@ _p2p_sync_apps_root_nft() {
     compgen -G "${apps_run_dir}/*.json" >/dev/null ||
         return 0
     if [[ -z "${_GCM_APPS_NFT_LOADED:-}" ]] &&
-        ! declare -F _app_sync_root_nft >/dev/null 2>&1; then
+        ! declare -F app_sync_root_nft >/dev/null 2>&1; then
         # shellcheck source=../lib/apps_nft.sh
         source "${GCM_LIB_DIR}/apps_nft.sh"
     fi
@@ -74,9 +74,9 @@ _p2p_sync_apps_root_nft() {
         local apps_lock=""
         gcm_apps_lock_path apps_lock
         with_flock "${apps_lock}" \
-            _app_sync_root_nft "${cfg_dir}"
+            app_sync_root_nft "${cfg_dir}"
     else
-        _app_sync_root_nft "${cfg_dir}"
+        app_sync_root_nft "${cfg_dir}"
     fi
 }
 
@@ -101,14 +101,14 @@ _p2p_register_commit() {
     _p2p_write_env "${cfg_dir}"
 
     force_remove "${state_dir}/p2p_endpoint"
-    _p2p_mark_refresh_pending "${state_dir}" \
+    p2p_mark_refresh_pending "${state_dir}" \
         "${state_dir}/p2p_endpoint.refresh"
     if command -v systemctl >/dev/null 2>&1 &&
         systemctl is-active --quiet gcm-sync.service 2>/dev/null; then
         systemctl stop gcm-sync.service ||
             log_warn "Failed to stop gcm-sync.service before seeding peers."
     fi
-    _p2p_seed_sync_dirs "${filtered_snap}" "${rev}"
+    p2p_seed_sync_dirs "${filtered_snap}" "${rev}"
 }
 
 _p2p_register_validate() {
@@ -125,9 +125,9 @@ _p2p_register_validate() {
     config_load_p2p "${_rv_cfg_dir}"
 
     if [[ -z "${_rv_did}" ]]; then
-        _sanitize_host_label _rv_did
+        sanitize_host_label _rv_did
     fi
-    _p2p_is_valid_device_id "${_rv_did}" ||
+    p2p_is_valid_device_id "${_rv_did}" ||
         die "Invalid --device-id '${_rv_did}'; use 1..63 lowercase" \
             "[a-z0-9-], starting and ending with [a-z0-9]."
 
@@ -166,8 +166,8 @@ p2p_register_device() {
         device_id
 
     local bootstrap_secret control_secret
-    _p2p_read_secret_file "${cfg_dir}/bootstrap.secret" bootstrap_secret
-    _p2p_read_secret_file "${cfg_dir}/control.secret" control_secret
+    p2p_read_secret_file "${cfg_dir}/bootstrap.secret" bootstrap_secret
+    p2p_read_secret_file "${cfg_dir}/control.secret" control_secret
 
     if ((${GCM_DRY_RUN:-0} == 1)); then
         log_info "Dry-run: would register ${device_id} at" \
@@ -196,11 +196,11 @@ p2p_register_device() {
     fi
 
     local payload
-    payload="$(_p2p_build_register_payload "${device_id}" "${wg_pub}" \
+    payload="$(p2p_build_register_payload "${device_id}" "${wg_pub}" \
         "${ep_mode}")"
 
     local -A post_res=()
-    _p2p_post_json post_res "${control_url}/v1/register" \
+    p2p_post_json post_res "${control_url}/v1/register" \
         "${control_secret}" "${bootstrap_secret}" "${payload}" ||
         die "POST ${control_url}/v1/register failed;" \
             "check connectivity and URL."
@@ -213,12 +213,12 @@ p2p_register_device() {
     fi
 
     local -A reg_data=()
-    _p2p_register_parse_response "${post_res["body"]}" "${wg_pub}" reg_data
+    p2p_register_parse_response "${post_res["body"]}" "${wg_pub}" reg_data
 
     local rec_lock="" sync_lock=""
     gcm_reconcile_lock_path rec_lock
     gcm_p2p_sync_lock_path sync_lock
-    _ws_run_with_locks "${rec_lock}" "${state_dir}/state.lock" \
+    ws_run_with_locks "${rec_lock}" "${state_dir}/state.lock" \
         "${sync_lock}" -- _p2p_register_commit \
         "${cfg_dir}" "${state_dir}" "${stage_dir}" "${control_url}" \
         "${device_id}" "${reg_data["assigned_ip"]}" \
@@ -285,10 +285,10 @@ _p2p_unregister_local_teardown() {
     if command -v systemctl >/dev/null 2>&1; then
         systemctl stop gcm-sync.service 2>/dev/null || true
     fi
-    if _wg_link_exists "${GCM_IF_P2P}"; then
-        _run_ip link delete dev "${GCM_IF_P2P}" || true
+    if wg_link_exists "${GCM_IF_P2P}"; then
+        run_ip link delete dev "${GCM_IF_P2P}" || true
     fi
-    _run_ip -4 route flush table "${TABLE_P2P}" 2>/dev/null || true
+    run_ip -4 route flush table "${TABLE_P2P}" 2>/dev/null || true
 
     local -a cleaned=(
         "${cfg_dir}/p2p.env"
@@ -306,7 +306,7 @@ _p2p_unregister_local_teardown() {
     )
     force_remove "${cleaned[@]}"
 
-    if _wg_link_exists "${GCM_IF_INET}"; then
+    if wg_link_exists "${GCM_IF_INET}"; then
         local tjson="" has_v6=0 i_dns="" i_v4="" i_v6=""
         local api_port="443"
         if tjson="$(tunnels_state_read "${state_dir}" 2>/dev/null)"; then
@@ -318,7 +318,7 @@ _p2p_unregister_local_teardown() {
         rules_install 0 "${has_v6}"
         if [[ -n "${i_v4}" ]]; then
             local _api_host=""
-            IFS='|' read -r _api_host api_port < <(_api_host_and_port)
+            IFS='|' read -r _api_host api_port < <(api_host_and_port)
             # Intentionally omit trailing api_ips args so @api_ips flushes on
             # teardown rather than keeping stale control-plane allowlist IPs.
             fw_apply_ruleset "${i_v4}" "${i_v6}" "" "${api_port}"
@@ -330,7 +330,7 @@ _p2p_unregister_local_teardown() {
             dns_apply "${GCM_IF_INET}" "${i_dns}" "${has_v6}" ""
         fi
     else
-        _del_rules_for_prefs 100 101
+        del_rules_for_prefs 100 101
         dns_revert "${GCM_IF_P2P}" || true
         if command -v systemctl >/dev/null 2>&1; then
             systemctl stop gcm-unbound.service 2>/dev/null || true
@@ -357,8 +357,8 @@ _p2p_unregister_snapshot() {
             "re-run with '--local-only' for offline cleanup."
     fi
     local ctrl_sec="" bearer_tok=""
-    _p2p_read_secret_file "${cfg_dir}/control.secret" ctrl_sec
-    _p2p_read_secret_file "${cfg_dir}/p2p.token" bearer_tok
+    p2p_read_secret_file "${cfg_dir}/control.secret" ctrl_sec
+    p2p_read_secret_file "${cfg_dir}/p2p.token" bearer_tok
 
     _pus_out["control_url"]="${CONTROL_URL}"
     _pus_out["dev_label"]="${dev_label}"
@@ -421,9 +421,9 @@ _p2p_unregister_impl() {
         local -a snap_locks=()
         [[ -n "${st_lock}" ]] && snap_locks+=("${st_lock}")
         [[ -n "${sync_lock}" ]] && snap_locks+=("${sync_lock}")
-        _ws_run_with_locks "${snap_locks[@]}" -- \
+        ws_run_with_locks "${snap_locks[@]}" -- \
             _p2p_unregister_snapshot "${cfg_dir}" snap
-        _p2p_unregister_remote "${snap["control_url"]}" \
+        p2p_unregister_remote "${snap["control_url"]}" \
             "${snap["dev_label"]}" "${snap["ctrl_sec"]}" \
             "${snap["bearer_tok"]}" "${snap["runtime_mode"]}"
         expected_tok="${snap["bearer_tok"]}"
@@ -434,7 +434,7 @@ _p2p_unregister_impl() {
     [[ -n "${st_lock}" ]] && teardown_locks+=("${st_lock}")
     [[ -n "${apps_lock}" ]] && teardown_locks+=("${apps_lock}")
     [[ -n "${sync_lock}" ]] && teardown_locks+=("${sync_lock}")
-    _ws_run_with_locks "${teardown_locks[@]}" -- \
+    ws_run_with_locks "${teardown_locks[@]}" -- \
         _p2p_unregister_local_phase "${cfg_dir}" "${state_dir}" \
         "${expected_tok}"
 }
@@ -479,14 +479,14 @@ _p2p_rotate_port_local() {
     local new_port
     new_port="$(p2p_pick_random_port "${old_port}")"
     local p2p_up=0
-    if _wg_link_exists "${GCM_IF_P2P}"; then
-        _run_wg set "${GCM_IF_P2P}" listen-port "${new_port}"
+    if wg_link_exists "${GCM_IF_P2P}"; then
+        run_wg set "${GCM_IF_P2P}" listen-port "${new_port}"
         p2p_up=1
     fi
     write_file_atomic "${state_dir}/p2p_port" "0600" "${new_port}"$'\n'
     force_remove "${state_dir}/p2p_endpoint"
     if ((p2p_up == 1)); then
-        _p2p_mark_refresh_pending "${state_dir}" \
+        p2p_mark_refresh_pending "${state_dir}" \
             "${state_dir}/p2p_endpoint.refresh"
     fi
     _prpl_out=(
@@ -521,7 +521,7 @@ _p2p_cmd_rotate_port() {
     fi
     local peers_f=""
     peers_f="$(find_peers_json || true)"
-    if ! _p2p_sync_endpoint_deferred "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
+    if ! p2p_sync_endpoint_deferred "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
         "${peers_f}" 1; then
         die "Rotated port ${old_port} -> ${new_port}, but endpoint publish" \
             "failed; run 'gcm p2p refresh-endpoint' to retry."
@@ -533,11 +533,11 @@ _p2p_refresh_endpoint_impl() {
     local cfg_dir="$1"
     local state_dir="$2"
     config_load "${cfg_dir}"
-    _wg_link_exists "${GCM_IF_P2P}" ||
+    wg_link_exists "${GCM_IF_P2P}" ||
         die "${GCM_IF_P2P} is not up; cannot refresh endpoint."
     local peers_f=""
     peers_f="$(find_peers_json || true)"
-    _p2p_sync_endpoint_deferred "${cfg_dir}" "${state_dir}" "${peers_f}" 1
+    p2p_sync_endpoint_deferred "${cfg_dir}" "${state_dir}" "${peers_f}" 1
 }
 
 _p2p_cmd_refresh_endpoint() {
@@ -566,7 +566,7 @@ gcm_cmd_p2p() {
     refresh-endpoint) _p2p_cmd_refresh_endpoint "$@" ;;
     register) _p2p_cmd_register "$@" ;;
     rotate-port) _p2p_cmd_rotate_port "$@" ;;
-    sync) _p2p_cmd_sync "$@" ;;
+    sync) p2p_cmd_sync "$@" ;;
     unregister) _p2p_cmd_unregister "$@" ;;
     -h | --help | help) _p2p_usage ;;
     *) die "Unknown p2p action '${action}'. Run 'gcm p2p --help'." ;;

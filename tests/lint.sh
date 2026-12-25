@@ -33,8 +33,9 @@ import re
 import sys
 
 EXCLUDED_CMDS = {
-    "awg", "awk", "flock", "ip", "jq", "mawk", "nft", "nsenter", "od",
-    "openssl", "resolvectl", "wg",
+    "awg", "awk", "flock", "ip", "jq", "mawk", "nft", "ns_ip", "ns_nft",
+    "ns_wg_kind", "nsenter", "od", "openssl", "resolvectl", "run_ip",
+    "run_nft", "run_sysctl", "run_wg", "run_wg_kind", "wg",
 }
 
 TUNNEL_LIT = (
@@ -49,18 +50,18 @@ LOG_OR_DIE_RE = re.compile(r"^\s*(?:log_[a-z]+|die)\b")
 TUNNEL_EXEC_RES = (
     re.compile(r"(?:[io]ifname|\$\{if_dir\}).*" + TUNNEL_LIT),
     re.compile(
-        r"(?:^|[;&|(]\s*)(?:!\s+)?(?:_run_ip|_ns_ip|ip)\b"
+        r"(?:^|[;&|(]\s*)(?:!\s+)?(?:run_ip|ns_ip|ip)\b"
         r".*\b(?:dev|netns)\s+[\"']?" + TUNNEL_LIT
     ),
     re.compile(
-        r"(?:^|[;&|(]\s*)(?:!\s+)?(?:_run_wg|_run_wg_kind|_ns_wg_kind|"
+        r"(?:^|[;&|(]\s*)(?:!\s+)?(?:run_wg|run_wg_kind|ns_wg_kind|"
         r"wg|awg)\b.*\b(?:set|show|setconf|syncconf)\s+[\"']?"
         + TUNNEL_LIT
     ),
     re.compile(
         r"(?:^|[;&|(]\s*)(?:!\s+)?(?:"
-        r"_wg_link_exists|_wg_link_kind|_wg_link_kind_mtu|"
-        r"_wg_get_iface_mtu|dns_apply|dns_revert|resolvectl|nsenter|"
+        r"wg_link_exists|wg_link_kind|wg_link_kind_mtu|"
+        r"wg_get_iface_mtu|dns_apply|dns_revert|resolvectl|nsenter|"
         r"_doctor_check_awg_kind"
         r")\b.*" + TUNNEL_LIT
     ),
@@ -200,6 +201,96 @@ for raw_path in sys.argv[1:]:
                     f"{p}:{lineno}: unsorted GNU flags for '{cmd}': "
                     f"{long_flags} (expected {sorted(long_flags)})"
                 )
+
+# Private boundary check: underscore-prefixed functions defined in lib/*.sh
+# must not be invoked or checked via declare -F outside their defining file.
+PRIV_FUNC_DEF_RE = re.compile(
+    r"^\s*(?:function\s+)?(_[A-Za-z0-9_]+)\s*\(\s*\)\s*\{"
+)
+PRIV_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])(_[A-Za-z0-9_]+)(?![A-Za-z0-9_])")
+VAR_DECL_PREFIX_RE = re.compile(
+    r"(?:^|[;&|(]\s*)(?:local|readonly|export|unset)(?:\s+-[A-Za-z]+)*\s+$"
+)
+VAR_EXPAND_PREFIX_RE = re.compile(r"\$\{[!#]?$")
+
+
+def _iter_code_lines(file_lines):
+    in_hd = None
+    for idx, line in enumerate(file_lines, 1):
+        st = line.strip()
+        if in_hd is not None:
+            if st == in_hd:
+                in_hd = None
+            continue
+        hd = re.search(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?\s*$", line)
+        if hd and not st.startswith("#"):
+            in_hd = hd.group(1)
+            yield idx, line
+            continue
+        if st.startswith("#"):
+            continue
+        yield idx, line
+
+
+def _strip_inline_comment(line):
+    in_sq = False
+    in_dq = False
+    escaped = False
+    for i, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq:
+            if i == 0 or line[i - 1] in (" ", "\t"):
+                return line[:i]
+    return line
+
+
+private_funcs = {}
+src_paths = [
+    pathlib.Path(raw_path)
+    for raw_path in sys.argv[1:]
+    if pathlib.Path(raw_path).parent.name in {"lib", "bin"}
+]
+for p in src_paths:
+    if p.parent.name != "lib":
+        continue
+    for _, line in _iter_code_lines(p.read_text().splitlines()):
+        m = PRIV_FUNC_DEF_RE.match(line)
+        if m:
+            private_funcs.setdefault(m.group(1), set()).add(p)
+
+for p in src_paths:
+    for idx, line in _iter_code_lines(p.read_text().splitlines()):
+        code = _strip_inline_comment(line)
+        if PRIV_FUNC_DEF_RE.match(code):
+            continue
+        for m in PRIV_IDENT_RE.finditer(code):
+            tok = m.group(1)
+            owners = private_funcs.get(tok)
+            if not owners or p in owners:
+                continue
+            s, e = m.span(1)
+            if s > 0 and code[s - 1] == "$":
+                continue
+            if VAR_EXPAND_PREFIX_RE.search(code[:s]):
+                continue
+            if e < len(code) and (code[e] == "=" or code[e : e + 2] == "+="):
+                continue
+            if VAR_DECL_PREFIX_RE.search(code[:s]):
+                continue
+            owner_list = ", ".join(sorted(f"lib/{o.name}" for o in owners))
+            errors.append(
+                f"{p}:{idx}: cross-module call to private function '{tok}' "
+                f"defined in {owner_list}"
+            )
 
 if errors:
     for err in errors:

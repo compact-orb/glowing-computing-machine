@@ -55,7 +55,7 @@ _ws_tty_prompt() {
     fi
 }
 
-_ws_run_with_locks() {
+ws_run_with_locks() {
     if (($# == 0)); then
         return 0
     fi
@@ -66,7 +66,7 @@ _ws_run_with_locks() {
     fi
     local lock_file="$1"
     shift
-    with_flock "${lock_file}" _ws_run_with_locks "$@"
+    with_flock "${lock_file}" ws_run_with_locks "$@"
 }
 
 _ws_login_commit() {
@@ -98,7 +98,7 @@ _ws_request_auth_token() {
         die "AuthToken/login failed (curl exit ${rc}, HTTP ${hc:-000})."
 
     local ec
-    ec="$(_ws_extract_err_field "${_at_file}" '.errorCode // 0' 'parse_err')"
+    ec="$(ws_extract_err_field "${_at_file}" '.errorCode // 0' 'parse_err')"
     [[ "${ec}" != "parse_err" ]] ||
         die "AuthToken/login returned non-JSON HTTP ${hc:-000}."
     if [[ "${ec}" == "502" ]]; then
@@ -107,7 +107,7 @@ _ws_request_auth_token() {
         die "Windscribe rate limit reached (707); retry later."
     elif [[ "${ec}" != "0" ]]; then
         local msg
-        msg="$(_ws_extract_err_field "${_at_file}" \
+        msg="$(ws_extract_err_field "${_at_file}" \
             '.errorMessage // "unknown error"' 'unknown error')"
         die "AuthToken/login failed (${ec}): ${msg}"
     fi
@@ -164,7 +164,7 @@ _ws_session_login_loop() {
             rc=$?
         ((rc == 0)) ||
             die "Session login failed (curl exit ${rc}, HTTP ${hc:-000})."
-        ec="$(_ws_extract_err_field "${sess_f}" '.errorCode // 0' 'parse_err')"
+        ec="$(ws_extract_err_field "${sess_f}" '.errorCode // 0' 'parse_err')"
         [[ "${ec}" != "parse_err" ]] ||
             die "Session login returned non-JSON HTTP ${hc:-000}."
         if [[ "${ec}" == "0" ]]; then
@@ -182,7 +182,7 @@ _ws_session_login_loop() {
             die "Invalid Windscribe credentials (702); check username/password."
         elif [[ "${ec}" == "703" || "${ec}" == "706" ]]; then
             local msg
-            msg="$(_ws_extract_err_field "${sess_f}" \
+            msg="$(ws_extract_err_field "${sess_f}" \
                 '.errorMessage // "account disabled"' 'account disabled')"
             die "Windscribe login blocked (${ec}): ${msg}"
         elif [[ "${ec}" == "707" ]]; then
@@ -196,7 +196,7 @@ _ws_session_login_loop() {
             die "Security token expired (708); re-run '${login_cmd}'."
         fi
         local msg
-        msg="$(_ws_extract_err_field "${sess_f}" \
+        msg="$(ws_extract_err_field "${sess_f}" \
             '.errorMessage // "login failed"' 'login failed')"
         die "Session login failed (${ec}): ${msg}"
     done
@@ -240,7 +240,7 @@ ws_login_interactive() {
     shift 4 2>/dev/null || shift $#
     local -a commit_locks=("$@")
     local login_cmd
-    login_cmd="$(_ws_login_cmd_for_dir "${config_dir}")"
+    login_cmd="$(ws_login_cmd_for_dir "${config_dir}")"
 
     if [[ -z "${username}" ]]; then
         _ws_tty_prompt "Windscribe username: " 0 username
@@ -267,14 +267,14 @@ ws_login_interactive() {
     _ws_stage_login_artifacts "${config_dir}" "${tmp_dir}" "${stage_dir}" \
         "${sess_f}" "${force_init}" "${login_cmd}"
 
-    _ws_run_with_locks "${commit_locks[@]}" -- \
+    ws_run_with_locks "${commit_locks[@]}" -- \
         _ws_login_commit "${config_dir}" "${state_dir}" "${stage_dir}"
 
     gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
     log_info "Login succeeded (is_premium=${WS_IS_PREMIUM}, dir=${config_dir})."
 }
 
-_ws_logout_local_cleanup() {
+ws_logout_local_cleanup() {
     local config_dir="${1:?missing config dir}"
     local purge_keys="${2:-0}"
     local _wlc_tok_out="${3:?missing token outvar}"
@@ -291,7 +291,7 @@ _ws_logout_local_cleanup() {
     fi
 }
 
-_ws_logout_revoke_remote() {
+ws_logout_revoke_remote() {
     local session_hash="${1:-}"
     [[ -n "${session_hash}" ]] || return 0
 
@@ -304,19 +304,19 @@ _ws_logout_revoke_remote() {
             "HTTP ${hc:-000}); local auth already cleared."
     elif [[ "${hc:-}" != "200" ]]; then
         local ec em
-        ec="$(_ws_extract_err_field "${body}" \
+        ec="$(ws_extract_err_field "${body}" \
             '.errorCode // "unknown"' 'unknown')"
-        em="$(_ws_extract_err_field "${body}" \
+        em="$(ws_extract_err_field "${body}" \
             '.errorMessage // ""' '')"
         log_warn "DELETE Session returned HTTP ${hc:-000}" \
             "(errorCode=${ec}${em:+, ${em}}); local auth already cleared."
     else
         local ec
-        ec="$(_ws_extract_err_field "${body}" \
+        ec="$(ws_extract_err_field "${body}" \
             '.errorCode // 0' 'parse_err')"
         if [[ "${ec}" != "0" ]]; then
             local em
-            em="$(_ws_extract_err_field "${body}" \
+            em="$(ws_extract_err_field "${body}" \
                 '.errorMessage // ""' '')"
             log_warn "DELETE Session rejected" \
                 "(errorCode=${ec}${em:+, ${em}});" \
@@ -350,9 +350,9 @@ ws_logout_session() {
     # Clear local credentials under locks first so global locks are never
     # held across Windscribe HTTPS revocation I/O.
     local session_hash=""
-    _ws_run_with_locks "${cleanup_locks[@]}" -- \
-        _ws_logout_local_cleanup "${config_dir}" "${purge_keys}" session_hash
-    _ws_logout_revoke_remote "${session_hash}"
+    ws_run_with_locks "${cleanup_locks[@]}" -- \
+        ws_logout_local_cleanup "${config_dir}" "${purge_keys}" session_hash
+    ws_logout_revoke_remote "${session_hash}"
     log_info "Windscribe session cleared from ${config_dir}."
 }
 

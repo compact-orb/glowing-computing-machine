@@ -33,9 +33,9 @@ readonly GCM_NFT_TABLE="inet gcm"
 # 300-301=excludes, 500-501=fwmark bypass, 600=catchall.
 readonly -a GCM_RULE_PREFS=(50 100 101 200 300 301 500 501 600)
 
-_api_host_and_port() {
+api_host_and_port() {
     local url
-    url="$(_ws_api_base)"
+    url="$(ws_api_base)"
     local no_scheme="${url#*://}"
     local hostport="${no_scheme%%/*}"
     local host="${hostport}"
@@ -62,7 +62,7 @@ _api_host_and_port() {
 fw_resolve_api_ips() {
     local state_dir="${1:?missing state dir}"
     local host port
-    IFS='|' read -r host port < <(_api_host_and_port)
+    IFS='|' read -r host port < <(api_host_and_port)
     if is_valid_ipv4 "${host}"; then
         printf '%s\n' "${host}"
         return 0
@@ -89,16 +89,16 @@ fw_cached_api_ips() {
 
 fw_temp_allow_boot_dns() {
     ((GCM_DRY_RUN == 1)) && return 0
-    if _run_nft list chain "${GCM_NFT_TABLE}" dns_guard >/dev/null 2>&1; then
-        _run_nft flush chain "${GCM_NFT_TABLE}" dns_guard
-        _run_nft add rule "${GCM_NFT_TABLE}" dns_guard \
+    if run_nft list chain "${GCM_NFT_TABLE}" dns_guard >/dev/null 2>&1; then
+        run_nft flush chain "${GCM_NFT_TABLE}" dns_guard
+        run_nft add rule "${GCM_NFT_TABLE}" dns_guard \
             'meta l4proto { tcp, udp } th dport 53 counter accept'
     fi
-    if _run_nft list chain "${GCM_NFT_TABLE}" output >/dev/null 2>&1; then
-        _run_nft insert rule "${GCM_NFT_TABLE}" output \
+    if run_nft list chain "${GCM_NFT_TABLE}" output >/dev/null 2>&1; then
+        run_nft insert rule "${GCM_NFT_TABLE}" output \
             'meta l4proto { tcp, udp } th dport 53 counter accept'
     fi
-    _gcm_fp_clear dns_guard
+    gcm_fp_clear dns_guard
 }
 
 _join_nft_elements() {
@@ -177,12 +177,12 @@ _fw_emit_dns_guard_rules() {
 fw_sync_dns_guard() {
     local has_v6="${1:-0}"
     ((GCM_DRY_RUN == 1)) && return 0
-    _run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1 || return 0
+    run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1 || return 0
 
     local -a dns4=() dns6=()
     local peers_f="" dns_mode="" _dns_dom="" _dns_ups=""
     peers_f="$(find_peers_json || true)"
-    _dns_effective_policy "${peers_f}" dns_mode _dns_dom _dns_ups
+    dns_effective_policy "${peers_f}" dns_mode _dns_dom _dns_ups
     dns_upstream_ips dns4 dns6 "${peers_f}"
 
     local d4_str="" d6_str=""
@@ -190,8 +190,8 @@ fw_sync_dns_guard() {
     _join_nft_elements d6_str "${dns6[@]}"
 
     local fp
-    fp="$(_gcm_fp_hash "${has_v6}" "${dns_mode}" "${d4_str}" "${d6_str}")"
-    if _gcm_fp_matches "dns_guard" "${fp}"; then
+    fp="$(gcm_fp_hash "${has_v6}" "${dns_mode}" "${d4_str}" "${d6_str}")"
+    if gcm_fp_matches "dns_guard" "${fp}"; then
         log_debug "dns_guard fingerprint unchanged; skipping nft flush."
         return 0
     fi
@@ -209,8 +209,8 @@ fw_sync_dns_guard() {
                 "${GCM_NFT_TABLE}" "${d6_str}"
         _fw_emit_dns_guard_rules "${GCM_NFT_TABLE}" "${dns_mode}" "${has_v6}" \
             "${#dns4[@]}" "${#dns6[@]}"
-    } | _run_nft -f -
-    _gcm_fp_write "dns_guard" "${fp}"
+    } | run_nft -f -
+    gcm_fp_write "dns_guard" "${fp}"
 }
 
 _fw_emit_sets() {
@@ -314,11 +314,11 @@ fw_sync_wg_raw_pre() {
         die "Invalid ws_inet_v6 '${ws_inet_v6}'."
     [[ -z "${wg_p2p_v4}" ]] || is_valid_cidr "${wg_p2p_v4}" ||
         die "Invalid wg_p2p_v4 '${wg_p2p_v4}'."
-    _run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1 || return 0
+    run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1 || return 0
 
     local fp
-    fp="$(_gcm_fp_hash "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}")"
-    if _gcm_fp_matches "wg_raw_pre" "${fp}"; then
+    fp="$(gcm_fp_hash "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}")"
+    if gcm_fp_matches "wg_raw_pre" "${fp}"; then
         log_debug "wg_raw_pre fingerprint unchanged; skipping nft flush."
         return 0
     fi
@@ -327,8 +327,8 @@ fw_sync_wg_raw_pre() {
         printf 'flush chain %s wg_raw_pre\n' "${GCM_NFT_TABLE}"
         _fw_emit_wg_raw_pre_rules "${GCM_NFT_TABLE}" "${ws_inet_v4}" \
             "${ws_inet_v6}" "${wg_p2p_v4}"
-    } | _run_nft -f - || return 1
-    _gcm_fp_write "wg_raw_pre" "${fp}"
+    } | run_nft -f - || return 1
+    gcm_fp_write "wg_raw_pre" "${fp}"
 }
 
 _fw_emit_raw_mangle_rules() {
@@ -505,7 +505,7 @@ fw_render_ruleset() {
     local -a dns4=() dns6=()
     local peers_f="" dns_mode="" _dns_dom="" _dns_ups=""
     peers_f="$(find_peers_json || true)"
-    _dns_effective_policy "${peers_f}" dns_mode _dns_dom _dns_ups
+    dns_effective_policy "${peers_f}" dns_mode _dns_dom _dns_ups
     dns_upstream_ips dns4 dns6 "${peers_f}"
 
     local ex4_str ex6_str api_str d4_str d6_str
@@ -549,7 +549,7 @@ fw_apply_ruleset() {
     local -a ps=()
     local rc=0
     if fw_render_ruleset "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}" \
-        "${api_port}" "${api_ips[@]}" | _run_nft -f -; then
+        "${api_port}" "${api_ips[@]}" | run_nft -f -; then
         ps=("${PIPESTATUS[@]}")
     else
         ps=("${PIPESTATUS[@]}")
@@ -558,23 +558,23 @@ fw_apply_ruleset() {
     if ((rc != 0 || ${ps[0]:-0} != 0 || ${ps[1]:-0} != 0)); then
         return 1
     fi
-    _gcm_fp_clear dns_guard wg_raw_pre
+    gcm_fp_clear dns_guard wg_raw_pre
 }
 
 fw_flush_api_ips() {
     ((GCM_DRY_RUN == 1)) && return 0
-    _run_nft flush set "${GCM_NFT_TABLE}" api_ips 2>/dev/null || true
+    run_nft flush set "${GCM_NFT_TABLE}" api_ips 2>/dev/null || true
 }
 
 fw_teardown() {
     ((GCM_DRY_RUN == 1)) && return 0
-    if _run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1; then
-        _run_nft delete table "${GCM_NFT_TABLE}" || return 1
+    if run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1; then
+        run_nft delete table "${GCM_NFT_TABLE}" || return 1
     fi
-    _gcm_fp_clear dns_guard wg_raw_pre
+    gcm_fp_clear dns_guard wg_raw_pre
 }
 
-_del_rules_for_prefs() {
+del_rules_for_prefs() {
     (($# > 0)) || return 0
     local fam batch pref prefs=""
     for pref in "$@"; do
@@ -583,7 +583,7 @@ _del_rules_for_prefs() {
 
     for fam in -4 -6; do
         batch="$(
-            { _run_ip "${fam}" rule list 2>/dev/null || true; } |
+            { run_ip "${fam}" rule list 2>/dev/null || true; } |
                 awk -F: -v prefs="${prefs}" '
                     BEGIN {
                         n = split(prefs, a, " ")
@@ -593,18 +593,18 @@ _del_rules_for_prefs() {
                 '
         )"
         if [[ -n "${batch}" ]]; then
-            _run_ip "${fam}" -force -batch - <<<"${batch}" 2>/dev/null || true
+            run_ip "${fam}" -force -batch - <<<"${batch}" 2>/dev/null || true
         fi
     done
 }
 
-_clear_gcm_rules() {
-    _del_rules_for_prefs "${GCM_RULE_PREFS[@]}"
+clear_gcm_rules() {
+    del_rules_for_prefs "${GCM_RULE_PREFS[@]}"
 }
 
 rules_suspend_catchall() {
     ((GCM_DRY_RUN == 1)) && return 0
-    _del_rules_for_prefs 50 600
+    del_rules_for_prefs 50 600
 }
 
 fw_apply_boot_lock() {
@@ -622,28 +622,28 @@ rules_install() {
         return 0
     fi
 
-    _run_ip -4 route replace default dev "${GCM_IF_INET}" \
+    run_ip -4 route replace default dev "${GCM_IF_INET}" \
         table "${TABLE_INET}" || return 1
-    _run_ip -4 route replace blackhole default metric 10000 \
+    run_ip -4 route replace blackhole default metric 10000 \
         table "${TABLE_INET}" || return 1
     if ((has_v6 == 1)); then
-        _run_ip -6 route replace default dev "${GCM_IF_INET}" \
+        run_ip -6 route replace default dev "${GCM_IF_INET}" \
             table "${TABLE_INET}" || return 1
     else
-        _run_ip -6 route del default table "${TABLE_INET}" 2>/dev/null || true
+        run_ip -6 route del default table "${TABLE_INET}" 2>/dev/null || true
     fi
-    _run_ip -6 route replace blackhole default metric 10000 \
+    run_ip -6 route replace blackhole default metric 10000 \
         table "${TABLE_INET}" || return 1
 
     if ((has_wg_p2p == 1)); then
-        _run_ip -4 route replace "${P2P_SUBNET}" dev "${GCM_IF_P2P}" \
+        run_ip -4 route replace "${P2P_SUBNET}" dev "${GCM_IF_P2P}" \
             table "${TABLE_P2P}" || return 1
     else
-        _run_ip -4 route flush table "${TABLE_P2P}" 2>/dev/null || true
+        run_ip -4 route flush table "${TABLE_P2P}" 2>/dev/null || true
     fi
 
     local batch_v4="" batch_v6=""
-    _clear_gcm_rules
+    clear_gcm_rules
 
     batch_v4+="rule add to ${GCM_ROBERT_DNS_SUBNET}"
     batch_v4+=" lookup ${TABLE_INET} pref 50"$'\n'
@@ -670,8 +670,8 @@ rules_install() {
     batch_v6+="rule add not fwmark ${GCM_FWMARK_SPEC} lookup ${TABLE_INET}"
     batch_v6+=" pref 600"$'\n'
 
-    _run_ip -4 -batch - <<<"${batch_v4}" || return 1
-    _run_ip -6 -batch - <<<"${batch_v6}" || return 1
+    run_ip -4 -batch - <<<"${batch_v4}" || return 1
+    run_ip -6 -batch - <<<"${batch_v6}" || return 1
 }
 
 rules_install_p2p_only() {
@@ -683,32 +683,32 @@ rules_install_p2p_only() {
         return 0
     fi
 
-    _run_ip -4 route flush table "${TABLE_INET}" 2>/dev/null || true
-    _run_ip -6 route flush table "${TABLE_INET}" 2>/dev/null || true
+    run_ip -4 route flush table "${TABLE_INET}" 2>/dev/null || true
+    run_ip -6 route flush table "${TABLE_INET}" 2>/dev/null || true
     if ((has_wg_p2p == 1)); then
-        _run_ip -4 route replace "${P2P_SUBNET}" dev "${GCM_IF_P2P}" \
+        run_ip -4 route replace "${P2P_SUBNET}" dev "${GCM_IF_P2P}" \
             table "${TABLE_P2P}" || return 1
     else
-        _run_ip -4 route flush table "${TABLE_P2P}" 2>/dev/null || true
+        run_ip -4 route flush table "${TABLE_P2P}" 2>/dev/null || true
     fi
 
     local batch_v4=""
-    _clear_gcm_rules
+    clear_gcm_rules
     batch_v4+="rule add to ${P2P_SUBNET} lookup ${TABLE_P2P} pref 100"$'\n'
     batch_v4+="rule add to ${P2P_SUBNET} blackhole pref 101"$'\n'
     if ((has_ws_p2p == 1)); then
         batch_v4+="rule add fwmark ${GCM_FWMARK_SPEC}"
         batch_v4+=" lookup main pref 500"$'\n'
     fi
-    _run_ip -4 -batch - <<<"${batch_v4}" || return 1
+    run_ip -4 -batch - <<<"${batch_v4}" || return 1
 }
 
 rules_teardown() {
     ((GCM_DRY_RUN == 1)) && return 0
-    _clear_gcm_rules
-    _run_ip -4 route flush table "${TABLE_INET}" 2>/dev/null || true
-    _run_ip -6 route flush table "${TABLE_INET}" 2>/dev/null || true
-    _run_ip -4 route flush table "${TABLE_P2P}" 2>/dev/null || true
+    clear_gcm_rules
+    run_ip -4 route flush table "${TABLE_INET}" 2>/dev/null || true
+    run_ip -6 route flush table "${TABLE_INET}" 2>/dev/null || true
+    run_ip -4 route flush table "${TABLE_P2P}" 2>/dev/null || true
 }
 
 dns_apply() {
