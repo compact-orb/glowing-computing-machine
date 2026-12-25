@@ -280,7 +280,8 @@ _dns_active_uplinks() {
         ifname="${ifname%%: *}"
         ifname="${ifname%%@*}"
         case "${ifname}" in
-        "" | lo | ws-inet | ws-p2p | wg-p2p | vp_*)
+        "" | lo | "${GCM_IF_INET}" | "${GCM_IF_WSP2P}" | \
+            "${GCM_IF_P2P}" | vp_*)
             continue
             ;;
         esac
@@ -395,7 +396,7 @@ _unbound_apply_resolvectl() {
     local domain="${2:?missing domain}"
     log_debug "resolvectl dns ${iface} ${GCM_UNBOUND_ADDR}"
     resolvectl dns "${iface}" "${GCM_UNBOUND_ADDR}" || return 1
-    if [[ "${iface}" == "wg-p2p" ]]; then
+    if [[ "${iface}" == "${GCM_IF_P2P}" ]]; then
         resolvectl domain "${iface}" "~${domain}" || return 1
         resolvectl default-route "${iface}" no || return 1
     else
@@ -422,7 +423,7 @@ unbound_dns_apply() {
     local uplinks_list="" resolved_id=""
     local input_fp="" was_active=0 stored_in_fp="" stored_out_fp=""
     if ((${GCM_SKIP_RESOLVECTL:-0} == 0)); then
-        if [[ "${iface}" != "wg-p2p" ]]; then
+        if [[ "${iface}" != "${GCM_IF_P2P}" ]]; then
             uplinks_list="$(_dns_active_uplinks)"
         fi
         resolved_id="$(_dns_resolved_invocation_id)"
@@ -504,7 +505,7 @@ unbound_dns_revert() {
     ((GCM_DRY_RUN == 1)) && return 0
     ((${GCM_SKIP_RESOLVECTL:-0} == 1)) && return 0
     resolvectl revert "${iface}" 2>/dev/null || true
-    if [[ "${iface}" != "wg-p2p" ]]; then
+    if [[ "${iface}" != "${GCM_IF_P2P}" ]]; then
         _dns_set_uplinks_default_route "yes"
     fi
     _gcm_fp_clear dns_apply

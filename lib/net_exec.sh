@@ -1,8 +1,17 @@
 # shellcheck shell=bash
-# Shared network command wrappers, fwmark, Robert DNS, and per-app constants.
+# Shared network wrappers, tunnel interface, fwmark, DNS, and app constants.
 
 [[ -n "${_GCM_NET_EXEC_LOADED:-}" ]] && return 0
 readonly _GCM_NET_EXEC_LOADED=1
+
+# shellcheck disable=SC2034
+readonly GCM_P2P_NS="ns_p2p"
+# shellcheck disable=SC2034
+readonly GCM_IF_INET="ws-inet"
+# shellcheck disable=SC2034
+readonly GCM_IF_WSP2P="ws-p2p"
+# shellcheck disable=SC2034
+readonly GCM_IF_P2P="wg-p2p"
 
 # shellcheck disable=SC2034
 readonly GCM_APP_IF_PREFIX="vp_"

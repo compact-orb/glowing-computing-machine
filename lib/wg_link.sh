@@ -22,14 +22,6 @@ if [[ -z "${_GCM_NET_EXEC_LOADED:-}" ]]; then
     source "${GCM_LIB_DIR}/net_exec.sh"
 fi
 
-# shellcheck disable=SC2034
-readonly GCM_P2P_NS="ns_p2p"
-# shellcheck disable=SC2034
-readonly GCM_IF_INET="ws-inet"
-# shellcheck disable=SC2034
-readonly GCM_IF_WSP2P="ws-p2p"
-# shellcheck disable=SC2034
-readonly GCM_IF_P2P="wg-p2p"
 readonly _GCM_WG_OVERHEAD=80
 readonly _GCM_MIN_MTU=1280
 

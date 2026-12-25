@@ -136,7 +136,7 @@ _p2p_register_validate() {
     if ((WS_INET_ENABLED == 1)) &&
         [[ "${GCM_P2P_REQUIRE_INET:-1}" == "1" ]] &&
         ((${GCM_DRY_RUN:-0} == 0)); then
-        if ! ip link show dev ws-inet >/dev/null 2>&1; then
+        if ! ip link show dev "${GCM_IF_INET}" >/dev/null 2>&1; then
             die "ws-inet is not active; run 'gcm connect' first."
         fi
     fi
@@ -287,8 +287,8 @@ _p2p_unregister_local_teardown() {
     if command -v systemctl >/dev/null 2>&1; then
         systemctl stop gcm-sync.service 2>/dev/null || true
     fi
-    if _wg_link_exists "${GCM_IF_P2P:-wg-p2p}"; then
-        _run_ip link delete dev "${GCM_IF_P2P:-wg-p2p}" || true
+    if _wg_link_exists "${GCM_IF_P2P}"; then
+        _run_ip link delete dev "${GCM_IF_P2P}" || true
     fi
     _run_ip -4 route flush table "${TABLE_P2P}" 2>/dev/null || true
 
@@ -308,7 +308,7 @@ _p2p_unregister_local_teardown() {
     )
     force_remove "${cleaned[@]}"
 
-    if _wg_link_exists "${GCM_IF_INET:-ws-inet}"; then
+    if _wg_link_exists "${GCM_IF_INET}"; then
         local tjson="" has_v6=0 i_dns="" i_v4="" i_v6=""
         local api_port="443"
         if tjson="$(tunnels_state_read "${state_dir}" 2>/dev/null)"; then
@@ -329,11 +329,11 @@ _p2p_unregister_local_teardown() {
             log_warn "Run 'gcm reconcile' to drop stale wg-p2p firewall rules."
         fi
         if [[ -n "${i_dns}" ]]; then
-            dns_apply "${GCM_IF_INET:-ws-inet}" "${i_dns}" "${has_v6}" ""
+            dns_apply "${GCM_IF_INET}" "${i_dns}" "${has_v6}" ""
         fi
     else
         _del_rules_for_prefs 100 101
-        dns_revert "${GCM_IF_P2P:-wg-p2p}" || true
+        dns_revert "${GCM_IF_P2P}" || true
         if command -v systemctl >/dev/null 2>&1; then
             systemctl stop gcm-unbound.service 2>/dev/null || true
         fi
@@ -481,8 +481,8 @@ _p2p_rotate_port_local() {
     local new_port
     new_port="$(p2p_pick_random_port "${old_port}")"
     local p2p_up=0
-    if _wg_link_exists "${GCM_IF_P2P:-wg-p2p}"; then
-        _run_wg set "${GCM_IF_P2P:-wg-p2p}" listen-port "${new_port}"
+    if _wg_link_exists "${GCM_IF_P2P}"; then
+        _run_wg set "${GCM_IF_P2P}" listen-port "${new_port}"
         p2p_up=1
     fi
     write_file_atomic "${state_dir}/p2p_port" "0600" "${new_port}"$'\n'
@@ -518,7 +518,7 @@ _p2p_cmd_rotate_port() {
     local new_port="${rot_res["new_port"]}"
     if ((rot_res["p2p_up"] == 0)); then
         log_info "Rotated direct-WAN P2P UDP port: ${old_port} -> ${new_port}" \
-            "(publish deferred until ${GCM_IF_P2P:-wg-p2p} is up)."
+            "(publish deferred until ${GCM_IF_P2P} is up)."
         return 0
     fi
     local peers_f=""
@@ -535,8 +535,8 @@ _p2p_refresh_endpoint_impl() {
     local cfg_dir="$1"
     local state_dir="$2"
     config_load "${cfg_dir}"
-    _wg_link_exists "${GCM_IF_P2P:-wg-p2p}" ||
-        die "${GCM_IF_P2P:-wg-p2p} is not up; cannot refresh endpoint."
+    _wg_link_exists "${GCM_IF_P2P}" ||
+        die "${GCM_IF_P2P} is not up; cannot refresh endpoint."
     local peers_f=""
     peers_f="$(find_peers_json || true)"
     _p2p_sync_endpoint_deferred "${cfg_dir}" "${state_dir}" "${peers_f}" 1

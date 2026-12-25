@@ -198,9 +198,13 @@ SH
         exit 1
     fi
 
-    # 5e2) tests/lint.sh rejects fwmark and Robert DNS literals in lib/bin.
+    # 5e2) tests/lint.sh rejects fwmark, Robert DNS, and tunnel literals.
     cat >"${lint_repo}/lib/net_exec.sh" <<'SH'
 # shellcheck shell=bash
+readonly GCM_P2P_NS="ns_p2p"
+readonly GCM_IF_INET="ws-inet"
+readonly GCM_IF_WSP2P="ws-p2p"
+readonly GCM_IF_P2P="wg-p2p"
 readonly GCM_FWMARK_DOMAIN="0x51800"
 readonly GCM_ROBERT_DNS_DEFAULT="10.255.255.1"
 SH
@@ -212,36 +216,74 @@ SH
 
     cat >"${lint_repo}/lib/bad_lit.sh" <<'SH'
 # shellcheck shell=bash
-# Comment mentioning 0x51800 and 10.255.255.1 is allowed.
+# Comment mentioning 0x51800, 10.255.255.1, ws-inet, ws-p2p, wg-p2p, ns_p2p.
+log_warn "ws-inet and ws-p2p and wg-p2p in ns_p2p prose are allowed"
+die "wg-p2p is down; run 'gcm connect'"
+printf '%s\n' \
+    '  login  Authenticate Windscribe account for ws-p2p' \
+    '  register  Enroll wg-p2p key'
+jq -r '"ws-inet: " + (.ws_inet.up | tostring)' <<<'{}'
 x="ok"
 SH
     out_lit="$(PATH="${mini_bin}" "${lint_repo}/tests/lint.sh" 2>&1)"
     if [[ "${out_lit}" != *"lint.sh finished cleanly."* ]]; then
-        printf 'FAIL [lint comment exempt]: %s\n' "${out_lit}" >&2
+        printf 'FAIL [lint exempt contexts]: %s\n' "${out_lit}" >&2
         exit 1
     fi
 
-    for bad_case in \
-        'lib/bad_lit.sh|mark="0x51801"|hardcoded fwmark literal' \
-        'lib/bad_lit.sh|mask="0xfff00"|hardcoded fwmark literal' \
-        'lib/bad_lit.sh|dns="10.255.255.1"|hardcoded Robert DNS literal' \
-        'lib/bad_lit.sh|sub="10.255.255.0/24"|hardcoded Robert DNS literal' \
-        'lib/bad_lit.sh|((x == 0x0AFFFF00))|hardcoded Robert DNS literal' \
-        'bin/gcm|mark="0x51810"|hardcoded fwmark literal' \
-        'bin/gcm|dns="10.255.255.1"|hardcoded Robert DNS literal'; do
-        IFS='|' read -r rel_f bad_line exp_msg <<<"${bad_case}"
+    _assert_lint_rejects() {
+        local rel_f="$1" bad_line="$2" exp_msg="$3"
         rm -f "${lint_repo}/lib/bad_lit.sh" "${lint_repo}/bin/gcm"
         printf '# shellcheck shell=bash\n%s\n' "${bad_line}" \
             >"${lint_repo}/${rel_f}"
-        rc=0
-        out_lit="$(PATH="${mini_bin}" "${lint_repo}/tests/lint.sh" 2>&1)" ||
-            rc=$?
-        _assert_eq "1" "${rc}" "lint rejects ${rel_f}: ${bad_line}"
-        if [[ "${out_lit}" != *"${exp_msg}"* ]]; then
-            printf 'FAIL [lint %s]: %s\n' "${bad_line}" "${out_lit}" >&2
+        local l_rc=0 l_out=""
+        l_out="$(PATH="${mini_bin}" "${lint_repo}/tests/lint.sh" 2>&1)" ||
+            l_rc=$?
+        _assert_eq "1" "${l_rc}" "lint rejects ${rel_f}: ${bad_line}"
+        if [[ "${l_out}" != *"${exp_msg}"* ]]; then
+            printf 'FAIL [lint %s]: %s\n' "${bad_line}" "${l_out}" >&2
             exit 1
         fi
-    done
+    }
+
+    msg_tun="hardcoded tunnel interface/netns literal"
+    msg_fb="redundant tunnel constant fallback"
+    _assert_lint_rejects lib/bad_lit.sh 'mark="0x51801"' \
+        "hardcoded fwmark literal"
+    _assert_lint_rejects lib/bad_lit.sh 'mask="0xfff00"' \
+        "hardcoded fwmark literal"
+    _assert_lint_rejects lib/bad_lit.sh 'dns="10.255.255.1"' \
+        "hardcoded Robert DNS literal"
+    _assert_lint_rejects lib/bad_lit.sh 'sub="10.255.255.0/24"' \
+        "hardcoded Robert DNS literal"
+    _assert_lint_rejects lib/bad_lit.sh '((x == 0x0AFFFF00))' \
+        "hardcoded Robert DNS literal"
+    _assert_lint_rejects bin/gcm 'mark="0x51810"' \
+        "hardcoded fwmark literal"
+    _assert_lint_rejects bin/gcm 'dns="10.255.255.1"' \
+        "hardcoded Robert DNS literal"
+    _assert_lint_rejects lib/bad_lit.sh \
+        '_nft_rule t out "oifname \"ws-inet\" accept"' "${msg_tun}"
+    _assert_lint_rejects lib/bad_lit.sh \
+        "_nft_rule t fwd 'iifname { \"ws-inet\", \"wg-p2p\" } drop'" \
+        "${msg_tun}"
+    _assert_lint_rejects lib/bad_lit.sh \
+        '_run_ip -4 route replace default dev ws-inet' "${msg_tun}"
+    _assert_lint_rejects lib/bad_lit.sh \
+        '_run_wg set wg-p2p listen-port 1234' "${msg_tun}"
+    _assert_lint_rejects lib/bad_lit.sh \
+        'nsenter --net=/run/netns/ns_p2p -- ip link' "${msg_tun}"
+    _assert_lint_rejects lib/bad_lit.sh \
+        '[[ "${iface}" == "wg-p2p" ]]' "${msg_tun}"
+    _assert_lint_rejects lib/bad_lit.sh \
+        'case "${ifn}" in ws-inet | ws-p2p) ;; esac' "${msg_tun}"
+    _assert_lint_rejects lib/bad_lit.sh \
+        '_doctor_check_awg_kind "ws-p2p" "amneziawg" "true" "wg"' "${msg_tun}"
+    _assert_lint_rejects lib/bad_lit.sh \
+        'x="${GCM_IF_P2P:-wg-p2p}"' "${msg_fb}"
+    _assert_lint_rejects lib/bad_lit.sh \
+        'die "${GCM_IF_INET:-ws-inet} is down"' "${msg_fb}"
+    _assert_lint_rejects bin/gcm 'ip link show dev ws-inet' "${msg_tun}"
     rm -f "${lint_repo}/lib/bad_lit.sh" "${lint_repo}/bin/gcm"
 
     # 5e3) tests/lint.sh checks control-server/tests/*.{hpp,cpp} newlines & len.
