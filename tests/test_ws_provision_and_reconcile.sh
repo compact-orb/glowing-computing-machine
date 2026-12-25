@@ -79,7 +79,10 @@ assert_unset() {
     source "${REPO_ROOT}/lib/p2p_api.sh"
 
     _assert_eq "1" "${_GCM_P2P_API_LOADED:-}" "p2p_api.sh loaded"
-    _assert_eq "1" "${_GCM_P2P_SYNC_LOADED:-}" "p2p_api.sh sources p2p_sync.sh"
+    _assert_eq "1" "${_GCM_P2P_PROTO_LOADED:-}" \
+        "p2p_api.sh sources p2p_proto.sh"
+    _assert_eq "" "${_GCM_P2P_SYNC_LOADED:-}" \
+        "p2p_api.sh must not source p2p_sync.sh"
     _assert_eq "" "${_GCM_P2P_ENDPOINT_LOADED:-}" \
         "p2p_api.sh must not source p2p_endpoint.sh"
     _assert_eq "" "${_GCM_WG_LINK_LOADED:-}" \
@@ -107,6 +110,10 @@ assert_unset() {
     _assert_eq "1" "${_GCM_P2P_ENDPOINT_LOADED:-}" "p2p_endpoint.sh loaded"
     _assert_eq "1" "${_GCM_P2P_API_LOADED:-}" \
         "p2p_endpoint.sh sources p2p_api.sh"
+    _assert_eq "1" "${_GCM_P2P_PROTO_LOADED:-}" \
+        "p2p_endpoint.sh sources p2p_proto.sh"
+    _assert_eq "" "${_GCM_P2P_SYNC_LOADED:-}" \
+        "p2p_endpoint.sh must not source p2p_sync.sh"
     _assert_eq "" "${_GCM_P2P_LIFECYCLE_LOADED:-}" \
         "p2p_endpoint.sh must not source p2p_lifecycle.sh"
     _assert_eq "" "${_GCM_RECONCILER_LOADED:-}" \
@@ -128,6 +135,10 @@ assert_unset() {
     _assert_eq "1" "${_GCM_P2P_LIFECYCLE_LOADED:-}" "p2p_lifecycle.sh loaded"
     _assert_eq "1" "${_GCM_P2P_API_LOADED:-}" \
         "p2p_lifecycle.sh sources p2p_api.sh"
+    _assert_eq "1" "${_GCM_P2P_PROTO_LOADED:-}" \
+        "p2p_lifecycle.sh sources p2p_proto.sh"
+    _assert_eq "" "${_GCM_P2P_SYNC_LOADED:-}" \
+        "p2p_lifecycle.sh must not source p2p_sync.sh"
     _assert_eq "1" "${_GCM_P2P_ENDPOINT_LOADED:-}" \
         "p2p_lifecycle.sh sources p2p_endpoint.sh"
     _assert_eq "" "${_GCM_RECONCILER_LOADED:-}" \
