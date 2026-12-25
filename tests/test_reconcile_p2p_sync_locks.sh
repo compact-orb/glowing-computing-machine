@@ -251,4 +251,49 @@ grep -Eq '\|(1\|1|2\|2)$' "${bnd_dl_log}" ||
     die "Expected remaining budget clamp (<=2s) in ws_myip"
 printf 'PASS: _p2p_detect_exit_ip bounds attempts, deadline, and timeouts.\n'
 
+# 16. _p2p_detect_exit_ip still runs the first probe attempt with budget=1
+#     when SECONDS ticks across a boundary during setup, then stops once
+#     the budget expires.
+bnd_edge_log="${tmp_dir}/p2p_probe_boundary.log"
+: >"${bnd_edge_log}"
+bash -c '
+    set -euo pipefail
+    IFS=$'\''\n\t'\''
+    repo="$1"
+    st_d="$2"
+    log_f="$3"
+    source "${repo}/lib/common.sh"
+    source "${repo}/lib/config.sh"
+    source "${repo}/lib/windscribe_api.sh"
+    source "${repo}/lib/netns_wg.sh"
+
+    unset WS_API_BASE WS_CURL_RESOLVE
+    WS_P2P_ENABLED=1
+    WS_INET_ENABLED=1
+    is_valid_ipv4() {
+        SECONDS=$((SECONDS + 1))
+        return 1
+    }
+    fw_resolve_api_ips() {
+        printf "203.0.113.1\n203.0.113.2\n203.0.113.3\n203.0.113.4\n"
+    }
+    ws_myip() {
+        printf "%s|%s|%s\n" "${WS_CURL_RESOLVE:-}" \
+            "${WS_CURL_CONNECT_TIMEOUT:-}" "${WS_CURL_MAX_TIME:-}" >>"${log_f}"
+        sleep 1.1
+        return 1
+    }
+
+    GCM_P2P_PROBE_MAX_ATTEMPTS=4 \
+        GCM_P2P_PROBE_BUDGET_SEC=1 \
+        GCM_P2P_PROBE_CONNECT_TIMEOUT=5 \
+        GCM_P2P_PROBE_MAX_TIME=8 \
+        _p2p_detect_exit_ip "${st_d}" && exit 1 || true
+' _ "${REPO_ROOT}" "${p2p_st}" "${bnd_edge_log}" >/dev/null 2>&1
+_assert_eq "1" "$(wc -l <"${bnd_edge_log}")" \
+    "budget=1 ran first probe despite setup second-boundary tick"
+grep -Eq '^[^|]+:443:203\.0\.113\.1\|1\|1$' "${bnd_edge_log}" ||
+    die "Expected first probe to run with 1s timeout clamp"
+printf 'PASS: _p2p_detect_exit_ip handles second-boundary tick with budget=1.\n'
+
 printf 'All test_reconcile_p2p_sync_locks.sh tests passed.\n'

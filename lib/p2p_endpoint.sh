@@ -75,18 +75,21 @@ _p2p_detect_exit_ip() {
     [[ "${per_conn}" =~ ^[1-9][0-9]*$ ]] || per_conn=5
     [[ "${per_max}" =~ ^[1-9][0-9]*$ ]] || per_max=8
 
-    local deadline=$((SECONDS + budget))
     if ((WS_P2P_ENABLED == 1)); then
         local host port resolved="" ip=""
         IFS='|' read -r host port < <(_api_host_and_port)
         if [[ -z "${WS_CURL_RESOLVE:-}" ]] && ! is_valid_ipv4 "${host}"; then
             resolved="$(fw_resolve_api_ips "${state_dir}")" || resolved=""
+            local deadline=$((SECONDS + budget))
             local attempts=0 rem call_max call_conn
             while IFS= read -r ip; do
                 [[ -n "${ip}" ]] || continue
                 ((attempts < max_attempts)) || break
                 rem=$((deadline - SECONDS))
-                ((rem > 0)) || break
+                if ((rem <= 0)); then
+                    ((attempts == 0)) || break
+                    rem=1
+                fi
                 call_max=$((per_max < rem ? per_max : rem))
                 call_conn=$((per_conn < call_max ? per_conn : call_max))
                 attempts=$((attempts + 1))
