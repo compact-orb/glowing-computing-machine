@@ -1051,4 +1051,109 @@ _assert_eq 1 "${cfg_net_rc}" "_app_up_configure_net fails without wg_inet.key"
 [[ ! -e "${torrent_dir}/wg_inet.psk" ]] ||
     die "_app_up_configure_net wrote wg_inet.psk when wg_inet.key was missing"
 
+# === Test 19: _app_pending_is_owned & racing teardown rollback helpers ===
+p_file="${apps_dir}/torrent.pending"
+j_file="${apps_dir}/torrent.json"
+rm -f "${p_file}" "${j_file}"
+
+# 19a) _app_pending_is_owned token matching and legacy tokenless gating.
+printf '{"name":"torrent","token":"tok-a"}\n' >"${p_file}"
+_app_pending_is_owned "${p_file}" "tok-a" 0 ||
+    die "_app_pending_is_owned should match exact token (allow_tokenless=0)"
+_app_pending_is_owned "${p_file}" "tok-a" 1 ||
+    die "_app_pending_is_owned should match exact token (allow_tokenless=1)"
+if _app_pending_is_owned "${p_file}" "tok-b" 0; then
+    die "_app_pending_is_owned should reject mismatched token (0)"
+fi
+if _app_pending_is_owned "${p_file}" "tok-b" 1; then
+    die "_app_pending_is_owned should reject mismatched token (1)"
+fi
+if _app_pending_is_owned "${p_file}" "" 1; then
+    die "_app_pending_is_owned should not claim tagged marker with empty token"
+fi
+
+printf '{"name":"torrent"}\n' >"${p_file}"
+if _app_pending_is_owned "${p_file}" "" 0; then
+    die "_app_pending_is_owned should reject tokenless marker when disabled"
+fi
+_app_pending_is_owned "${p_file}" "" 1 ||
+    die "_app_pending_is_owned should accept tokenless marker when enabled"
+
+# 19b) Restart cleanup does not claim legacy tokenless .pending.
+_reset_log
+_app_up_cleanup_restart "torrent" "ns_app_torrent" "2" "vp_2" "${p_file}" \
+    "${cfg_dir}" ""
+[[ -e "${p_file}" ]] ||
+    die "_app_up_cleanup_restart must not remove tokenless .pending"
+_assert_not_contains "$(<"${call_log}")" "ip netns del ns_app_torrent" \
+    "_app_up_cleanup_restart skips teardown when tokenless .pending exists"
+
+# 19c) Mismatched token with live .pending preserves newer invocation state.
+printf '{"name":"torrent","token":"tok-new"}\n' >"${p_file}"
+for mode in "restart" "initial" "commit"; do
+    _reset_log
+    if [[ "${mode}" == "restart" ]]; then
+        _app_up_cleanup_restart "torrent" "ns_app_torrent" "2" "vp_2" \
+            "${p_file}" "${cfg_dir}" "tok-old"
+    elif [[ "${mode}" == "initial" ]]; then
+        _app_up_cleanup_initial "torrent" "ns_app_torrent" "2" "vp_2" \
+            "${p_file}" "${cfg_dir}" "tok-old"
+    else
+        aborted_c=0
+        _app_up_commit "${cfg_dir}" "torrent" "ns_app_torrent" "2" "vp_2" \
+            "${p_file}" '{"name":"torrent"}' 0 "tok-old" aborted_c
+        _assert_eq 1 "${aborted_c}" "_app_up_commit aborts on token mismatch"
+    fi
+    [[ -e "${p_file}" ]] ||
+        die "${mode} removed newer invocation .pending on token mismatch"
+    _assert_not_contains "$(<"${call_log}")" "ip netns del ns_app_torrent" \
+        "${mode} skips teardown when newer .pending exists"
+done
+
+# 19d) Racing `gcm app down` (both .json and .pending absent) tears down
+#      residual links/netns without re-entering apps.lock.
+rm -f "${p_file}" "${j_file}"
+for mode in "restart" "initial"; do
+    (
+        _reset_log
+        with_flock() { die "unexpected recursive with_flock in ${mode}"; }
+        if [[ "${mode}" == "restart" ]]; then
+            _app_up_cleanup_restart "torrent" "ns_app_torrent" "2" "vp_2" \
+                "${p_file}" "${cfg_dir}" "tok-old"
+        else
+            _app_up_cleanup_initial "torrent" "ns_app_torrent" "2" "vp_2" \
+                "${p_file}" "${cfg_dir}" "tok-old"
+        fi
+        body="$(<"${call_log}")"
+        _assert_contains "${body}" "ip link del app_tmp_2" \
+            "${mode} racing teardown removes app_tmp_2"
+        _assert_contains "${body}" "ip link del vp_2" \
+            "${mode} racing teardown removes vp_2"
+        _assert_contains "${body}" "ip netns del ns_app_torrent" \
+            "${mode} racing teardown removes ns_app_torrent"
+    )
+done
+
+# 19e) _app_up_commit abort on restart when .json was removed while owning
+#      .pending removes .pending and tears down without recursive with_flock.
+printf '{"name":"torrent","token":"tok-rst"}\n' >"${p_file}"
+rm -f "${j_file}"
+(
+    _reset_log
+    with_flock() { die "unexpected recursive with_flock in _app_up_commit"; }
+    aborted_r=0
+    _app_up_commit "${cfg_dir}" "torrent" "ns_app_torrent" "2" "vp_2" \
+        "${p_file}" '{"name":"torrent"}' 1 "tok-rst" aborted_r
+    _assert_eq 1 "${aborted_r}" "_app_up_commit aborts restart when json gone"
+    [[ ! -e "${p_file}" ]] ||
+        die "_app_up_commit did not remove owned .pending on restart abort"
+    body="$(<"${call_log}")"
+    _assert_contains "${body}" "ip link del app_tmp_2" \
+        "_app_up_commit restart abort removes app_tmp_2"
+    _assert_contains "${body}" "ip link del vp_2" \
+        "_app_up_commit restart abort removes vp_2"
+    _assert_contains "${body}" "ip netns del ns_app_torrent" \
+        "_app_up_commit restart abort removes ns_app_torrent"
+)
+
 printf 'PASS: apps_pf.sh unit tests verified.\n'

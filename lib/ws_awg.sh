@@ -110,6 +110,73 @@ _ws_fa_fail() {
     return 1
 }
 
+readonly _WS_AWG_JQ_NORMALIZE_PARAMS='
+    def valid_ascii:
+        . == "" or (
+            (utf8bytelength <= 4096) and
+            test("\\A[\u0020-\u007e]+\\z")
+        );
+    def check_fields:
+        [
+            "id", "title", "h1", "h2", "h3", "h4",
+            "i1", "i2", "i3", "i4", "i5"
+        ];
+    reduce (
+        (if (.data? | type == "object") and
+            (.data.params? | type == "array")
+         then .data.params else [] end)[] |
+        select(
+            (type == "object") and
+            (.id | type == "string") and
+            (.title | type == "string")
+        ) |
+        {
+            id: .id,
+            title: .title,
+            countries: (if (.countries | type == "array")
+                        then [.countries[] | tostring] else [] end),
+            jc: ((.Jc // 0) | tonumber? // 0),
+            jmin: ((.Jmin // 0) | tonumber? // 0),
+            jmax: ((.Jmax // 0) | tonumber? // 0),
+            s1: ((.S1 // 0) | tonumber? // 0),
+            s2: ((.S2 // 0) | tonumber? // 0),
+            s3: ((.S3 // 0) | tonumber? // 0),
+            s4: ((.S4 // 0) | tonumber? // 0),
+            h1: (.H1 // "" | tostring),
+            h2: (.H2 // "" | tostring),
+            h3: (.H3 // "" | tostring),
+            h4: (.H4 // "" | tostring),
+            i1: (.I1 // "" | tostring),
+            i2: (.I2 // "" | tostring),
+            i3: (.I3 // "" | tostring),
+            i4: (.I4 // "" | tostring),
+            i5: (.I5 // "" | tostring)
+        }
+    ) as $p (
+        {params: [], warnings: []};
+        ((check_fields |
+            map(select(($p[.] | valid_ascii) | not)) | .[0]) //
+            (if ($p.countries | all(valid_ascii)) then null
+             else "countries" end)) as $bad |
+        if $bad == null then
+            .params += [$p]
+        elif ($bad == "id" or $bad == "title") then
+            .warnings += [
+                "Dropping AWG preset" +
+                " (non-printable \($bad | ascii_upcase))."
+            ]
+        else
+            .warnings += [
+                "Dropping AWG preset \u0027\($p.title)\u0027" +
+                " (non-printable \($bad | ascii_upcase))."
+            ]
+        end
+    ) |
+    (.params | length),
+    ({awg_version: $ver, fetched_at: $ts, params: .params} | tojson),
+    .warnings[]
+'
+
 _ws_awg_normalize_params_json() {
     local _np_raw="${1:?missing raw json}"
     local _np_out="${2:?missing output file}"
@@ -125,72 +192,8 @@ _ws_awg_normalize_params_json() {
     exec {_np_fd}< <(
         jq -r \
             --arg ver "${WS_AWG_VER}" \
-            --argjson ts "${_np_now}" '
-            def valid_ascii:
-                . == "" or (
-                    (utf8bytelength <= 4096) and
-                    test("\\A[\u0020-\u007e]+\\z")
-                );
-            def check_fields:
-                [
-                    "id", "title", "h1", "h2", "h3", "h4",
-                    "i1", "i2", "i3", "i4", "i5"
-                ];
-            reduce (
-                (if (.data? | type == "object") and
-                    (.data.params? | type == "array")
-                 then .data.params else [] end)[] |
-                select(
-                    (type == "object") and
-                    (.id | type == "string") and
-                    (.title | type == "string")
-                ) |
-                {
-                    id: .id,
-                    title: .title,
-                    countries: (if (.countries | type == "array")
-                                then [.countries[] | tostring] else [] end),
-                    jc: ((.Jc // 0) | tonumber? // 0),
-                    jmin: ((.Jmin // 0) | tonumber? // 0),
-                    jmax: ((.Jmax // 0) | tonumber? // 0),
-                    s1: ((.S1 // 0) | tonumber? // 0),
-                    s2: ((.S2 // 0) | tonumber? // 0),
-                    s3: ((.S3 // 0) | tonumber? // 0),
-                    s4: ((.S4 // 0) | tonumber? // 0),
-                    h1: (.H1 // "" | tostring),
-                    h2: (.H2 // "" | tostring),
-                    h3: (.H3 // "" | tostring),
-                    h4: (.H4 // "" | tostring),
-                    i1: (.I1 // "" | tostring),
-                    i2: (.I2 // "" | tostring),
-                    i3: (.I3 // "" | tostring),
-                    i4: (.I4 // "" | tostring),
-                    i5: (.I5 // "" | tostring)
-                }
-            ) as $p (
-                {params: [], warnings: []};
-                ((check_fields |
-                    map(select(($p[.] | valid_ascii) | not)) | .[0]) //
-                    (if ($p.countries | all(valid_ascii)) then null
-                     else "countries" end)) as $bad |
-                if $bad == null then
-                    .params += [$p]
-                elif ($bad == "id" or $bad == "title") then
-                    .warnings += [
-                        "Dropping AWG preset" +
-                        " (non-printable \($bad | ascii_upcase))."
-                    ]
-                else
-                    .warnings += [
-                        "Dropping AWG preset \u0027\($p.title)\u0027" +
-                        " (non-printable \($bad | ascii_upcase))."
-                    ]
-                end
-            ) |
-            (.params | length),
-            ({awg_version: $ver, fetched_at: $ts, params: .params} | tojson),
-            .warnings[]
-        ' "${_np_raw}" 2>/dev/null
+            --argjson ts "${_np_now}" \
+            "${_WS_AWG_JQ_NORMALIZE_PARAMS}" "${_np_raw}" 2>/dev/null
     )
     _np_pid=$!
     if IFS= read -r _np_count <&"${_np_fd}"; then

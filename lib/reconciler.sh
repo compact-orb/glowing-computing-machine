@@ -198,6 +198,73 @@ _reconcile_init_p2p_only() {
     gcm_disarm_trap "${cleanup_trap}"
 }
 
+_reconcile_start_p2p_init_bg() {
+    local _rsp_cfg="${1:?missing cfg_dir}" _rsp_tmp="${2:?missing tmp_dir}"
+    local _rsp_init_var="${3:?missing init out var}"
+    local _rsp_pid_var="${4:?missing pid out var}"
+    local _rsp_trap_var="${5:?missing trap out var}"
+
+    local _rsp_init="${_rsp_tmp}/init_p2p.json"
+    _GCM_RECONCILE_P2P_INIT_PID=""
+    gcm_push_trap "_reconcile_p2p_init_cleanup" "${_rsp_trap_var}"
+    (
+        gcm_init_traps
+        local p2p_cfg="${_rsp_cfg}/p2p"
+        local -A p2p_auth=()
+        config_load_auth "${p2p_cfg}" p2p_auth
+        [[ -n "${p2p_auth[SESSION_AUTH_HASH]}" &&
+            -r "${p2p_cfg}/wg_inet.key" ]] ||
+            die "WS_P2P_ENABLED=1 requires P2P Windscribe auth;" \
+                "run 'gcm p2p login'."
+        ws_wg_init "${p2p_auth[SESSION_AUTH_HASH]}" \
+            "$(<"${p2p_cfg}/wg_inet.pub")" "${p2p_auth[DEVICE_ID_INET]}" \
+            0 "${_rsp_init}" "gcm p2p login"
+    ) &
+    local _rsp_pid=$!
+    _GCM_RECONCILE_P2P_INIT_PID="${_rsp_pid}"
+    printf -v "${_rsp_init_var}" '%s' "${_rsp_init}"
+    printf -v "${_rsp_pid_var}" '%s' "${_rsp_pid}"
+}
+
+_reconcile_init_p2p_layers() {
+    local -n _ripl_out="${1:?missing out map}"
+    local _ripl_cfg="${2:?missing cfg_dir}" _ripl_state="${3:?missing state}"
+    local _ripl_tmp="${4:?missing tmp_dir}" _ripl_awg="${5:-}"
+    local _ripl_s4="${6:-0}" _ripl_init="${7:-}" _ripl_inet_cidr="${8:-}"
+
+    local _ripl_ws_json="null" _ripl_ws_key=""
+    local -A _ripl_p2p_dev=()
+    if ((WS_P2P_ENABLED == 1)); then
+        _init_ws_p2p_transport _ripl_p2p_dev "${_ripl_cfg}" "${_ripl_tmp}" \
+            "${_ripl_awg}" "${_ripl_tmp}/inv" "${_ripl_init}"
+        _ripl_ws_key="${_ripl_p2p_dev[peer_key]}"
+        _ripl_ws_json="$(_build_ws_p2p_json _ripl_p2p_dev \
+            "${WS_PROTOCOL:-wireguard}" "${_ripl_s4}")"
+    fi
+
+    local _ripl_has_wg=0 _ripl_wg_ip="" _ripl_peers_f=""
+    _ripl_peers_f="$(find_peers_json || true)"
+    config_load_p2p "${_ripl_cfg}"
+    if [[ -r "${_ripl_cfg}/wg_p2p.key" ]] &&
+        is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
+        if _reconcile_check_p2p_collision "${P2P_SUBNET}" \
+            "${_ripl_inet_cidr}" "${_ripl_p2p_dev[cidr_v4]:-}"; then
+            _setup_wg_p2p_overlay "${_ripl_cfg}" "${_ripl_state}" \
+                "${_ripl_peers_f}"
+            _ripl_wg_ip="${P2P_ASSIGNED_IP}/32"
+            _ripl_has_wg=1
+        fi
+    fi
+
+    _ripl_out=(
+        ["has_wg_p2p"]="${_ripl_has_wg}"
+        ["peers_f"]="${_ripl_peers_f}"
+        ["wg_p2p_ip"]="${_ripl_wg_ip}"
+        ["ws_p2p_json"]="${_ripl_ws_json}"
+        ["ws_p2p_peer_key"]="${_ripl_ws_key}"
+    )
+}
+
 _reconcile_init_impl() {
     local p2p_sync_var="${1:-}"
     local cfg_dir="${GCM_CONFIG_DIR}" state_dir="${GCM_STATE_DIR}"
@@ -237,24 +304,8 @@ _reconcile_init_impl() {
     cfg_hash="$(config_awg_fingerprint)"
     [[ "${WS_PROTOCOL:-wireguard}" == "amneziawg" ]] && _awg_preflight
     if ((WS_P2P_ENABLED == 1)); then
-        init_p2p="${tmp_dir}/init_p2p.json"
-        _GCM_RECONCILE_P2P_INIT_PID=""
-        gcm_push_trap "_reconcile_p2p_init_cleanup" p2p_init_trap
-        (
-            gcm_init_traps
-            local p2p_cfg="${cfg_dir}/p2p"
-            local -A p2p_auth=()
-            config_load_auth "${p2p_cfg}" p2p_auth
-            [[ -n "${p2p_auth[SESSION_AUTH_HASH]}" &&
-                -r "${p2p_cfg}/wg_inet.key" ]] ||
-                die "WS_P2P_ENABLED=1 requires P2P Windscribe auth;" \
-                    "run 'gcm p2p login'."
-            ws_wg_init "${p2p_auth[SESSION_AUTH_HASH]}" \
-                "$(<"${p2p_cfg}/wg_inet.pub")" "${p2p_auth[DEVICE_ID_INET]}" \
-                0 "${init_p2p}" "gcm p2p login"
-        ) &
-        p2p_init_pid=$!
-        _GCM_RECONCILE_P2P_INIT_PID="${p2p_init_pid}"
+        _reconcile_start_p2p_init_bg "${cfg_dir}" "${tmp_dir}" \
+            init_p2p p2p_init_pid p2p_init_trap
     fi
 
     local -A inet_dev=()
@@ -268,39 +319,23 @@ _reconcile_init_impl() {
         awg_s4="$(jq -r '.s4 // 0' "${awg_json}")"
     fi
 
-    local ws_p2p_json="null" ws_p2p_peer_key=""
-    local -A p2p_dev=()
-    if ((WS_P2P_ENABLED == 1)); then
-        _init_ws_p2p_transport p2p_dev "${cfg_dir}" "${tmp_dir}" \
-            "${awg_json}" "${tmp_dir}/inv" "${init_p2p}"
-        ws_p2p_peer_key="${p2p_dev[peer_key]}"
-        ws_p2p_json="$(_build_ws_p2p_json p2p_dev \
-            "${WS_PROTOCOL:-wireguard}" "${awg_s4}")"
-    fi
-
-    local has_wg_p2p=0 wg_p2p_ip="" peers_f=""
-    peers_f="$(find_peers_json || true)"
-    config_load_p2p "${cfg_dir}"
-    if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
-        is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
-        if _reconcile_check_p2p_collision "${P2P_SUBNET}" \
-            "${inet_dev[cidr_v4]}" "${p2p_dev[cidr_v4]:-}"; then
-            _setup_wg_p2p_overlay "${cfg_dir}" "${state_dir}" "${peers_f}"
-            wg_p2p_ip="${P2P_ASSIGNED_IP}/32"
-            has_wg_p2p=1
-        fi
-    fi
+    local -A p2p_layers=()
+    _reconcile_init_p2p_layers p2p_layers "${cfg_dir}" "${state_dir}" \
+        "${tmp_dir}" "${awg_json}" "${awg_s4}" "${init_p2p}" \
+        "${inet_dev[cidr_v4]}"
 
     # shellcheck disable=SC2034
     local -A act_req=(
         [api_port]="${api_port}" [awg_json]="${awg_json}"
         [cfg_dir]="${cfg_dir}" [cfg_hash]="${cfg_hash}"
-        [has_wg_p2p]="${has_wg_p2p}" [hs_label]="${GCM_IF_INET} handshake"
+        [has_wg_p2p]="${p2p_layers[has_wg_p2p]}"
+        [hs_label]="${GCM_IF_INET} handshake"
         [node_inet]="${tmp_dir}/node_inet.json"
-        ["p2p_sync_var"]="${p2p_sync_var}" [peers_f]="${peers_f}"
-        [state_dir]="${state_dir}" [sync_p2p]="${has_wg_p2p}"
-        [wg_p2p_ip]="${wg_p2p_ip}" [ws_p2p_json]="${ws_p2p_json}"
-        [ws_p2p_peer_key]="${ws_p2p_peer_key}"
+        ["p2p_sync_var"]="${p2p_sync_var}" [peers_f]="${p2p_layers[peers_f]}"
+        [state_dir]="${state_dir}" [sync_p2p]="${p2p_layers[has_wg_p2p]}"
+        [wg_p2p_ip]="${p2p_layers[wg_p2p_ip]}"
+        [ws_p2p_json]="${p2p_layers[ws_p2p_json]}"
+        [ws_p2p_peer_key]="${p2p_layers[ws_p2p_peer_key]}"
     )
     _reconcile_activate_ws_inet act_req inet_dev api_ips
     gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"

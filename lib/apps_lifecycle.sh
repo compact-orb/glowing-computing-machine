@@ -130,6 +130,43 @@ _app_pending_token_matches() {
     [[ -n "${cur_token}" && "${cur_token}" == "${expected_token}" ]]
 }
 
+_app_pending_is_owned() {
+    local pending_file="${1:-}" expected_token="${2:-}"
+    local allow_tokenless="${3:-0}"
+    if [[ -n "${expected_token}" ]]; then
+        _app_pending_token_matches "${pending_file}" "${expected_token}"
+        return $?
+    fi
+    if ((allow_tokenless == 1)) &&
+        [[ -n "${pending_file}" && -r "${pending_file}" ]]; then
+        # Treat a tokenless .pending file as owned by this invocation so
+        # legacy or untagged markers are still cleaned up on failure.
+        local cur_tok=""
+        cur_tok="$(
+            jq -r '.token // empty' "${pending_file}" 2>/dev/null || true
+        )"
+        [[ -z "${cur_tok}" ]] && return 0
+    fi
+    return 1
+}
+
+_app_up_cleanup_racing_teardown() {
+    local name="$1" ns="$2" slot="$3" vp_if="$4" pending="$5" cfg_dir="$6"
+    local sync_nft="${7:-1}"
+    # When both .json and .pending are absent, a racing `gcm app down`
+    # cleared them rather than a newer `gcm app up` taking over .pending,
+    # so tear down any residual namespace and links without re-entering
+    # apps.lock via _app_teardown_ns.
+    [[ -n "${name}" && ! -e "${GCM_APPS_RUN_DIR}/${name}.json" &&
+        (-z "${pending}" || ! -e "${pending}") ]] || return 0
+    local tmp_if=""
+    [[ -n "${slot}" ]] && tmp_if="app_tmp_${slot}"
+    _app_teardown_ns "${name}" "${ns}" "${vp_if}" "${tmp_if}" "" 1
+    if ((sync_nft == 1)) && [[ -n "${cfg_dir}" ]]; then
+        _app_sync_root_nft "${cfg_dir}" || true
+    fi
+}
+
 _app_teardown_ns() {
     local name="${1:-}" ns="${2:-}" vp_if="${3:-}"
     local tmp_if="${4:-}" pending="${5:-}" keep_json="${6:-0}"
@@ -182,21 +219,10 @@ _app_reclaim_stale_pending() {
 
 _app_up_cleanup_restart() {
     local name="$1" ns="$2" slot="$3" vp_if="$4" pending="$5" cfg_dir="$6"
-    local token="$7" owns_pending=0
-    if _app_pending_token_matches "${pending}" "${token}"; then
-        owns_pending=1
-    fi
-    if ((owns_pending == 0)); then
-        # When both .json and .pending are gone, a racing `gcm app down`
-        # cleared them rather than a newer `gcm app up` taking over .pending,
-        # so still tear down any residual namespace and links.
-        if [[ -n "${name}" && ! -e "${GCM_APPS_RUN_DIR}/${name}.json" &&
-            (-z "${pending}" || ! -e "${pending}") ]]; then
-            local tmp_if=""
-            [[ -n "${slot}" ]] && tmp_if="app_tmp_${slot}"
-            _app_teardown_ns "${name}" "${ns}" "${vp_if}" "${tmp_if}" "" 1
-            [[ -n "${cfg_dir}" ]] && _app_sync_root_nft "${cfg_dir}" || true
-        fi
+    local token="$7"
+    if ! _app_pending_is_owned "${pending}" "${token}" 0; then
+        _app_up_cleanup_racing_teardown "${name}" "${ns}" "${slot}" \
+            "${vp_if}" "${pending}" "${cfg_dir}"
         return 0
     fi
     [[ -n "${slot}" ]] && _run_ip link del "app_tmp_${slot}" 2>/dev/null || true
@@ -212,27 +238,10 @@ _app_up_cleanup_restart() {
 
 _app_up_cleanup_initial() {
     local name="$1" ns="$2" slot="$3" vp_if="$4" pending="$5" cfg_dir="$6"
-    local token="$7" removed=0 owns_pending=0
-    if [[ -n "${token}" ]]; then
-        _app_pending_token_matches "${pending}" "${token}" && owns_pending=1
-    elif [[ -n "${pending}" && -r "${pending}" ]]; then
-        # Treat a tokenless .pending file as owned by this invocation so
-        # legacy or untagged markers are still cleaned up on failure.
-        local cur_tok=""
-        cur_tok="$(jq -r '.token // empty' "${pending}" 2>/dev/null || true)"
-        [[ -z "${cur_tok}" ]] && owns_pending=1
-    fi
-    if ((owns_pending == 0)); then
-        # If both .json and .pending are absent, a racing `gcm app down`
-        # removed them rather than a newer `gcm app up` taking over .pending,
-        # so tear down any residual namespace and links we already created.
-        if [[ -n "${name}" && ! -e "${GCM_APPS_RUN_DIR}/${name}.json" &&
-            (-z "${pending}" || ! -e "${pending}") ]]; then
-            local tmp_if=""
-            [[ -n "${slot}" ]] && tmp_if="app_tmp_${slot}"
-            _app_teardown_ns "${name}" "${ns}" "${vp_if}" "${tmp_if}" "" 1
-            [[ -n "${cfg_dir}" ]] && _app_sync_root_nft "${cfg_dir}" || true
-        fi
+    local token="$7" removed=0
+    if ! _app_pending_is_owned "${pending}" "${token}" 1; then
+        _app_up_cleanup_racing_teardown "${name}" "${ns}" "${slot}" \
+            "${vp_if}" "${pending}" "${cfg_dir}"
         return 0
     fi
     local tmp_if=""
@@ -379,7 +388,7 @@ _app_up_commit() {
     local pending_file="$6" state_json="$7" is_restart="$8"
     local token="$9" out_aborted="${10}"
     local owns_pending=0
-    if _app_pending_token_matches "${pending_file}" "${token}"; then
+    if _app_pending_is_owned "${pending_file}" "${token}" 0; then
         owns_pending=1
     fi
     # Abort if `gcm app down` removed the pending marker (or state file during
@@ -394,15 +403,11 @@ _app_up_commit() {
     fi
     if ((should_abort == 1)); then
         printf -v "${out_aborted}" '1'
-        local rm_pending=""
-        ((owns_pending == 1)) && rm_pending="${pending_file}"
-        if [[ ! -r "${GCM_APPS_RUN_DIR}/${name}.json" &&
-            (! -e "${pending_file}" || "${owns_pending}" -eq 1) ]]; then
-            _app_teardown_ns "${name}" "${ns}" "${vp_if}" "app_tmp_${slot}" \
-                "${rm_pending}" 1
-        elif [[ -n "${rm_pending}" ]]; then
-            force_remove "${rm_pending}"
+        if ((owns_pending == 1)); then
+            force_remove "${pending_file}"
         fi
+        _app_up_cleanup_racing_teardown "${name}" "${ns}" "${slot}" \
+            "${vp_if}" "${pending_file}" "${cfg_dir}" 0
     else
         write_file_atomic "${GCM_APPS_RUN_DIR}/${name}.json" "0644" \
             "${state_json}"$'\n'
