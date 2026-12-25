@@ -20,7 +20,8 @@ source "${REPO_ROOT}/lib/windscribe_api.sh"
 port_file="${tmp_dir}/mock.port"
 MOCK_PORT=""
 test_start_mock_server MOCK_PORT "" "${port_file}" \
-    python3 "${REPO_ROOT}/tests/mock_windscribe_api.py" \
+    python3 "${REPO_ROOT}/tests/mock_http_server.py" \
+    windscribe \
     --large-inventory \
     --port-file "${port_file}"
 export WS_API_BASE="http://127.0.0.1:${MOCK_PORT}"
@@ -263,7 +264,8 @@ delay_pf="${tmp_dir}/delay.port"
 delay_port=""
 delay_pid=""
 test_start_mock_server delay_port delay_pid "${delay_pf}" \
-    python3 "${REPO_ROOT}/tests/mock_windscribe_api.py" \
+    python3 "${REPO_ROOT}/tests/mock_http_server.py" \
+    windscribe \
     --delay-ms 400 \
     --port-file "${delay_pf}"
 delay_base="http://127.0.0.1:${delay_port}"
@@ -346,7 +348,8 @@ _assert_inv_fault() {
     local f_pf="${tmp_dir}/fault_${label}.port"
     local f_port="" f_pid=""
     test_start_mock_server f_port f_pid "${f_pf}" \
-        python3 "${REPO_ROOT}/tests/mock_windscribe_api.py" \
+        python3 "${REPO_ROOT}/tests/mock_http_server.py" \
+        windscribe \
         --fail-endpoint "${spec}" \
         --port-file "${f_pf}"
     local f_base="http://127.0.0.1:${f_port}"

@@ -29,10 +29,10 @@ log_file="${tmp_dir}/mock.jsonl"
 mock_port=""
 test_start_mock_server mock_port "" "${port_file}" \
     python3 "${REPO_ROOT}/tests/mock_http_server.py" \
+    p2p_ctrl \
     --boot-sec "${boot_sec}" \
     --ctrl-sec "${ctrl_sec}" \
     --log-file "${log_file}" \
-    --mode p2p_ctrl \
     --peer-b-pub "${peer_b_pub}" \
     --port-file "${port_file}"
 MOCK_URL="http://127.0.0.1:${mock_port}"
@@ -234,7 +234,7 @@ PY
     san_port=""
     test_start_mock_server san_port "" "${san_port_f}" \
         python3 "${REPO_ROOT}/tests/mock_http_server.py" \
-        --mode p2p_san_err \
+        p2p_san_err \
         --port-file "${san_port_f}"
     san_url="http://127.0.0.1:${san_port}"
 
