@@ -249,7 +249,7 @@ readonly _GCM_JQ_VALIDATE_DEFS='
                 all($rp[]; test("\\A[0-9a-fA-F]{1,4}\\z"))
             else false end);
     def valid_dns_upstream:
-        (type == "string") and (length > 0) and
+        (type == "string") and (length > 0) and (length <= 256) and
         (test("[\\s\"\\\\;]") | not) and
         (index("#") as $hi |
             if $hi == null then false
@@ -260,11 +260,18 @@ readonly _GCM_JQ_VALIDATE_DEFS='
                 (($hp | index("@")) as $ai |
                     if $ai == null then false
                     else
-                        ($hp[0:$ai] | ltrimstr("[") | rtrimstr("]")) as $ip |
+                        ($hp[0:$ai]) as $ip |
                         ($hp[$ai + 1:]) as $port |
                         ($port | valid_port) and
-                        (if ($ip | contains(":")) then ($ip | valid_ipv6)
-                            else (($ip | parse_ipv4) != null) end)
+                        (if ($ip | startswith("[") or endswith("]")) then
+                            ($ip | startswith("[") and endswith("]") and
+                                (length > 2) and
+                                (.[1:-1] | valid_ipv6))
+                        elif ($ip | contains(":")) then
+                            ($ip | valid_ipv6)
+                        else
+                            (($ip | parse_ipv4) != null)
+                        end)
                     end)
             end);
     def parse_subnet:

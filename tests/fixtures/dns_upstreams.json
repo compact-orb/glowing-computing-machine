@@ -1,0 +1,257 @@
+[
+  {
+    "name": "valid_ipv4",
+    "input": "1.1.1.1@853#cloudflare-dns.com",
+    "valid": true
+  },
+  {
+    "name": "valid_uppercase_sni",
+    "input": "9.9.9.9@853#DNS.QUAD9.NET",
+    "valid": true
+  },
+  {
+    "name": "valid_mixed_case_sni",
+    "input": "1.1.1.1@853#CloudFlare-DNS.COM",
+    "valid": true
+  },
+  {
+    "name": "valid_leading_zero_port",
+    "input": "1.1.1.1@0853#cloudflare-dns.com",
+    "valid": true
+  },
+  {
+    "name": "valid_min_port",
+    "input": "1.1.1.1@1#dns.example",
+    "valid": true
+  },
+  {
+    "name": "valid_max_port",
+    "input": "1.1.1.1@65535#dns.example",
+    "valid": true
+  },
+  {
+    "name": "valid_bracketed_ipv6",
+    "input": "[2606:4700:4700::1111]@853#cloudflare-dns.com",
+    "valid": true
+  },
+  {
+    "name": "valid_bare_ipv6",
+    "input": "2606:4700:4700::1111@853#cloudflare-dns.com",
+    "valid": true
+  },
+  {
+    "name": "valid_bracketed_ipv6_unspec",
+    "input": "[::]@853#dns.example",
+    "valid": true
+  },
+  {
+    "name": "valid_bracketed_ipv6_loopback",
+    "input": "[::1]@853#dns.example",
+    "valid": true
+  },
+  {
+    "name": "valid_bare_ipv6_loopback",
+    "input": "::1@853#dns.example",
+    "valid": true
+  },
+  {
+    "name": "valid_bracketed_ipv6_full",
+    "input": "[2001:0db8:85a3:0000:0000:8a2e:0370:7334]@853#dns.example",
+    "valid": true
+  },
+  {
+    "name": "valid_sni_suffix_mylocal",
+    "input": "1.1.1.1@853#mylocal",
+    "valid": true
+  },
+  {
+    "name": "valid_exact_256_bytes",
+    "input": "1.1.1.1@853#a1234567890123456789012345678901234567890123456789012345678901b.a1234567890123456789012345678901234567890123456789012345678901b.a1234567890123456789012345678901234567890123456789012345678901b.a12345678901234567890123456789012345678901234567890b",
+    "valid": true
+  },
+  {
+    "name": "invalid_empty",
+    "input": "",
+    "valid": false
+  },
+  {
+    "name": "invalid_bare_ip",
+    "input": "1.1.1.1",
+    "valid": false
+  },
+  {
+    "name": "invalid_missing_port",
+    "input": "1.1.1.1#cloudflare-dns.com",
+    "valid": false
+  },
+  {
+    "name": "invalid_missing_sni",
+    "input": "1.1.1.1@853",
+    "valid": false
+  },
+  {
+    "name": "invalid_empty_sni",
+    "input": "1.1.1.1@853#",
+    "valid": false
+  },
+  {
+    "name": "invalid_empty_port",
+    "input": "1.1.1.1@#cloudflare-dns.com",
+    "valid": false
+  },
+  {
+    "name": "invalid_empty_ip",
+    "input": "@853#cloudflare-dns.com",
+    "valid": false
+  },
+  {
+    "name": "invalid_port_zero",
+    "input": "1.1.1.1@0#cloudflare-dns.com",
+    "valid": false
+  },
+  {
+    "name": "invalid_port_overflow",
+    "input": "1.1.1.1@65536#cloudflare-dns.com",
+    "valid": false
+  },
+  {
+    "name": "invalid_port_alpha",
+    "input": "1.1.1.1@abc#cloudflare-dns.com",
+    "valid": false
+  },
+  {
+    "name": "invalid_colon_port_sep",
+    "input": "1.1.1.1:853#cloudflare-dns.com",
+    "valid": false
+  },
+  {
+    "name": "invalid_sni_dot_local",
+    "input": "1.1.1.1@853#foo.local",
+    "valid": false
+  },
+  {
+    "name": "invalid_sni_bare_local",
+    "input": "1.1.1.1@853#local",
+    "valid": false
+  },
+  {
+    "name": "invalid_sni_upper_dot_local",
+    "input": "1.1.1.1@853#FOO.LOCAL",
+    "valid": false
+  },
+  {
+    "name": "invalid_sni_upper_bare_local",
+    "input": "1.1.1.1@853#LOCAL",
+    "valid": false
+  },
+  {
+    "name": "invalid_dotted_ipv4_mapped_ipv6_bare",
+    "input": "::ffff:1.1.1.1@853#cloudflare-dns.com",
+    "valid": false
+  },
+  {
+    "name": "invalid_dotted_ipv4_mapped_ipv6_bracketed",
+    "input": "[::ffff:1.1.1.1]@853#cloudflare-dns.com",
+    "valid": false
+  },
+  {
+    "name": "invalid_bracketed_ipv4",
+    "input": "[1.1.1.1]@853#cloudflare-dns.com",
+    "valid": false
+  },
+  {
+    "name": "invalid_unmatched_open_bracket_ipv4",
+    "input": "[1.1.1.1@853#cloudflare-dns.com",
+    "valid": false
+  },
+  {
+    "name": "invalid_unmatched_close_bracket_ipv4",
+    "input": "1.1.1.1]@853#cloudflare-dns.com",
+    "valid": false
+  },
+  {
+    "name": "invalid_unmatched_open_bracket_ipv6",
+    "input": "[2606:4700:4700::1111@853#cloudflare-dns.com",
+    "valid": false
+  },
+  {
+    "name": "invalid_unmatched_close_bracket_ipv6",
+    "input": "2606:4700:4700::1111]@853#cloudflare-dns.com",
+    "valid": false
+  },
+  {
+    "name": "invalid_empty_brackets",
+    "input": "[]@853#cloudflare-dns.com",
+    "valid": false
+  },
+  {
+    "name": "invalid_double_brackets",
+    "input": "[[::1]]@853#dns.example",
+    "valid": false
+  },
+  {
+    "name": "invalid_space_in_sni",
+    "input": "1.1.1.1@853#bad host",
+    "valid": false
+  },
+  {
+    "name": "invalid_semicolon_in_sni",
+    "input": "1.1.1.1@853#bad;host",
+    "valid": false
+  },
+  {
+    "name": "invalid_quote_in_sni",
+    "input": "1.1.1.1@853#bad\"host",
+    "valid": false
+  },
+  {
+    "name": "invalid_backslash_in_sni",
+    "input": "1.1.1.1@853#bad\\host",
+    "valid": false
+  },
+  {
+    "name": "invalid_trailing_newline",
+    "input": "1.1.1.1@853#cloudflare-dns.com\n",
+    "valid": false
+  },
+  {
+    "name": "invalid_extra_hash",
+    "input": "1.1.1.1@853#a#b",
+    "valid": false
+  },
+  {
+    "name": "invalid_extra_at",
+    "input": "1.1.1.1@853@443#dns.example",
+    "valid": false
+  },
+  {
+    "name": "invalid_ipv4_octet_overflow",
+    "input": "999.1.1.1@853#cloudflare-dns.com",
+    "valid": false
+  },
+  {
+    "name": "invalid_ipv4_leading_zero",
+    "input": "1.1.1.01@853#dns.example",
+    "valid": false
+  },
+  {
+    "name": "invalid_ipv6_double_compress",
+    "input": "[::bad::]@853#cloudflare-dns.com",
+    "valid": false
+  },
+  {
+    "name": "invalid_ipv6_triple_colon",
+    "input": "[:::]@853#dns.example",
+    "valid": false
+  },
+  {
+    "name": "invalid_ipv6_too_many_groups",
+    "input": "[1:2:3:4:5:6:7:8::]@853#dns.example",
+    "valid": false
+  },
+  {
+    "name": "invalid_over_256_bytes",
+    "input": "1.1.1.1@853#a1234567890123456789012345678901234567890123456789012345678901b.a1234567890123456789012345678901234567890123456789012345678901b.a1234567890123456789012345678901234567890123456789012345678901b.a123456789012345678901234567890123456789012345678901b",
+    "valid": false
+  }
+]

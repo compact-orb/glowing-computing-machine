@@ -439,7 +439,7 @@ for up_case in \
     "1|1.1.1.1@0853#cloudflare-dns.com" \
     "1|1.1.1.1@1#dns.example" \
     "1|1.1.1.1@65535#dns.example" \
-    "1|[1.1.1.1]@853#cloudflare-dns.com" \
+    "0|[1.1.1.1]@853#cloudflare-dns.com" \
     "1|[2606:4700:4700::1111]@853#cloudflare-dns.com" \
     "1|2606:4700:4700::1111@853#cloudflare-dns.com" \
     "1|[::]@853#dns.example" \

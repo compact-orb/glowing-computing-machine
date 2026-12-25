@@ -72,14 +72,18 @@ _dns_parse_upstreams() {
     local _dpu_norm="${_dpu_raw//,/ }"
     local -a _dpu_entries=()
     IFS=' ' read -r -a _dpu_entries <<<"${_dpu_norm}"
-    local _dpu_e _dpu_hp _dpu_ip _dpu_u
+    local _dpu_e _dpu_hp _dpu_ip _dpu_u _dpu_bracketed
     for _dpu_e in "${_dpu_entries[@]}"; do
         [[ -n "${_dpu_e}" ]] || continue
+        _validate_dns_upstream_entry "${_dpu_e}" || continue
         _dpu_hp="${_dpu_e%%#*}"
         _dpu_ip="${_dpu_hp%%@*}"
-        _dpu_ip="${_dpu_ip#[}"
-        _dpu_ip="${_dpu_ip%]}"
-        if [[ "${_dpu_ip}" == *:* ]]; then
+        _dpu_bracketed=0
+        if [[ "${_dpu_ip}" == "["?*"]" ]]; then
+            _dpu_ip="${_dpu_ip:1:${#_dpu_ip}-2}"
+            _dpu_bracketed=1
+        fi
+        if ((_dpu_bracketed == 1)) || [[ "${_dpu_ip}" == *:* ]]; then
             ipv6_expand_bytes "${_dpu_ip}" _dpu_u || continue
             if [[ -n "${_dpu_v6_name}" ]]; then
                 _dpu_v6+=("${_dpu_ip}")
