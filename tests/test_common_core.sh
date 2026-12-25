@@ -242,4 +242,96 @@ bash -c '
 ' _ "${REPO_ROOT}"
 printf 'PASS: runtime and lock path resolvers handle defaults and overrides.\n'
 
+# 23. Function-scoped sourcing of lib/common.sh keeps _GCM_TRAP_ORDER global
+#     and cleans up gcm_mktemp_dir directories on exit.
+fn_tmp_root="${tmp_dir}/fn_source_tmp"
+fn_dir_f="${tmp_dir}/fn_source.dir"
+create_directory "${fn_tmp_root}"
+TMPDIR="${fn_tmp_root}" bash -c '
+    set -euo pipefail
+    IFS=$'\''\n\t'\''
+    repo="$1"
+    dir_f="$2"
+    _fn_load_and_mktemp() {
+        source "${repo}/lib/common.sh"
+        gcm_init_traps
+        local d=""
+        gcm_mktemp_dir d
+        printf "%s\n" "${d}" >"${dir_f}"
+    }
+    _fn_load_and_mktemp
+    declare -p _GCM_TRAP_ORDER >/dev/null
+    ((${#_GCM_TRAP_ORDER[@]} > 0))
+    created="$(<"${dir_f}")"
+    [[ -d "${created}" ]]
+' _ "${REPO_ROOT}" "${fn_dir_f}"
+fn_created="$(<"${fn_dir_f}")"
+[[ ! -e "${fn_created}" ]] ||
+    die "Function-scoped sourcing leaked temp dir: ${fn_created}"
+if compgen -G "${fn_tmp_root}/gcm.*" >/dev/null; then
+    die "Function-scoped sourcing left gcm.* dirs in ${fn_tmp_root}"
+fi
+printf 'PASS: function-scoped sourcing preserves _GCM_TRAP_ORDER.\n'
+
+# 24. Subshell gcm_mktemp_dir failure cleans up without gcm_init_traps while
+#     preserving parent trap isolation.
+sub_tmp_root="${tmp_dir}/sub_cleanup_tmp"
+sub_dir_f="${tmp_dir}/sub_cleanup.dir"
+sub_parent_log="${tmp_dir}/sub_parent.log"
+create_directory "${sub_tmp_root}"
+TMPDIR="${sub_tmp_root}" bash -c '
+    set -euo pipefail
+    IFS=$'\''\n\t'\''
+    repo="$1"
+    dir_f="$2"
+    parent_log="$3"
+    source "${repo}/lib/common.sh"
+    gcm_init_traps
+    gcm_push_trap "printf '\''parent\n'\'' >>\"${parent_log}\""
+
+    # Subshell without gcm_push_trap must not run parent traps.
+    (true)
+    [[ ! -s "${parent_log}" ]]
+
+    # Failing subshell calling gcm_mktemp_dir without gcm_init_traps must
+    # auto-initialize its own trap stack, remove its temp dir, and skip parent
+    # traps.
+    sub_rc=0
+    (
+        d=""
+        gcm_mktemp_dir d
+        printf "%s\n" "${d}" >"${dir_f}"
+        die "simulated subshell failure"
+    ) >/dev/null 2>&1 &
+    wait "$!" || sub_rc=$?
+    ((sub_rc != 0))
+    sub_created="$(<"${dir_f}")"
+    [[ ! -e "${sub_created}" ]]
+    [[ ! -s "${parent_log}" ]]
+' _ "${REPO_ROOT}" "${sub_dir_f}" "${sub_parent_log}"
+_assert_eq "parent" "$(<"${sub_parent_log}")" \
+    "parent trap runs once on parent exit and never in subshells"
+if compgen -G "${sub_tmp_root}/gcm.*" >/dev/null; then
+    die "Failing subshell left gcm.* dirs in ${sub_tmp_root}"
+fi
+printf 'PASS: subshell gcm_mktemp_dir failure cleans up safely.\n'
+
+# 25. All module-level declare -a/-A declarations in lib/*.sh include -g.
+bad_decls=""
+for lib_f in "${REPO_ROOT}"/lib/*.sh; do
+    line_no=0
+    while IFS= read -r line; do
+        line_no=$((line_no + 1))
+        if [[ "${line}" =~ ^declare[[:space:]]+-([^[:space:]]+) ]]; then
+            flags="${BASH_REMATCH[1]}"
+            if [[ "${flags}" == *[aA]* && "${flags}" != *g* ]]; then
+                bad_decls+="${lib_f##*/}:${line_no}: ${line}"$'\n'
+            fi
+        fi
+    done <"${lib_f}"
+done
+[[ -z "${bad_decls}" ]] ||
+    die "Module-level array declarations missing -g:"$'\n'"${bad_decls}"
+printf 'PASS: all module-level declare -a/-A in lib/*.sh include -g.\n'
+
 printf 'All test_common_core.sh tests passed.\n'

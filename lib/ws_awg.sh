@@ -312,7 +312,7 @@ ws_prefetch_awg_presets() {
         "${allow_reuse}"
 }
 
-declare -a _GCM_WS_PREFETCH_PIDS=()
+declare -ga _GCM_WS_PREFETCH_PIDS=()
 
 _ws_prefetch_tunnel_cleanup() {
     ((${#_GCM_WS_PREFETCH_PIDS[@]} > 0)) || return 0

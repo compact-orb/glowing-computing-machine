@@ -55,7 +55,7 @@ Contains all client-side implementation logic in 34 Bash modules (`common_core.s
 ### Extension Boundaries
   - Add config keys only through `parse_env_allowlist` + `config_validate`; keep validation non-sourcing.
   - Any new fwmark MUST stay inside `0x51800/0xfff00` and avoid `0x51811..0x5184f`.
-  - Foreground loops and async workers spawning subshells that rely on `gcm_push_trap` cleanup MUST call `gcm_init_traps` inside the subshell (`_GCM_TRAP_OWNER_PID` checks `BASHPID`).
+  - `gcm_push_trap` auto-initializes a subshell-local trap stack via `gcm_init_traps` whenever `_GCM_TRAP_OWNER_PID != BASHPID` (replacing inherited `EXIT`/`INT`/`TERM` traps for that subshell while keeping parent traps isolated); callers that need custom signal handlers must register them through `gcm_push_trap` or after initialization.
 
 ## Side Effects
 - Creates/deletes WireGuard links (`ws-inet`, `ws-p2p`, `wg-p2p`, `ws-pf`), network namespaces (`ns_p2p`, `ns_app_<name>`), `veth` pairs (`vp_<slot>`/`vp-host`), nftables tables (`inet gcm`, `inet gcm_apps`, `inet gcm_app`), `ip rule`/`ip route` tables (`51801`, `51802`), and sysctls (`src_valid_mark=1`, `vp_<slot>` `forwarding`/`route_localnet`, and `wg-p2p.forwarding=1`).
