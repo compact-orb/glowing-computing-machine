@@ -59,11 +59,11 @@ gcm::http::request<gcm::http::string_body> make_req(
     return req;
 }
 
-RouterResult dispatch_sync(gcm::asio::io_context &ioc,
-                           const gcm::HttpRouter &router,
-                           const gcm::http::request<gcm::http::string_body> &req,
-                           const std::string &req_id = "req-router-1",
-                           bool *cancelled = nullptr) {
+RouterResult
+dispatch_sync(gcm::asio::io_context &ioc, const gcm::HttpRouter &router,
+              const gcm::http::request<gcm::http::string_body> &req,
+              const std::string &req_id = "req-router-1",
+              bool *cancelled = nullptr) {
     RouterResult out;
     router.handle_request(
         req, req_id, ioc.get_executor(),
@@ -238,7 +238,8 @@ void test_register_endpoint_and_unregister() {
             R"({"device_id":"dev-cancel","wg_p2p_pubkey":")" +
                 make_wg_pubkey(9) + R"("})");
         req.set(gcm::http::field::authorization, "Bearer boot-secret-router");
-        auto res = dispatch_sync(ioc, router, req, "req-reg-cancel", &cancelled);
+        auto res =
+            dispatch_sync(ioc, router, req, "req-reg-cancel", &cancelled);
         CHECK(!res.response.has_value());
     }
 
@@ -257,7 +258,8 @@ void test_register_endpoint_and_unregister() {
     {
         auto req = make_req(
             gcm::http::verb::post, "/v1/endpoint",
-            R"({"device_id":"other-dev","endpoint_ip":"198.51.100.1","endpoint_port":51820})");
+            R"({"device_id":"other-dev","endpoint_ip":"198.51.100.1",)"
+            R"("endpoint_port":51820})");
         req.set(gcm::http::field::authorization, "Bearer " + token);
         auto res = dispatch_sync(ioc, router, req);
         CHECK(res.response->status == gcm::http::status::forbidden);
@@ -499,9 +501,10 @@ void test_router_and_upgrader_destroyed_before_async_drain() {
     auto &hub = *hub_ptr;
     gcm::KeyedRateLimiter limiter(0.0, 100.0);
 
-    auto dispatch_raw = [&](const gcm::HttpRouter &router,
-                            const gcm::http::request<gcm::http::string_body> &req,
-                            const std::string &req_id, RouterResult *out) {
+    auto dispatch_raw =
+        [&](const gcm::HttpRouter &router,
+            const gcm::http::request<gcm::http::string_body> &req,
+            const std::string &req_id, RouterResult *out) {
         router.handle_request(
             req, req_id, ioc.get_executor(), []() { return false; },
             [out](gcm::http::status status, const nlohmann::json &body,

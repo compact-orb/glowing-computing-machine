@@ -158,7 +158,7 @@ void test_auth_prepared_statement_reuse() {
 }
 
 void test_authenticate_token_db_error_vs_invalid() {
-    // 1. Unopened store (null prepared statements): non-empty token -> db_error,
+    // 1. Unopened store (null prepared stmts): non-empty token -> db_error,
     //    empty token -> invalid_token (db_error == false).
     {
         gcm::Store unopened;
@@ -180,7 +180,8 @@ void test_authenticate_token_db_error_vs_invalid() {
         CHECK(!ae_empty.ok && !ae_empty.db_error);
     }
 
-    // 2. Live store under SQLite lock contention vs invalid/revoked/empty tokens.
+    // 2. Live store under SQLite lock contention vs invalid/revoked/empty
+    //    tokens.
     TempDb tmp("gcm-store-auth-err");
     const std::string &db_path = tmp.db_path;
 

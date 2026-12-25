@@ -167,6 +167,7 @@ check_files = sorted(
     + list((root / "control-server").glob("Makefile"))
     + list((root / "control-server" / "src").glob("*.hpp"))
     + list((root / "control-server" / "src").glob("*.cpp"))
+    + list((root / "control-server" / "tests").glob("*.hpp"))
     + list((root / "control-server" / "tests").glob("*.cpp"))
     + list((root / "tests").rglob("*.py"))
 )
@@ -220,6 +221,7 @@ for p in check_files:
         p.parent
         in {
             root / "control-server" / "src",
+            root / "control-server" / "tests",
             root / "examples",
             root / "tests",
         }

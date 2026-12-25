@@ -88,15 +88,16 @@ int count_open_fds() {
 }
 
 std::string recv_dgram_with_timeout(int fd, int timeout_ms) {
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
     for (;;) {
         auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
             return {};
         }
         int rem_ms = static_cast<int>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - now)
                 .count());
         struct pollfd pfd{};
         pfd.fd = fd;
@@ -132,7 +133,8 @@ std::string send_unix_http_request(const std::string &sock_path,
 
     std::size_t off = 0;
     while (off < req.size()) {
-        ssize_t n = ::send(fd, req.data() + off, req.size() - off, MSG_NOSIGNAL);
+        ssize_t n =
+            ::send(fd, req.data() + off, req.size() - off, MSG_NOSIGNAL);
         if (n < 0 && errno == EINTR) {
             continue;
         }
@@ -148,7 +150,8 @@ std::string send_unix_http_request(const std::string &sock_path,
         auto now = std::chrono::steady_clock::now();
         CHECK(now < deadline);
         int rem_ms = static_cast<int>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - now)
                 .count());
         struct pollfd pfd{};
         pfd.fd = fd;
@@ -174,8 +177,8 @@ std::string send_unix_http_request(const std::string &sock_path,
 
 bool read_fd_until_contains(int fd, std::string *buf, const std::string &needle,
                             int timeout_ms) {
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
     char tmp[4096];
     while (buf->find(needle) == std::string::npos) {
         auto now = std::chrono::steady_clock::now();
@@ -183,7 +186,8 @@ bool read_fd_until_contains(int fd, std::string *buf, const std::string &needle,
             return false;
         }
         int rem_ms = static_cast<int>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - now)
                 .count());
         struct pollfd pfd{};
         pfd.fd = fd;
@@ -208,8 +212,8 @@ bool read_fd_until_contains(int fd, std::string *buf, const std::string &needle,
 }
 
 bool wait_for_fd_eof(int fd, int timeout_ms) {
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
     char tmp[256];
     for (;;) {
         auto now = std::chrono::steady_clock::now();
@@ -217,7 +221,8 @@ bool wait_for_fd_eof(int fd, int timeout_ms) {
             return false;
         }
         int rem_ms = static_cast<int>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - now)
                 .count());
         struct pollfd pfd{};
         pfd.fd = fd;
@@ -260,7 +265,7 @@ void test_bind_unix_socket_permissions_and_cleanup() {
     CHECK(::stat(ws.sock_path.c_str(), &st) == 0);
     CHECK((st.st_mode & 0777) == 0660);
 
-    // Verify umask was restored to the caller's prior mask (not hardcoded 0077).
+    // Verify umask was restored to caller's prior mask (not hardcoded 0077).
     CHECK(::umask(initial_mask) == initial_mask);
 
     gcm::beast::error_code ec;
@@ -811,7 +816,7 @@ void test_run_daemon_sighup_and_sigterm() {
 
         CHECK(::kill(::getpid(), SIGHUP) == 0);
 
-        // SIGHUP triggers hub.sync_from_db(), pushing dev-ext to the SSE stream.
+        // SIGHUP triggers hub.sync_from_db(), pushing dev-ext to SSE stream.
         CHECK(read_fd_until_contains(sse_fd, &sse_buf, "dev-ext", 5000));
 
         // SIGHUP also reloaded secrets: v1 is rejected, v2 succeeds.

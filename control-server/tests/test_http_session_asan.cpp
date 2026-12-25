@@ -245,7 +245,8 @@ void test_endpoint_and_unregister_device_id_and_mismatch() {
                                      make_post("/v1/endpoint", tok1, "{bad"));
         CHECK(resp.status == 400);
         CHECK(resp.json_body["error"] == "bad_request");
-        CHECK(resp.json_body["message"] == "Body must be a bounded JSON object");
+        CHECK(resp.json_body["message"] ==
+              "Body must be a bounded JSON object");
     }
 
     // /v1/endpoint: non-string device_id -> 400.
@@ -276,7 +277,8 @@ void test_endpoint_and_unregister_device_id_and_mismatch() {
             ioc, fx.store, hub, cfg, limiter,
             make_post(
                 "/v1/endpoint", tok1,
-                R"({"device_id":"dev-1","endpoint_ip":"198.51.100.10","endpoint_port":51820})"));
+                R"({"device_id":"dev-1","endpoint_ip":"198.51.100.10",)"
+                R"("endpoint_port":51820})"));
         CHECK(resp.status == 200);
         CHECK(resp.json_body["device_id"] == "dev-1");
         CHECK(resp.json_body["endpoint_ip"] == "198.51.100.10");
@@ -632,8 +634,9 @@ void test_per_client_rate_limit_isolation() {
 
     auto make_ep_req = [&](std::string_view bearer,
                            const std::string &real_ip, int port) {
-        std::string body = R"({"endpoint_ip":"198.51.100.50","endpoint_port":)" +
-                           std::to_string(port) + "}";
+        std::string body =
+            R"({"endpoint_ip":"198.51.100.50","endpoint_port":)" +
+            std::to_string(port) + "}";
         return "POST /v1/endpoint HTTP/1.1\r\n"
                "Host: localhost\r\n"
                "Connection: close\r\n"
@@ -740,9 +743,10 @@ void test_http_auth_db_error_returns_500() {
     CHECK(unreg_resp.find("HTTP/1.1 500 Internal Server Error\r\n") == 0);
     CHECK(unreg_resp.find("\"db_error\"") != std::string::npos);
     CHECK(unreg_resp.find("\"Internal database error\"") != std::string::npos);
-    CHECK(unreg_resp.find("Failed to verify bearer token") == std::string::npos);
+    CHECK(unreg_resp.find("Failed to verify bearer token") ==
+          std::string::npos);
 
-    // Empty bearer token still returns 401 invalid_token even while DB is locked.
+    // Empty bearer token still returns 401 invalid_token while DB is locked.
     std::string empty_tok_req =
         "POST /v1/endpoint HTTP/1.1\r\n"
         "Host: localhost\r\n"
@@ -840,7 +844,7 @@ void test_http_session_closed_state() {
         CHECK(sess->is_closed());
     }
 
-    // 3. SSE handoff sets HttpSession::is_closed() without closing moved socket.
+    // 3. SSE handoff sets HttpSession::is_closed() without closing socket.
     {
         gcm::stream_protocol::socket server_sock(ioc);
         gcm::stream_protocol::socket client_sock(ioc);

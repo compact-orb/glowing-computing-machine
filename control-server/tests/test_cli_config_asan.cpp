@@ -200,10 +200,11 @@ void test_flag_parsing_and_bounds() {
         std::string err;
         CHECK(run_parse_args(
             {"--socket", "/tmp/a.sock", "--db", "/tmp/a.db", "--dns-domain",
-             "mesh.internal", "--dns-upstream", "1.1.1.1@853#cloudflare-dns.com",
-             "--p2p-port", "51820", "--subnet", "198.18.1.0/24", "--remove",
-             "node-1", "--max-sse-clients", "64", "--max-sse-queue-bytes",
-             "4096", "--ping-interval-sec", "0", "--sse-max-age-sec", "300",
+             "mesh.internal", "--dns-upstream",
+             "1.1.1.1@853#cloudflare-dns.com", "--p2p-port", "51820",
+             "--subnet", "198.18.1.0/24", "--remove", "node-1",
+             "--max-sse-clients", "64", "--max-sse-queue-bytes", "4096",
+             "--ping-interval-sec", "0", "--sse-max-age-sec", "300",
              "--rate-limit-rps", "0", "--rate-limit-burst", "1.5"},
             &opts, &err));
         CHECK(opts.socket_path == "/tmp/a.sock");
