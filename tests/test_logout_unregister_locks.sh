@@ -16,8 +16,8 @@ lu_inflight="${tmp_dir}/lu.inflight"
 lu_port=""
 test_start_mock_server lu_port "" "${lu_port_f}" \
     python3 "${REPO_ROOT}/tests/mock_http_server.py" \
+    slow_logout_unregister \
     --inflight-file "${lu_inflight}" \
-    --mode slow_logout_unregister \
     --port-file "${lu_port_f}"
 lu_url="http://127.0.0.1:${lu_port}"
 

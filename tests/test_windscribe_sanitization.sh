@@ -18,7 +18,8 @@ source "${REPO_ROOT}/lib/windscribe_api.sh"
 port_file="${tmp_dir}/mock.port"
 MOCK_PORT=""
 test_start_mock_server MOCK_PORT "" "${port_file}" \
-    python3 "${REPO_ROOT}/tests/mock_windscribe_api.py" \
+    python3 "${REPO_ROOT}/tests/mock_http_server.py" \
+    windscribe \
     --large-inventory \
     --port-file "${port_file}"
 export WS_API_BASE="http://127.0.0.1:${MOCK_PORT}"
@@ -42,7 +43,7 @@ esc_port=""
 esc_pid=""
 test_start_mock_server esc_port esc_pid "${esc_port_f}" \
     python3 "${REPO_ROOT}/tests/mock_http_server.py" \
-    --mode ws_escape \
+    ws_escape \
     --mode-file "${esc_mode_f}" \
     --port-file "${esc_port_f}"
 esc_url="http://127.0.0.1:${esc_port}"
@@ -258,7 +259,7 @@ fi
     san_port=""
     test_start_mock_server san_port "" "${san_port_f}" \
         python3 "${REPO_ROOT}/tests/mock_http_server.py" \
-        --mode ws_san_err \
+        ws_san_err \
         --port-file "${san_port_f}"
     WS_API_BASE="http://127.0.0.1:${san_port}"
     export WS_API_BASE

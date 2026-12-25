@@ -148,7 +148,7 @@ check_files = sorted(
     + list((root / "control-server" / "src").glob("*.hpp"))
     + list((root / "control-server" / "src").glob("*.cpp"))
     + list((root / "control-server" / "tests").glob("*.cpp"))
-    + list((root / "tests").glob("*.py"))
+    + list((root / "tests").rglob("*.py"))
 )
 
 NETNS_UNITS = {
@@ -196,13 +196,18 @@ for p in check_files:
     raw = p.read_bytes()
     if raw.endswith(b"\n\n") or not raw.endswith(b"\n"):
         errors.append(f"{p}: must end with a single trailing newline")
-    check_len = p.parent in {
-        root / "control-server" / "src",
-        root / "examples",
-        root / "tests",
-    } or (
-        p.parent == root / "systemd"
-        and p.suffix in {".service", ".path", ".timer"}
+    check_len = (
+        p.parent
+        in {
+            root / "control-server" / "src",
+            root / "examples",
+            root / "tests",
+        }
+        or (p.is_relative_to(root / "tests") and p.suffix == ".py")
+        or (
+            p.parent == root / "systemd"
+            and p.suffix in {".service", ".path", ".timer"}
+        )
     )
     if check_len:
         for idx, line in enumerate(p.read_text().splitlines(), 1):

@@ -20,7 +20,8 @@ source "${REPO_ROOT}/lib/windscribe_api.sh"
 port_file="${tmp_dir}/mock.port"
 MOCK_PORT=""
 test_start_mock_server MOCK_PORT "" "${port_file}" \
-    python3 "${REPO_ROOT}/tests/mock_windscribe_api.py" \
+    python3 "${REPO_ROOT}/tests/mock_http_server.py" \
+    windscribe \
     --large-inventory \
     --port-file "${port_file}"
 export WS_API_BASE="http://127.0.0.1:${MOCK_PORT}"
@@ -115,8 +116,8 @@ awg_srv_port=""
 awg_srv_pid=""
 test_start_mock_server awg_srv_port awg_srv_pid "${awg_srv_port_f}" \
     python3 "${REPO_ROOT}/tests/mock_http_server.py" \
+    static_json \
     --body-file "${awg_srv_body}" \
-    --mode static_json \
     --port-file "${awg_srv_port_f}"
 awg_srv_url="http://127.0.0.1:${awg_srv_port}"
 

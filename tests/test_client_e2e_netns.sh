@@ -103,9 +103,9 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
 test_start_mock_server "" "" "${TMP_DIR}/srv.port" \
     nsenter --net="/run/netns/${NS_SRV}" -- \
     python3 "${REPO_ROOT}/tests/mock_http_server.py" \
+    e2e_windscribe \
     --host 172.30.0.1 \
     --inet-pub "${SRV_INET_PUB}" \
-    --mode e2e_windscribe \
     --p2p-pub "${SRV_P2P_PUB}" \
     --port 18080 \
     --port-file "${TMP_DIR}/srv.port" \

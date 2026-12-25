@@ -49,10 +49,10 @@ mock_port=""
 # shellcheck disable=SC2034
 test_start_mock_server mock_port mock_pid "${port_file}" \
     python3 "${REPO_ROOT}/tests/mock_http_server.py" \
+    p2p_ctrl \
     --boot-sec "${boot_sec}" \
     --ctrl-sec "${ctrl_sec}" \
     --log-file "${log_file}" \
-    --mode p2p_ctrl \
     --peer-b-pub "${peer_b_pub}" \
     --port-file "${port_file}"
 MOCK_URL="http://127.0.0.1:${mock_port}"

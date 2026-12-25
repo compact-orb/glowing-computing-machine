@@ -36,7 +36,7 @@ config_load "${cfg_dir}"
     rf_port=""
     test_start_mock_server rf_port "" "${rf_port_f}" \
         python3 "${REPO_ROOT}/tests/mock_http_server.py" \
-        --mode p2p_remote_fields \
+        p2p_remote_fields \
         --port-file "${rf_port_f}"
     rf_url="http://127.0.0.1:${rf_port}"
 

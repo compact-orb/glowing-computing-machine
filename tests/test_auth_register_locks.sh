@@ -19,7 +19,8 @@ stub_wg_keygen_fallback
 ws_port_file="${tmp_dir}/ws.port"
 WS_PORT_NUM=""
 test_start_mock_server WS_PORT_NUM "" "${ws_port_file}" \
-    python3 "${REPO_ROOT}/tests/mock_windscribe_api.py" \
+    python3 "${REPO_ROOT}/tests/mock_http_server.py" \
+    windscribe \
     --port-file "${ws_port_file}"
 export WS_API_BASE="http://127.0.0.1:${WS_PORT_NUM}"
 export WS_RETRY_SLEEP_SEC=0
@@ -83,8 +84,8 @@ inflight_f="${tmp_dir}/reg.inflight"
 ctrl_port=""
 test_start_mock_server ctrl_port "" "${ctrl_port_file}" \
     python3 "${REPO_ROOT}/tests/mock_http_server.py" \
+    slow_p2p_register \
     --inflight-file "${inflight_f}" \
-    --mode slow_p2p_register \
     --port-file "${ctrl_port_file}"
 CTRL_URL="http://127.0.0.1:${ctrl_port}"
 
