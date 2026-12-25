@@ -82,8 +82,8 @@ _assert_mode "${destdir}${localstatedir}/lib/gcm" "700" "localstatedir"
 
 _assert_mode "${destdir}${bindir}/gcm" "755" "gcm binary"
 _assert_mode "${destdir}${bindir}/gcm-control" "755" "gcm-control binary"
-for common_mod in common_core.sh validate.sh cli.sh curl_helpers.sh \
-    fp_cache.sh wg_keys.sh common.sh net_exec.sh; do
+for common_mod in lib_dir.sh common_core.sh validate.sh cli.sh \
+    curl_helpers.sh fp_cache.sh wg_keys.sh common.sh net_exec.sh; do
     _assert_mode "${destdir}${libdir}/${common_mod}" "644" \
         "lib/${common_mod}"
 done

@@ -97,9 +97,6 @@ _cmd_logout() {
 _load_module() {
     local module="${1:?missing module}"
     local guard="_GCM_${module^^}_LOADED"
-    if [[ "${module}" == "windscribe_api" ]]; then
-        guard="_GCM_WS_API_LOADED"
-    fi
     if [[ -n "${!guard:-}" ]]; then
         return 0
     fi

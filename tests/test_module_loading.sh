@@ -40,7 +40,7 @@ _trace_sources() {
 
 # === Test 1: Zero redundant source calls and module isolation ===
 status_sources="$(
-    _trace_sources "lib/status_doctor.sh" 14 \
+    _trace_sources "lib/status_doctor.sh" 15 \
         env -u GCM_LIB_DIR bash -x -c \
         "source '${REPO_ROOT}/lib/status_doctor.sh'"
 )"
@@ -50,22 +50,22 @@ for forbidden in apps_ p2p_ reconciler.sh reconcile_ \
         "status_doctor.sh does not source ${forbidden}"
 done
 
-_trace_sources "lib/netns_wg.sh" 37 \
+_trace_sources "lib/netns_wg.sh" 38 \
     env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/netns_wg.sh'" \
     >/dev/null
-_trace_sources "lib/apps_pf.sh" 22 \
+_trace_sources "lib/apps_pf.sh" 23 \
     env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/apps_pf.sh'" \
     >/dev/null
-_trace_sources "lib/p2p_control.sh" 19 \
+_trace_sources "lib/p2p_control.sh" 20 \
     env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/p2p_control.sh'" \
     >/dev/null
-_trace_sources "lib/windscribe_api.sh" 8 \
+_trace_sources "lib/windscribe_api.sh" 9 \
     env -u GCM_LIB_DIR bash -x -c \
     "source '${REPO_ROOT}/lib/windscribe_api.sh'" \
     >/dev/null
 
 apps_state_sources="$(
-    _trace_sources "lib/apps_state.sh" 10 \
+    _trace_sources "lib/apps_state.sh" 11 \
         env -u GCM_LIB_DIR bash -x -c \
         "source '${REPO_ROOT}/lib/apps_state.sh'"
 )"
@@ -77,7 +77,7 @@ for forbidden in routing_fw.sh unbound_dns.sh ws_http.sh; do
 done
 
 wg_link_sources="$(
-    _trace_sources "lib/wg_link.sh" 2 \
+    _trace_sources "lib/wg_link.sh" 3 \
         env -u GCM_LIB_DIR bash -x -c \
         "source '${REPO_ROOT}/lib/wg_link.sh'"
 )"
@@ -89,7 +89,7 @@ for forbidden in routing_fw.sh unbound_dns.sh ws_http.sh; do
 done
 
 reconciler_sources="$(
-    _trace_sources "lib/reconciler.sh" 29 \
+    _trace_sources "lib/reconciler.sh" 30 \
         env -u GCM_LIB_DIR bash -x -c \
         "source '${REPO_ROOT}/lib/reconciler.sh'"
 )"
@@ -99,7 +99,7 @@ _assert_not_contains "${reconciler_sources}" "apps_pf.sh" \
     "reconciler.sh does not source apps_pf.sh"
 
 rec_td_sources="$(
-    _trace_sources "lib/reconcile_teardown.sh" 14 \
+    _trace_sources "lib/reconcile_teardown.sh" 15 \
         env -u GCM_LIB_DIR bash -x -c \
         "source '${REPO_ROOT}/lib/reconcile_teardown.sh'"
 )"
@@ -114,7 +114,7 @@ for forbidden in ws_provision.sh wg_recover.sh windscribe_api.sh \
 done
 
 rec_init_sources="$(
-    _trace_sources "lib/reconcile_init.sh" 26 \
+    _trace_sources "lib/reconcile_init.sh" 27 \
         env -u GCM_LIB_DIR bash -x -c \
         "source '${REPO_ROOT}/lib/reconcile_init.sh'"
 )"
@@ -124,7 +124,7 @@ for forbidden in apps_ p2p_control.sh reconcile_delta.sh reconcile_cli.sh; do
 done
 
 rec_delta_sources="$(
-    _trace_sources "lib/reconcile_delta.sh" 27 \
+    _trace_sources "lib/reconcile_delta.sh" 28 \
         env -u GCM_LIB_DIR bash -x -c \
         "source '${REPO_ROOT}/lib/reconcile_delta.sh'"
 )"
@@ -134,7 +134,7 @@ for forbidden in apps_ p2p_control.sh reconcile_cli.sh; do
 done
 
 rec_cli_sources="$(
-    _trace_sources "lib/reconcile_cli.sh" 10 \
+    _trace_sources "lib/reconcile_cli.sh" 11 \
         env -u GCM_LIB_DIR bash -x -c \
         "source '${REPO_ROOT}/lib/reconcile_cli.sh'"
 )"
@@ -146,7 +146,7 @@ for forbidden in routing_fw.sh wg_link.sh netns_wg.sh apps_ p2p_ \
 done
 
 p2p_ep_sources="$(
-    _trace_sources "lib/p2p_endpoint.sh" 16 \
+    _trace_sources "lib/p2p_endpoint.sh" 17 \
         env -u GCM_LIB_DIR bash -x -c \
         "source '${REPO_ROOT}/lib/p2p_endpoint.sh'"
 )"
@@ -154,7 +154,7 @@ _assert_not_contains "${p2p_ep_sources}" "windscribe_api.sh" \
     "p2p_endpoint.sh does not source windscribe_api.sh"
 
 p2p_lc_sources="$(
-    _trace_sources "lib/p2p_lifecycle.sh" 18 \
+    _trace_sources "lib/p2p_lifecycle.sh" 19 \
         env -u GCM_LIB_DIR bash -x -c \
         "source '${REPO_ROOT}/lib/p2p_lifecycle.sh'"
 )"
@@ -462,5 +462,48 @@ ln -s "${installed_gcm}" "${tmp_dir}/installed-gcm-link"
 out="$(PATH="${rp_bin}:${PATH}" "${tmp_dir}/installed-gcm-link" app --help)"
 _assert_contains "${out}" "Usage: gcm app" \
     "symlinked installed gcm app --help"
+
+# === Test 5: Uniform _GCM_<MODULE>_LOADED guards & centralized lib_dir.sh ===
+for mod_path in "${REPO_ROOT}"/lib/*.sh; do
+    mod_file="${mod_path##*/}"
+    mod_name="${mod_file%.sh}"
+    exp_guard="_GCM_${mod_name^^}_LOADED"
+    mod_text="$(<"${mod_path}")"
+    _assert_contains "${mod_text}" \
+        "[[ -n \"\${${exp_guard}:-}\" ]] && return 0" \
+        "${mod_file} defines uniform guard check ${exp_guard}"
+    _assert_contains "${mod_text}" \
+        "readonly ${exp_guard}=1" \
+        "${mod_file} marks ${exp_guard} readonly"
+    if [[ "${mod_file}" != "lib_dir.sh" ]]; then
+        _assert_not_contains "${mod_text}" \
+            '"${_gcm_self}" == /*/*' \
+            "${mod_file} does not duplicate lib_dir.sh path checks"
+    fi
+done
+
+: >"${rp_log}"
+lib_dir_leaf_out="$(
+    env -u GCM_LIB_DIR "PATH=${rp_bin}:${PATH}" bash -euo pipefail -c \
+        "source '${REPO_ROOT}/lib/lib_dir.sh' &&
+         [[ \"\${_GCM_LIB_DIR_LOADED:-}\" == '1' ]] &&
+         [[ -z \"\${_GCM_COMMON_CORE_LOADED:-}\" ]] &&
+         [[ -z \"\${_GCM_NET_EXEC_LOADED:-}\" ]] &&
+         printf '%s' \"\${GCM_LIB_DIR}\""
+)"
+_assert_eq "${REPO_ROOT}/lib" "${lib_dir_leaf_out}" \
+    "standalone lib/lib_dir.sh resolves GCM_LIB_DIR as a leaf module"
+_assert_eq "0" "$(_count_realpath_calls)" \
+    "standalone lib/lib_dir.sh skips realpath"
+
+ws_guard_out="$(
+    env -u GCM_LIB_DIR bash -euo pipefail -c \
+        "source '${REPO_ROOT}/lib/windscribe_api.sh' &&
+         [[ \"\${_GCM_WINDSCRIBE_API_LOADED:-}\" == '1' ]] &&
+         [[ -z \"\${_GCM_WS_API_LOADED:-}\" ]] &&
+         printf 'ok'"
+)"
+_assert_eq "ok" "${ws_guard_out}" \
+    "windscribe_api.sh sets _GCM_WINDSCRIBE_API_LOADED"
 
 printf 'PASS: module loading, fast-path GCM_LIB_DIR, and gcm app verified.\n'
