@@ -30,10 +30,12 @@ readonly GCM_APP_FWMARK_BASE="0x51810"
 # shellcheck disable=SC2034
 printf -v GCM_APP_FWMARK_MIN '0x%x' \
     $((GCM_APP_FWMARK_BASE + GCM_APP_SLOT_MIN))
+# shellcheck disable=SC2034
 readonly GCM_APP_FWMARK_MIN
 # shellcheck disable=SC2034
 printf -v GCM_APP_FWMARK_MAX '0x%x' \
     $((GCM_APP_FWMARK_BASE + GCM_APP_SLOT_MAX))
+# shellcheck disable=SC2034
 readonly GCM_APP_FWMARK_MAX
 
 # shellcheck disable=SC2034
