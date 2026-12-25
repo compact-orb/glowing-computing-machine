@@ -115,25 +115,30 @@ _assert_mode \
 _assert_mode "${destdir}${sysconfdir}/gcm/config.env" "640" "config.env"
 _assert_mode "${destdir}${sysconfdir}/gcm/excludes.cidr" "640" "excludes.cidr"
 
-# Verify template substitutions in gcm and all 11 systemd units.
+# Verify template substitutions in gcm and all discovered systemd units.
 gcm_content="$(<"${destdir}${bindir}/gcm")"
 _assert_contains "${gcm_content}" "GCM_LIB_DIR='${libdir}'" \
     "gcm @LIBDIR@ substitution"
 _assert_not_contains "${gcm_content}" "@LIBDIR@" "gcm no leftover @LIBDIR@"
 
-units=(
-    gcm-app@.service
-    gcm-boot-killswitch.service
-    gcm-control.service
-    gcm-reconcile-watchdog.timer
-    gcm-reconcile.path
-    gcm-reconcile.service
-    gcm-resume.service
-    gcm-sync.service
-    gcm-tunnel.service
-    gcm-unbound.service
-    gcm-watchdog.service
+mapfile -t units < <(
+    find "${REPO_ROOT}/systemd" -maxdepth 1 -type f \
+        \( -name '*.service' -o -name '*.path' -o -name '*.timer' \) \
+        -printf '%f\n' | LC_ALL=C sort
 )
+if ((${#units[@]} == 0)); then
+    printf 'FAIL [systemd unit discovery]: no units found on disk\n' >&2
+    exit 1
+fi
+
+installed_units="$(
+    find "${destdir}${unitdir}" -maxdepth 1 -type f -printf '%f\n' |
+        LC_ALL=C sort
+)"
+expected_units="$(printf '%s\n' "${units[@]}")"
+_assert_eq "${expected_units}" "${installed_units}" \
+    "staged install covers every systemd unit on disk"
+
 for u in "${units[@]}"; do
     _assert_mode "${destdir}${unitdir}/${u}" "644" "unit ${u}"
     unit_content="$(<"${destdir}${unitdir}/${u}")"
@@ -253,6 +258,11 @@ _assert_missing "${destdir}${libdir}" "libdir removed"
 for u in "${units[@]}"; do
     _assert_missing "${destdir}${unitdir}/${u}" "unit ${u} removed"
 done
+leftover_units="$(
+    find "${destdir}${unitdir}" -maxdepth 1 -type f -printf '%f\n' |
+        LC_ALL=C sort
+)"
+_assert_eq "" "${leftover_units}" "no systemd unit files remain after uninstall"
 _assert_missing "${destdir}${sysctl_confdir}/90-gcm.conf" "sysctl removed"
 _assert_missing \
     "${destdir}${nm_confdir}/90-glowing-computing-machine.conf" \

@@ -483,6 +483,243 @@ PY
         printf 'FAIL [non-exec helper]: %s\n' "${out_mk}" >&2
         exit 1
     fi
+
+    # 5g) control-server/Makefile RUNTIME_SRCS auto-discovery covers src/*.cpp.
+    _check_runtime_srcs_discovery() {
+        local check_root="$1"
+        python3 - "${check_root}" <<'PY'
+import os
+import pathlib
+import subprocess
+import sys
+
+repo_root = pathlib.Path(sys.argv[1])
+cs_dir = repo_root / "control-server"
+src_dir = cs_dir / "src"
+
+env = {
+    k: v
+    for k, v in os.environ.items()
+    if k not in {"MAKEFLAGS", "MFLAGS", "MAKELEVEL", "RUNTIME_SRCS"}
+}
+res = subprocess.run(
+    [
+        "make",
+        "--no-print-directory",
+        "-C",
+        str(cs_dir),
+        "-f",
+        "Makefile",
+        "-f",
+        "-",
+        "__print_runtime_srcs",
+    ],
+    input="__print_runtime_srcs:\n\t@printf '%s\\n' $(RUNTIME_SRCS)\n",
+    text=True,
+    capture_output=True,
+    check=True,
+    env=env,
+)
+mk_srcs = res.stdout.split()
+
+assert mk_srcs, "control-server/Makefile RUNTIME_SRCS not found or empty"
+assert len(mk_srcs) == len(set(mk_srcs)), (
+    f"Duplicate entries in RUNTIME_SRCS: {mk_srcs}"
+)
+assert "src/main.cpp" not in mk_srcs, (
+    f"src/main.cpp must be excluded from RUNTIME_SRCS: {mk_srcs}"
+)
+
+missing_files = [
+    entry for entry in mk_srcs if not (cs_dir / entry).is_file()
+]
+assert not missing_files, (
+    f"Missing files in RUNTIME_SRCS: {missing_files}"
+)
+
+disk_srcs = sorted(
+    f"src/{p.name}"
+    for p in src_dir.glob("*.cpp")
+    if p.is_file() and p.name != "main.cpp"
+)
+
+mk_set = set(mk_srcs)
+disk_set = set(disk_srcs)
+missing_in_makefile = sorted(disk_set - mk_set)
+unexpected_in_makefile = sorted(mk_set - disk_set)
+assert not missing_in_makefile and not unexpected_in_makefile, (
+    "control-server/Makefile RUNTIME_SRCS vs src/*.cpp disk drift: "
+    f"missing_in_makefile={missing_in_makefile}, "
+    f"unexpected_in_makefile={unexpected_in_makefile}"
+)
+PY
+    }
+
+    _check_runtime_srcs_discovery "${REPO_ROOT}"
+
+    cs_mk_repo="${tmp_dir}/cs_mk_repo"
+    create_directory "${cs_mk_repo}/control-server/src"
+    cp "${REPO_ROOT}/control-server/Makefile" \
+        "${cs_mk_repo}/control-server/Makefile"
+    for f in main.cpp alpha.cpp beta.cpp alpha.hpp EGM.md; do
+        printf '// fixture\n' >"${cs_mk_repo}/control-server/src/${f}"
+    done
+    _check_runtime_srcs_discovery "${cs_mk_repo}"
+
+    # Negative fixture: stale RUNTIME_SRCS missing a runtime .cpp file.
+    sed -e 's|^RUNTIME_SRCS :=.*|RUNTIME_SRCS := src/alpha.cpp|' \
+        "${REPO_ROOT}/control-server/Makefile" \
+        >"${cs_mk_repo}/control-server/Makefile"
+    rc=0
+    out_mk="$(_check_runtime_srcs_discovery "${cs_mk_repo}" 2>&1)" || rc=$?
+    _assert_eq "1" "${rc}" \
+        "discovery check rejects omitted runtime cpp source"
+    if [[ "${out_mk}" != *"src/beta.cpp"* ]]; then
+        printf 'FAIL [omitted runtime cpp]: %s\n' "${out_mk}" >&2
+        exit 1
+    fi
+
+    # Negative fixture: RUNTIME_SRCS accidentally includes src/main.cpp.
+    bad_srcs="src/alpha.cpp src/beta.cpp src/main.cpp"
+    sed -e "s|^RUNTIME_SRCS :=.*|RUNTIME_SRCS := ${bad_srcs}|" \
+        "${REPO_ROOT}/control-server/Makefile" \
+        >"${cs_mk_repo}/control-server/Makefile"
+    rc=0
+    out_mk="$(_check_runtime_srcs_discovery "${cs_mk_repo}" 2>&1)" || rc=$?
+    _assert_eq "1" "${rc}" \
+        "discovery check rejects src/main.cpp in RUNTIME_SRCS"
+    if [[ "${out_mk}" != *"src/main.cpp"* ]]; then
+        printf 'FAIL [main.cpp in RUNTIME_SRCS]: %s\n' "${out_mk}" >&2
+        exit 1
+    fi
+
+    # 5h) Root Makefile SYSTEMD_UNITS auto-discovery covers systemd units.
+    _check_systemd_unit_discovery() {
+        local check_root="$1"
+        python3 - "${check_root}" <<'PY'
+import os
+import pathlib
+import subprocess
+import sys
+
+repo_root = pathlib.Path(sys.argv[1])
+systemd_dir = repo_root / "systemd"
+non_unit_suffixes = {".conf", ".md", ".sh", ".sysusers"}
+
+env = {
+    k: v
+    for k, v in os.environ.items()
+    if k not in {"MAKEFLAGS", "MFLAGS", "MAKELEVEL", "SYSTEMD_UNITS"}
+}
+res = subprocess.run(
+    [
+        "make",
+        "--no-print-directory",
+        "-C",
+        str(repo_root),
+        "-f",
+        "Makefile",
+        "-f",
+        "-",
+        "__print_systemd_units",
+    ],
+    input="__print_systemd_units:\n\t@printf '%s\\n' $(SYSTEMD_UNITS)\n",
+    text=True,
+    capture_output=True,
+    check=True,
+    env=env,
+)
+mk_units = res.stdout.split()
+
+assert mk_units, "Makefile SYSTEMD_UNITS not found or empty"
+assert len(mk_units) == len(set(mk_units)), (
+    f"Duplicate entries in Makefile SYSTEMD_UNITS: {mk_units}"
+)
+
+missing_files = [
+    entry for entry in mk_units if not (repo_root / entry).is_file()
+]
+assert not missing_files, (
+    f"Missing files in Makefile SYSTEMD_UNITS: {missing_files}"
+)
+
+disk_units = sorted(
+    f"systemd/{p.name}"
+    for p in systemd_dir.iterdir()
+    if p.is_file() and p.suffix not in non_unit_suffixes
+)
+
+mk_set = set(mk_units)
+disk_set = set(disk_units)
+missing_in_makefile = sorted(disk_set - mk_set)
+unexpected_in_makefile = sorted(mk_set - disk_set)
+assert not missing_in_makefile and not unexpected_in_makefile, (
+    "Makefile SYSTEMD_UNITS vs systemd/ disk drift: "
+    f"missing_in_makefile={missing_in_makefile}, "
+    f"unexpected_in_makefile={unexpected_in_makefile}"
+)
+PY
+    }
+
+    _check_systemd_unit_discovery "${REPO_ROOT}"
+
+    unit_mk_repo="${tmp_dir}/unit_mk_repo"
+    create_directory "${unit_mk_repo}/systemd"
+    cp "${REPO_ROOT}/Makefile" "${unit_mk_repo}/Makefile"
+    for f in gcm-ok.service gcm-ok.path gcm-ok.timer \
+        90-gcm.conf 90-gcm-dispatcher.sh gcm-control.sysusers EGM.md; do
+        printf '# fixture\n' >"${unit_mk_repo}/systemd/${f}"
+    done
+    _check_systemd_unit_discovery "${unit_mk_repo}"
+
+    # Negative fixture: new systemd unit suffix (.socket) not in SYSTEMD_UNITS.
+    printf '[Socket]\n' >"${unit_mk_repo}/systemd/gcm-extra.socket"
+    rc=0
+    out_mk="$(_check_systemd_unit_discovery "${unit_mk_repo}" 2>&1)" || rc=$?
+    _assert_eq "1" "${rc}" \
+        "discovery check rejects unhandled systemd unit suffix"
+    if [[ "${out_mk}" != *"gcm-extra.socket"* ]]; then
+        printf 'FAIL [unhandled unit suffix]: %s\n' "${out_mk}" >&2
+        exit 1
+    fi
+    rm -f "${unit_mk_repo}/systemd/gcm-extra.socket"
+
+    # Negative fixture: new systemd unit suffix (.target) not in SYSTEMD_UNITS.
+    printf '[Unit]\n' >"${unit_mk_repo}/systemd/gcm-extra.target"
+    rc=0
+    out_mk="$(_check_systemd_unit_discovery "${unit_mk_repo}" 2>&1)" || rc=$?
+    _assert_eq "1" "${rc}" \
+        "discovery check rejects unhandled .target unit suffix"
+    if [[ "${out_mk}" != *"gcm-extra.target"* ]]; then
+        printf 'FAIL [unhandled target suffix]: %s\n' "${out_mk}" >&2
+        exit 1
+    fi
+    rm -f "${unit_mk_repo}/systemd/gcm-extra.target"
+
+    # Negative fixture: stale SYSTEMD_UNITS omitting an existing .service unit.
+    python3 - "${REPO_ROOT}/Makefile" "${unit_mk_repo}/Makefile" <<'PY'
+import pathlib
+import re
+import sys
+
+src = pathlib.Path(sys.argv[1]).read_text()
+patched = re.sub(
+    r"SYSTEMD_UNITS :=.*?(?=\n\n)",
+    "SYSTEMD_UNITS := systemd/gcm-ok.path systemd/gcm-ok.timer",
+    src,
+    count=1,
+    flags=re.DOTALL,
+)
+pathlib.Path(sys.argv[2]).write_text(patched)
+PY
+    rc=0
+    out_mk="$(_check_systemd_unit_discovery "${unit_mk_repo}" 2>&1)" || rc=$?
+    _assert_eq "1" "${rc}" \
+        "discovery check rejects omitted systemd unit in SYSTEMD_UNITS"
+    if [[ "${out_mk}" != *"gcm-ok.service"* ]]; then
+        printf 'FAIL [omitted systemd unit]: %s\n' "${out_mk}" >&2
+        exit 1
+    fi
 )
 
 printf 'PASS: diagnostics and lint strict-mode tests verified.\n'
