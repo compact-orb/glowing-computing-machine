@@ -68,8 +68,11 @@ SYSTEMD_UNITS := \
 	systemd/gcm-unbound.service \
 	systemd/gcm-watchdog.service
 
+SHELL_TEST_TARGETS := $(addprefix run-shell-test/,$(SHELL_TESTS))
+
 .PHONY: all check clean control-server install install-reload lint test \
-	uninstall
+	test-control-server test-python test-shell uninstall \
+	$(SHELL_TEST_TARGETS)
 
 all: control-server
 
@@ -84,22 +87,46 @@ clean:
 lint:
 	./tests/lint.sh --require-tools
 
-test:
+test: test-control-server test-shell test-python
+
+test-control-server:
 	$(MAKE) -C control-server test
-	@set -eu; for t in $(SHELL_TESTS); do \
-		echo "$$t"; \
-		rc=0; \
-		"$$t" || rc=$$?; \
-		if [ "$$rc" -eq 77 ]; then \
-			if [ "$(REQUIRE_ALL_TESTS)" = "1" ]; then \
-				echo "ERROR: test skipped (exit 77): $$t" >&2; \
-				exit 1; \
-			fi; \
-			echo "SKIP (exit 77): $$t"; \
-		elif [ "$$rc" -ne 0 ]; then \
-			exit "$$rc"; \
+
+test-shell: $(SHELL_TEST_TARGETS)
+
+ifneq ($(strip $(SHELL_TEST_TARGETS)),)
+$(SHELL_TEST_TARGETS): run-shell-test/%:
+	@set -eu; \
+	t='$*'; \
+	out="$$(mktemp)"; \
+	trap 'rm -f "$$out"' EXIT; \
+	rc=0; \
+	env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL "$$t" >"$$out" 2>&1 || rc=$$?; \
+	if [ "$$rc" -eq 77 ]; then \
+		if [ "$(REQUIRE_ALL_TESTS)" = "1" ]; then \
+			{ \
+				printf '%s\n' "$$t"; \
+				cat "$$out"; \
+				printf 'ERROR: test skipped (exit 77): %s\n' "$$t"; \
+			} >&2; \
+			exit 1; \
 		fi; \
-	done
+		printf '%s\n' "$$t"; \
+		cat "$$out"; \
+		printf 'SKIP (exit 77): %s\n' "$$t"; \
+	elif [ "$$rc" -ne 0 ]; then \
+		{ \
+			printf 'FAIL (exit %s): %s\n' "$$rc" "$$t"; \
+			cat "$$out"; \
+		} >&2; \
+		exit "$$rc"; \
+	else \
+		printf '%s\n' "$$t"; \
+		cat "$$out"; \
+	fi
+endif
+
+test-python: test-control-server
 	python3 -m unittest discover -s tests -p "test_*.py" -v
 
 install: control-server

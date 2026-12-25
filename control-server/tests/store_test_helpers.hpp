@@ -33,6 +33,44 @@ struct StoreFixture {
     const std::string &db_path() const { return tmp.db_path; }
 };
 
+class ScopedReadFault {
+public:
+    explicit ScopedReadFault(const std::string &db_path) : db_path_(db_path) {
+        exec_sql("BEGIN IMMEDIATE;"
+                 "ALTER TABLE devices RENAME TO devices_fault;"
+                 "ALTER TABLE meta RENAME TO meta_fault;"
+                 "COMMIT;");
+        active_ = true;
+    }
+
+    ~ScopedReadFault() { release(); }
+
+    ScopedReadFault(const ScopedReadFault &) = delete;
+    ScopedReadFault &operator=(const ScopedReadFault &) = delete;
+
+    void release() {
+        if (!active_) {
+            return;
+        }
+        exec_sql("BEGIN IMMEDIATE;"
+                 "ALTER TABLE devices_fault RENAME TO devices;"
+                 "ALTER TABLE meta_fault RENAME TO meta;"
+                 "COMMIT;");
+        active_ = false;
+    }
+
+private:
+    void exec_sql(const char *sql) {
+        sqlite3 *conn = nullptr;
+        CHECK(sqlite3_open(db_path_.c_str(), &conn) == SQLITE_OK);
+        CHECK(sqlite3_exec(conn, sql, nullptr, nullptr, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_close(conn) == SQLITE_OK);
+    }
+
+    std::string db_path_;
+    bool active_ = false;
+};
+
 inline std::string explain_query_plan(const std::string &db_path,
                                       const char *sql) {
     sqlite3 *raw = nullptr;

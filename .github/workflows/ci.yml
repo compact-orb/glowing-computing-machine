@@ -52,7 +52,7 @@ jobs:
         run: make lint
 
       - name: Build Control Server
-        run: make -C control-server all WERROR=1
+        run: make -C control-server -j"$(nproc)" all WERROR=1
 
       - name: Run Tests
-        run: make test REQUIRE_ALL_TESTS=1
+        run: make -j"$(nproc)" -Otarget test REQUIRE_ALL_TESTS=1

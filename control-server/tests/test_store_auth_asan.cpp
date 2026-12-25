@@ -2,15 +2,14 @@
 #include "store_test_helpers.hpp"
 #include "test_common.hpp"
 
-#include <fcntl.h>
 #include <iostream>
 #include <sqlite3.h>
 #include <sstream>
 #include <string>
-#include <unistd.h>
 
 namespace {
 
+using gcm::test::ScopedReadFault;
 using gcm::test::TempDb;
 using gcm::test::explain_query_plan;
 using gcm::test::make_wg_pubkey;
@@ -237,17 +236,11 @@ void test_authenticate_token_db_error_vs_invalid() {
                            "WHERE device_id = 'dev-lock';",
                            nullptr, nullptr, nullptr) == SQLITE_OK);
 
-        // Acquire exclusive OFD locks on SQLite WAL_READ_LOCK(0..4) bytes in
-        // the -shm file to trigger lock contention on read queries.
-        int shm_fd = ::open((db_path + "-shm").c_str(), O_RDWR);
-        CHECK(shm_fd >= 0);
-        struct flock fl{};
-        fl.l_type = F_WRLCK;
-        fl.l_whence = SEEK_SET;
-        fl.l_start = 123;
-        fl.l_len = 5;
-        fl.l_pid = 0;
-        CHECK(::fcntl(shm_fd, F_OFD_SETLK, &fl) == 0);
+        sqlite3_close(locker);
+
+        // Inject a deterministic, recoverable SQLite read error on both
+        // devices and meta tables.
+        ScopedReadFault fault(db_path);
 
         auto busy1 = store.authenticate_token(tok);
         CHECK(!busy1.ok && busy1.db_error);
@@ -260,10 +253,9 @@ void test_authenticate_token_db_error_vs_invalid() {
         auto busy_emp = store.authenticate_token("");
         CHECK(!busy_emp.ok && !busy_emp.db_error);
 
-        ::close(shm_fd);
-        sqlite3_close(locker);
+        fault.release();
 
-        // After lock release, auth succeeds again.
+        // After fault release, auth succeeds again.
         auto rec1 = store.authenticate_token(tok);
         CHECK(rec1.ok && !rec1.db_error);
         auto rec2 = store.authenticate_token_with_revision(tok);
@@ -302,7 +294,7 @@ void test_read_and_auth_db_error_stderr_logging() {
         CHECK(logs.find(secret_tok) == std::string::npos);
     }
 
-    // 2. Live store under WAL read-lock contention and missing-table failure.
+    // 2. Live store under injected read fault and missing-table failure.
     TempDb tmp("gcm-store-readerr");
     const std::string &db_path = tmp.db_path;
 
@@ -320,18 +312,10 @@ void test_read_and_auth_db_error_stderr_logging() {
         const std::string tok(reg.bearer_token.view());
         const std::string tok_hash = gcm::sha256_hex(tok);
 
-        int shm_fd = ::open((db_path + "-shm").c_str(), O_RDWR);
-        CHECK(shm_fd >= 0);
-        struct flock fl{};
-        fl.l_type = F_WRLCK;
-        fl.l_whence = SEEK_SET;
-        fl.l_start = 123;
-        fl.l_len = 5;
-        fl.l_pid = 0;
-        CHECK(::fcntl(shm_fd, F_OFD_SETLK, &fl) == 0);
+        ScopedReadFault fault(db_path);
 
-        std::ostringstream lock_err;
-        std::streambuf *orig_cerr = std::cerr.rdbuf(lock_err.rdbuf());
+        std::ostringstream fault_err;
+        std::streambuf *orig_cerr = std::cerr.rdbuf(fault_err.rdbuf());
 
         CHECK(!store.current_revision().has_value());
         CHECK(!store.get_snapshot().has_value());
@@ -340,21 +324,19 @@ void test_read_and_auth_db_error_stderr_logging() {
         CHECK(!auth.ok && auth.db_error);
 
         std::cerr.rdbuf(orig_cerr);
-        ::close(shm_fd);
+        fault.release();
 
-        const std::string lock_logs = lock_err.str();
-        auto has_lock_err = [&](const char *op) {
-            const std::string prefix =
-                std::string("db_error op=") + op + " detail=";
-            return lock_logs.find(prefix + "locking protocol") !=
-                       std::string::npos ||
-                   lock_logs.find(prefix + "database is locked") !=
-                       std::string::npos;
-        };
-        CHECK(has_lock_err("read_revision_locked"));
-        CHECK(has_lock_err("is_token_active"));
-        CHECK(has_lock_err("authenticate_token_row"));
-        CHECK(lock_logs.find(tok) == std::string::npos);
+        const std::string fault_logs = fault_err.str();
+        CHECK(fault_logs.find("db_error op=read_revision_locked "
+                              "detail=no such table: meta") !=
+              std::string::npos);
+        CHECK(fault_logs.find("db_error op=is_token_active "
+                              "detail=no such table: devices") !=
+              std::string::npos);
+        CHECK(fault_logs.find("db_error op=authenticate_token_row "
+                              "detail=no such table: devices") !=
+              std::string::npos);
+        CHECK(fault_logs.find(tok) == std::string::npos);
 
         // Drop devices table on a separate connection so read_revision_locked
         // succeeds and fetch_active_peers_locked fails inside get_snapshot.
