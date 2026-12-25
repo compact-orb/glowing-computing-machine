@@ -118,7 +118,7 @@ test_init_sandbox
         source "$1/lib/p2p_sync.sh"
         declare -F p2p_sync_loop >/dev/null
         declare -F _p2p_cmd_sync >/dev/null
-        [[ -z "${_GCM_WS_API_LOADED:-}" ]]
+        [[ -z "${_GCM_WINDSCRIBE_API_LOADED:-}" ]]
         [[ -z "${_GCM_P2P_API_LOADED:-}" ]]
         [[ -z "${_GCM_P2P_LIFECYCLE_LOADED:-}" ]]
         [[ -z "${_GCM_NETNS_WG_LOADED:-}" ]]
@@ -135,7 +135,7 @@ test_init_sandbox
         [[ "${_GCM_P2P_SYNC_LOADED:-}" == "1" ]]
         [[ -z "${_GCM_P2P_ENDPOINT_LOADED:-}" ]]
         [[ -z "${_GCM_WG_LINK_LOADED:-}" ]]
-        [[ -z "${_GCM_WS_API_LOADED:-}" ]]
+        [[ -z "${_GCM_WINDSCRIBE_API_LOADED:-}" ]]
         [[ -z "${_GCM_P2P_LIFECYCLE_LOADED:-}" ]]
     ' _ "${REPO_ROOT}"
 

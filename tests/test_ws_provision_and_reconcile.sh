@@ -84,7 +84,7 @@ assert_unset() {
         "p2p_api.sh must not source p2p_endpoint.sh"
     _assert_eq "" "${_GCM_WG_LINK_LOADED:-}" \
         "p2p_api.sh must not source wg_link.sh"
-    _assert_eq "" "${_GCM_WS_API_LOADED:-}" \
+    _assert_eq "" "${_GCM_WINDSCRIBE_API_LOADED:-}" \
         "p2p_api.sh must not source windscribe_api.sh"
     _assert_eq "" "${_GCM_P2P_LIFECYCLE_LOADED:-}" \
         "p2p_api.sh must not source p2p_lifecycle.sh"

@@ -2,21 +2,19 @@
 # Compatibility facade loading Windscribe HTTP transport, HashedCIDR,
 # inventory, AmneziaWG preset, and interactive auth modules.
 
-[[ -n "${_GCM_WS_API_LOADED:-}" ]] && return 0
-readonly _GCM_WS_API_LOADED=1
+[[ -n "${_GCM_WINDSCRIBE_API_LOADED:-}" ]] && return 0
+readonly _GCM_WINDSCRIBE_API_LOADED=1
 
 if [[ -z "${GCM_LIB_DIR:-}" ]]; then
-    _gcm_self="${BASH_SOURCE[0]}"
-    if [[ "${_gcm_self}" == /*/* && ! -L "${_gcm_self}" &&
-        "${_gcm_self}" != */../* && "${_gcm_self}" != */.. &&
-        "${_gcm_self}" != */./* && "${_gcm_self}" != */. &&
-        ! -L "${_gcm_self%/*}" ]]; then
-        GCM_LIB_DIR="${_gcm_self%/*}"
+    if [[ ! -L "${BASH_SOURCE[0]}" &&
+        -r "${BASH_SOURCE[0]%/*}/lib_dir.sh" ]]; then
+        # shellcheck source=../lib/lib_dir.sh
+        source "${BASH_SOURCE[0]%/*}/lib_dir.sh"
     else
-        _gcm_self="$(realpath "${_gcm_self}")"
+        _gcm_self="$(realpath "${BASH_SOURCE[0]}")"
         GCM_LIB_DIR="${_gcm_self%/*}"
+        unset _gcm_self
     fi
-    unset _gcm_self
 fi
 if [[ -z "${_GCM_WS_HTTP_LOADED:-}" ]]; then
     # shellcheck source=../lib/ws_http.sh
