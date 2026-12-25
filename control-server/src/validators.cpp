@@ -25,37 +25,6 @@ bool is_valid_unicast_ipv4_value(std::uint32_t ip) {
     return true;
 }
 
-bool is_valid_sni_host(std::string_view host) {
-    if (host.empty() || host.size() > 253) {
-        return false;
-    }
-    std::size_t pos = 0;
-    while (pos < host.size()) {
-        std::size_t dot = host.find('.', pos);
-        if (dot == std::string_view::npos) {
-            dot = host.size();
-        }
-        std::size_t len = dot - pos;
-        if (len == 0 || len > 63 || host[pos] == '-' ||
-            host[dot - 1] == '-') {
-            return false;
-        }
-        for (std::size_t i = pos; i < dot; ++i) {
-            unsigned char c = static_cast<unsigned char>(host[i]);
-            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                      (c >= '0' && c <= '9') || c == '-';
-            if (!ok) {
-                return false;
-            }
-        }
-        pos = dot + 1;
-        if (pos == host.size()) {
-            return false;
-        }
-    }
-    return true;
-}
-
 } // namespace
 
 bool validate_endpoint(const std::optional<std::string> &endpoint_ip,
@@ -248,7 +217,16 @@ bool is_valid_dns_upstream(std::string_view entry) {
     }
     std::string_view hp = entry.substr(0, hash);
     std::string_view sni = entry.substr(hash + 1);
-    if (!is_valid_sni_host(sni)) {
+    if (sni.size() > 253) {
+        return false;
+    }
+    std::string sni_lower(sni);
+    for (char &ch : sni_lower) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    if (!is_valid_dns_domain(sni_lower)) {
         return false;
     }
     auto at = hp.find('@');
@@ -264,12 +242,24 @@ bool is_valid_dns_upstream(std::string_view entry) {
         port < 1 || port > 65535) {
         return false;
     }
-    if (!ip.empty() && ip.front() == '[' && ip.back() == ']' && ip.size() > 2) {
+    bool bracketed = false;
+    if (ip.front() == '[' || ip.back() == ']') {
+        if (ip.front() != '[' || ip.back() != ']' || ip.size() <= 2) {
+            return false;
+        }
         ip = ip.substr(1, ip.size() - 2);
+        bracketed = true;
     }
-    struct in6_addr a6 {};
-    std::string ip_str(ip);
-    return parse_ipv4(ip) || ::inet_pton(AF_INET6, ip_str.c_str(), &a6) == 1;
+    if (bracketed || ip.find(':') != std::string_view::npos) {
+        if (ip.find('.') != std::string_view::npos ||
+            ip.find('\0') != std::string_view::npos) {
+            return false;
+        }
+        struct in6_addr a6 {};
+        std::string ip_str(ip);
+        return ::inet_pton(AF_INET6, ip_str.c_str(), &a6) == 1;
+    }
+    return parse_ipv4(ip);
 }
 
 bool is_valid_wg_pubkey(std::string_view b64) {

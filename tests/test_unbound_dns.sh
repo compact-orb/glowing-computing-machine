@@ -226,6 +226,46 @@ _assert_contains "${conf_dot_both}" \
     'forward-addr: [2606:4700:4700::1111]@853#cf' \
     "render dot includes v6 when has_v6=1"
 
+bad_mix_ups="[1.1.1.1@853#cf,1.1.1.1]@853#cf,[2606:4700:4700::1111@853#cf,"
+bad_mix_ups+="2606:4700:4700::1111]@853#cf,[1.1.1.1]@853#cf,"
+bad_mix_ups+="1.1.1.1@853#foo.local,1.1.1.1@853#cloudflare-dns.com,"
+bad_mix_ups+="2606:4700:4700::1111@853#cloudflare-dns.com"
+declare -a parse_v4=() parse_v6=() parse_specs=()
+_dns_parse_upstreams "${bad_mix_ups}" 1 parse_v4 parse_v6 parse_specs
+_assert_eq 1 "${#parse_v4[@]}" "parse_upstreams keeps only valid v4"
+_assert_eq "1.1.1.1" "${parse_v4[0]}" "parse_upstreams valid v4 value"
+_assert_eq 1 "${#parse_v6[@]}" "parse_upstreams keeps only valid v6"
+_assert_eq "2606:4700:4700::1111" "${parse_v6[0]}" \
+    "parse_upstreams valid bare v6 value"
+_assert_eq 2 "${#parse_specs[@]}" "parse_upstreams skips invalid specs"
+
+conf_bad_mix="$(
+    _unbound_render_conf "dot" "mesh.example" "${bad_mix_ups}" 1 \
+        "10.255.255.1" "${cfg_dir}" ""
+)"
+_assert_contains "${conf_bad_mix}" \
+    'forward-addr: 1.1.1.1@853#cloudflare-dns.com' \
+    "render skips malformed upstreams and keeps valid v4"
+_assert_contains "${conf_bad_mix}" \
+    'forward-addr: 2606:4700:4700::1111@853#cloudflare-dns.com' \
+    "render keeps valid bare v6"
+_assert_not_contains "${conf_bad_mix}" 'forward-addr: [' \
+    "render never emits unmatched or bracketed-ipv4 forward-addr"
+_assert_not_contains "${conf_bad_mix}" '1.1.1.1]' \
+    "render never emits trailing-bracket ipv4 forward-addr"
+_assert_not_contains "${conf_bad_mix}" 'foo.local' \
+    "render skips .local upstream"
+
+conf_all_bad="$(
+    _unbound_render_conf "dot" "mesh.example" \
+        "[1.1.1.1@853#cf,[2606:4700:4700::1111@853#cf,[1.1.1.1]@853#cf" \
+        1 "10.255.255.1" "${cfg_dir}" ""
+)"
+_assert_contains "${conf_all_bad}" 'forward-tls-upstream: no' \
+    "render falls back to robert when all upstreams are malformed"
+_assert_not_contains "${conf_all_bad}" '[' \
+    "render all-malformed emits no brackets"
+
 WS_INET_ENABLED=0
 conf_p2p="$(
     _unbound_render_conf "robert" "gcm.internal" "" 0 "10.255.255.1" \

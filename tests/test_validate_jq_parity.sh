@@ -260,30 +260,24 @@ for v6 in "${v6_cases[@]}"; do
     _assert_eq "${b_res}" "${j_res}" "valid_ipv6 parity for ${v6}"
 done
 
-# === 8. valid_dns_upstream parity ===
-ups_cases=(
-    "1.1.1.1@853#cloudflare-dns.com"
-    "9.9.9.9@853#DNS.QUAD9.NET"
-    "[2606:4700:4700::1111]@853#cloudflare-dns.com"
-    "2606:4700:4700::1111@853#cloudflare-dns.com"
-    ""
-    "1.1.1.1#cloudflare-dns.com"
-    "1.1.1.1@853"
-    "1.1.1.1@0#cloudflare-dns.com"
-    "1.1.1.1@65536#cloudflare-dns.com"
-    "1.1.1.1@853#foo.local"
-    "1.1.1.1@853#bad host"
-    "1.1.1.1@853#bad;host"
-    "1.1.1.1@853#bad\"host"
-    "1.1.1.1@853#bad\\host"
-    "999.1.1.1@853#cloudflare-dns.com"
-    "[::bad::]@853#cloudflare-dns.com"
-    $'1.1.1.1@853#cloudflare-dns.com\n'
-)
-for u in "${ups_cases[@]}"; do
+# === 8. valid_dns_upstream parity (shared JSON corpus) ===
+ups_fixture="${REPO_ROOT}/tests/fixtures/dns_upstreams.json"
+[[ -r "${ups_fixture}" ]] || die "Missing fixture: ${ups_fixture}"
+mapfile -t ups_rows < <(jq -c '.[]' "${ups_fixture}")
+((${#ups_rows[@]} > 0)) || die "Empty fixture: ${ups_fixture}"
+for row in "${ups_rows[@]}"; do
+    u_name="$(jq -r '.name' <<<"${row}")"
+    u_exp="$(jq -r '.valid' <<<"${row}")"
+    u_raw="$(jq -r '.input + "x"' <<<"${row}")"
+    u="${u_raw%x}"
     b_res="$(_bash_bool _validate_dns_upstream_entry "${u}")"
-    j_res="$(_jq_bool 'valid_dns_upstream' "${u}")"
-    _assert_eq "${b_res}" "${j_res}" "valid_dns_upstream parity for ${u}"
+    j_res="$(
+        jq -r "${_GCM_JQ_VALIDATE_DEFS}"'.input | valid_dns_upstream' \
+            <<<"${row}"
+    )"
+    _assert_eq "${u_exp}" "${b_res}" "bash valid_dns_upstream (${u_name})"
+    _assert_eq "${u_exp}" "${j_res}" "jq valid_dns_upstream (${u_name})"
+    _assert_eq "${b_res}" "${j_res}" "valid_dns_upstream parity (${u_name})"
 done
 
 # === 9. parse_subnet parity against _p2p_ip_in_subnet ===

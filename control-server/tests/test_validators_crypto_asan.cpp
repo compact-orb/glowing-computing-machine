@@ -2,7 +2,11 @@
 #include "test_common.hpp"
 #include "validators.hpp"
 
+#include <nlohmann/json.hpp>
+
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <new>
 #include <string>
@@ -283,10 +287,49 @@ void test_secret_string_and_guard_raii() {
     CHECK(released.empty());
 }
 
+std::filesystem::path resolve_dns_upstreams_fixture() {
+    namespace fs = std::filesystem;
+    const fs::path rel("tests/fixtures/dns_upstreams.json");
+    if (fs::is_regular_file(rel)) {
+        return rel;
+    }
+    const fs::path from_sub = fs::path("..") / rel;
+    if (fs::is_regular_file(from_sub)) {
+        return from_sub;
+    }
+    const fs::path from_src =
+        fs::path(__FILE__).parent_path().parent_path().parent_path() / rel;
+    return from_src;
+}
+
+void test_dns_upstreams_corpus() {
+    const std::filesystem::path path = resolve_dns_upstreams_fixture();
+    std::ifstream in(path);
+    CHECK(in.is_open());
+    nlohmann::json corpus = nlohmann::json::parse(in);
+    CHECK(corpus.is_array());
+    CHECK(!corpus.empty());
+    for (const auto &item : corpus) {
+        CHECK(item.is_object());
+        const std::string name = item.at("name").get<std::string>();
+        const std::string input = item.at("input").get<std::string>();
+        const bool expected = item.at("valid").get<bool>();
+        const bool actual = gcm::is_valid_dns_upstream(input);
+        if (actual != expected) {
+            std::cerr << "FAIL: dns_upstreams corpus mismatch for '" << name
+                      << "' (input='" << input << "'): expected "
+                      << (expected ? "true" : "false") << ", got "
+                      << (actual ? "true" : "false") << "\n";
+            std::exit(1);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     test_validators_and_crypto();
+    test_dns_upstreams_corpus();
     test_secret_digest_raii();
     test_secret_string_and_guard_raii();
     std::cout << "All test_validators_crypto_asan checks passed.\n";

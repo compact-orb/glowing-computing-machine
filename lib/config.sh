@@ -174,8 +174,10 @@ _validate_p2p_subnet() {
 }
 
 _validate_dns_upstream_entry() {
+    local LC_ALL=C
     local entry="${1:-}"
-    [[ -n "${entry}" && ! "${entry}" =~ [[:space:]\"\;\\] ]] || return 1
+    ((${#entry} >= 1 && ${#entry} <= 256)) || return 1
+    [[ ! "${entry}" =~ [[:space:]\"\;\\] ]] || return 1
     [[ "${entry}" == *#* && "${entry}" == *@* ]] || return 1
     local hostport="${entry%%#*}"
     local sni="${entry#*#}"
@@ -183,11 +185,13 @@ _validate_dns_upstream_entry() {
     [[ "${hostport}" == *@* ]] || return 1
     local ip="${hostport%%@*}"
     local port="${hostport#*@}"
-    ip="${ip#[}"
-    ip="${ip%]}"
     is_valid_port "${port}" || return 1
     local _u
-    if [[ "${ip}" == *:* ]]; then
+    if [[ "${ip}" == "["* || "${ip}" == *"]" ]]; then
+        [[ "${ip}" == "["?*"]" ]] || return 1
+        ip="${ip:1:${#ip}-2}"
+        ipv6_expand_bytes "${ip}" _u || return 1
+    elif [[ "${ip}" == *:* ]]; then
         ipv6_expand_bytes "${ip}" _u || return 1
     else
         is_valid_ipv4 "${ip}" || return 1
