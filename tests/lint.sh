@@ -54,12 +54,32 @@ for raw_path in sys.argv[1:]:
         if (
             p.parent.name in {"lib", "bin"}
             and not line.lstrip().startswith("#")
-            and re.search(r"/run/gcm/[^\s'\"{}]*\.lock\b", line)
         ):
-            errors.append(
-                f"{p}:{idx}: hardcoded /run/gcm/*.lock fallback; "
-                "use gcm_*_lock_path resolver"
-            )
+            if re.search(r"/run/gcm/[^\s'\"{}]*\.lock\b", line):
+                errors.append(
+                    f"{p}:{idx}: hardcoded /run/gcm/*.lock fallback; "
+                    "use gcm_*_lock_path resolver"
+                )
+            if p.name != "net_exec.sh":
+                if re.search(
+                    r"\b(?:0x518[0-9a-f]{2}|0xfff00)\b",
+                    line,
+                    re.IGNORECASE,
+                ):
+                    errors.append(
+                        f"{p}:{idx}: hardcoded fwmark literal; "
+                        "use GCM_FWMARK_* constants in lib/net_exec.sh"
+                    )
+                if re.search(
+                    r"(?<![0-9.])10\.255\.255\.[0-9]+(?:/[0-9]+)?"
+                    r"|\b0x0?affff(?:00|ff)\b",
+                    line,
+                    re.IGNORECASE,
+                ):
+                    errors.append(
+                        f"{p}:{idx}: hardcoded Robert DNS literal; "
+                        "use GCM_ROBERT_DNS_* constants in lib/net_exec.sh"
+                    )
 
     # Join backslash continuations for command flag order checks.
     logical = []

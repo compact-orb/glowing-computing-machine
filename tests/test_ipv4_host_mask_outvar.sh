@@ -92,7 +92,8 @@ EOF
 _HM_CALLS=0
 config_load_excludes "${valid_excludes}"
 _assert_no_fork "config_load_excludes valid"
-_assert_eq "4" "${_HM_CALLS}" "config_load_excludes ipv4_host_mask calls"
+# 1 call for GCM_ROBERT_DNS_SUBNET bounds + 4 IPv4 exclude CIDRs.
+_assert_eq "5" "${_HM_CALLS}" "config_load_excludes ipv4_host_mask calls"
 _assert_eq "4" "${#GCM_EXCLUDES_V4[@]}" "GCM_EXCLUDES_V4 count"
 _assert_eq "1" "${#GCM_EXCLUDES_V6[@]}" "GCM_EXCLUDES_V6 count"
 _assert_eq "192.0.2.0/24" "${GCM_EXCLUDES_V4[0]}" "v4[0]"

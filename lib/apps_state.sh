@@ -71,7 +71,7 @@ _app_slot_ips() {
 _app_fwmark() {
     local slot="$1"
     local out_mark="${2:?missing out_mark}"
-    printf -v "${out_mark}" '0x%x' $((0x51810 + 10#${slot}))
+    printf -v "${out_mark}" '0x%x' $((GCM_APP_FWMARK_BASE + 10#${slot}))
 }
 
 _app_list_state_files() {

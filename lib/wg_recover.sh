@@ -36,7 +36,7 @@ _recover_reset_ctx() {
         [has_wgp2p]=0
         [prev_awg_conf]=""
         [prev_awg_json]=""
-        [prev_dns]="10.255.255.1"
+        [prev_dns]="${GCM_ROBERT_DNS_DEFAULT}"
         [prev_ep]=""
         [prev_key]=""
         [prev_kind]=""
@@ -152,7 +152,7 @@ _recover_cleanup() {
             rec_peers="$(find_peers_json || true)"
             gcm_run_rollback_step "restore DNS" \
                 dns_apply "${GCM_IF_INET}" \
-                "${_GCM_RECOVER_CTX[prev_dns]:-10.255.255.1}" \
+                "${_GCM_RECOVER_CTX[prev_dns]:-${GCM_ROBERT_DNS_DEFAULT}}" \
                 "${_GCM_RECOVER_CTX[has_v6]:-0}" "${rec_peers}"
         else
             if declare -F _teardown_system_impl >/dev/null 2>&1; then
@@ -178,7 +178,8 @@ _recover_begin() {
     local -n _rb_api_ips="${1:?missing api_ips outvar}"
     local _rb_state_dir="${2:?missing state dir}"
     local _rb_req_name="${3:-}"
-    local _rb_v4="" _rb_v6="" _rb_wgp2p="" _rb_dns="10.255.255.1"
+    local _rb_v4="" _rb_v6="" _rb_wgp2p=""
+    local _rb_dns="${GCM_ROBERT_DNS_DEFAULT}"
     local _rb_has_wgp2p=0 _rb_awg_dir="" _rb_ep="" _rb_port=""
     local _rb_key="" _rb_mtu="" _rb_psk=""
     if [[ -n "${_rb_req_name}" ]]; then
@@ -186,7 +187,7 @@ _recover_begin() {
         _rb_v4="${_rb_req[prev_v4]:-}"
         _rb_v6="${_rb_req[prev_v6]:-}"
         _rb_wgp2p="${_rb_req[prev_wgp2p]:-}"
-        _rb_dns="${_rb_req[prev_dns]:-10.255.255.1}"
+        _rb_dns="${_rb_req[prev_dns]:-${GCM_ROBERT_DNS_DEFAULT}}"
         _rb_has_wgp2p="${_rb_req[has_wgp2p]:-0}"
         _rb_awg_dir="${_rb_req[prev_awg_dir]:-}"
         _rb_ep="${_rb_req[prev_ep]:-}"

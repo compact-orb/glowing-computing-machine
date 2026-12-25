@@ -198,6 +198,52 @@ SH
         exit 1
     fi
 
+    # 5e2) tests/lint.sh rejects fwmark and Robert DNS literals in lib/bin.
+    cat >"${lint_repo}/lib/net_exec.sh" <<'SH'
+# shellcheck shell=bash
+readonly GCM_FWMARK_DOMAIN="0x51800"
+readonly GCM_ROBERT_DNS_DEFAULT="10.255.255.1"
+SH
+    out_lit="$(PATH="${mini_bin}" "${lint_repo}/tests/lint.sh" 2>&1)"
+    if [[ "${out_lit}" != *"lint.sh finished cleanly."* ]]; then
+        printf 'FAIL [lint net_exec.sh exempt]: %s\n' "${out_lit}" >&2
+        exit 1
+    fi
+
+    cat >"${lint_repo}/lib/bad_lit.sh" <<'SH'
+# shellcheck shell=bash
+# Comment mentioning 0x51800 and 10.255.255.1 is allowed.
+x="ok"
+SH
+    out_lit="$(PATH="${mini_bin}" "${lint_repo}/tests/lint.sh" 2>&1)"
+    if [[ "${out_lit}" != *"lint.sh finished cleanly."* ]]; then
+        printf 'FAIL [lint comment exempt]: %s\n' "${out_lit}" >&2
+        exit 1
+    fi
+
+    for bad_case in \
+        'lib/bad_lit.sh|mark="0x51801"|hardcoded fwmark literal' \
+        'lib/bad_lit.sh|mask="0xfff00"|hardcoded fwmark literal' \
+        'lib/bad_lit.sh|dns="10.255.255.1"|hardcoded Robert DNS literal' \
+        'lib/bad_lit.sh|sub="10.255.255.0/24"|hardcoded Robert DNS literal' \
+        'lib/bad_lit.sh|((x == 0x0AFFFF00))|hardcoded Robert DNS literal' \
+        'bin/gcm|mark="0x51810"|hardcoded fwmark literal' \
+        'bin/gcm|dns="10.255.255.1"|hardcoded Robert DNS literal'; do
+        IFS='|' read -r rel_f bad_line exp_msg <<<"${bad_case}"
+        rm -f "${lint_repo}/lib/bad_lit.sh" "${lint_repo}/bin/gcm"
+        printf '# shellcheck shell=bash\n%s\n' "${bad_line}" \
+            >"${lint_repo}/${rel_f}"
+        rc=0
+        out_lit="$(PATH="${mini_bin}" "${lint_repo}/tests/lint.sh" 2>&1)" ||
+            rc=$?
+        _assert_eq "1" "${rc}" "lint rejects ${rel_f}: ${bad_line}"
+        if [[ "${out_lit}" != *"${exp_msg}"* ]]; then
+            printf 'FAIL [lint %s]: %s\n' "${bad_line}" "${out_lit}" >&2
+            exit 1
+        fi
+    done
+    rm -f "${lint_repo}/lib/bad_lit.sh" "${lint_repo}/bin/gcm"
+
     # 5f) AGENTS.md fast unprivileged local checks match Makefile SHELL_TESTS.
     python3 - "${REPO_ROOT}/Makefile" "${REPO_ROOT}/AGENTS.md" <<'PY'
 import pathlib

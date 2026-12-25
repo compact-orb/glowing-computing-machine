@@ -376,7 +376,7 @@ _reconcile_delta_sync_wg_p2p() {
     fi
     if [[ "${_rdp_mode}" == "direct_wan" ||
         "${_rdp_mode}" == "ws_p2p_only" ]]; then
-        dns_apply "${GCM_IF_P2P}" "10.255.255.1" 0 "${_rdp_peers}"
+        dns_apply "${GCM_IF_P2P}" "${GCM_ROBERT_DNS_DEFAULT}" 0 "${_rdp_peers}"
     fi
     _reconcile_queue_p2p_sync "${_rdp_sync_var}" "${_rdp_cfg}" \
         "${_rdp_state}" "${_rdp_peers}" "${_rdp_force_ep}"

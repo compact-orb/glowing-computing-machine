@@ -4,12 +4,30 @@
 [[ -n "${_GCM_CONFIG_LOADED:-}" ]] && return 0
 readonly _GCM_CONFIG_LOADED=1
 
+if [[ -z "${GCM_LIB_DIR:-}" ]]; then
+    _gcm_self="${BASH_SOURCE[0]}"
+    if [[ "${_gcm_self}" == /*/* && ! -L "${_gcm_self}" &&
+        "${_gcm_self}" != */../* && "${_gcm_self}" != */.. &&
+        "${_gcm_self}" != */./* && "${_gcm_self}" != */. &&
+        ! -L "${_gcm_self%/*}" ]]; then
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    else
+        _gcm_self="$(realpath "${_gcm_self}")"
+        GCM_LIB_DIR="${_gcm_self%/*}"
+    fi
+    unset _gcm_self
+fi
+if [[ -z "${_GCM_NET_EXEC_LOADED:-}" ]]; then
+    # shellcheck source=../lib/net_exec.sh
+    source "${GCM_LIB_DIR}/net_exec.sh"
+fi
+
 readonly -A _GCM_CONFIG_DEFAULTS=(
     [ALLOW_LAN_BYPASS]="1"
     [HANDSHAKE_STALE_SEC]="180"
     [HANDSHAKE_WAIT_SEC]="15"
-    [MARK_INET]="0x51801"
-    [MARK_P2P]="0x51802"
+    [MARK_INET]="${GCM_FWMARK_INET_DEFAULT}"
+    [MARK_P2P]="${GCM_FWMARK_P2P_DEFAULT}"
     [P2P_DIRECT_WAN]="0"
     [P2P_SUBNET]="198.19.240.0/24"
     [TABLE_INET]="51801"
@@ -314,15 +332,15 @@ config_validate() {
     _parse_mark_u32 "${MARK_P2P}" m_p2p ||
         die "Invalid MARK_P2P '${MARK_P2P}'; must be a valid uint32."
 
-    # All GCM fwmarks share the 0x51800/0xfff00 domain matched in nftables.
-    local mask=0xfff00 domain=0x51800
-    (((m_inet & mask) == domain)) ||
-        die "MARK_INET '${MARK_INET}' must sit under 0x51800/0xfff00."
-    (((m_p2p & mask) == domain)) ||
-        die "MARK_P2P '${MARK_P2P}' must sit under 0x51800/0xfff00."
-    if ((m_inet >= 0x51811 && m_inet <= 0x5184f)) ||
-        ((m_p2p >= 0x51811 && m_p2p <= 0x5184f)); then
-        die "MARK_INET and MARK_P2P cannot overlap app slots 0x51811..0x5184f."
+    # All GCM fwmarks share the domain/mask matched in nftables.
+    (((m_inet & GCM_FWMARK_MASK) == GCM_FWMARK_DOMAIN)) ||
+        die "MARK_INET '${MARK_INET}' must sit under ${GCM_FWMARK_SPEC}."
+    (((m_p2p & GCM_FWMARK_MASK) == GCM_FWMARK_DOMAIN)) ||
+        die "MARK_P2P '${MARK_P2P}' must sit under ${GCM_FWMARK_SPEC}."
+    if ((m_inet >= GCM_APP_FWMARK_MIN && m_inet <= GCM_APP_FWMARK_MAX)) ||
+        ((m_p2p >= GCM_APP_FWMARK_MIN && m_p2p <= GCM_APP_FWMARK_MAX)); then
+        die "MARK_INET and MARK_P2P cannot overlap app slots" \
+            "${GCM_APP_FWMARK_MIN}..${GCM_APP_FWMARK_MAX}."
     fi
     if ((m_inet == m_p2p)); then
         die "MARK_INET and MARK_P2P must be distinct."
@@ -347,6 +365,14 @@ config_load_excludes() {
     [[ -r "${file_path}" ]] ||
         die "Cannot read excludes file '${file_path}'; check permissions."
 
+    local dns_addr="${GCM_ROBERT_DNS_SUBNET%/*}"
+    local dns_prefix="${GCM_ROBERT_DNS_SUBNET#*/}"
+    local dns_ip=0 dns_hmask=0 dns_start=0 dns_end=0
+    ipv4_to_int "${dns_addr}" dns_ip
+    ipv4_host_mask "${dns_prefix}" dns_hmask
+    dns_start=$((dns_ip & ((~dns_hmask) & 0xFFFFFFFF)))
+    dns_end=$((dns_ip | dns_hmask))
+
     local lineno=0
     local line=""
     while IFS= read -r line || [[ -n "${line}" ]]; do
@@ -370,10 +396,10 @@ config_load_excludes() {
             ipv4_host_mask "${ex_prefix}" ex_hmask
             ex_start=$((ex_ip & ((~ex_hmask) & 0xFFFFFFFF)))
             ex_end=$((ex_ip | ex_hmask))
-            # Forbid overlapping Windscribe internal DNS 10.255.255.0/24.
-            if ((ex_start <= 0x0AFFFFFF && ex_end >= 0x0AFFFF00)); then
+            # Forbid overlapping Windscribe internal DNS subnet.
+            if ((ex_start <= dns_end && ex_end >= dns_start)); then
                 die "${file_path}:${lineno}: CIDR '${line}' overlaps" \
-                    "10.255.255.0/24"
+                    "${GCM_ROBERT_DNS_SUBNET}"
             fi
             GCM_EXCLUDES_V4+=("${line}")
         fi
@@ -444,8 +470,10 @@ config_load_app() {
     [[ "${_cla_allow}" =~ ^[01]$ ]] ||
         die "${_cla_conf}: invalid APP_ALLOW_P2P '${_cla_allow}'."
     [[ "${_cla_slot}" =~ ^[0-9]+$ ]] &&
-        ((10#${_cla_slot} >= 1 && 10#${_cla_slot} <= 63)) ||
-        die "${_cla_conf}: APP_SLOT must be an integer in 1..63."
+        ((10#${_cla_slot} >= GCM_APP_SLOT_MIN)) &&
+        ((10#${_cla_slot} <= GCM_APP_SLOT_MAX)) ||
+        die "${_cla_conf}: APP_SLOT must be an integer in" \
+            "${GCM_APP_SLOT_MIN}..${GCM_APP_SLOT_MAX}."
     if [[ -n "${_cla_port}" ]] && ! is_valid_port "${_cla_port}"; then
         die "${_cla_conf}: invalid WS_PORT '${_cla_port}'."
     fi
