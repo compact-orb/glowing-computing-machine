@@ -31,9 +31,9 @@ test_init_sandbox
     # Missing prev_key returns early with no side effects
     _reset_log
     _recover_reset_ctx
-    _GCM_RECOVER_CTX[prev_ep]="198.51.100.10"
-    _GCM_RECOVER_CTX[prev_port]="443"
-    _GCM_RECOVER_CTX[prev_psk]="psk-should-not-write"
+    _GCM_RECOVER_CTX['prev_ep']="198.51.100.10"
+    _GCM_RECOVER_CTX['prev_port']="443"
+    _GCM_RECOVER_CTX['prev_psk']="psk-should-not-write"
     _recover_restore_ws_inet
     _assert_eq "" "$(<"${call_log}")" "missing prev_key skips restore"
     if [[ -e "${cfg_dir}/wg_inet.psk" ]]; then
@@ -44,16 +44,16 @@ test_init_sandbox
     # Missing prev_ep returns early
     _reset_log
     _recover_reset_ctx
-    _GCM_RECOVER_CTX[prev_key]="peer-key-1"
-    _GCM_RECOVER_CTX[prev_port]="443"
+    _GCM_RECOVER_CTX['prev_key']="peer-key-1"
+    _GCM_RECOVER_CTX['prev_port']="443"
     _recover_restore_ws_inet
     _assert_eq "" "$(<"${call_log}")" "missing prev_ep skips restore"
 
     # Missing prev_port returns early
     _reset_log
     _recover_reset_ctx
-    _GCM_RECOVER_CTX[prev_key]="peer-key-1"
-    _GCM_RECOVER_CTX[prev_ep]="198.51.100.10"
+    _GCM_RECOVER_CTX['prev_key']="peer-key-1"
+    _GCM_RECOVER_CTX['prev_ep']="198.51.100.10"
     _recover_restore_ws_inet
     _assert_eq "" "$(<"${call_log}")" "missing prev_port skips restore"
 
@@ -61,10 +61,10 @@ test_init_sandbox
     _reset_log
     _recover_reset_ctx
     rm -f "${cfg_dir}/wg_inet.key" "${cfg_dir}/wg_inet.psk"
-    _GCM_RECOVER_CTX[prev_key]="peer-key-1"
-    _GCM_RECOVER_CTX[prev_ep]="198.51.100.10"
-    _GCM_RECOVER_CTX[prev_port]="443"
-    _GCM_RECOVER_CTX[prev_psk]="secret-psk-value"
+    _GCM_RECOVER_CTX['prev_key']="peer-key-1"
+    _GCM_RECOVER_CTX['prev_ep']="198.51.100.10"
+    _GCM_RECOVER_CTX['prev_port']="443"
+    _GCM_RECOVER_CTX['prev_psk']="secret-psk-value"
     _recover_restore_ws_inet
     _assert_eq "secret-psk-value" "$(<"${cfg_dir}/wg_inet.psk")" \
         "prev_psk written atomically to wg_inet.psk"
@@ -79,9 +79,9 @@ test_init_sandbox
     rm -f "${cfg_dir}/wg_inet.psk"
     printf 'priv-key-data\n' >"${cfg_dir}/wg_inet.key"
     chmod 0600 "${cfg_dir}/wg_inet.key"
-    _GCM_RECOVER_CTX[prev_key]="peer-key-1"
-    _GCM_RECOVER_CTX[prev_ep]="198.51.100.10"
-    _GCM_RECOVER_CTX[prev_port]="443"
+    _GCM_RECOVER_CTX['prev_key']="peer-key-1"
+    _GCM_RECOVER_CTX['prev_ep']="198.51.100.10"
+    _GCM_RECOVER_CTX['prev_port']="443"
     _recover_restore_ws_inet
     _assert_eq "" "$(<"${call_log}")" \
         "missing wg_inet.psk returns early before link ops"
@@ -133,12 +133,12 @@ test_init_sandbox
     MOCK_LINK_EXISTS=1
     MOCK_LIVE_KIND="wireguard"
     MOCK_LIVE_PEERS=$'stale-peer-a\ntarget-peer-key\nstale-peer-b'
-    _GCM_RECOVER_CTX[prev_key]="target-peer-key"
-    _GCM_RECOVER_CTX[prev_ep]="198.51.100.20"
-    _GCM_RECOVER_CTX[prev_port]="443"
-    _GCM_RECOVER_CTX[prev_psk]="psk-v4-only"
-    _GCM_RECOVER_CTX[prev_v4]="100.64.10.2/32"
-    _GCM_RECOVER_CTX[prev_kind]="wireguard"
+    _GCM_RECOVER_CTX['prev_key']="target-peer-key"
+    _GCM_RECOVER_CTX['prev_ep']="198.51.100.20"
+    _GCM_RECOVER_CTX['prev_port']="443"
+    _GCM_RECOVER_CTX['prev_psk']="psk-v4-only"
+    _GCM_RECOVER_CTX['prev_v4']="100.64.10.2/32"
+    _GCM_RECOVER_CTX['prev_kind']="wireguard"
     _recover_restore_ws_inet
     expected_apply="apply_outer_wg_link|${GCM_IF_INET}|wireguard|${MARK_INET}"
     expected_apply+="|${cfg_dir}/wg_inet.key|${cfg_dir}/wg_inet.psk"
@@ -159,14 +159,14 @@ run_ip link set ${GCM_IF_INET} mtu 1420 up"
     MOCK_LINK_EXISTS=1
     MOCK_LIVE_KIND="amneziawg"
     MOCK_LIVE_PEERS=""
-    _GCM_RECOVER_CTX[prev_key]="target-peer-v6"
-    _GCM_RECOVER_CTX[prev_ep]="198.51.100.21"
-    _GCM_RECOVER_CTX[prev_port]="51820"
-    _GCM_RECOVER_CTX[prev_psk]="psk-v6"
-    _GCM_RECOVER_CTX[prev_v4]="100.64.10.3/32"
-    _GCM_RECOVER_CTX[prev_v6]="fd00::3/128"
-    _GCM_RECOVER_CTX[prev_mtu]="1360"
-    _GCM_RECOVER_CTX[prev_kind]="wireguard"
+    _GCM_RECOVER_CTX['prev_key']="target-peer-v6"
+    _GCM_RECOVER_CTX['prev_ep']="198.51.100.21"
+    _GCM_RECOVER_CTX['prev_port']="51820"
+    _GCM_RECOVER_CTX['prev_psk']="psk-v6"
+    _GCM_RECOVER_CTX['prev_v4']="100.64.10.3/32"
+    _GCM_RECOVER_CTX['prev_v6']="fd00::3/128"
+    _GCM_RECOVER_CTX['prev_mtu']="1360"
+    _GCM_RECOVER_CTX['prev_kind']="wireguard"
     _recover_restore_ws_inet
     expected_apply="apply_outer_wg_link|${GCM_IF_INET}|wireguard|${MARK_INET}"
     expected_apply+="|${cfg_dir}/wg_inet.key|${cfg_dir}/wg_inet.psk"
@@ -188,13 +188,13 @@ run_ip link set ${GCM_IF_INET} mtu 1360 up"
     MOCK_LINK_EXISTS=0
     awg_json="${tmp_dir}/saved_awg.json"
     printf '{"title":"Preset A"}\n' >"${awg_json}"
-    _GCM_RECOVER_CTX[prev_key]="awg-peer-1"
-    _GCM_RECOVER_CTX[prev_ep]="198.51.100.22"
-    _GCM_RECOVER_CTX[prev_port]="443"
-    _GCM_RECOVER_CTX[prev_psk]="psk-awg"
-    _GCM_RECOVER_CTX[prev_v4]="100.64.10.4/32"
-    _GCM_RECOVER_CTX[prev_kind]="amneziawg"
-    _GCM_RECOVER_CTX[prev_awg_json]="${awg_json}"
+    _GCM_RECOVER_CTX['prev_key']="awg-peer-1"
+    _GCM_RECOVER_CTX['prev_ep']="198.51.100.22"
+    _GCM_RECOVER_CTX['prev_port']="443"
+    _GCM_RECOVER_CTX['prev_psk']="psk-awg"
+    _GCM_RECOVER_CTX['prev_v4']="100.64.10.4/32"
+    _GCM_RECOVER_CTX['prev_kind']="amneziawg"
+    _GCM_RECOVER_CTX['prev_awg_json']="${awg_json}"
     _recover_restore_ws_inet
     expected_apply="apply_outer_wg_link|${GCM_IF_INET}|amneziawg|${MARK_INET}"
     expected_apply+="|${cfg_dir}/wg_inet.key|${cfg_dir}/wg_inet.psk"
@@ -215,13 +215,13 @@ run_ip link set ${GCM_IF_INET} mtu 1420 up"
     MOCK_LIVE_KIND="amneziawg"
     awg_conf="${tmp_dir}/saved_awg.conf"
     printf '[Interface]\nPrivateKey = dummy\n' >"${awg_conf}"
-    _GCM_RECOVER_CTX[prev_key]="awg-peer-2"
-    _GCM_RECOVER_CTX[prev_ep]="198.51.100.23"
-    _GCM_RECOVER_CTX[prev_port]="443"
-    _GCM_RECOVER_CTX[prev_psk]="psk-awg-conf"
-    _GCM_RECOVER_CTX[prev_v4]="100.64.10.5/32"
-    _GCM_RECOVER_CTX[prev_kind]="amneziawg"
-    _GCM_RECOVER_CTX[prev_awg_conf]="${awg_conf}"
+    _GCM_RECOVER_CTX['prev_key']="awg-peer-2"
+    _GCM_RECOVER_CTX['prev_ep']="198.51.100.23"
+    _GCM_RECOVER_CTX['prev_port']="443"
+    _GCM_RECOVER_CTX['prev_psk']="psk-awg-conf"
+    _GCM_RECOVER_CTX['prev_v4']="100.64.10.5/32"
+    _GCM_RECOVER_CTX['prev_kind']="amneziawg"
+    _GCM_RECOVER_CTX['prev_awg_conf']="${awg_conf}"
     _recover_restore_ws_inet
     expected_awg_conf="run_wg_kind amneziawg setconf ${GCM_IF_INET} ${awg_conf}
 run_ip -4 addr flush dev ${GCM_IF_INET}
@@ -237,14 +237,14 @@ run_ip link set ${GCM_IF_INET} mtu 1420 up"
     MOCK_LINK_EXISTS=1
     MOCK_LIVE_KIND="amneziawg"
     err_f="${tmp_dir}/awg_missing.err"
-    _GCM_RECOVER_CTX[prev_key]="awg-peer-3"
-    _GCM_RECOVER_CTX[prev_ep]="198.51.100.24"
-    _GCM_RECOVER_CTX[prev_port]="443"
-    _GCM_RECOVER_CTX[prev_psk]="psk-awg-missing"
-    _GCM_RECOVER_CTX[prev_v4]="100.64.10.6/32"
-    _GCM_RECOVER_CTX[prev_kind]="amneziawg"
-    _GCM_RECOVER_CTX[prev_awg_json]="${tmp_dir}/nonexistent.json"
-    _GCM_RECOVER_CTX[prev_awg_conf]="${tmp_dir}/nonexistent.conf"
+    _GCM_RECOVER_CTX['prev_key']="awg-peer-3"
+    _GCM_RECOVER_CTX['prev_ep']="198.51.100.24"
+    _GCM_RECOVER_CTX['prev_port']="443"
+    _GCM_RECOVER_CTX['prev_psk']="psk-awg-missing"
+    _GCM_RECOVER_CTX['prev_v4']="100.64.10.6/32"
+    _GCM_RECOVER_CTX['prev_kind']="amneziawg"
+    _GCM_RECOVER_CTX['prev_awg_json']="${tmp_dir}/nonexistent.json"
+    _GCM_RECOVER_CTX['prev_awg_conf']="${tmp_dir}/nonexistent.conf"
     _recover_restore_ws_inet 2>"${err_f}"
     _assert_contains "$(<"${err_f}")" \
         "Cannot restore ws-inet (amneziawg): no saved preset or showconf." \
@@ -283,10 +283,10 @@ run_ip link set ${GCM_IF_INET} mtu 1420 up"
     : >"${mock_state}/active_gcm-boot-killswitch.service"
     export GCM_DRY_RUN=0
     export WS_CURL_RESOLVE="api.test:443:198.51.100.1"
-    _GCM_RECOVER_CTX[active]=1
-    _GCM_RECOVER_CTX[prev_v4]=""
-    _GCM_RECOVER_CTX[prev_ep]="198.51.100.9"
-    _GCM_RECOVER_CTX[set_resolve]=1
+    _GCM_RECOVER_CTX['active']=1
+    _GCM_RECOVER_CTX['prev_v4']=""
+    _GCM_RECOVER_CTX['prev_ep']="198.51.100.9"
+    _GCM_RECOVER_CTX['set_resolve']=1
     _recover_cleanup
     expected_fail_init="teardown_system_impl
 systemctl is-active --quiet gcm-boot-killswitch.service
@@ -306,9 +306,9 @@ fw_flush_api_ips"
     _recover_reset_ctx
     export GCM_DRY_RUN=1
     export WS_CURL_RESOLVE="keep.test:443:198.51.100.2"
-    _GCM_RECOVER_CTX[active]=1
-    _GCM_RECOVER_CTX[prev_v4]=""
-    _GCM_RECOVER_CTX[set_resolve]=0
+    _GCM_RECOVER_CTX['active']=1
+    _GCM_RECOVER_CTX['prev_v4']=""
+    _GCM_RECOVER_CTX['set_resolve']=0
     _recover_cleanup
     expected_dry="teardown_system_impl
 fw_flush_api_ips"
@@ -322,8 +322,8 @@ fw_flush_api_ips"
     _recover_reset_ctx
     rm -f "${mock_state}/active_gcm-boot-killswitch.service"
     export GCM_DRY_RUN=0
-    _GCM_RECOVER_CTX[active]=1
-    _GCM_RECOVER_CTX[prev_v4]=""
+    _GCM_RECOVER_CTX['active']=1
+    _GCM_RECOVER_CTX['prev_v4']=""
     _recover_cleanup
     expected_inactive="teardown_system_impl
 systemctl is-active --quiet gcm-boot-killswitch.service
@@ -337,8 +337,8 @@ fw_flush_api_ips"
     _recover_reset_ctx
     : >"${mock_state}/active_gcm-boot-killswitch.service"
     export GCM_DRY_RUN=0
-    _GCM_RECOVER_CTX[active]=1
-    _GCM_RECOVER_CTX[prev_v4]=""
+    _GCM_RECOVER_CTX['active']=1
+    _GCM_RECOVER_CTX['prev_v4']=""
     _recover_cleanup
     expected_no_td="systemctl is-active --quiet gcm-boot-killswitch.service
 fw_apply_boot_lock
@@ -375,19 +375,19 @@ fw_flush_api_ips"
 
     _reset_log
     _recover_reset_ctx
-    _GCM_RECOVER_CTX[active]=1
-    _GCM_RECOVER_CTX[prev_v4]="100.64.20.2/32"
-    _GCM_RECOVER_CTX[prev_v6]=""
-    _GCM_RECOVER_CTX[prev_wgp2p]="198.19.240.1/24"
-    _GCM_RECOVER_CTX[has_wgp2p]=1
-    _GCM_RECOVER_CTX[has_v6]=0
-    _GCM_RECOVER_CTX[api_port]=8443
-    _GCM_RECOVER_CTX[prev_dns]="10.255.255.1"
-    _GCM_RECOVER_CTX[prev_key]="e2e-peer-key"
-    _GCM_RECOVER_CTX[prev_ep]="198.51.100.30"
-    _GCM_RECOVER_CTX[prev_port]="443"
-    _GCM_RECOVER_CTX[prev_psk]="e2e-psk"
-    _GCM_RECOVER_CTX[prev_kind]="wireguard"
+    _GCM_RECOVER_CTX['active']=1
+    _GCM_RECOVER_CTX['prev_v4']="100.64.20.2/32"
+    _GCM_RECOVER_CTX['prev_v6']=""
+    _GCM_RECOVER_CTX['prev_wgp2p']="198.19.240.1/24"
+    _GCM_RECOVER_CTX['has_wgp2p']=1
+    _GCM_RECOVER_CTX['has_v6']=0
+    _GCM_RECOVER_CTX['api_port']=8443
+    _GCM_RECOVER_CTX['prev_dns']="10.255.255.1"
+    _GCM_RECOVER_CTX['prev_key']="e2e-peer-key"
+    _GCM_RECOVER_CTX['prev_ep']="198.51.100.30"
+    _GCM_RECOVER_CTX['prev_port']="443"
+    _GCM_RECOVER_CTX['prev_psk']="e2e-psk"
+    _GCM_RECOVER_CTX['prev_kind']="wireguard"
     _recover_cleanup
     expected_apply="apply_outer_wg_link|${GCM_IF_INET}|wireguard|${MARK_INET}"
     expected_apply+="|${cfg_dir}/wg_inet.key|${cfg_dir}/wg_inet.psk"
