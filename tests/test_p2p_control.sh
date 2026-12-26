@@ -547,13 +547,9 @@ if command -v strace >/dev/null 2>&1 &&
     bench_strace_log="${tmp_dir}/bench_strace.txt"
     printf '%s' "${bench_snap}" >"${bench_snap_file}"
     if ! strace -f -e trace=read -c -o "${bench_strace_log}" \
-        bash -c '
-            set -euo pipefail
-            source "$1"
-            raw="$(<"$2")"
-            p2p_validate_and_filter_snapshot \
-                "${raw}" "" "198.18.0.0/15" >/dev/null
-        ' _ "${REPO_ROOT}/lib/p2p_sync.sh" "${bench_snap_file}"; then
+        bash "${REPO_ROOT}/tests/helpers/strace_p2p_reads.sh" \
+        validate_snapshot "${REPO_ROOT}/lib/p2p_sync.sh" \
+        "${bench_snap_file}"; then
         bench_strace_out="$(cat "${bench_strace_log}" 2>/dev/null || true)"
         die "strace snapshot validation failed: ${bench_strace_out}"
     fi
@@ -576,26 +572,10 @@ if command -v strace >/dev/null 2>&1 &&
     printf 'id: 42\nevent: snapshot\ndata: %s\n\n' "${bench_snap}" \
         >"${sse_st_in}"
     if ! strace -f -e trace=read -c -o "${sse_st_log}" \
-        bash -c '
-            set -euo pipefail
-            source "$1"
-            hdr="$2"; work="$3"; sse_in="$4"; pub="$5"
-            awk_bin=""; awk_opts=""; awk_chunked=0
-            _p2p_sse_detect_awk awk_bin awk_opts awk_chunked
-            fifo=""; pid=""
-            _p2p_sse_run_pipeline "${work}" "${hdr}" 262144 \
-                "${awk_bin}" "${awk_opts}" "${awk_chunked}" \
-                fifo pid --file "${sse_in}"
-            last_rev=0; delay_sec=2; err_body=""
-            exec {fd}<"${fifo}"
-            _p2p_sync_consume_stream "${fd}" "${hdr}" "req-sse-st" \
-                "${pid}" "${pub}" "198.18.0.0/15" "${work}/st" \
-                "${work}/rn" 262144 "${work}" last_rev delay_sec err_body
-            exec {fd}<&-
-            gcm_terminate_pids "${pid}"
-            [[ "${last_rev}" == "42" ]]
-        ' _ "${REPO_ROOT}/lib/p2p_sync.sh" "${sse_st_hdr}" "${sse_st_dir}" \
-        "${sse_st_in}" "${peer_b_pub}"; then
+        bash "${REPO_ROOT}/tests/helpers/strace_p2p_reads.sh" sse_frame \
+        "${REPO_ROOT}/lib/p2p_sync.sh" "${sse_st_hdr}" "${sse_st_dir}" \
+        "${sse_st_dir}/st" "${sse_st_dir}/rn" "${sse_st_in}" \
+        "${peer_b_pub}" "req-sse-st"; then
         sse_st_out="$(cat "${sse_st_log}" 2>/dev/null || true)"
         die "strace SSE event framing failed: ${sse_st_out}"
     fi
@@ -692,17 +672,15 @@ fi
     printf 'fake-pub-key\n' >"${cm_stage}/wg_p2p.pub"
     cm_snap='{"schema_version":1,"revision":7,"dns":null,'
     cm_snap+='"p2p_port":null,"peers":[]}'
-    env \
-        "GCM_SYNC_STATE_DIR=${cm_sync_st}" \
-        "GCM_SYNC_RUN_DIR=${cm_sync_run}" \
-        bash -euo pipefail -c '
-        source "$1/lib/p2p_lifecycle.sh"
+    (
+        export GCM_SYNC_STATE_DIR="${cm_sync_st}"
+        export GCM_SYNC_RUN_DIR="${cm_sync_run}"
         declare -F _p2p_register_commit >/dev/null
         systemctl() { return 1; }
-        _p2p_register_commit "$2" "$3" "$4" \
+        _p2p_register_commit "${cm_cfg}" "${cm_st}" "${cm_stage}" \
             "https://ctrl.example.test" "unit-host" "198.19.240.9" \
-            "tok-unit-123" "$5" "7"
-    ' _ "${REPO_ROOT}" "${cm_cfg}" "${cm_st}" "${cm_stage}" "${cm_snap}"
+            "tok-unit-123" "${cm_snap}" "7"
+    )
     _assert_eq "fake-priv-key" "$(<"${cm_cfg}/wg_p2p.key")" \
         "_p2p_register_commit writes wg_p2p.key"
     _assert_eq "fake-pub-key" "$(<"${cm_cfg}/wg_p2p.pub")" \

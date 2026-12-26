@@ -174,26 +174,26 @@ printf 'PASS: concurrent wg-p2p removal prevents stale p2p_endpoint.\n'
 #     fw_resolve_api_ips returns four failing IPs, passing timeout overrides.
 bnd_log="${tmp_dir}/p2p_probe_bounds.log"
 : >"${bnd_log}"
-bash -c '
-    set -euo pipefail
-    IFS=$'\''\n\t'\''
-    repo="$1"
-    st_d="$2"
-    log_f="$3"
-    source "${repo}/lib/common.sh"
-    source "${repo}/lib/config.sh"
-    source "${repo}/lib/windscribe_api.sh"
-    source "${repo}/lib/netns_wg.sh"
+(
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/windscribe_api.sh
+    source "${REPO_ROOT}/lib/windscribe_api.sh"
+    # shellcheck source=../lib/netns_wg.sh
+    source "${REPO_ROOT}/lib/netns_wg.sh"
 
     unset WS_API_BASE WS_CURL_RESOLVE
+    # shellcheck disable=SC2034
     WS_P2P_ENABLED=1
+    # shellcheck disable=SC2034
     WS_INET_ENABLED=1
     fw_resolve_api_ips() {
-        printf "203.0.113.1\n203.0.113.2\n203.0.113.3\n203.0.113.4\n"
+        printf '203.0.113.1\n203.0.113.2\n203.0.113.3\n203.0.113.4\n'
     }
     ws_myip() {
-        printf "%s|%s|%s\n" "${WS_CURL_RESOLVE:-}" \
-            "${WS_CURL_CONNECT_TIMEOUT:-}" "${WS_CURL_MAX_TIME:-}" >>"${log_f}"
+        printf '%s|%s|%s\n' "${WS_CURL_RESOLVE:-}" \
+            "${WS_CURL_CONNECT_TIMEOUT:-}" "${WS_CURL_MAX_TIME:-}" \
+            >>"${bnd_log}"
         return 1
     }
 
@@ -201,34 +201,34 @@ bash -c '
         GCM_P2P_PROBE_BUDGET_SEC=10 \
         GCM_P2P_PROBE_CONNECT_TIMEOUT=3 \
         GCM_P2P_PROBE_MAX_TIME=4 \
-        _p2p_detect_exit_ip "${st_d}" && exit 1 || true
-' _ "${REPO_ROOT}" "${p2p_st}" "${bnd_log}" >/dev/null 2>&1
+        _p2p_detect_exit_ip "${p2p_st}" && exit 1 || true
+) >/dev/null 2>&1
 _assert_eq "2" "$(wc -l <"${bnd_log}")" "attempt cap stopped at 2 of 4 IPs"
 grep -q '|3|4$' "${bnd_log}" ||
     die "Expected per-call WS_CURL timeout overrides (3/4) in ws_myip"
 
 bnd_dl_log="${tmp_dir}/p2p_probe_deadline.log"
 : >"${bnd_dl_log}"
-bash -c '
-    set -euo pipefail
-    IFS=$'\''\n\t'\''
-    repo="$1"
-    st_d="$2"
-    log_f="$3"
-    source "${repo}/lib/common.sh"
-    source "${repo}/lib/config.sh"
-    source "${repo}/lib/windscribe_api.sh"
-    source "${repo}/lib/netns_wg.sh"
+(
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/windscribe_api.sh
+    source "${REPO_ROOT}/lib/windscribe_api.sh"
+    # shellcheck source=../lib/netns_wg.sh
+    source "${REPO_ROOT}/lib/netns_wg.sh"
 
     unset WS_API_BASE WS_CURL_RESOLVE
+    # shellcheck disable=SC2034
     WS_P2P_ENABLED=1
+    # shellcheck disable=SC2034
     WS_INET_ENABLED=1
     fw_resolve_api_ips() {
-        printf "203.0.113.1\n203.0.113.2\n203.0.113.3\n203.0.113.4\n"
+        printf '203.0.113.1\n203.0.113.2\n203.0.113.3\n203.0.113.4\n'
     }
     ws_myip() {
-        printf "%s|%s|%s\n" "${WS_CURL_RESOLVE:-}" \
-            "${WS_CURL_CONNECT_TIMEOUT:-}" "${WS_CURL_MAX_TIME:-}" >>"${log_f}"
+        printf '%s|%s|%s\n' "${WS_CURL_RESOLVE:-}" \
+            "${WS_CURL_CONNECT_TIMEOUT:-}" "${WS_CURL_MAX_TIME:-}" \
+            >>"${bnd_dl_log}"
         sleep 2.1
         return 1
     }
@@ -244,8 +244,8 @@ bash -c '
         GCM_P2P_PROBE_BUDGET_SEC=2 \
         GCM_P2P_PROBE_CONNECT_TIMEOUT=5 \
         GCM_P2P_PROBE_MAX_TIME=8 \
-        _p2p_detect_exit_ip "${st_d}" && exit 1 || true
-' _ "${REPO_ROOT}" "${p2p_st}" "${bnd_dl_log}" >/dev/null 2>&1
+        _p2p_detect_exit_ip "${p2p_st}" && exit 1 || true
+) >/dev/null 2>&1
 _assert_eq "1" "$(wc -l <"${bnd_dl_log}")" "deadline cap stopped after 2s"
 grep -Eq '\|(1\|1|2\|2)$' "${bnd_dl_log}" ||
     die "Expected remaining budget clamp (<=2s) in ws_myip"
@@ -256,30 +256,30 @@ printf 'PASS: _p2p_detect_exit_ip bounds attempts, deadline, and timeouts.\n'
 #     the budget expires.
 bnd_edge_log="${tmp_dir}/p2p_probe_boundary.log"
 : >"${bnd_edge_log}"
-bash -c '
-    set -euo pipefail
-    IFS=$'\''\n\t'\''
-    repo="$1"
-    st_d="$2"
-    log_f="$3"
-    source "${repo}/lib/common.sh"
-    source "${repo}/lib/config.sh"
-    source "${repo}/lib/windscribe_api.sh"
-    source "${repo}/lib/netns_wg.sh"
+(
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/windscribe_api.sh
+    source "${REPO_ROOT}/lib/windscribe_api.sh"
+    # shellcheck source=../lib/netns_wg.sh
+    source "${REPO_ROOT}/lib/netns_wg.sh"
 
     unset WS_API_BASE WS_CURL_RESOLVE
+    # shellcheck disable=SC2034
     WS_P2P_ENABLED=1
+    # shellcheck disable=SC2034
     WS_INET_ENABLED=1
     is_valid_ipv4() {
         SECONDS=$((SECONDS + 1))
         return 1
     }
     fw_resolve_api_ips() {
-        printf "203.0.113.1\n203.0.113.2\n203.0.113.3\n203.0.113.4\n"
+        printf '203.0.113.1\n203.0.113.2\n203.0.113.3\n203.0.113.4\n'
     }
     ws_myip() {
-        printf "%s|%s|%s\n" "${WS_CURL_RESOLVE:-}" \
-            "${WS_CURL_CONNECT_TIMEOUT:-}" "${WS_CURL_MAX_TIME:-}" >>"${log_f}"
+        printf '%s|%s|%s\n' "${WS_CURL_RESOLVE:-}" \
+            "${WS_CURL_CONNECT_TIMEOUT:-}" "${WS_CURL_MAX_TIME:-}" \
+            >>"${bnd_edge_log}"
         sleep 1.1
         return 1
     }
@@ -288,8 +288,8 @@ bash -c '
         GCM_P2P_PROBE_BUDGET_SEC=1 \
         GCM_P2P_PROBE_CONNECT_TIMEOUT=5 \
         GCM_P2P_PROBE_MAX_TIME=8 \
-        _p2p_detect_exit_ip "${st_d}" && exit 1 || true
-' _ "${REPO_ROOT}" "${p2p_st}" "${bnd_edge_log}" >/dev/null 2>&1
+        _p2p_detect_exit_ip "${p2p_st}" && exit 1 || true
+) >/dev/null 2>&1
 _assert_eq "1" "$(wc -l <"${bnd_edge_log}")" \
     "budget=1 ran first probe despite setup second-boundary tick"
 grep -Eq '^[^|]+:443:203\.0\.113\.1\|1\|1$' "${bnd_edge_log}" ||

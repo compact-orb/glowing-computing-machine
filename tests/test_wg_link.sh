@@ -17,37 +17,10 @@ stage_dir="${tmp_dir}/wg_link"
 create_directory "${stage_dir}"
 
 # 14. Standalone domain module sourcing and shared AWG bounds validation.
-bash -c '
-    set -euo pipefail
-    source "$1/lib/common.sh"
-    source "$1/lib/ws_cidr.sh"
-    declare -F derive_hashed_ip >/dev/null
-    ! declare -F ws_http_call >/dev/null
-    ! declare -F ws_select_node >/dev/null
-    ! declare -F ws_resolve_awg_preset >/dev/null
-    ! declare -F ws_login_interactive >/dev/null
-' _ "${REPO_ROOT}"
-
-bash -c '
-    set -euo pipefail
-    source "$1/lib/common.sh"
-    source "$1/lib/ws_inventory.sh"
-    declare -F ws_select_node >/dev/null
-    declare -F ws_list_locations >/dev/null
-    declare -F ws_http_call >/dev/null
-    ! declare -F ws_resolve_awg_preset >/dev/null
-    ! declare -F ws_login_interactive >/dev/null
-' _ "${REPO_ROOT}"
-
-bash -c '
-    set -euo pipefail
-    source "$1/lib/common.sh"
-    source "$1/lib/ws_auth.sh"
-    declare -F ws_login_interactive >/dev/null
-    declare -F ws_logout_session >/dev/null
-    ! declare -F ws_select_node >/dev/null
-    ! declare -F ws_resolve_awg_preset >/dev/null
-' _ "${REPO_ROOT}"
+for _iso_mod in ws_cidr ws_inventory ws_auth; do
+    bash "${REPO_ROOT}/tests/helpers/check_module_isolation.sh" \
+        "${_iso_mod}" "${REPO_ROOT}"
+done
 
 config_validate_awg_params 0 "WS_AWG_" "" "" "" "" "" "" "" ""
 config_validate_awg_params 1 "AWG " 4 40 70 "<t>" "" "" "" "<c>"

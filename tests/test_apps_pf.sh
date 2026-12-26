@@ -580,17 +580,8 @@ _assert_eq "null" "$(jq -r '.latest_handshake_age_sec' <<<"${esc_status}")" \
 rm -f "${apps_dir}/esc.json"
 
 # === Test 12: apps_nft.sh isolation & app_list_state_files ===
-bash -c '
-    set -euo pipefail
-    source "$1/lib/apps_nft.sh"
-    [[ "${_GCM_APPS_STATE_LOADED:-}" == "1" ]] || exit 31
-    [[ "${_GCM_APPS_NFT_LOADED:-}" == "1" ]] || exit 32
-    [[ -z "${_GCM_WS_PROVISION_LOADED:-}" ]] || exit 33
-    [[ -z "${_GCM_WG_RECOVER_LOADED:-}" ]] || exit 34
-    [[ -z "${_GCM_APPS_LIFECYCLE_LOADED:-}" ]] || exit 35
-    [[ -z "${_GCM_APPS_OPS_LOADED:-}" ]] || exit 36
-    [[ -z "${_GCM_APPS_PF_LOADED:-}" ]] || exit 37
-' _ "${REPO_ROOT}"
+bash "${REPO_ROOT}/tests/helpers/check_module_isolation.sh" \
+    apps_nft "${REPO_ROOT}"
 
 printf '{"name":"z"}\n' >"${apps_dir}/z.json"
 printf '{"name":"a"}\n' >"${apps_dir}/a.json"

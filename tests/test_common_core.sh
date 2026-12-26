@@ -62,29 +62,22 @@ ab_lock="${tmp_dir}/abort.lock"
 ab_clean="${tmp_dir}/abort.clean"
 ab_unreach="${tmp_dir}/abort.unreach"
 ab_rc=0
-bash -c '
-    set -euo pipefail
-    IFS=$'\''\n\t'\''
-    repo="$1"
-    lock_f="$2"
-    clean_f="$3"
-    unreach_f="$4"
-    source "${repo}/lib/common.sh"
+(
     gcm_init_traps
 
     _check_outer() {
-        if [[ -z "${_GCM_HELD_LOCKS[${lock_f}]:-}" ]] &&
-            flock --nonblock "${lock_f}" true; then
-            printf "cleaned\n" >"${clean_f}"
+        if [[ -z "${_GCM_HELD_LOCKS[${ab_lock}]:-}" ]] &&
+            flock --nonblock "${ab_lock}" true; then
+            printf 'cleaned\n' >"${ab_clean}"
         fi
     }
     _fail_inside() {
         false
-        printf "unreachable\n" >"${unreach_f}"
+        printf 'unreachable\n' >"${ab_unreach}"
     }
     gcm_push_trap "_check_outer"
-    with_flock "${lock_f}" _fail_inside
-' _ "${REPO_ROOT}" "${ab_lock}" "${ab_clean}" "${ab_unreach}" &
+    with_flock "${ab_lock}" _fail_inside
+) &
 wait "$!" || ab_rc=$?
 ((ab_rc != 0)) ||
     die "Expected non-zero exit on set -e abort inside with_flock"
@@ -99,14 +92,8 @@ printf 'PASS: with_flock preserves set -e and releases lock on abort.\n'
 ct_order="${tmp_dir}/ct.order"
 ct_dir_f="${tmp_dir}/ct.dir"
 ct_err="${tmp_dir}/ct.err"
-bash -c '
-    set -euo pipefail
-    IFS=$'\''\n\t'\''
-    repo="$1"
-    order_f="$2"
-    dir_f="$3"
+(
     export GCM_STRICT_TRAPS=1
-    source "${repo}/lib/common.sh"
     gcm_init_traps
 
     _orig_fr="$(declare -f force_remove)"
@@ -114,20 +101,20 @@ bash -c '
     eval "${_orig_fr/force_remove/_real_force_remove}"
     eval "${_orig_dt/gcm_disarm_trap/_real_gcm_disarm_trap}"
     force_remove() {
-        printf "remove\n" >>"${order_f}"
+        printf 'remove\n' >>"${ct_order}"
         _real_force_remove "$@"
     }
     gcm_disarm_trap() {
-        printf "disarm\n" >>"${order_f}"
+        printf 'disarm\n' >>"${ct_order}"
         _real_gcm_disarm_trap "$@"
     }
 
     d="" h=""
     gcm_mktemp_dir d h
-    printf "%s\n" "${d}" >"${dir_f}"
+    printf '%s\n' "${d}" >"${ct_dir_f}"
     gcm_cleanup_tmp "${d}" "${h}"
     gcm_cleanup_tmp "" ""
-' _ "${REPO_ROOT}" "${ct_order}" "${ct_dir_f}" 2>"${ct_err}"
+) 2>"${ct_err}"
 ct_created="$(<"${ct_dir_f}")"
 [[ ! -e "${ct_created}" ]] || die "gcm_cleanup_tmp did not remove temp dir"
 _assert_eq $'remove\ndisarm' "$(<"${ct_order}")" \
@@ -143,14 +130,8 @@ wf_dest="${wf_dir}/target.conf"
 wf_order="${tmp_dir}/wf.order"
 wf_err="${tmp_dir}/wf.err"
 create_directory "${wf_dir}"
-bash -c '
-    set -euo pipefail
-    IFS=$'\''\n\t'\''
-    repo="$1"
-    dest="$2"
-    order_f="$3"
+(
     export GCM_STRICT_TRAPS=1
-    source "${repo}/lib/common.sh"
     gcm_init_traps
 
     _orig_fr="$(declare -f force_remove)"
@@ -158,19 +139,19 @@ bash -c '
     eval "${_orig_fr/force_remove/_real_force_remove}"
     eval "${_orig_dt/gcm_disarm_trap/_real_gcm_disarm_trap}"
     force_remove() {
-        printf "remove\n" >>"${order_f}"
+        printf 'remove\n' >>"${wf_order}"
         _real_force_remove "$@"
     }
     gcm_disarm_trap() {
-        printf "disarm\n" >>"${order_f}"
+        printf 'disarm\n' >>"${wf_order}"
         _real_gcm_disarm_trap "$@"
     }
     set_permissions() { return 1; }
 
-    if write_file_atomic "${dest}" "0600" "payload"; then
+    if write_file_atomic "${wf_dest}" "0600" "payload"; then
         exit 1
     fi
-' _ "${REPO_ROOT}" "${wf_dest}" "${wf_order}" 2>"${wf_err}"
+) 2>"${wf_err}"
 [[ ! -e "${wf_dest}" ]] || die "write_file_atomic created dest on error"
 if compgen -G "${wf_dest}.tmp.*" >/dev/null; then
     die "write_file_atomic leaked temp file on error"
@@ -183,63 +164,8 @@ printf 'PASS: write_file_atomic cleans up temp file before disarming trap.\n'
 
 # 22. Runtime and lock path resolvers evaluate dynamically at call time,
 #     support nameref out-vars without subshells, and honor explicit overrides.
-bash -c '
-    set -euo pipefail
-    IFS=$'\''\n\t'\''
-    repo="$1"
-    unset GCM_RUN_DIR GCM_APPS_LOCK GCM_RECONCILE_LOCK GCM_P2P_SYNC_LOCK \
-        GCM_APPS_RUN_DIR GCM_UNBOUND_CONF
-    source "${repo}/lib/common.sh"
-
-    p=""
-    gcm_apps_lock_path p
-    [[ "${p}" == "/run/gcm/apps.lock" ]]
-    gcm_reconcile_lock_path p
-    [[ "${p}" == "/run/gcm/reconcile.lock" ]]
-    gcm_p2p_sync_lock_path p
-    [[ "${p}" == "/run/gcm/p2p_sync.lock" ]]
-    gcm_apps_run_dir_path p
-    [[ "${p}" == "/run/gcm/apps" ]]
-    gcm_unbound_conf_path p
-    [[ "${p}" == "/run/gcm/unbound.conf" ]]
-
-    # Dynamic GCM_RUN_DIR update after sourcing lib/common.sh.
-    export GCM_RUN_DIR="/tmp/gcm_custom_run"
-    gcm_apps_lock_path p
-    [[ "${p}" == "/tmp/gcm_custom_run/apps.lock" ]]
-    gcm_reconcile_lock_path p
-    [[ "${p}" == "/tmp/gcm_custom_run/reconcile.lock" ]]
-    gcm_p2p_sync_lock_path p
-    [[ "${p}" == "/tmp/gcm_custom_run/p2p_sync.lock" ]]
-    gcm_apps_run_dir_path p
-    [[ "${p}" == "/tmp/gcm_custom_run/apps" ]]
-    gcm_unbound_conf_path p
-    [[ "${p}" == "/tmp/gcm_custom_run/unbound.conf" ]]
-    [[ "$(gcm_apps_lock_path)" == "/tmp/gcm_custom_run/apps.lock" ]]
-
-    # Empty GCM_RUN_DIR falls back safely to /run/gcm.
-    export GCM_RUN_DIR=""
-    gcm_apps_lock_path p
-    [[ "${p}" == "/run/gcm/apps.lock" ]]
-
-    # Explicit overrides take precedence over GCM_RUN_DIR.
-    export GCM_RUN_DIR="/tmp/gcm_custom_run"
-    export GCM_APPS_LOCK="/tmp/ov/a.lock"
-    export GCM_RECONCILE_LOCK="/tmp/ov/r.lock"
-    export GCM_P2P_SYNC_LOCK="/tmp/ov/s.lock"
-    export GCM_APPS_RUN_DIR="/tmp/ov/apps"
-    export GCM_UNBOUND_CONF="/tmp/ov/u.conf"
-    gcm_apps_lock_path p
-    [[ "${p}" == "/tmp/ov/a.lock" ]]
-    gcm_reconcile_lock_path p
-    [[ "${p}" == "/tmp/ov/r.lock" ]]
-    gcm_p2p_sync_lock_path p
-    [[ "${p}" == "/tmp/ov/s.lock" ]]
-    gcm_apps_run_dir_path p
-    [[ "${p}" == "/tmp/ov/apps" ]]
-    gcm_unbound_conf_path p
-    [[ "${p}" == "/tmp/ov/u.conf" ]]
-' _ "${REPO_ROOT}"
+bash "${REPO_ROOT}/tests/helpers/check_common_core_fresh.sh" \
+    resolvers "${REPO_ROOT}"
 printf 'PASS: runtime and lock path resolvers handle defaults and overrides.\n'
 
 # 23. Function-scoped sourcing of lib/common.sh keeps _GCM_TRAP_ORDER global
@@ -247,24 +173,9 @@ printf 'PASS: runtime and lock path resolvers handle defaults and overrides.\n'
 fn_tmp_root="${tmp_dir}/fn_source_tmp"
 fn_dir_f="${tmp_dir}/fn_source.dir"
 create_directory "${fn_tmp_root}"
-TMPDIR="${fn_tmp_root}" bash -c '
-    set -euo pipefail
-    IFS=$'\''\n\t'\''
-    repo="$1"
-    dir_f="$2"
-    _fn_load_and_mktemp() {
-        source "${repo}/lib/common.sh"
-        gcm_init_traps
-        local d=""
-        gcm_mktemp_dir d
-        printf "%s\n" "${d}" >"${dir_f}"
-    }
-    _fn_load_and_mktemp
-    declare -p _GCM_TRAP_ORDER >/dev/null
-    ((${#_GCM_TRAP_ORDER[@]} > 0))
-    created="$(<"${dir_f}")"
-    [[ -d "${created}" ]]
-' _ "${REPO_ROOT}" "${fn_dir_f}"
+TMPDIR="${fn_tmp_root}" \
+    bash "${REPO_ROOT}/tests/helpers/check_common_core_fresh.sh" \
+    fn_source "${REPO_ROOT}" "${fn_dir_f}"
 fn_created="$(<"${fn_dir_f}")"
 [[ ! -e "${fn_created}" ]] ||
     die "Function-scoped sourcing leaked temp dir: ${fn_created}"
@@ -279,19 +190,14 @@ sub_tmp_root="${tmp_dir}/sub_cleanup_tmp"
 sub_dir_f="${tmp_dir}/sub_cleanup.dir"
 sub_parent_log="${tmp_dir}/sub_parent.log"
 create_directory "${sub_tmp_root}"
-TMPDIR="${sub_tmp_root}" bash -c '
-    set -euo pipefail
-    IFS=$'\''\n\t'\''
-    repo="$1"
-    dir_f="$2"
-    parent_log="$3"
-    source "${repo}/lib/common.sh"
+(
+    export TMPDIR="${sub_tmp_root}"
     gcm_init_traps
-    gcm_push_trap "printf '\''parent\n'\'' >>\"${parent_log}\""
+    gcm_push_trap "printf 'parent\n' >>\"${sub_parent_log}\""
 
     # Subshell without gcm_push_trap must not run parent traps.
     (true)
-    [[ ! -s "${parent_log}" ]]
+    [[ ! -s "${sub_parent_log}" ]]
 
     # Failing subshell calling gcm_mktemp_dir without gcm_init_traps must
     # auto-initialize its own trap stack, remove its temp dir, and skip parent
@@ -300,15 +206,15 @@ TMPDIR="${sub_tmp_root}" bash -c '
     (
         d=""
         gcm_mktemp_dir d
-        printf "%s\n" "${d}" >"${dir_f}"
+        printf '%s\n' "${d}" >"${sub_dir_f}"
         die "simulated subshell failure"
     ) >/dev/null 2>&1 &
     wait "$!" || sub_rc=$?
     ((sub_rc != 0))
-    sub_created="$(<"${dir_f}")"
+    sub_created="$(<"${sub_dir_f}")"
     [[ ! -e "${sub_created}" ]]
-    [[ ! -s "${parent_log}" ]]
-' _ "${REPO_ROOT}" "${sub_dir_f}" "${sub_parent_log}"
+    [[ ! -s "${sub_parent_log}" ]]
+)
 _assert_eq "parent" "$(<"${sub_parent_log}")" \
     "parent trap runs once on parent exit and never in subshells"
 if compgen -G "${sub_tmp_root}/gcm.*" >/dev/null; then

@@ -55,139 +55,12 @@ test_init_sandbox
     _assert_eq "${expected_help_sources}" "${help_sources}" \
         "gcm help does not eagerly load windscribe_api"
 
-    # Isolated sourcing of lib/validate.sh requires no common_core or common.
-    bash -euo pipefail -c '
-        source "$1/lib/validate.sh"
-        is_valid_cidr "198.19.240.0/24"
-        is_valid_cidr "2001:db8::/32"
-        [[ -z "${_GCM_COMMON_LOADED:-}" ]]
-        [[ -z "${_GCM_COMMON_CORE_LOADED:-}" ]]
-        [[ -z "${_GCM_CLI_LOADED:-}" ]]
-        [[ -z "${_GCM_CURL_HELPERS_LOADED:-}" ]]
-        [[ -z "${_GCM_FP_CACHE_LOADED:-}" ]]
-        [[ -z "${_GCM_WG_KEYS_LOADED:-}" ]]
-    ' _ "${REPO_ROOT}"
-
-    # Isolated sourcing of curl_helpers, fp_cache, cli, and wg_keys loads
-    # common_core without pulling in unrelated common sub-modules.
-    bash -euo pipefail -c '
-        source "$1/lib/curl_helpers.sh"
-        declare -F curl_tls_args >/dev/null
-        [[ -n "${_GCM_COMMON_CORE_LOADED:-}" ]]
-        [[ -z "${_GCM_COMMON_LOADED:-}" ]]
-        [[ -z "${_GCM_VALIDATE_LOADED:-}" ]]
-        [[ -z "${_GCM_CLI_LOADED:-}" ]]
-        [[ -z "${_GCM_FP_CACHE_LOADED:-}" ]]
-        [[ -z "${_GCM_WG_KEYS_LOADED:-}" ]]
-    ' _ "${REPO_ROOT}"
-
-    bash -euo pipefail -c '
-        source "$1/lib/fp_cache.sh"
-        declare -F gcm_fp_clear >/dev/null
-        [[ -n "${_GCM_COMMON_CORE_LOADED:-}" ]]
-        [[ -z "${_GCM_COMMON_LOADED:-}" ]]
-        [[ -z "${_GCM_VALIDATE_LOADED:-}" ]]
-        [[ -z "${_GCM_CLI_LOADED:-}" ]]
-        [[ -z "${_GCM_CURL_HELPERS_LOADED:-}" ]]
-        [[ -z "${_GCM_WG_KEYS_LOADED:-}" ]]
-    ' _ "${REPO_ROOT}"
-
-    bash -euo pipefail -c '
-        source "$1/lib/cli.sh"
-        declare -F cli_parse >/dev/null
-        [[ -n "${_GCM_COMMON_CORE_LOADED:-}" ]]
-        [[ -z "${_GCM_COMMON_LOADED:-}" ]]
-        [[ -z "${_GCM_VALIDATE_LOADED:-}" ]]
-        [[ -z "${_GCM_CURL_HELPERS_LOADED:-}" ]]
-        [[ -z "${_GCM_FP_CACHE_LOADED:-}" ]]
-        [[ -z "${_GCM_WG_KEYS_LOADED:-}" ]]
-    ' _ "${REPO_ROOT}"
-
-    bash -euo pipefail -c '
-        source "$1/lib/wg_keys.sh"
-        declare -F stage_wg_keypair >/dev/null
-        [[ -n "${_GCM_COMMON_CORE_LOADED:-}" ]]
-        [[ -z "${_GCM_COMMON_LOADED:-}" ]]
-        [[ -z "${_GCM_VALIDATE_LOADED:-}" ]]
-        [[ -z "${_GCM_CLI_LOADED:-}" ]]
-        [[ -z "${_GCM_CURL_HELPERS_LOADED:-}" ]]
-        [[ -z "${_GCM_FP_CACHE_LOADED:-}" ]]
-    ' _ "${REPO_ROOT}"
-
-    # Isolated sourcing of lib/p2p_proto.sh requires only common and config.
-    bash -euo pipefail -c '
-        source "$1/lib/p2p_proto.sh"
-        for fn in p2p_read_secret_file p2p_parse_http_code p2p_parse_req_id \
-            p2p_validate_and_filter_snapshot p2p_seed_sync_dirs; do
-            declare -F "${fn}" >/dev/null
-        done
-        [[ -n "${_P2P_JQ_VALIDATE_SNAPSHOT:-}" ]]
-        [[ "${_GCM_P2P_PROTO_LOADED:-}" == "1" ]]
-        [[ -z "${_GCM_P2P_SYNC_LOADED:-}" ]]
-        [[ -z "${_GCM_P2P_API_LOADED:-}" ]]
-        [[ -z "${_GCM_P2P_ENDPOINT_LOADED:-}" ]]
-        [[ -z "${_GCM_P2P_LIFECYCLE_LOADED:-}" ]]
-        [[ -z "${_GCM_WINDSCRIBE_API_LOADED:-}" ]]
-        [[ -z "${_GCM_NETNS_WG_LOADED:-}" ]]
-    ' _ "${REPO_ROOT}"
-
-    # Isolated sourcing of lib/p2p_sync.sh loads p2p_proto without API/daemon
-    # callers.
-    bash -euo pipefail -c '
-        source "$1/lib/p2p_sync.sh"
-        declare -F p2p_sync_loop >/dev/null
-        declare -F p2p_cmd_sync >/dev/null
-        declare -F p2p_read_secret_file >/dev/null
-        [[ "${_GCM_P2P_SYNC_LOADED:-}" == "1" ]]
-        [[ "${_GCM_P2P_PROTO_LOADED:-}" == "1" ]]
-        [[ -z "${_GCM_WINDSCRIBE_API_LOADED:-}" ]]
-        [[ -z "${_GCM_P2P_API_LOADED:-}" ]]
-        [[ -z "${_GCM_P2P_LIFECYCLE_LOADED:-}" ]]
-        [[ -z "${_GCM_NETNS_WG_LOADED:-}" ]]
-    ' _ "${REPO_ROOT}"
-
-    # Isolated sourcing of lib/p2p_api.sh loads common, config, p2p_proto.
-    bash -euo pipefail -c '
-        source "$1/lib/p2p_api.sh"
-        for fn in p2p_is_valid_unicast_ipv4 p2p_ensure_direct_port \
-            p2p_post_json p2p_publish_endpoint; do
-            declare -F "${fn}" >/dev/null
-        done
-        [[ "${_GCM_P2P_API_LOADED:-}" == "1" ]]
-        [[ "${_GCM_P2P_PROTO_LOADED:-}" == "1" ]]
-        [[ -z "${_GCM_P2P_SYNC_LOADED:-}" ]]
-        [[ -z "${_GCM_P2P_ENDPOINT_LOADED:-}" ]]
-        [[ -z "${_GCM_WG_LINK_LOADED:-}" ]]
-        [[ -z "${_GCM_WINDSCRIBE_API_LOADED:-}" ]]
-        [[ -z "${_GCM_P2P_LIFECYCLE_LOADED:-}" ]]
-    ' _ "${REPO_ROOT}"
-
-    # Isolated sourcing of lib/p2p_endpoint.sh loads p2p_api without lifecycle
-    # or p2p_sync.
-    bash -euo pipefail -c '
-        source "$1/lib/p2p_endpoint.sh"
-        for fn in _p2p_sync_endpoint p2p_ensure_direct_port \
-            p2p_is_valid_unicast_ipv4 p2p_publish_endpoint; do
-            declare -F "${fn}" >/dev/null
-        done
-        [[ "${_GCM_P2P_ENDPOINT_LOADED:-}" == "1" ]]
-        [[ "${_GCM_P2P_API_LOADED:-}" == "1" ]]
-        [[ "${_GCM_P2P_PROTO_LOADED:-}" == "1" ]]
-        [[ -z "${_GCM_P2P_SYNC_LOADED:-}" ]]
-        [[ -z "${_GCM_P2P_LIFECYCLE_LOADED:-}" ]]
-    ' _ "${REPO_ROOT}"
-
-    # Isolated sourcing of lib/p2p_lifecycle.sh skips p2p_sync until
-    # gcm_cmd_p2p sync is invoked.
-    bash -euo pipefail -c '
-        source "$1/lib/p2p_lifecycle.sh"
-        [[ "${_GCM_P2P_LIFECYCLE_LOADED:-}" == "1" ]]
-        [[ "${_GCM_P2P_PROTO_LOADED:-}" == "1" ]]
-        [[ -z "${_GCM_P2P_SYNC_LOADED:-}" ]]
-        GCM_DRY_RUN=1 gcm_cmd_p2p sync >/dev/null 2>&1
-        [[ "${_GCM_P2P_SYNC_LOADED:-}" == "1" ]]
-        declare -F p2p_cmd_sync >/dev/null
-    ' _ "${REPO_ROOT}"
+    # Isolated sourcing of lib/validate.sh, common sub-modules, and P2P modules.
+    for mod in validate curl_helpers fp_cache cli wg_keys p2p_proto \
+        p2p_sync p2p_api p2p_endpoint p2p_lifecycle; do
+        bash "${REPO_ROOT}/tests/helpers/check_module_isolation.sh" \
+            "${mod}" "${REPO_ROOT}"
+    done
 
     # Isolated sourcing of lib/p2p_lifecycle.sh loads host dependencies
     # explicitly and runs _p2p_unregister_impl without netns_wg.sh.
@@ -199,13 +72,13 @@ test_init_sandbox
     printf 'P2P_SUBNET=198.19.240.0/24\nWS_P2P_ENABLED=0\n' \
         >"${iso_cfg}/config.env"
     printf 'P2P_DEVICE_ID=iso-dev\n' >"${iso_cfg}/p2p.env"
-    env \
-        "GCM_SYNC_STATE_DIR=${iso_sync_st}" \
-        "GCM_SYNC_RUN_DIR=${iso_sync_run}" \
-        "GCM_UNBOUND_CONF=${lazy_dir}/unbound.conf" \
-        "GCM_APPS_RUN_DIR=${lazy_dir}/apps" \
-        bash -euo pipefail -c '
-        source "$1/lib/p2p_lifecycle.sh"
+    (
+        export GCM_SYNC_STATE_DIR="${iso_sync_st}"
+        export GCM_SYNC_RUN_DIR="${iso_sync_run}"
+        export GCM_UNBOUND_CONF="${lazy_dir}/unbound.conf"
+        export GCM_APPS_RUN_DIR="${lazy_dir}/apps"
+        # shellcheck source=../lib/p2p_lifecycle.sh
+        source "${REPO_ROOT}/lib/p2p_lifecycle.sh"
         for fn in wg_link_exists run_ip rules_install fw_apply_ruleset \
             api_host_and_port fw_sync_dns_guard dns_apply \
             del_rules_for_prefs dns_revert; do
@@ -216,9 +89,9 @@ test_init_sandbox
         del_rules_for_prefs() { return 0; }
         dns_revert() { return 0; }
         systemctl() { return 1; }
-        _p2p_unregister_impl "$2" "$3" 1 >/dev/null 2>&1
-        [[ ! -e "$2/p2p.env" ]]
-    ' _ "${REPO_ROOT}" "${iso_cfg}" "${iso_st}"
+        _p2p_unregister_impl "${iso_cfg}" "${iso_st}" 1 >/dev/null 2>&1
+        [[ ! -e "${iso_cfg}/p2p.env" ]]
+    )
 
     # Active ws-inet teardown must rebuild the ruleset with zero api_ips
     # arguments (flushing @api_ips) whether cached api_ips are populated or
@@ -244,36 +117,34 @@ test_init_sandbox
         printf '%s\n' "${tjson}" >"${case_st}/tunnels.json"
         : >"${case_log}"
 
-        env \
-            "GCM_SYNC_STATE_DIR=${case_sync_st}" \
-            "GCM_SYNC_RUN_DIR=${case_sync_run}" \
-            "GCM_UNBOUND_CONF=${case_dir}/unbound.conf" \
-            "GCM_APPS_RUN_DIR=${case_dir}/apps" \
-            bash -euo pipefail -c '
-            source "$1/lib/p2p_lifecycle.sh"
-            log_file="$4"
+        (
+            export GCM_SYNC_STATE_DIR="${case_sync_st}"
+            export GCM_SYNC_RUN_DIR="${case_sync_run}"
+            export GCM_UNBOUND_CONF="${case_dir}/unbound.conf"
+            export GCM_APPS_RUN_DIR="${case_dir}/apps"
+            # shellcheck source=../lib/p2p_lifecycle.sh
+            source "${REPO_ROOT}/lib/p2p_lifecycle.sh"
             wg_link_exists() { [[ "$1" == "ws-inet" ]]; }
             run_ip() { return 0; }
             systemctl() { return 1; }
-            api_host_and_port() { printf "%s\n" "api.example.test|8443"; }
+            api_host_and_port() { printf '%s\n' 'api.example.test|8443'; }
             rules_install() {
-                printf "rules_install|%s|%s\n" "$1" "$2" >>"${log_file}"
+                printf 'rules_install|%s|%s\n' "$1" "$2" >>"${case_log}"
             }
             fw_apply_ruleset() {
-                local IFS="|"
-                printf "fw_apply_ruleset|%d|%s\n" "$#" "$*" >>"${log_file}"
+                local IFS='|'
+                printf 'fw_apply_ruleset|%d|%s\n' "$#" "$*" >>"${case_log}"
             }
             fw_sync_dns_guard() {
-                printf "fw_sync_dns_guard|%s\n" "$1" >>"${log_file}"
+                printf 'fw_sync_dns_guard|%s\n' "$1" >>"${case_log}"
             }
             dns_apply() {
-                printf "dns_apply|%s|%s|%s|%s\n" "$1" "$2" "$3" "$4" \
-                    >>"${log_file}"
+                printf 'dns_apply|%s|%s|%s|%s\n' "$1" "$2" "$3" "$4" \
+                    >>"${case_log}"
             }
-            _p2p_unregister_impl "$2" "$3" 1
-            [[ ! -e "$2/p2p.env" ]]
-        ' _ "${REPO_ROOT}" "${case_cfg}" "${case_st}" "${case_log}" \
-            >/dev/null 2>"${case_err}"
+            _p2p_unregister_impl "${case_cfg}" "${case_st}" 1
+            [[ ! -e "${case_cfg}/p2p.env" ]]
+        ) >/dev/null 2>"${case_err}"
 
         local actual_calls=""
         actual_calls="$(<"${case_log}")"

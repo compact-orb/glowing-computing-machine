@@ -207,34 +207,16 @@ printf '%s' "${SRV_P2P_KEY}" >"${TMP_DIR}/srv/p.key"
 printf '%s' "${SRV_SW_KEY}" >"${TMP_DIR}/srv/s.key"
 set_permissions 0600 "${TMP_DIR}"/srv/*.key
 
-nsenter --net="/run/netns/${NS_SRV}" -- bash -euo pipefail -c "
-    ip link add srv-inet type wireguard
-    wg set srv-inet listen-port 51820 private-key '${TMP_DIR}/srv/i.key' \
-        peer '${INET_PUB}' preshared-key '${PSK_PATH}' \
-        allowed-ips '${INET_IP}'
-    ip addr add 10.255.255.3/32 dev lo
-    ip addr add 100.64.0.1/32 dev srv-inet
-    ip link set srv-inet up
-    ip route add '${INET_IP}' dev srv-inet
-"
-nsenter --net="/run/netns/${NS_SRV_P2P}" -- bash -euo pipefail -c "
-    ip link add srv-p2p type wireguard
-    wg set srv-p2p listen-port 51820 private-key '${TMP_DIR}/srv/p.key' \
-        peer '${P2P_PUB}' preshared-key '${P2P_PSK_PATH}' \
-        allowed-ips '${P2P_TR_IP}'
-    ip addr add 100.64.0.2/32 dev srv-p2p
-    ip link set srv-p2p up
-    ip route add '${P2P_TR_IP}' dev srv-p2p
-"
-nsenter --net="/run/netns/${NS_SRV_SW}" -- bash -euo pipefail -c "
-    ip link add srv-sw type wireguard
-    wg set srv-sw listen-port 51820 private-key '${TMP_DIR}/srv/s.key' \
-        peer '${INET_PUB}' preshared-key '${PSK_PATH}' \
-        allowed-ips '${INET_IP}'
-    ip addr add 100.64.0.3/32 dev srv-sw
-    ip link set srv-sw up
-    ip route add '${INET_IP}' dev srv-sw
-"
+_e2e_helper="${REPO_ROOT}/tests/helpers/e2e_netns_actions.sh"
+nsenter --net="/run/netns/${NS_SRV}" -- bash "${_e2e_helper}" \
+    setup_wg_peer srv-inet "${TMP_DIR}/srv/i.key" "${INET_PUB}" \
+    "${PSK_PATH}" "${INET_IP}" 100.64.0.1/32 10.255.255.3/32
+nsenter --net="/run/netns/${NS_SRV_P2P}" -- bash "${_e2e_helper}" \
+    setup_wg_peer srv-p2p "${TMP_DIR}/srv/p.key" "${P2P_PUB}" \
+    "${P2P_PSK_PATH}" "${P2P_TR_IP}" 100.64.0.2/32
+nsenter --net="/run/netns/${NS_SRV_SW}" -- bash "${_e2e_helper}" \
+    setup_wg_peer srv-sw "${TMP_DIR}/srv/s.key" "${INET_PUB}" \
+    "${PSK_PATH}" "${INET_IP}" 100.64.0.3/32
 
 # Test WS_P2P_ENABLED=1 init, rules, nftables, DNS ordering, setconf/syncconf.
 PEER_K1="$(wg genkey | wg pubkey)"
@@ -258,35 +240,8 @@ grep -Fqx 'domain ws-inet ~. gcm.internal' "${TMP_DIR}/resolvectl.log"
 grep -Fqx 'default-route ws-inet yes' "${TMP_DIR}/resolvectl.log"
 
 # 1. Verify wg-p2p (0 -> 2 peers via setconf), ip rules, nft counters, doctor.
-nsenter --net="/run/netns/${NS_CLI}" -- bash -euo pipefail -c '
-    mapfile -t _peers < <(wg show wg-p2p peers)
-    ((${#_peers[@]} == 2))
-    mtu_line=$(ip link show dev wg-p2p)
-    [[ "${mtu_line}" =~ mtu[[:space:]]+([0-9]+) ]]
-    mtu_p2p="${BASH_REMATCH[1]}"
-    [[ "${mtu_p2p}" -eq 1290 ]]
-    r_dns=$(ip route get 10.255.255.3)
-    [[ "${r_dns}" == *"dev ws-inet"* ]]
-    r_ex=$(ip route get 172.31.50.1)
-    [[ "${r_ex}" == *"dev veth_cli1"* ]]
-    api_set=$(nft list set inet gcm api_ips)
-    [[ "${api_set}" != *"172.30.0.1"* ]]
-    st_j=$("'"${REPO_ROOT}"'/bin/gcm" --config-dir "'"${TMP_DIR}"'/cfg" \
-        --state-dir "'"${TMP_DIR}"'/st" status --json)
-    d_before=$(jq -r ".firewall.output_drop_packets" <<< "${st_j}")
-    timeout 1 bash -c "echo hi > /dev/udp/172.31.50.1/53" 2>/dev/null || true
-    st_j2=$("'"${REPO_ROOT}"'/bin/gcm" --config-dir "'"${TMP_DIR}"'/cfg" \
-        --state-dir "'"${TMP_DIR}"'/st" status --json)
-    d_after=$(jq -r ".firewall.output_drop_packets" <<< "${st_j2}")
-    (( d_after > d_before ))
-    jq --exit-status ".schema_version == 1 and .ws_inet.up == true and
-        .ws_p2p.up == true and .firewall.api_ips_count == 0" \
-        <<< "${st_j2}" > /dev/null
-    [[ "${st_j2}" != *"e2e-sess"* ]]
-    GCM_SKIP_RESOLVECTL=1 "'"${REPO_ROOT}"'/bin/gcm" \
-        --config-dir "'"${TMP_DIR}"'/cfg" \
-        --state-dir "'"${TMP_DIR}"'/st" doctor > /dev/null
-'
+nsenter --net="/run/netns/${NS_CLI}" -- bash "${_e2e_helper}" \
+    verify_init "${REPO_ROOT}" "${TMP_DIR}"
 
 # 2. Verify syncconf (2 -> 1) and setconf (1 -> 0) transitions.
 cat >"${TMP_DIR}/peers_1.json" <<JSON
@@ -315,14 +270,7 @@ mapfile -t _p0 < <(
 ((${#_p0[@]} == 0))
 
 # 3. Verify Wi-Fi to LTE gateway flip retains exclude routing automatically.
-nsenter --net="/run/netns/${NS_CLI}" -- bash -euo pipefail -c '
-    ping -c 1 -W 1 172.31.50.1 > /dev/null
-    ip route replace default via 172.30.2.1 dev veth_cli2
-    r_ex2=$(ip route get 172.31.50.1)
-    [[ "${r_ex2}" == *"via 172.30.2.1"* ]]
-    ping -c 1 -W 1 172.31.50.1 > /dev/null
-    ip route replace default via 172.30.0.1 dev veth_cli1
-'
+nsenter --net="/run/netns/${NS_CLI}" -- bash "${_e2e_helper}" verify_gw_flip
 
 # 4. Verify switch --location (--inet-only) preserves ws-p2p / wg-p2p!
 IFS=: read -r wsp2p_ifindex_before _ < <(

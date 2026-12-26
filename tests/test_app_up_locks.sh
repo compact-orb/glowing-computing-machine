@@ -26,136 +26,136 @@ export WS_API_BASE="http://127.0.0.1:${WS_PORT_NUM}"
 export WS_RETRY_SLEEP_SEC=0
 
 # Helper harness for running app_up/_app_restart_one/app_logout unprivileged.
-_run_mocked_app_up() {
-    local cfg_d="$1" st_d="$2" run_d="$3" lock_f="$4" app_name="$5"
+_run_mocked_app_up_body() {
+    local cfg_d="$1" st_d="$2" run_d="$3" lock_f="$4" app_n="$5"
     local hs_sleep="$6" hs_log="$7" hs_entered="$8" cleanup_log="$9"
     local action="${10:-up}"
-    local -a _exec=()
-    [[ "${BASHPID}" != "$$" ]] && _exec=(exec)
-    "${_exec[@]}" bash -c '
-        set -euo pipefail
-        IFS=$'\''\n\t'\''
-        repo="$1" cfg_d="$2" st_d="$3" run_d="$4" lock_f="$5" app_n="$6"
-        hs_sleep="$7" hs_log="$8" hs_entered="$9" cleanup_log="${10}"
-        action="${11}"
-        netns_root="${run_d}/fake_netns"
-        etc_netns="${run_d}/fake_etc_netns"
+    local netns_root="${run_d}/fake_netns"
+    local etc_netns="${run_d}/fake_etc_netns"
 
-        export GCM_CONFIG_DIR="${cfg_d}"
-        export GCM_STATE_DIR="${st_d}"
-        export GCM_APPS_RUN_DIR="${run_d}"
-        export GCM_APPS_LOCK="${lock_f}"
-        export GCM_RECONCILE_LOCK="${run_d}/reconcile.lock"
-        export GCM_NETNS_RUN_DIR="${netns_root}"
-        export GCM_NETNS_ETC_DIR="${etc_netns}"
-        export GCM_DRY_RUN=0
+    export GCM_CONFIG_DIR="${cfg_d}"
+    export GCM_STATE_DIR="${st_d}"
+    export GCM_APPS_RUN_DIR="${run_d}"
+    export GCM_APPS_LOCK="${lock_f}"
+    export GCM_RECONCILE_LOCK="${run_d}/reconcile.lock"
+    export GCM_NETNS_RUN_DIR="${netns_root}"
+    export GCM_NETNS_ETC_DIR="${etc_netns}"
+    export GCM_DRY_RUN=0
 
-        source "${repo}/lib/common.sh"
-        source "${repo}/lib/config.sh"
-        source "${repo}/lib/windscribe_api.sh"
-        source "${repo}/lib/netns_wg.sh"
-        source "${repo}/lib/apps_pf.sh"
-        gcm_init_traps
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/windscribe_api.sh
+    source "${REPO_ROOT}/lib/windscribe_api.sh"
+    # shellcheck source=../lib/netns_wg.sh
+    source "${REPO_ROOT}/lib/netns_wg.sh"
+    # shellcheck source=../lib/apps_pf.sh
+    source "${REPO_ROOT}/lib/apps_pf.sh"
+    gcm_init_traps
 
-        require_root() { return 0; }
-        require_commands() { return 0; }
-        _orig_create_directory() {
-            local d
-            for d in "$@"; do
-                d="${d/#\/run\/netns/${netns_root}}"
-                d="${d/#\/etc\/netns/${etc_netns}}"
-                [[ -d "${d}" ]] || mkdir --parents -- "${d}"
-            done
-        }
-        create_directory() { _orig_create_directory "$@"; }
-        _orig_wfa="$(declare -f write_file_atomic)"
-        eval "_real_${_orig_wfa}"
-        write_file_atomic() {
-            local dest="$1"
-            shift
-            dest="${dest/#\/etc\/netns/${etc_netns}}"
-            _real_write_file_atomic "${dest}" "$@"
-        }
-        force_remove() {
-            local p
-            for p in "$@"; do
-                p="${p/#\/run\/netns/${netns_root}}"
-                p="${p/#\/etc\/netns/${etc_netns}}"
-                rm --force --recursive -- "${p}"
-            done
-        }
-        ip() {
-            local IFS=" "
-            if [[ "$1" == "netns" && "$2" == "add" ]]; then
-                mkdir --parents -- "${netns_root}"
-                : >"${netns_root}/$3"
-            elif [[ "$1" == "netns" && "$2" == "del" ]]; then
-                rm --force -- "${netns_root}/$3"
-                if [[ -n "${cleanup_log}" ]]; then
-                    printf "ip %s\n" "$*" >>"${cleanup_log}"
-                fi
-            elif [[ -n "${cleanup_log}" && "$1" == "link" &&
-                "$2" == "del" ]]; then
-                printf "ip %s\n" "$*" >>"${cleanup_log}"
+    require_root() { return 0; }
+    require_commands() { return 0; }
+    _orig_create_directory() {
+        local d
+        for d in "$@"; do
+            d="${d/#\/run\/netns/${netns_root}}"
+            d="${d/#\/etc\/netns/${etc_netns}}"
+            [[ -d "${d}" ]] || mkdir --parents -- "${d}"
+        done
+    }
+    create_directory() { _orig_create_directory "$@"; }
+    _orig_wfa="$(declare -f write_file_atomic)"
+    eval "_real_${_orig_wfa}"
+    write_file_atomic() {
+        local dest="$1"
+        shift
+        dest="${dest/#\/etc\/netns/${etc_netns}}"
+        _real_write_file_atomic "${dest}" "$@"
+    }
+    force_remove() {
+        local p
+        for p in "$@"; do
+            p="${p/#\/run\/netns/${netns_root}}"
+            p="${p/#\/etc\/netns/${etc_netns}}"
+            rm --force --recursive -- "${p}"
+        done
+    }
+    ip() {
+        local IFS=" "
+        if [[ "$1" == "netns" && "$2" == "add" ]]; then
+            mkdir --parents -- "${netns_root}"
+            : >"${netns_root}/$3"
+        elif [[ "$1" == "netns" && "$2" == "del" ]]; then
+            rm --force -- "${netns_root}/$3"
+            if [[ -n "${cleanup_log}" ]]; then
+                printf 'ip %s\n' "$*" >>"${cleanup_log}"
             fi
-            return 0
-        }
-        nsenter() {
-            if [[ "${action}" == "logout" && "${1:-}" == --net=* ]]; then
-                [[ -e "${1#--net=}" ]]
-                return $?
+        elif [[ -n "${cleanup_log}" && "$1" == "link" &&
+            "$2" == "del" ]]; then
+            printf 'ip %s\n' "$*" >>"${cleanup_log}"
+        fi
+        return 0
+    }
+    nsenter() {
+        if [[ "${action}" == "logout" && "${1:-}" == --net=* ]]; then
+            [[ -e "${1#--net=}" ]]
+            return $?
+        fi
+        return 1
+    }
+    sysctl() { return 0; }
+    nft() { return 0; }
+    ns_ip() { return 0; }
+    apply_outer_wg_link() { return 0; }
+    app_apply_ns_nft() { return 0; }
+    app_sync_root_nft() { return 0; }
+    ws_logout_revoke_remote() { return 0; }
+    wg_compute_outer_mtu() { printf '1420\n'; }
+    wg_wait_handshake() {
+        local ns="$3"
+        local t_start t_end
+        t_start="$(
+            python3 -c "import time; print(int(time.monotonic()*1000))"
+        )"
+        if [[ "${hs_sleep}" == "block" ]]; then
+            local fifo="${run_d}/${app_n}.hs.fifo"
+            rm --force -- "${fifo}"
+            mkfifo "${fifo}"
+            if [[ -n "${hs_entered}" ]]; then
+                printf '%s\n' "${ns}" >"${hs_entered}"
             fi
-            return 1
-        }
-        sysctl() { return 0; }
-        nft() { return 0; }
-        ns_ip() { return 0; }
-        apply_outer_wg_link() { return 0; }
-        app_apply_ns_nft() { return 0; }
-        app_sync_root_nft() { return 0; }
-        ws_logout_revoke_remote() { return 0; }
-        wg_compute_outer_mtu() { printf "1420\n"; }
-        wg_wait_handshake() {
-            local ns="$3"
-            local t_start t_end
-            t_start="$(
-                python3 -c "import time; print(int(time.monotonic()*1000))"
-            )"
-            if [[ "${hs_sleep}" == "block" ]]; then
-                local fifo="${run_d}/${app_n}.hs.fifo"
-                rm --force -- "${fifo}"
-                mkfifo "${fifo}"
-                if [[ -n "${hs_entered}" ]]; then
-                    printf "%s\n" "${ns}" >"${hs_entered}"
-                fi
-                read -r -t 30 <>"${fifo}" || true
-            else
-                if [[ -n "${hs_entered}" ]]; then
-                    printf "%s\n" "${ns}" >"${hs_entered}"
-                fi
-                sleep "${hs_sleep}" &
-                wait "$!"
+            read -r -t 30 <>"${fifo}" || true
+        else
+            if [[ -n "${hs_entered}" ]]; then
+                printf '%s\n' "${ns}" >"${hs_entered}"
             fi
-            t_end="$(
-                python3 -c "import time; print(int(time.monotonic()*1000))"
-            )"
-            if [[ -n "${hs_log}" ]]; then
-                printf "%s %s %s\n" "${ns}" "${t_start}" "${t_end}" \
-                    >>"${hs_log}"
-            fi
-            return 0
-        }
+            sleep "${hs_sleep}" &
+            wait "$!"
+        fi
+        t_end="$(
+            python3 -c "import time; print(int(time.monotonic()*1000))"
+        )"
+        if [[ -n "${hs_log}" ]]; then
+            printf '%s %s %s\n' "${ns}" "${t_start}" "${t_end}" \
+                >>"${hs_log}"
+        fi
+        return 0
+    }
 
-        case "${action}" in
-        up) app_up "${app_n}" ;;
-        up_restart) app_up "${app_n}" 1 ;;
-        restart) _app_restart_one "${app_n}" ;;
-        logout) app_logout "${app_n}" ;;
-        *) die "Unknown test action: ${action}" ;;
-        esac
-    ' _ "${REPO_ROOT}" "${cfg_d}" "${st_d}" "${run_d}" "${lock_f}" \
-        "${app_name}" "${hs_sleep}" "${hs_log}" "${hs_entered}" \
-        "${cleanup_log}" "${action}"
+    case "${action}" in
+    up) app_up "${app_n}" ;;
+    up_restart) app_up "${app_n}" 1 ;;
+    restart) _app_restart_one "${app_n}" ;;
+    logout) app_logout "${app_n}" ;;
+    *) die "Unknown test action: ${action}" ;;
+    esac
+}
+
+_run_mocked_app_up() {
+    if [[ "${BASHPID}" == "$$" ]]; then
+        (_run_mocked_app_up_body "$@")
+    else
+        _run_mocked_app_up_body "$@"
+    fi
 }
 
 # 1. Two concurrent app_up invocations overlap wg_wait_handshake waits.
@@ -333,20 +333,19 @@ create_directory "${rd_lc_cfg}/apps.d/demo" "${rd_lc_st}" "${rd_lc_run}/apps"
 _setup_app_env "${rd_lc_cfg}" "demo" 1 "8081"
 : >"${rd_lc_log}"
 
-env -u GCM_APPS_LOCK -u GCM_RECONCILE_LOCK -u GCM_APPS_RUN_DIR \
-    bash -c '
-    set -euo pipefail
-    IFS=$'\''\n\t'\''
-    repo="$1" cfg_d="$2" st_d="$3" run_d="$4" log_f="$5"
-    export GCM_CONFIG_DIR="${cfg_d}" GCM_STATE_DIR="${st_d}"
-    export GCM_RUN_DIR="${run_d}" GCM_DRY_RUN=0
-    export GCM_NETNS_RUN_DIR="${run_d}/netns"
-    export GCM_NETNS_ETC_DIR="${run_d}/etc_netns"
+(
+    unset GCM_APPS_LOCK GCM_RECONCILE_LOCK GCM_APPS_RUN_DIR
+    export GCM_CONFIG_DIR="${rd_lc_cfg}" GCM_STATE_DIR="${rd_lc_st}"
+    export GCM_RUN_DIR="${rd_lc_run}" GCM_DRY_RUN=0
+    export GCM_NETNS_RUN_DIR="${rd_lc_run}/netns"
+    export GCM_NETNS_ETC_DIR="${rd_lc_run}/etc_netns"
 
-    source "${repo}/lib/common.sh"
-    source "${repo}/lib/config.sh"
-    source "${repo}/lib/ws_auth.sh"
-    source "${repo}/lib/apps_pf.sh"
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/ws_auth.sh
+    source "${REPO_ROOT}/lib/ws_auth.sh"
+    # shellcheck source=../lib/apps_pf.sh
+    source "${REPO_ROOT}/lib/apps_pf.sh"
     gcm_init_traps
 
     require_root() { return 0; }
@@ -367,7 +366,7 @@ env -u GCM_APPS_LOCK -u GCM_RECONCILE_LOCK -u GCM_APPS_RUN_DIR \
             "${_p}" != "${GCM_STATE_DIR}/"* ]]; then
             die "unexpected lock path outside GCM_RUN_DIR: ${_p}"
         fi
-        printf "%s\n" "${_p}" >>"${log_f}"
+        printf '%s\n' "${_p}" >>"${rd_lc_log}"
         _real_with_flock "$@"
     }
 
@@ -375,15 +374,15 @@ env -u GCM_APPS_LOCK -u GCM_RECONCILE_LOCK -u GCM_APPS_RUN_DIR \
     ws_login_interactive() {
         shift 4
         local IFS="|"
-        printf "login:%s\n" "$*" >>"${log_f}"
+        printf 'login:%s\n' "$*" >>"${rd_lc_log}"
     }
     ws_logout_session() {
         shift 2
         local IFS="|"
-        printf "logout:%s\n" "$*" >>"${log_f}"
+        printf 'logout:%s\n' "$*" >>"${rd_lc_log}"
     }
-    ws_cmd_login "u" "d" "${cfg_d}" "${st_d}" "${st_d}" "none"
-    ws_cmd_logout "u" "d" "${cfg_d}" "${st_d}"
+    ws_cmd_login "u" "d" "${rd_lc_cfg}" "${rd_lc_st}" "${rd_lc_st}" "none"
+    ws_cmd_logout "u" "d" "${rd_lc_cfg}" "${rd_lc_st}"
 
     # 3) app_login
     app_login demo
@@ -393,8 +392,8 @@ env -u GCM_APPS_LOCK -u GCM_RECONCILE_LOCK -u GCM_APPS_RUN_DIR \
 
     # 5) gcm_cmd_app down -> app_down -> _app_teardown_ns re-entrancy +
     #    <name>.pending cleanup.
-    printf "{\"name\":\"demo\"}\n" >"${GCM_APPS_RUN_DIR}/demo.json"
-    printf "{\"name\":\"demo\"}\n" >"${GCM_APPS_RUN_DIR}/demo.pending"
+    printf '{"name":"demo"}\n' >"${GCM_APPS_RUN_DIR}/demo.json"
+    printf '{"name":"demo"}\n' >"${GCM_APPS_RUN_DIR}/demo.pending"
     gcm_cmd_app down demo
     [[ ! -e "${GCM_APPS_RUN_DIR}/demo.pending" ]] ||
         die "gcm_cmd_app down left demo.pending behind"
@@ -402,8 +401,9 @@ env -u GCM_APPS_LOCK -u GCM_RECONCILE_LOCK -u GCM_APPS_RUN_DIR \
         die "gcm_cmd_app down left demo.json behind"
 
     # 6) _app_up_cleanup
-    printf "{\"name\":\"demo\"}\n" >"${GCM_APPS_RUN_DIR}/demo.pending"
-    _GCM_APP_UP_CTX=([cfg_dir]="${cfg_d}" [committed]=0 [name]="demo"
+    printf '{"name":"demo"}\n' >"${GCM_APPS_RUN_DIR}/demo.pending"
+    # shellcheck disable=SC2034
+    _GCM_APP_UP_CTX=([cfg_dir]="${rd_lc_cfg}" [committed]=0 [name]="demo"
         [ns]="ns_app_demo" [pending]="${GCM_APPS_RUN_DIR}/demo.pending"
         [restart]=0 [slot]="1")
     _app_up_cleanup
@@ -414,6 +414,7 @@ env -u GCM_APPS_LOCK -u GCM_RECONCILE_LOCK -u GCM_APPS_RUN_DIR \
     ws_provision_fetch_tunnel() { return 0; }
     ws_provision_parse_tunnel() {
         local -n _p="$1"
+        # shellcheck disable=SC2034
         _p=([dns]="10.255.255.1" [ep_ip]="198.51.100.1" [ep_port]="443"
             [ip_v4]="100.64.0.2/32" [outer_mtu]="1420" [peer_key]="pk"
             [psk]="psk")
@@ -422,8 +423,7 @@ env -u GCM_APPS_LOCK -u GCM_RECONCILE_LOCK -u GCM_APPS_RUN_DIR \
     app_up demo
     [[ -r "${GCM_APPS_RUN_DIR}/demo.json" ]]
     [[ ! -e "${GCM_APPS_RUN_DIR}/demo.pending" ]]
-' _ "${REPO_ROOT}" "${rd_lc_cfg}" "${rd_lc_st}" "${rd_lc_run}" "${rd_lc_log}" \
-    >/dev/null 2>&1
+) >/dev/null 2>&1
 
 grep -q "^login:${rd_lc_run}/reconcile.lock|${rd_lc_st}/state.lock$" \
     "${rd_lc_log}" ||

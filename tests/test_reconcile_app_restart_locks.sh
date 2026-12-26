@@ -26,133 +26,129 @@ export WS_API_BASE="http://127.0.0.1:${WS_PORT_NUM}"
 export WS_RETRY_SLEEP_SEC=0
 
 # Helper harness for running gcm_cmd_reconcile --delta with mocked netns/wg/nft.
-_run_mocked_delta_reconcile() {
+_run_mocked_delta_reconcile_body() {
     local cfg_d="$1" st_d="$2" run_d="$3" rec_l="$4" app_l="$5"
     local mode="$6" hs_sleep="$7" entered_f="$8" count_log="$9"
     local conc="${10:-4}" timing_f="${11:-}"
-    local -a _exec=()
-    [[ "${BASHPID}" != "$$" ]] && _exec=(exec)
-    "${_exec[@]}" bash -c '
-        set -euo pipefail
-        IFS=$'\''\n\t'\''
-        repo="$1" cfg_d="$2" st_d="$3" run_d="$4" rec_l="$5" app_l="$6"
-        mode="$7" hs_sleep="$8" entered_f="$9" count_log="${10}"
-        conc="${11}" timing_f="${12}"
-        netns_root="${run_d}/fake_netns"
-        etc_netns="${run_d}/fake_etc_netns"
+    local netns_root="${run_d}/fake_netns"
+    local etc_netns="${run_d}/fake_etc_netns"
 
-        export GCM_CONFIG_DIR="${cfg_d}"
-        export GCM_STATE_DIR="${st_d}"
-        export GCM_RUN_DIR="${run_d}"
-        export GCM_APPS_RUN_DIR="${run_d}"
-        export GCM_RECONCILE_LOCK="${rec_l}"
-        export GCM_APPS_LOCK="${app_l}"
-        export GCM_APP_RESTART_CONCURRENCY="${conc}"
-        export GCM_DRY_RUN=0
+    export GCM_CONFIG_DIR="${cfg_d}"
+    export GCM_STATE_DIR="${st_d}"
+    export GCM_RUN_DIR="${run_d}"
+    export GCM_APPS_RUN_DIR="${run_d}"
+    export GCM_RECONCILE_LOCK="${rec_l}"
+    export GCM_APPS_LOCK="${app_l}"
+    export GCM_APP_RESTART_CONCURRENCY="${conc}"
+    export GCM_DRY_RUN=0
 
-        source "${repo}/lib/common.sh"
-        source "${repo}/lib/config.sh"
-        source "${repo}/lib/windscribe_api.sh"
-        source "${repo}/lib/netns_wg.sh"
-        gcm_init_traps
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/windscribe_api.sh
+    source "${REPO_ROOT}/lib/windscribe_api.sh"
+    # shellcheck source=../lib/netns_wg.sh
+    source "${REPO_ROOT}/lib/netns_wg.sh"
+    gcm_init_traps
 
-        require_root() { return 0; }
-        require_commands() { return 0; }
-        _orig_create_directory() {
-            local d
-            for d in "$@"; do
-                d="${d/#\/run\/netns/${netns_root}}"
-                d="${d/#\/etc\/netns/${etc_netns}}"
-                [[ -d "${d}" ]] || mkdir --parents -- "${d}"
-            done
-        }
-        create_directory() { _orig_create_directory "$@"; }
-        _orig_wfa="$(declare -f write_file_atomic)"
-        eval "_real_${_orig_wfa}"
-        write_file_atomic() {
-            local dest="$1"
-            shift
-            dest="${dest/#\/etc\/netns/${etc_netns}}"
-            _real_write_file_atomic "${dest}" "$@"
-        }
-        force_remove() {
-            local p
-            for p in "$@"; do
-                p="${p/#\/run\/netns/${netns_root}}"
-                p="${p/#\/etc\/netns/${etc_netns}}"
-                rm --force --recursive -- "${p}"
-            done
-        }
-        ip() { return 0; }
-        nsenter() { return 1; }
-        sysctl() { return 0; }
-        nft() { return 0; }
-        ns_ip() { return 0; }
-        apply_outer_wg_link() { return 0; }
-        app_apply_ns_nft() { return 0; }
-        app_sync_root_nft() { return 0; }
-        fw_sync_dns_guard() { return 0; }
-        dns_apply() { return 0; }
-        find_peers_json() { return 0; }
-        wg_compute_outer_mtu() { printf "1420\n"; }
-        wg_link_exists() {
-            [[ "$1" == "ws-inet" ]] && return 0
-            return 1
-        }
-        wg_link_kind() {
-            if [[ "$1" == "ws-inet" ]]; then
-                printf "wireguard\n"
-            elif [[ "$1" == "ws-pf" ]]; then
-                printf "wireguard\n"
-            fi
-        }
-        wg_has_stale_handshake() {
-            local iface="$2"
-            if [[ "${iface}" == "ws-pf" ]]; then
-                return 0
-            fi
-            return 1
-        }
-        if [[ "${mode}" == "real_app_up" ]]; then
-            wg_wait_handshake() {
-                local ns="$3"
-                if [[ -n "${entered_f}" ]]; then
-                    printf "%s\n" "${ns}" >>"${entered_f}"
-                fi
-                sleep "${hs_sleep}" &
-                wait "$!"
-                return 0
-            }
-        elif [[ "${mode}" == "fast_mock" ]]; then
-            app_up() {
-                local app_n="$1"
-                if [[ -n "${entered_f}" ]]; then
-                    printf "%s\n" "${app_n}" >>"${entered_f}"
-                fi
-                if [[ -n "${count_log}" ]]; then
-                    printf "%s\n" "${app_n}" >>"${count_log}"
-                fi
-                sleep "${hs_sleep}" &
-                wait "$!"
-                if [[ "${app_n}" == fail* ]]; then
-                    return 1
-                fi
-                return 0
-            }
+    _mock_root_and_commands
+    _orig_create_directory() {
+        local d
+        for d in "$@"; do
+            d="${d/#\/run\/netns/${netns_root}}"
+            d="${d/#\/etc\/netns/${etc_netns}}"
+            [[ -d "${d}" ]] || mkdir --parents -- "${d}"
+        done
+    }
+    create_directory() { _orig_create_directory "$@"; }
+    _orig_wfa="$(declare -f write_file_atomic)"
+    eval "_real_${_orig_wfa}"
+    write_file_atomic() {
+        local dest="$1"
+        shift
+        dest="${dest/#\/etc\/netns/${etc_netns}}"
+        _real_write_file_atomic "${dest}" "$@"
+    }
+    force_remove() {
+        local p
+        for p in "$@"; do
+            p="${p/#\/run\/netns/${netns_root}}"
+            p="${p/#\/etc\/netns/${etc_netns}}"
+            rm --force --recursive -- "${p}"
+        done
+    }
+    ip() { return 0; }
+    nsenter() { return 1; }
+    sysctl() { return 0; }
+    nft() { return 0; }
+    ns_ip() { return 0; }
+    apply_outer_wg_link() { return 0; }
+    app_apply_ns_nft() { return 0; }
+    app_sync_root_nft() { return 0; }
+    fw_sync_dns_guard() { return 0; }
+    dns_apply() { return 0; }
+    find_peers_json() { return 0; }
+    wg_compute_outer_mtu() { printf '1420\n'; }
+    _mock_wg_link_only "ws-inet"
+    wg_link_kind() {
+        if [[ "$1" == "ws-inet" ]]; then
+            printf 'wireguard\n'
+        elif [[ "$1" == "ws-pf" ]]; then
+            printf 'wireguard\n'
         fi
+    }
+    wg_has_stale_handshake() {
+        local iface="$2"
+        if [[ "${iface}" == "ws-pf" ]]; then
+            return 0
+        fi
+        return 1
+    }
+    if [[ "${mode}" == "real_app_up" ]]; then
+        wg_wait_handshake() {
+            local ns="$3"
+            if [[ -n "${entered_f}" ]]; then
+                printf '%s\n' "${ns}" >>"${entered_f}"
+            fi
+            sleep "${hs_sleep}" &
+            wait "$!"
+            return 0
+        }
+    elif [[ "${mode}" == "fast_mock" ]]; then
+        app_up() {
+            local app_n="$1"
+            if [[ -n "${entered_f}" ]]; then
+                printf '%s\n' "${app_n}" >>"${entered_f}"
+            fi
+            if [[ -n "${count_log}" ]]; then
+                printf '%s\n' "${app_n}" >>"${count_log}"
+            fi
+            sleep "${hs_sleep}" &
+            wait "$!"
+            if [[ "${app_n}" == fail* ]]; then
+                return 1
+            fi
+            return 0
+        }
+    fi
 
-        t0_s="${EPOCHREALTIME}"
-        gcm_cmd_reconcile --delta
-        t1_s="${EPOCHREALTIME}"
-        if [[ -n "${timing_f}" ]]; then
-            python3 - "${t0_s}" "${t1_s}" >"${timing_f}" <<'"'"'PY'"'"'
+    local t0_s="" t1_s=""
+    t0_s="${EPOCHREALTIME}"
+    gcm_cmd_reconcile --delta
+    t1_s="${EPOCHREALTIME}"
+    if [[ -n "${timing_f}" ]]; then
+        python3 - "${t0_s}" "${t1_s}" >"${timing_f}" <<'PY'
 import sys
 print(int((float(sys.argv[2]) - float(sys.argv[1])) * 1000))
 PY
-        fi
-    ' _ "${REPO_ROOT}" "${cfg_d}" "${st_d}" "${run_d}" "${rec_l}" "${app_l}" \
-        "${mode}" "${hs_sleep}" "${entered_f}" "${count_log}" "${conc}" \
-        "${timing_f}"
+    fi
+}
+
+_run_mocked_delta_reconcile() {
+    if [[ "${BASHPID}" == "$$" ]]; then
+        (_run_mocked_delta_reconcile_body "$@")
+    else
+        _run_mocked_delta_reconcile_body "$@"
+    fi
 }
 
 # 6. gcm reconcile --delta keeps GCM_RECONCILE_LOCK and GCM_APPS_LOCK free
