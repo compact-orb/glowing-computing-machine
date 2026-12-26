@@ -403,9 +403,9 @@ _setup_app_env "${rd_lc_cfg}" "demo" 1 "8081"
     # 6) _app_up_cleanup
     printf '{"name":"demo"}\n' >"${GCM_APPS_RUN_DIR}/demo.pending"
     # shellcheck disable=SC2034
-    _GCM_APP_UP_CTX=([cfg_dir]="${rd_lc_cfg}" [committed]=0 [name]="demo"
-        [ns]="ns_app_demo" [pending]="${GCM_APPS_RUN_DIR}/demo.pending"
-        [restart]=0 [slot]="1")
+    _GCM_APP_UP_CTX=(["cfg_dir"]="${rd_lc_cfg}" ["committed"]=0 ["name"]="demo"
+        ["ns"]="ns_app_demo" ["pending"]="${GCM_APPS_RUN_DIR}/demo.pending"
+        ["restart"]=0 ["slot"]="1")
     _app_up_cleanup
     [[ ! -e "${GCM_APPS_RUN_DIR}/demo.pending" ]] ||
         die "_app_up_cleanup left demo.pending behind"
@@ -415,9 +415,9 @@ _setup_app_env "${rd_lc_cfg}" "demo" 1 "8081"
     ws_provision_parse_tunnel() {
         local -n _p="$1"
         # shellcheck disable=SC2034
-        _p=([dns]="10.255.255.1" [ep_ip]="198.51.100.1" [ep_port]="443"
-            [ip_v4]="100.64.0.2/32" [outer_mtu]="1420" [peer_key]="pk"
-            [psk]="psk")
+        _p=(["dns"]="10.255.255.1" ["ep_ip"]="198.51.100.1" ["ep_port"]="443"
+            ["ip_v4"]="100.64.0.2/32" ["outer_mtu"]="1420" ["peer_key"]="pk"
+            ["psk"]="psk")
     }
     _app_up_configure_net() { return 0; }
     app_up demo

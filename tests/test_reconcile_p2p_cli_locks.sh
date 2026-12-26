@@ -559,7 +559,7 @@ _setup_p2p_delta_env "${rd_cfg}" "${rd_st}" "${rd_run}"
     _p2p_rotate_port_local() {
         local -n _out="$3"
         # shellcheck disable=SC2034
-        _out=([new_port]="51821" [old_port]="51820" [p2p_up]="0")
+        _out=(["new_port"]="51821" ["old_port"]="51820" ["p2p_up"]="0")
     }
     _p2p_cmd_rotate_port
 
