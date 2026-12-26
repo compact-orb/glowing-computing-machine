@@ -33,108 +33,114 @@ _write_active_app_json "${ad_apps}" "app1" 21 "9151"
 : >"${ad_nft_state}"
 printf 'stale-fp\n' >"${ad_run}/fp_apps_nft"
 
-_run_app_down_race() {
+_run_app_down_race_body() {
     local cfg_d="$1" st_d="$2" run_d="$3" apps_d="$4" app_l="$5"
     local nft_f="$6" hold_s="$7" ent_f="$8"
-    bash -c '
-        set -euo pipefail
-        IFS=$'\''\n\t'\''
-        repo="$1"
-        export GCM_CONFIG_DIR="$2" GCM_STATE_DIR="$3" GCM_RUN_DIR="$4"
-        export GCM_APPS_RUN_DIR="$5" GCM_APPS_LOCK="$6" GCM_DRY_RUN=0
-        nft_f="$7" hold_s="$8" ent_f="$9"
-        source "${repo}/lib/common.sh"
-        source "${repo}/lib/config.sh"
-        source "${repo}/lib/netns_wg.sh"
-        require_root() { return 0; }
-        require_commands() { return 0; }
-        _app_teardown_ns() {
-            if [[ -n "${ent_f}" ]]; then
-                printf "down_locked\n" >"${ent_f}"
-            fi
-            if [[ "${hold_s}" != "0" ]]; then
-                sleep "${hold_s}" &
-                wait "$!"
-            fi
-            force_remove "${GCM_APPS_RUN_DIR}/$1.json"
-        }
-        run_nft() {
-            if [[ "$1" == "list" ]]; then
-                [[ -e "${nft_f}" ]]
-                return $?
-            elif [[ "$1" == "delete" ]]; then
-                rm --force -- "${nft_f}"
-                return 0
-            fi
-            cat >/dev/null
-            : >"${nft_f}"
-        }
-        gcm_cmd_app down app1
-    ' _ "${REPO_ROOT}" "${cfg_d}" "${st_d}" "${run_d}" "${apps_d}" "${app_l}" \
-        "${nft_f}" "${hold_s}" "${ent_f}"
+    export GCM_CONFIG_DIR="${cfg_d}" GCM_STATE_DIR="${st_d}"
+    export GCM_RUN_DIR="${run_d}" GCM_APPS_RUN_DIR="${apps_d}"
+    export GCM_APPS_LOCK="${app_l}" GCM_DRY_RUN=0
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/netns_wg.sh
+    source "${REPO_ROOT}/lib/netns_wg.sh"
+    gcm_init_traps
+    _mock_root_and_commands
+    _app_teardown_ns() {
+        if [[ -n "${ent_f}" ]]; then
+            printf 'down_locked\n' >"${ent_f}"
+        fi
+        if [[ "${hold_s}" != "0" ]]; then
+            sleep "${hold_s}" &
+            wait "$!"
+        fi
+        force_remove "${GCM_APPS_RUN_DIR}/$1.json"
+    }
+    run_nft() {
+        if [[ "$1" == "list" ]]; then
+            [[ -e "${nft_f}" ]]
+            return $?
+        elif [[ "$1" == "delete" ]]; then
+            rm --force -- "${nft_f}"
+            return 0
+        fi
+        cat >/dev/null
+        : >"${nft_f}"
+    }
+    gcm_cmd_app down app1
+}
+
+_run_app_down_race() {
+    if [[ "${BASHPID}" == "$$" ]]; then
+        (_run_app_down_race_body "$@")
+    else
+        _run_app_down_race_body "$@"
+    fi
+}
+
+_run_delta_real_apps_body() {
+    local cfg_d="$1" st_d="$2" run_d="$3" apps_d="$4" rec_l="$5" app_l="$6"
+    local nft_f="$7" nft_log="$8" hold_s="${9:-0}" ent_f="${10:-}"
+    export GCM_CONFIG_DIR="${cfg_d}" GCM_STATE_DIR="${st_d}"
+    export GCM_RUN_DIR="${run_d}" GCM_APPS_RUN_DIR="${apps_d}"
+    export GCM_RECONCILE_LOCK="${rec_l}" GCM_APPS_LOCK="${app_l}"
+    export GCM_DRY_RUN=0
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/netns_wg.sh
+    source "${REPO_ROOT}/lib/netns_wg.sh"
+    gcm_init_traps
+    _mock_root_and_commands
+    find_peers_json() { return 0; }
+    _mock_wg_link_only "ws-inet"
+    wg_link_kind() { printf 'wireguard\n'; }
+    wg_has_stale_handshake() { return 1; }
+    wg_compute_outer_mtu() {
+        if [[ -n "${4:-}" ]]; then
+            printf -v "$4" '%s' "1420"
+        else
+            printf '1420\n'
+        fi
+    }
+    wg_host_links_snapshot() { :; }
+    wg_host_links_clear() { :; }
+    wg_link_kind_mtu() {
+        printf -v "$3" '%s' "wireguard"
+        printf -v "$4" '%s' "1420"
+    }
+    fw_sync_dns_guard() { return 0; }
+    dns_apply() { return 0; }
+    run_ip() { return 0; }
+    ns_ip() { return 0; }
+    run_nft() {
+        if [[ -n "${nft_log}" ]]; then
+            printf '%s\n' "$1" >>"${nft_log}"
+        fi
+        if [[ -n "${ent_f}" && "$1" == "-f" ]]; then
+            printf 'delta_nft\n' >"${ent_f}"
+        fi
+        if [[ "${hold_s}" != "0" && "$1" == "-f" ]]; then
+            sleep "${hold_s}" &
+            wait "$!"
+        fi
+        if [[ "$1" == "list" ]]; then
+            [[ -e "${nft_f}" ]]
+            return $?
+        elif [[ "$1" == "delete" ]]; then
+            rm --force -- "${nft_f}"
+            return 0
+        fi
+        cat >/dev/null
+        : >"${nft_f}"
+    }
+    gcm_cmd_reconcile --delta
 }
 
 _run_delta_real_apps() {
-    local cfg_d="$1" st_d="$2" run_d="$3" apps_d="$4" rec_l="$5" app_l="$6"
-    local nft_f="$7" nft_log="$8" hold_s="${9:-0}" ent_f="${10:-}"
-    bash -c '
-        set -euo pipefail
-        IFS=$'\''\n\t'\''
-        repo="$1"
-        export GCM_CONFIG_DIR="$2" GCM_STATE_DIR="$3" GCM_RUN_DIR="$4"
-        export GCM_APPS_RUN_DIR="$5" GCM_RECONCILE_LOCK="$6"
-        export GCM_APPS_LOCK="$7" GCM_DRY_RUN=0
-        nft_f="$8" nft_log="$9" hold_s="${10}" ent_f="${11}"
-        source "${repo}/lib/common.sh"
-        source "${repo}/lib/config.sh"
-        source "${repo}/lib/netns_wg.sh"
-        require_root() { return 0; }
-        require_commands() { return 0; }
-        find_peers_json() { return 0; }
-        wg_link_exists() { [[ "$1" == "ws-inet" ]]; }
-        wg_link_kind() { printf "wireguard\n"; }
-        wg_has_stale_handshake() { return 1; }
-        wg_compute_outer_mtu() {
-            if [[ -n "${4:-}" ]]; then
-                printf -v "$4" "%s" "1420"
-            else
-                printf "1420\n"
-            fi
-        }
-        wg_host_links_snapshot() { :; }
-        wg_host_links_clear() { :; }
-        wg_link_kind_mtu() {
-            printf -v "$3" "%s" "wireguard"
-            printf -v "$4" "%s" "1420"
-        }
-        fw_sync_dns_guard() { return 0; }
-        dns_apply() { return 0; }
-        run_ip() { return 0; }
-        ns_ip() { return 0; }
-        run_nft() {
-            if [[ -n "${nft_log}" ]]; then
-                printf "%s\n" "$1" >>"${nft_log}"
-            fi
-            if [[ -n "${ent_f}" && "$1" == "-f" ]]; then
-                printf "delta_nft\n" >"${ent_f}"
-            fi
-            if [[ "${hold_s}" != "0" && "$1" == "-f" ]]; then
-                sleep "${hold_s}" &
-                wait "$!"
-            fi
-            if [[ "$1" == "list" ]]; then
-                [[ -e "${nft_f}" ]]
-                return $?
-            elif [[ "$1" == "delete" ]]; then
-                rm --force -- "${nft_f}"
-                return 0
-            fi
-            cat >/dev/null
-            : >"${nft_f}"
-        }
-        gcm_cmd_reconcile --delta
-    ' _ "${REPO_ROOT}" "${cfg_d}" "${st_d}" "${run_d}" "${apps_d}" "${rec_l}" \
-        "${app_l}" "${nft_f}" "${nft_log}" "${hold_s}" "${ent_f}"
+    if [[ "${BASHPID}" == "$$" ]]; then
+        (_run_delta_real_apps_body "$@")
+    else
+        _run_delta_real_apps_body "$@"
+    fi
 }
 
 # 16a: gcm app down holds apps.lock while reconcile --delta waits.
@@ -200,26 +206,24 @@ printf 'PASS: orphaned fp_apps_nft cleaned and idle host avoids nft spawns.\n'
 van_run="${tmp_dir}/van_run"
 create_directory "${van_run}"
 _write_active_app_json "${van_run}" "vanish" 22 "9152"
-bash -c '
-    set -euo pipefail
-    IFS=$'\''\n\t'\''
-    repo="$1"
-    export GCM_APPS_RUN_DIR="$2"
+(
+    export GCM_APPS_RUN_DIR="${van_run}"
     export WS_PROTOCOL="wireguard"
-    source "${repo}/lib/common.sh"
-    source "${repo}/lib/config.sh"
-    source "${repo}/lib/apps_pf.sh"
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/apps_pf.sh
+    source "${REPO_ROOT}/lib/apps_pf.sh"
     wg_host_links_snapshot() { :; }
     wg_host_links_clear() { :; }
     wg_link_kind_mtu() {
-        printf -v "$3" "%s" "wireguard"
-        printf -v "$4" "%s" "1400"
+        printf -v "$3" '%s' "wireguard"
+        printf -v "$4" '%s' "1400"
     }
     wg_has_stale_handshake() { return 1; }
-    wg_compute_outer_mtu() { printf -v "$4" "%s" "1420"; }
+    wg_compute_outer_mtu() { printf -v "$4" '%s' "1420"; }
     ns_ip() { return 1; }
     app_reconcile_active
-' _ "${REPO_ROOT}" "${van_run}" >/dev/null 2>&1
+) >/dev/null 2>&1
 printf 'PASS: app_reconcile_active tolerates missing ws-pf namespace.\n'
 
 printf 'All test_reconcile_app_down_locks.sh tests passed.\n'

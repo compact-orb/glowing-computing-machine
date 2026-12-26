@@ -11,9 +11,12 @@ if [[ "${1:-}" == "--require-tools" ]]; then
 fi
 
 mapfile -t SHELL_FILES < <(
-    find "${REPO_ROOT}/bin" "${REPO_ROOT}/lib" "${REPO_ROOT}/systemd" \
-        "${REPO_ROOT}/tests" -maxdepth 1 -type f \
-        \( -name '*.sh' -o -path '*/bin/gcm' \) | sort
+    {
+        find "${REPO_ROOT}/bin" "${REPO_ROOT}/lib" "${REPO_ROOT}/systemd" \
+            -maxdepth 1 -type f \
+            \( -name '*.sh' -o -path '*/bin/gcm' \)
+        find "${REPO_ROOT}/tests" -maxdepth 2 -type f -name '*.sh'
+    } | sort
 )
 
 if ((${#SHELL_FILES[@]} == 0)); then
@@ -291,6 +294,125 @@ for p in src_paths:
                 f"{p}:{idx}: cross-module call to private function '{tok}' "
                 f"defined in {owner_list}"
             )
+
+BASH_C_RE = re.compile(
+    r"(?:^|[;&|(\s])bash(?:\s+(?:-[A-Za-z]*o\s+\S+|-[A-Za-z]+))*"
+    r"\s+-[A-Za-z]*c(?=\s|$)"
+)
+BASH_C_VAR_RE = re.compile(r"^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[^}]+\})$")
+
+
+def _in_quotes(text, pos):
+    in_sq = False
+    in_dq = False
+    escaped = False
+    for ch in text[:pos]:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+    return in_sq or in_dq
+
+
+def _find_closing_dq(text, start):
+    escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == '"':
+            return i
+    return -1
+
+
+for raw_path in sys.argv[1:]:
+    p = pathlib.Path(raw_path)
+    if not (
+        p.parent.name == "tests"
+        or (p.parent.name == "helpers" and p.parent.parent.name == "tests")
+    ):
+        continue
+    file_lines = p.read_text().splitlines()
+    prev_allow = False
+    cur_parts = []
+    cur_start = 1
+    cur_allow = False
+    in_hd = None
+    for idx, line in enumerate(file_lines, 1):
+        st = line.strip()
+        if in_hd is not None:
+            if st == in_hd:
+                in_hd = None
+            continue
+        hd = re.search(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?\s*$", line)
+        if hd and not st.startswith("#"):
+            in_hd = hd.group(1)
+            prev_allow = False
+            continue
+        if st.startswith("#") and not cur_parts:
+            prev_allow = "gcm-lint: allow-bash-c" in line
+            continue
+        if not cur_parts:
+            cur_start = idx
+            cur_allow = prev_allow
+        prev_allow = False
+        if "# gcm-lint: allow-bash-c" in line:
+            cur_allow = True
+        if line.rstrip().endswith("\\"):
+            cur_parts.append(line.rstrip()[:-1])
+            continue
+        cur_parts.append(line)
+        stmt = " ".join(cur_parts)
+        allow = cur_allow
+        lineno = cur_start
+        cur_parts = []
+        cur_allow = False
+        if allow:
+            continue
+        code = _strip_inline_comment(stmt)
+        for m in BASH_C_RE.finditer(code):
+            if _in_quotes(code, m.start()):
+                continue
+            rest = code[m.end() :].lstrip()
+            if not rest:
+                continue
+            if rest[0] == "'":
+                if rest.find("'", 1) == -1:
+                    errors.append(
+                        f"{p}:{lineno}: multiline bash -c script; "
+                        "use a subshell or tests/helpers/ script "
+                        "(or '# gcm-lint: allow-bash-c')"
+                    )
+            elif rest[0] == '"':
+                close = _find_closing_dq(rest, 1)
+                if close == -1:
+                    errors.append(
+                        f"{p}:{lineno}: multiline bash -c script; "
+                        "use a subshell or tests/helpers/ script "
+                        "(or '# gcm-lint: allow-bash-c')"
+                    )
+                elif BASH_C_VAR_RE.match(rest[1:close].strip()):
+                    errors.append(
+                        f"{p}:{lineno}: variable-stored bash -c script; "
+                        "use a subshell or tests/helpers/ script "
+                        "(or '# gcm-lint: allow-bash-c')"
+                    )
+            elif rest[0] == "$":
+                errors.append(
+                    f"{p}:{lineno}: variable-stored bash -c script; "
+                    "use a subshell or tests/helpers/ script "
+                    "(or '# gcm-lint: allow-bash-c')"
+                )
 
 if errors:
     for err in errors:

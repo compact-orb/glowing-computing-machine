@@ -146,14 +146,18 @@ cli_parse --stop-on-positional -- -f --opt=hello subcmd --subarg
 _assert_eq "1" "${T_FLG}" "cli_parse short flag"
 _assert_eq "hello" "${T_OPT}" "cli_parse --opt=val"
 _assert_eq "subcmd" "${CLI_REMAINDER[0]}" "cli_parse remainder"
-_assert_fails "cli_parse missing req" bash -c \
-    'source "$1/lib/common.sh"
-     cli_define_option X "-x|--x" "Req" 1; cli_parse' \
-    _ "${REPO_ROOT}"
-_assert_fails "cli_parse flag value" bash -c \
-    'source "$1/lib/common.sh"
-     cli_define_flag F "-f|--flag" "Flg"; cli_parse -f=1' \
-    _ "${REPO_ROOT}"
+_test_cli_missing_req() {
+    cli_reset
+    cli_define_option X "-x|--x" "Req" 1
+    cli_parse
+}
+_test_cli_flag_value() {
+    cli_reset
+    cli_define_flag F "-f|--flag" "Flg"
+    cli_parse -f=1
+}
+_assert_fails "cli_parse missing req" _test_cli_missing_req
+_assert_fails "cli_parse flag value" _test_cli_flag_value
 
 # Adversarial validator & nftables injection guards.
 _assert_fails "invalid ipv4 octet" is_valid_ipv4 "192.0.2.256"
@@ -356,20 +360,13 @@ _assert_fails "reject duplicate APP_LOCAL_PORTS across apps.d" \
 rm -f -- "${cfg_dir}/apps.d/other.conf"
 printf '{"vp_if":"vp_2","ports":"1080"}\n' \
     >"${apps_run_d}/stale.json"
-_assert_fails "reject duplicate vp_slot in GCM_APPS_RUN_DIR" bash -c '
-    export GCM_APPS_RUN_DIR="$2"
-    source "$1/lib/common.sh"
-    source "$1/lib/config.sh"
-    source "$1/lib/apps_pf.sh"
-    app_check_unique_slot "$3" "other" 2 "3000"
-' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
-_assert_fails "reject duplicate port in GCM_APPS_RUN_DIR" bash -c '
-    export GCM_APPS_RUN_DIR="$2"
-    source "$1/lib/common.sh"
-    source "$1/lib/config.sh"
-    source "$1/lib/apps_pf.sh"
-    app_check_unique_slot "$3" "other" 3 "1080"
-' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
+_apps_run_helper="${REPO_ROOT}/tests/helpers/check_config_apps_run_dir.sh"
+_assert_fails "reject duplicate vp_slot in GCM_APPS_RUN_DIR" \
+    bash "${_apps_run_helper}" unique_slot "${REPO_ROOT}" \
+    "${apps_run_d}" "${cfg_dir}" "other" 2 "3000"
+_assert_fails "reject duplicate port in GCM_APPS_RUN_DIR" \
+    bash "${_apps_run_helper}" unique_slot "${REPO_ROOT}" \
+    "${apps_run_d}" "${cfg_dir}" "other" 3 "1080"
 
 # Caller APP_* and WS_* variables are preserved across apps.d/*.conf scans.
 cat >"${cfg_dir}/apps.d/beta.conf" <<'EOF'
@@ -421,68 +418,33 @@ printf '{"name":"inflight","vp_if":"vp_4","ports":"4040"}\n' \
     >"${apps_run_d}/inflight.pending"
 _assert_fails_msg "exact .json slot msg" \
     "Duplicate APP_SLOT=2 in ${apps_run_d}/stale.json" \
-    bash -c '
-        export GCM_APPS_RUN_DIR="$2"
-        source "$1/lib/common.sh"
-        source "$1/lib/config.sh"
-        source "$1/lib/apps_pf.sh"
-        app_check_unique_slot "$3" "other" 2 "3000"
-    ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
+    bash "${_apps_run_helper}" unique_slot "${REPO_ROOT}" \
+    "${apps_run_d}" "${cfg_dir}" "other" 2 "3000"
 _assert_fails_msg "exact .json port msg" \
     "Duplicate APP_LOCAL_PORTS=1080 in ${apps_run_d}/stale.json" \
-    bash -c '
-        export GCM_APPS_RUN_DIR="$2"
-        source "$1/lib/common.sh"
-        source "$1/lib/config.sh"
-        source "$1/lib/apps_pf.sh"
-        app_check_unique_slot "$3" "other" 3 "1080"
-    ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
+    bash "${_apps_run_helper}" unique_slot "${REPO_ROOT}" \
+    "${apps_run_d}" "${cfg_dir}" "other" 3 "1080"
 _assert_fails_msg "exact .pending slot msg" \
     "Duplicate APP_SLOT=4 in ${apps_run_d}/inflight.pending" \
-    bash -c '
-        export GCM_APPS_RUN_DIR="$2"
-        source "$1/lib/common.sh"
-        source "$1/lib/config.sh"
-        source "$1/lib/apps_pf.sh"
-        app_check_unique_slot "$3" "other" 4 "3000"
-    ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
+    bash "${_apps_run_helper}" unique_slot "${REPO_ROOT}" \
+    "${apps_run_d}" "${cfg_dir}" "other" 4 "3000"
 _assert_fails_msg "exact .pending port msg" \
     "Duplicate APP_LOCAL_PORTS=4040 in ${apps_run_d}/inflight.pending" \
-    bash -c '
-        export GCM_APPS_RUN_DIR="$2"
-        source "$1/lib/common.sh"
-        source "$1/lib/config.sh"
-        source "$1/lib/apps_pf.sh"
-        app_check_unique_slot "$3" "other" 3 "4040"
-    ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
+    bash "${_apps_run_helper}" unique_slot "${REPO_ROOT}" \
+    "${apps_run_d}" "${cfg_dir}" "other" 3 "4040"
 
 # Malformed JSON falls back to per-file jq without skipping valid files.
 printf '{malformed json\n' >"${apps_run_d}/zz_broken.json"
 _assert_fails_msg "malformed fallback preserves .json collision" \
     "Duplicate APP_SLOT=2 in ${apps_run_d}/stale.json" \
-    bash -c '
-        export GCM_APPS_RUN_DIR="$2"
-        source "$1/lib/common.sh"
-        source "$1/lib/config.sh"
-        source "$1/lib/apps_pf.sh"
-        app_check_unique_slot "$3" "other" 2 "3000"
-    ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
+    bash "${_apps_run_helper}" unique_slot "${REPO_ROOT}" \
+    "${apps_run_d}" "${cfg_dir}" "other" 2 "3000"
 _assert_fails_msg "malformed fallback preserves .pending collision" \
     "Duplicate APP_LOCAL_PORTS=4040 in ${apps_run_d}/inflight.pending" \
-    bash -c '
-        export GCM_APPS_RUN_DIR="$2"
-        source "$1/lib/common.sh"
-        source "$1/lib/config.sh"
-        source "$1/lib/apps_pf.sh"
-        app_check_unique_slot "$3" "other" 3 "4040"
-    ' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
-bash -c '
-    export GCM_APPS_RUN_DIR="$2"
-    source "$1/lib/common.sh"
-    source "$1/lib/config.sh"
-    source "$1/lib/apps_pf.sh"
-    app_check_unique_slot "$3" "fresh" 9 "9999"
-' _ "${REPO_ROOT}" "${apps_run_d}" "${cfg_dir}"
+    bash "${_apps_run_helper}" unique_slot "${REPO_ROOT}" \
+    "${apps_run_d}" "${cfg_dir}" "other" 3 "4040"
+bash "${_apps_run_helper}" unique_slot "${REPO_ROOT}" \
+    "${apps_run_d}" "${cfg_dir}" "fresh" 9 "9999"
 rm -f -- "${apps_run_d}/zz_broken.json" "${apps_run_d}/inflight.pending"
 
 # F-19: DoT with only IPv6 upstreams when has_v6=0 falls back to Robert @53.
@@ -524,12 +486,14 @@ inv_warn="$(gcm_disarm_trap "t_0_999" 2>&1)"
 emp_warn="$(gcm_disarm_trap "" 2>&1)"
 [[ "${emp_warn}" == *"unknown or empty trap handle"* ]] ||
     die "expected warning on empty handle, got: ${emp_warn}"
-_assert_fails "strict unknown handle" env GCM_STRICT_TRAPS=1 \
-    bash -c 'source "$1/lib/common.sh"; gcm_init_traps; gcm_disarm_trap bogus' \
-    _ "${REPO_ROOT}"
-_assert_fails "strict empty handle" env GCM_STRICT_TRAPS=1 \
-    bash -c 'source "$1/lib/common.sh"; gcm_init_traps; gcm_disarm_trap ""' \
-    _ "${REPO_ROOT}"
+_test_strict_disarm() {
+    # shellcheck disable=SC2034
+    GCM_STRICT_TRAPS=1
+    gcm_init_traps
+    gcm_disarm_trap "$1"
+}
+_assert_fails "strict unknown handle" _test_strict_disarm "bogus"
+_assert_fails "strict empty handle" _test_strict_disarm ""
 
 # Logged rollback runner warns with step, exit code, and stderr, and continues.
 rb_trace="${tmp_dir}/rb_trace.log"
@@ -556,28 +520,27 @@ rb_stderr="$(
 # _recover_cleanup logs failed rollback steps and resets _GCM_RECOVER_CTX.
 rec_trace="${tmp_dir}/rec_trace.log"
 rec_err="${tmp_dir}/rec_err.log"
-bash -c '
-    set -euo pipefail
-    source "$1/lib/common.sh"
-    source "$1/lib/config.sh"
-    source "$1/lib/routing_fw.sh"
-    source "$1/lib/netns_wg.sh"
+(
+    # shellcheck source=../lib/netns_wg.sh
+    source "${REPO_ROOT}/lib/netns_wg.sh"
     gcm_init_traps
-    GCM_STATE_DIR="$2"
-    GCM_CONFIG_DIR="$2"
-    trace_f="$3"
-    _recover_restore_ws_inet() { printf "restore_ws\n" >>"${trace_f}"; }
-    fw_cached_api_ips() { printf "198.51.100.1\n"; }
-    fw_apply_ruleset() { printf "nft ruleset boom\n" >&2; return 7; }
-    rules_install() { printf "rules_ok\n" >>"${trace_f}"; }
-    find_peers_json() { printf ""; }
-    dns_apply() { printf "dns_ok\n" >>"${trace_f}"; }
+    GCM_STATE_DIR="${tmp_dir}"
+    GCM_CONFIG_DIR="${tmp_dir}"
+    _recover_restore_ws_inet() { printf 'restore_ws\n' >>"${rec_trace}"; }
+    fw_cached_api_ips() { printf '198.51.100.1\n'; }
+    fw_apply_ruleset() {
+        printf 'nft ruleset boom\n' >&2
+        return 7
+    }
+    rules_install() { printf 'rules_ok\n' >>"${rec_trace}"; }
+    find_peers_json() { printf ''; }
+    dns_apply() { printf 'dns_ok\n' >>"${rec_trace}"; }
     fw_flush_api_ips() { return 0; }
     export WS_CURL_RESOLVE="api.test:443:198.51.100.1"
-    _GCM_RECOVER_CTX[active]=1
-    _GCM_RECOVER_CTX[prev_v4]="10.0.0.2/32"
-    _GCM_RECOVER_CTX[prev_key]="dummykey"
-    _GCM_RECOVER_CTX[set_resolve]=1
+    _GCM_RECOVER_CTX['active']=1
+    _GCM_RECOVER_CTX['prev_v4']="10.0.0.2/32"
+    _GCM_RECOVER_CTX['prev_key']="dummykey"
+    _GCM_RECOVER_CTX['set_resolve']=1
     _recover_cleanup
     [[ -z "${WS_CURL_RESOLVE:-}" ]] || exit 11
     [[ "${_GCM_RECOVER_CTX[active]}" == "0" ]] || exit 12
@@ -587,7 +550,7 @@ bash -c '
     # Second invocation must be a clean no-op.
     _recover_cleanup
     [[ "${_GCM_RECOVER_CTX[active]}" == "0" ]] || exit 16
-' _ "${REPO_ROOT}" "${tmp_dir}" "${rec_trace}" 2>"${rec_err}"
+) 2>"${rec_err}"
 _assert_eq $'restore_ws\nrules_ok\ndns_ok' "$(<"${rec_trace}")" \
     "_recover_cleanup continues and resets across repeat calls"
 rec_err_txt="$(<"${rec_err}")"
@@ -598,30 +561,8 @@ rec_err_txt="$(<"${rec_err}")"
 # _app_up_cleanup removes pending marker and resets _GCM_APP_UP_CTX.
 app_pend="${tmp_dir}/demo.pending"
 printf '{"name":"demo"}\n' >"${app_pend}"
-bash -c '
-    set -euo pipefail
-    export GCM_APPS_RUN_DIR="$2"
-    export GCM_APPS_LOCK="$2/apps.lock"
-    source "$1/lib/common.sh"
-    source "$1/lib/config.sh"
-    source "$1/lib/apps_pf.sh"
-    ip() { return 0; }
-    _GCM_APP_UP_CTX[committed]=0
-    _GCM_APP_UP_CTX[name]="demo"
-    _GCM_APP_UP_CTX[ns]="ns_app_demo"
-    _GCM_APP_UP_CTX[slot]="3"
-    _GCM_APP_UP_CTX[pending]="$3"
-    _app_up_cleanup
-    [[ ! -e "$3" ]] || exit 21
-    [[ -z "${_GCM_APP_UP_CTX[name]}" ]] || exit 22
-    [[ -z "${_GCM_APP_UP_CTX[ns]}" ]] || exit 23
-    [[ -z "${_GCM_APP_UP_CTX[slot]}" ]] || exit 24
-    [[ -z "${_GCM_APP_UP_CTX[pending]}" ]] || exit 25
-    [[ "${_GCM_APP_UP_CTX[committed]}" == "0" ]] || exit 26
-    # Second invocation must be a clean no-op.
-    _app_up_cleanup
-    [[ -z "${_GCM_APP_UP_CTX[name]}" ]] || exit 27
-' _ "${REPO_ROOT}" "${tmp_dir}" "${app_pend}"
+bash "${_apps_run_helper}" app_up_cleanup "${REPO_ROOT}" \
+    "${tmp_dir}" "${app_pend}"
 
 # strip_ansi --utf8 preserves UTF-8 while stripping 7-bit/8-bit/UTF-8 C1 ESC.
 ansi_utf8="$(
@@ -716,38 +657,35 @@ PATH="${kp_orig_path}"
 
 # ws_cmd_login / ws_cmd_logout CLI delegation, lock ordering, and dry-run.
 auth_trace="${tmp_dir}/auth_cmd.trace"
-PATH="${dry_run_path}" bash -c '
-    set -euo pipefail
-    source "$1/lib/common.sh"
-    source "$1/lib/config.sh"
-    source "$1/lib/windscribe_api.sh"
-    source "$1/lib/p2p_control.sh"
-    trace_f="$3"
-    export GCM_CONFIG_DIR="$2/cfg"
-    export GCM_STATE_DIR="$2/st"
-    export GCM_RECONCILE_LOCK="$2/rec.lock"
+auth_base="${tmp_dir}/auth_cli"
+(
+    export PATH="${dry_run_path}"
+    export GCM_CONFIG_DIR="${auth_base}/cfg"
+    export GCM_STATE_DIR="${auth_base}/st"
+    export GCM_RECONCILE_LOCK="${auth_base}/rec.lock"
+    # shellcheck source=../lib/p2p_control.sh
+    source "${REPO_ROOT}/lib/p2p_control.sh"
     create_directory "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}"
-    require_root() { printf "root\n" >>"${trace_f}"; }
+    require_root() { printf 'root\n' >>"${auth_trace}"; }
     with_flock() {
-        printf "flock:%s\n" "$1" >>"${trace_f}"
+        printf 'flock:%s\n' "$1" >>"${auth_trace}"
         shift
         "$@"
     }
     ws_login_interactive() {
-        printf "login:%s|%s|%s|%s|%s|%s\n" \
-            "$1" "$2" "$3" "$4" "$5" "$6" >>"${trace_f}"
+        printf 'login:%s|%s|%s|%s|%s|%s\n' \
+            "$1" "$2" "$3" "$4" "$5" "$6" >>"${auth_trace}"
     }
     ws_logout_session() {
-        printf "logout:%s|%s|%s|%s\n" \
-            "$1" "$2" "${3:-}" "${4:-}" >>"${trace_f}"
+        printf 'logout:%s|%s|%s|%s\n' \
+            "$1" "$2" "${3:-}" "${4:-}" >>"${auth_trace}"
     }
     ws_cmd_login "Usage: gcm login [options]" "desc" \
         "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" "${GCM_STATE_DIR}" \
         "config" -u alice -f
     _p2p_cmd_login -u bob
     _p2p_cmd_logout -p
-' _ "${REPO_ROOT}" "${tmp_dir}/auth_cli" "${auth_trace}"
-auth_base="${tmp_dir}/auth_cli"
+)
 exp_login_a="login:${auth_base}/cfg|${auth_base}/st|alice|1"
 exp_login_a+="|${auth_base}/rec.lock|${auth_base}/st/state.lock"
 exp_login_b="login:${auth_base}/cfg/p2p|${auth_base}/st/p2p|bob|0"

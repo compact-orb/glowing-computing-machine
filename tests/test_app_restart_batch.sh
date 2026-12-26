@@ -14,13 +14,9 @@ rb_err="${tmp_dir}/reap_batch.err"
 for rb_cap in 4 2; do
     for ((rb_i = 0; rb_i < 10; rb_i++)); do
         : >"${rb_err}"
-        bash -c '
-            set -euo pipefail
-            IFS=$'\''\n\t'\''
-            repo="$1"
-            cap="$2"
-            source "${repo}/lib/common.sh"
-            source "${repo}/lib/apps_ops.sh"
+        (
+            # shellcheck source=../lib/apps_ops.sh
+            source "${REPO_ROOT}/lib/apps_ops.sh"
             _app_restart_one() {
                 case "$1" in
                 fail7) return 7 ;;
@@ -29,10 +25,10 @@ for rb_cap in 4 2; do
                 *) return 0 ;;
                 esac
             }
-            GCM_APP_RESTART_CONCURRENCY="${cap}" \
+            GCM_APP_RESTART_CONCURRENCY="${rb_cap}" \
                 app_restart_batch fail7 ok1 fail9 ok2 killme ok3
             ((${#_GCM_APP_RESTART_PIDS[@]} == 0)) || exit 91
-        ' _ "${REPO_ROOT}" "${rb_cap}" >/dev/null 2>"${rb_err}"
+        ) >/dev/null 2>"${rb_err}"
         grep -q "Failed to restart app 'fail7' (rc=7)." "${rb_err}" ||
             die "cap=${rb_cap} iter=${rb_i}: missing fail7 rc=7 warning"
         grep -q "Failed to restart app 'fail9' (rc=9)." "${rb_err}" ||
@@ -49,21 +45,17 @@ printf 'PASS: app_restart_batch reaps mixed/immediate/SIGKILL workers.\n'
 # 17. SIGTERM during active app_restart_batch terminates all workers.
 rt_pids_f="${tmp_dir}/reap_term.pids"
 : >"${rt_pids_f}"
-bash -c '
-    set -euo pipefail
-    IFS=$'\''\n\t'\''
-    repo="$1"
-    pids_f="$2"
-    source "${repo}/lib/common.sh"
-    source "${repo}/lib/apps_ops.sh"
+(
+    # shellcheck source=../lib/apps_ops.sh
+    source "${REPO_ROOT}/lib/apps_ops.sh"
     gcm_init_traps
     _app_restart_one() {
-        printf "%s\n" "${BASHPID}" >>"${pids_f}"
+        printf '%s\n' "${BASHPID}" >>"${rt_pids_f}"
         exec sleep 30
     }
     GCM_APP_RESTART_CONCURRENCY=3 \
         app_restart_batch term1 term2 term3 term4
-' _ "${REPO_ROOT}" "${rt_pids_f}" >/dev/null 2>&1 &
+) >/dev/null 2>&1 &
 p_rt="$!"
 
 for ((_i = 0; _i < 60; _i++)); do
@@ -113,25 +105,20 @@ fg_teardown_f="${tmp_dir}/fg_teardown.log"
 : >"${fg_child_pids}"
 : >"${fg_teardown_f}"
 
-PATH="${stub_bin}:${PATH}" \
-    CHILD_PIDS_FILE="${fg_child_pids}" \
-    bash -c '
-    set -euo pipefail
-    IFS=$'\''\n\t'\''
-    repo="$1"
-    wpids_f="$2"
-    td_f="$3"
-    source "${repo}/lib/common.sh"
-    source "${repo}/lib/apps_ops.sh"
+(
+    export PATH="${stub_bin}:${PATH}"
+    export CHILD_PIDS_FILE="${fg_child_pids}"
+    # shellcheck source=../lib/apps_ops.sh
+    source "${REPO_ROOT}/lib/apps_ops.sh"
     gcm_init_traps
-    gcm_push_trap "printf '\''outer_teardown\n'\'' >>\"${td_f}\""
+    gcm_push_trap "printf 'outer_teardown\n' >>\"${fg_teardown_f}\""
     _app_restart_one() {
-        printf "%s\n" "${BASHPID}" >>"${wpids_f}"
+        printf '%s\n' "${BASHPID}" >>"${fg_worker_pids}"
         sleep 30
     }
     GCM_APP_RESTART_CONCURRENCY=3 \
         app_restart_batch fg1 fg2 fg3 fg4
-' _ "${REPO_ROOT}" "${fg_worker_pids}" "${fg_teardown_f}" >/dev/null 2>&1 &
+) >/dev/null 2>&1 &
 p_fg="$!"
 
 for ((_i = 0; _i < 100; _i++)); do

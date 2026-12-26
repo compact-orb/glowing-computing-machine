@@ -370,6 +370,45 @@ SH
     rm -f "${lint_repo}/lib/priv_mod.sh" "${lint_repo}/lib/ok_caller.sh" \
         "${lint_repo}/lib/bad_lit.sh" "${lint_repo}/bin/gcm"
 
+    # 5e5) tests/lint.sh lints tests/helpers/*.sh and rejects multiline or
+    # variable-stored bash -c test blocks unless explicitly opted out.
+    create_directory "${lint_repo}/tests/helpers"
+    printf '#!/usr/bin/env bash\nprintf "%%s\\n" "ok"\n' \
+        >"${lint_repo}/tests/helpers/ok_helper.sh"
+    cat >"${lint_repo}/tests/test_bash_c_ok.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+bash -c 'true | true'
+bash -c "echo hi"
+# gcm-lint: allow-bash-c
+bash -c '
+    echo allowed
+'
+var_ok="echo ok"
+bash -c "${var_ok}" # gcm-lint: allow-bash-c
+SH
+    out_bc="$(PATH="${mini_bin}" "${lint_repo}/tests/lint.sh" 2>&1)"
+    if [[ "${out_bc}" != *"lint.sh finished cleanly."* ]]; then
+        printf 'FAIL [lint valid bash -c and helpers]: %s\n' "${out_bc}" >&2
+        exit 1
+    fi
+
+    _assert_lint_rejects tests/test_bash_c_bad.sh \
+        "bash -euo pipefail -c '"$'\n'"    echo hidden"$'\n'"'" \
+        "multiline bash -c script"
+    _assert_lint_rejects tests/test_bash_c_bad.sh \
+        'bash -euo pipefail -c "'$'\n''    echo hidden'$'\n''"' \
+        "multiline bash -c script"
+    _assert_lint_rejects tests/test_bash_c_bad.sh \
+        'script="echo hidden"'$'\n''bash -c "${script}"' \
+        "variable-stored bash -c script"
+    _assert_lint_rejects tests/helpers/bad_helper.sh \
+        "$(printf 'x="%81s"' '' | tr ' ' 'a')" \
+        "line length 85 > 80"
+    rm -rf "${lint_repo}/tests/helpers" \
+        "${lint_repo}/tests/test_bash_c_ok.sh" \
+        "${lint_repo}/tests/test_bash_c_bad.sh"
+
     # 5f) Makefile SHELL_TESTS auto-discovery covers executable tests/*.sh.
     _check_shell_test_discovery() {
         local check_root="$1"

@@ -348,26 +348,10 @@ with open(sys.argv[1], "w", encoding="utf-8") as f:
     f.write(f"id: 42\nevent: snapshot\ndata: {snap}\n\n")
 PY
     if ! timeout --kill-after=5 30 strace -f -e trace=read -c -o "${st_log}" \
-        bash -c '
-            set -euo pipefail
-            source "$1"
-            hdr="$2"; work="$3"; st="$4"; rn="$5"; sse_in="$6"; pub="$7"
-            awk_bin=""; awk_opts=""; awk_chunked=0
-            _p2p_sse_detect_awk awk_bin awk_opts awk_chunked
-            fifo=""; pid=""
-            _p2p_sse_run_pipeline "${work}" "${hdr}" 262144 \
-                "${awk_bin}" "${awk_opts}" "${awk_chunked}" \
-                fifo pid --file "${sse_in}"
-            last_rev=0; delay_sec=2; err_body=""
-            exec {fd}<"${fifo}"
-            _p2p_sync_consume_stream "${fd}" "${hdr}" "req-strace" \
-                "${pid}" "${pub}" "198.18.0.0/15" "${st}" "${rn}" \
-                262144 "${work}" last_rev delay_sec err_body
-            exec {fd}<&-
-            gcm_terminate_pids "${pid}"
-            [[ "${last_rev}" == "42" ]]
-        ' _ "${REPO_ROOT}/lib/p2p_sync.sh" "${st_hdr}" "${st_work}" \
-        "${st_state}" "${st_run}" "${st_sse}" "${own_pub}"; then
+        bash "${REPO_ROOT}/tests/helpers/strace_p2p_reads.sh" sse_frame \
+        "${REPO_ROOT}/lib/p2p_sync.sh" "${st_hdr}" "${st_work}" \
+        "${st_state}" "${st_run}" "${st_sse}" "${own_pub}" \
+        "req-strace"; then
         st_out="$(cat "${st_log}" 2>/dev/null || true)"
         die "strace 200-peer SSE framing check failed: ${st_out}"
     fi

@@ -33,23 +33,20 @@ printf 'dummy-pub\n' >"${lo_cfg}/wg_inet.pub"
 printf 'dummy-psk\n' >"${lo_cfg}/wg_inet.psk"
 rm --force -- "${lu_inflight}"
 
-bash -c '
-    set -euo pipefail
-    IFS=$'\''\n\t'\''
-    repo="$1" cfg_d="$2" st_d="$3" rec_l="$4" api_url="$5"
-    export GCM_RECONCILE_LOCK="${rec_l}"
-    export WS_API_BASE="${api_url}"
+(
+    export GCM_RECONCILE_LOCK="${lo_rec_l}"
+    export WS_API_BASE="${lu_url}"
     export WS_RETRY_SLEEP_SEC=0
     export GCM_DRY_RUN=0
-    source "${repo}/lib/common.sh"
-    source "${repo}/lib/config.sh"
-    source "${repo}/lib/ws_auth.sh"
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/ws_auth.sh
+    source "${REPO_ROOT}/lib/ws_auth.sh"
     gcm_init_traps
     require_root() { return 0; }
     require_commands() { return 0; }
-    ws_cmd_logout "Usage: gcm logout" "purge" "${cfg_d}" "${st_d}" -p
-' _ "${REPO_ROOT}" "${lo_cfg}" "${lo_st}" "${lo_rec_l}" "${lu_url}" \
-    >/dev/null 2>&1 &
+    ws_cmd_logout "Usage: gcm logout" "purge" "${lo_cfg}" "${lo_st}" -p
+) >/dev/null 2>&1 &
 p_lo="$!"
 
 for ((_i = 0; _i < 60; _i++)); do
@@ -81,27 +78,23 @@ printf 'dummy-pub\n' >"${alo_cfg}/apps.d/box/wg_inet.pub"
 printf 'dummy-psk\n' >"${alo_cfg}/apps.d/box/wg_inet.psk"
 rm --force -- "${lu_inflight}"
 
-bash -c '
-    set -euo pipefail
-    IFS=$'\''\n\t'\''
-    repo="$1" cfg_d="$2" st_d="$3" run_d="$4" rec_l="$5" app_l="$6" url="$7"
-    export GCM_CONFIG_DIR="${cfg_d}"
-    export GCM_STATE_DIR="${st_d}"
-    export GCM_APPS_RUN_DIR="${run_d}"
-    export GCM_RECONCILE_LOCK="${rec_l}"
-    export GCM_APPS_LOCK="${app_l}"
-    export WS_API_BASE="${url}"
+(
+    export GCM_CONFIG_DIR="${alo_cfg}"
+    export GCM_STATE_DIR="${alo_st}"
+    export GCM_APPS_RUN_DIR="${alo_run}"
+    export GCM_RECONCILE_LOCK="${alo_rec_l}"
+    export GCM_APPS_LOCK="${alo_app_l}"
+    export WS_API_BASE="${lu_url}"
     export WS_RETRY_SLEEP_SEC=0
     export GCM_DRY_RUN=0
-    source "${repo}/lib/common.sh"
-    source "${repo}/lib/apps_lifecycle.sh"
+    # shellcheck source=../lib/apps_lifecycle.sh
+    source "${REPO_ROOT}/lib/apps_lifecycle.sh"
     gcm_init_traps
     require_root() { return 0; }
     require_commands() { return 0; }
     ns_exists() { return 1; }
     app_logout box -p
-' _ "${REPO_ROOT}" "${alo_cfg}" "${alo_st}" "${alo_run}" "${alo_rec_l}" \
-    "${alo_app_l}" "${lu_url}" >/dev/null 2>&1 &
+) >/dev/null 2>&1 &
 p_alo="$!"
 
 for ((_i = 0; _i < 60; _i++)); do
@@ -127,26 +120,22 @@ printf 'SESSION_AUTH_HASH=1001:3:1700000000:active-tok\n' \
     >"${alo_cfg}/apps.d/box/auth.env"
 : >"${alo_run}/box.json"
 alo_active_rc=0
-bash -c '
-    set -euo pipefail
-    IFS=$'\''\n\t'\''
-    repo="$1" cfg_d="$2" st_d="$3" run_d="$4" rec_l="$5" app_l="$6" url="$7"
-    export GCM_CONFIG_DIR="${cfg_d}"
-    export GCM_STATE_DIR="${st_d}"
-    export GCM_APPS_RUN_DIR="${run_d}"
-    export GCM_RECONCILE_LOCK="${rec_l}"
-    export GCM_APPS_LOCK="${app_l}"
-    export WS_API_BASE="${url}"
+(
+    export GCM_CONFIG_DIR="${alo_cfg}"
+    export GCM_STATE_DIR="${alo_st}"
+    export GCM_APPS_RUN_DIR="${alo_run}"
+    export GCM_RECONCILE_LOCK="${alo_rec_l}"
+    export GCM_APPS_LOCK="${alo_app_l}"
+    export WS_API_BASE="${lu_url}"
     export GCM_DRY_RUN=0
-    source "${repo}/lib/common.sh"
-    source "${repo}/lib/apps_lifecycle.sh"
+    # shellcheck source=../lib/apps_lifecycle.sh
+    source "${REPO_ROOT}/lib/apps_lifecycle.sh"
     gcm_init_traps
     require_root() { return 0; }
     require_commands() { return 0; }
     ns_exists() { return 1; }
     app_logout box
-' _ "${REPO_ROOT}" "${alo_cfg}" "${alo_st}" "${alo_run}" "${alo_rec_l}" \
-    "${alo_app_l}" "${lu_url}" >/dev/null 2>&1 &
+) >/dev/null 2>&1 &
 wait "$!" || alo_active_rc=$?
 ((alo_active_rc != 0)) || die "Expected app_logout to fail for active app"
 [[ -e "${alo_cfg}/apps.d/box/auth.env" ]] ||
@@ -174,32 +163,35 @@ EOF
     printf '1\n' >"${st_d}/p2p_endpoint.refresh"
 }
 
-_run_mocked_p2p_unregister() {
+_run_mocked_p2p_unregister_body() {
     local cfg_d="$1" st_d="$2" run_d="$3"
     local rec_l="$4" app_l="$5" sync_l="$6"
-    bash -c '
-        set -euo pipefail
-        IFS=$'\''\n\t'\''
-        repo="$1"
-        export GCM_CONFIG_DIR="$2" GCM_STATE_DIR="$3" GCM_RUN_DIR="$4"
-        export GCM_RECONCILE_LOCK="$5" GCM_APPS_LOCK="$6"
-        export GCM_P2P_SYNC_LOCK="$7"
-        export GCM_APPS_RUN_DIR="$4/apps" GCM_SYNC_STATE_DIR="$3/sync"
-        export GCM_SYNC_RUN_DIR="$4/sync" GCM_UNBOUND_CONF="$4/unbound.conf"
-        export GCM_DRY_RUN=0
-        source "${repo}/lib/common.sh"
-        source "${repo}/lib/p2p_lifecycle.sh"
-        gcm_init_traps
-        require_root() { return 0; }
-        require_commands() { return 0; }
-        wg_link_exists() { return 1; }
-        run_ip() { return 0; }
-        del_rules_for_prefs() { return 0; }
-        dns_revert() { return 0; }
-        systemctl() { return 0; }
-        _p2p_cmd_unregister
-    ' _ "${REPO_ROOT}" "${cfg_d}" "${st_d}" "${run_d}" \
-        "${rec_l}" "${app_l}" "${sync_l}"
+    export GCM_CONFIG_DIR="${cfg_d}" GCM_STATE_DIR="${st_d}"
+    export GCM_RUN_DIR="${run_d}" GCM_RECONCILE_LOCK="${rec_l}"
+    export GCM_APPS_LOCK="${app_l}" GCM_P2P_SYNC_LOCK="${sync_l}"
+    export GCM_APPS_RUN_DIR="${run_d}/apps" GCM_SYNC_STATE_DIR="${st_d}/sync"
+    export GCM_SYNC_RUN_DIR="${run_d}/sync"
+    export GCM_UNBOUND_CONF="${run_d}/unbound.conf"
+    export GCM_DRY_RUN=0
+    # shellcheck source=../lib/p2p_lifecycle.sh
+    source "${REPO_ROOT}/lib/p2p_lifecycle.sh"
+    gcm_init_traps
+    require_root() { return 0; }
+    require_commands() { return 0; }
+    wg_link_exists() { return 1; }
+    run_ip() { return 0; }
+    del_rules_for_prefs() { return 0; }
+    dns_revert() { return 0; }
+    systemctl() { return 0; }
+    _p2p_cmd_unregister
+}
+
+_run_mocked_p2p_unregister() {
+    if [[ "${BASHPID}" == "$$" ]]; then
+        (_run_mocked_p2p_unregister_body "$@")
+    else
+        _run_mocked_p2p_unregister_body "$@"
+    fi
 }
 
 un_cfg="${tmp_dir}/un_cfg"

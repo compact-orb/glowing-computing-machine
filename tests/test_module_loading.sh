@@ -414,9 +414,9 @@ _assert_eq "0" "$(_count_realpath_calls)" \
 
 : >"${rp_log}"
 lib_dir_out="$(
-    env -u GCM_LIB_DIR "PATH=${rp_bin}:${PATH}" bash -c \
-        "source '${REPO_ROOT}/lib/status_doctor.sh' &&
-         printf '%s' \"\${GCM_LIB_DIR}\""
+    env -u GCM_LIB_DIR "PATH=${rp_bin}:${PATH}" \
+        bash "${REPO_ROOT}/tests/helpers/check_lib_dir_resolve.sh" \
+        "${REPO_ROOT}/lib/status_doctor.sh"
 )"
 _assert_eq "${REPO_ROOT}/lib" "${lib_dir_out}" \
     "direct lib/status_doctor.sh resolves GCM_LIB_DIR"
@@ -464,10 +464,9 @@ fi
 ln -s "${REPO_ROOT}/lib/windscribe_api.sh" "${tmp_dir}/ws_link.sh"
 : >"${rp_log}"
 lib_dir_out="$(
-    env -u GCM_LIB_DIR "PATH=${rp_bin}:${PATH}" bash -c \
-        "source '${tmp_dir}/ws_link.sh' &&
-         declare -F ws_http_call >/dev/null &&
-         printf '%s' \"\${GCM_LIB_DIR}\""
+    env -u GCM_LIB_DIR "PATH=${rp_bin}:${PATH}" \
+        bash "${REPO_ROOT}/tests/helpers/check_lib_dir_resolve.sh" \
+        "${tmp_dir}/ws_link.sh" "ws_http_call"
 )"
 _assert_eq "${REPO_ROOT}/lib" "${lib_dir_out}" \
     "symlinked lib module resolves GCM_LIB_DIR"
@@ -479,9 +478,9 @@ fi
 ln -s "${REPO_ROOT}/lib" "${tmp_dir}/lib-link"
 : >"${rp_log}"
 lib_dir_out="$(
-    env -u GCM_LIB_DIR "PATH=${rp_bin}:${PATH}" bash -c \
-        "source '${tmp_dir}/lib-link/windscribe_api.sh' &&
-         printf '%s' \"\${GCM_LIB_DIR}\""
+    env -u GCM_LIB_DIR "PATH=${rp_bin}:${PATH}" \
+        bash "${REPO_ROOT}/tests/helpers/check_lib_dir_resolve.sh" \
+        "${tmp_dir}/lib-link/windscribe_api.sh"
 )"
 _assert_eq "${REPO_ROOT}/lib" "${lib_dir_out}" \
     "symlinked lib dir resolves GCM_LIB_DIR"
@@ -552,12 +551,9 @@ done
 
 : >"${rp_log}"
 lib_dir_leaf_out="$(
-    env -u GCM_LIB_DIR "PATH=${rp_bin}:${PATH}" bash -euo pipefail -c \
-        "source '${REPO_ROOT}/lib/lib_dir.sh' &&
-         [[ \"\${_GCM_LIB_DIR_LOADED:-}\" == '1' ]] &&
-         [[ -z \"\${_GCM_COMMON_CORE_LOADED:-}\" ]] &&
-         [[ -z \"\${_GCM_NET_EXEC_LOADED:-}\" ]] &&
-         printf '%s' \"\${GCM_LIB_DIR}\""
+    env -u GCM_LIB_DIR "PATH=${rp_bin}:${PATH}" bash \
+        "${REPO_ROOT}/tests/helpers/check_module_isolation.sh" \
+        lib_dir_leaf "${REPO_ROOT}"
 )"
 _assert_eq "${REPO_ROOT}/lib" "${lib_dir_leaf_out}" \
     "standalone lib/lib_dir.sh resolves GCM_LIB_DIR as a leaf module"
@@ -565,11 +561,9 @@ _assert_eq "0" "$(_count_realpath_calls)" \
     "standalone lib/lib_dir.sh skips realpath"
 
 ws_guard_out="$(
-    env -u GCM_LIB_DIR bash -euo pipefail -c \
-        "source '${REPO_ROOT}/lib/windscribe_api.sh' &&
-         [[ \"\${_GCM_WINDSCRIBE_API_LOADED:-}\" == '1' ]] &&
-         [[ -z \"\${_GCM_WS_API_LOADED:-}\" ]] &&
-         printf 'ok'"
+    env -u GCM_LIB_DIR bash \
+        "${REPO_ROOT}/tests/helpers/check_module_isolation.sh" \
+        ws_guard "${REPO_ROOT}"
 )"
 _assert_eq "ok" "${ws_guard_out}" \
     "windscribe_api.sh sets _GCM_WINDSCRIBE_API_LOADED"

@@ -77,30 +77,8 @@ _run_signal_test() {
     local arg_file="${tmp_dir}/sleep_arg_${label}"
     rm -f "${marker_file}" "${pid_file}" "${arg_file}"
 
-    local proc_pid="" script=""
-    if [[ "${mode}" == "backoff" ]]; then
-        script='
-set -euo pipefail
-IFS=$'\''\n\t'\''
-source "${REPO_ROOT}/lib/common.sh"
-source "${REPO_ROOT}/lib/config.sh"
-source "${REPO_ROOT}/lib/p2p_sync.sh"
-gcm_init_traps
-gcm_push_trap "printf '\''first\n'\'' >> \"${MARKER_FILE}\""
-gcm_push_trap "printf '\''second\n'\'' >> \"${MARKER_FILE}\""
-_p2p_backoff_sleep 30
-'
-    else
-        script='
-set -euo pipefail
-IFS=$'\''\n\t'\''
-source "${REPO_ROOT}/lib/common.sh"
-gcm_init_traps
-gcm_push_trap "printf '\''first\n'\'' >> \"${MARKER_FILE}\""
-gcm_push_trap "printf '\''second\n'\'' >> \"${MARKER_FILE}\""
-gcm_interruptible_sleep 30
-'
-    fi
+    local proc_pid=""
+    local worker="${REPO_ROOT}/tests/helpers/interruptible_sleep_worker.sh"
 
     PATH="${stub_bin}:${PATH}" \
         SLEEP_PID_FILE="${pid_file}" \
@@ -110,8 +88,8 @@ gcm_interruptible_sleep 30
         python3 -c '
 import os, signal, sys
 signal.signal(signal.SIGINT, signal.SIG_DFL)
-os.execvp("bash", ["bash", "-c", sys.argv[1]])
-' "${script}" &
+os.execvp("bash", ["bash", sys.argv[1], sys.argv[2]])
+' "${worker}" "${mode}" &
     proc_pid="$!"
 
     _wait_for_file "${pid_file}"
@@ -163,23 +141,12 @@ usr1_pid_file="${tmp_dir}/sleep_pid_usr1"
 usr1_out_file="${tmp_dir}/usr1.out"
 rm -f "${usr1_pid_file}" "${usr1_out_file}"
 
+_worker="${REPO_ROOT}/tests/helpers/interruptible_sleep_worker.sh"
 PATH="${stub_bin}:${PATH}" \
     SLEEP_PID_FILE="${usr1_pid_file}" \
     REPO_ROOT="${REPO_ROOT}" \
     OUT_FILE="${usr1_out_file}" \
-    bash -c '
-set -euo pipefail
-IFS=$'\''\n\t'\''
-export GCM_STRICT_TRAPS=1
-source "${REPO_ROOT}/lib/common.sh"
-gcm_init_traps
-usr1_seen=0
-trap '\''usr1_seen=1'\'' USR1
-rc=0
-gcm_interruptible_sleep 30 || rc=$?
-printf '\''rc=%d usr1=%d traps=%d\n'\'' \
-    "${rc}" "${usr1_seen}" "${#_GCM_TRAP_CMDS[@]}" >"${OUT_FILE}"
-' &
+    bash "${_worker}" usr1 &
 usr1_proc="$!"
 
 _wait_for_file "${usr1_pid_file}"
@@ -217,45 +184,7 @@ _run_fg_delta_signal_test() {
     local err_log="${tmp_dir}/fg_err_${label}.log"
     rm -f "${event_log}" "${pid_file}" "${lock_file}" "${err_log}"
 
-    local script='
-set -euo pipefail
-IFS=$'\''\n\t'\''
-export GCM_STRICT_TRAPS=1
-export GCM_DRY_RUN=0
-source "${REPO_ROOT}/lib/reconciler.sh"
-gcm_init_traps
-eval "$(declare -f gcm_interruptible_sleep |
-    sed '\''1s/^gcm_interruptible_sleep/_real_gcm_interruptible_sleep/'\'')"
-gcm_interruptible_sleep() {
-    [[ "${1:-}" == "45" ]] && return 0
-    _real_gcm_interruptible_sleep "$@"
-}
-require_root() { :; }
-require_commands() { :; }
-reconcile_init_impl() {
-    printf '\''init\n'\'' >>"${EVENT_LOG}"
-}
-reconcile_delta_impl() {
-    local -n _r="$1" _p="$2"
-    _r=("app1")
-    _p=("198.51.100.1")
-    gcm_push_trap "printf '\''delta_cleanup\n'\'' >>\"\${EVENT_LOG}\""
-    printf '\''delta_enter\n'\'' >>"${EVENT_LOG}"
-    printf '\''%s\n'\'' "${BASHPID}" >"${DELTA_PID_FILE}.tmp"
-    mv -f "${DELTA_PID_FILE}.tmp" "${DELTA_PID_FILE}"
-    gcm_interruptible_sleep 30
-}
-app_restart_batch() {
-    printf '\''app_restart_batch\n'\'' >>"${EVENT_LOG}"
-}
-p2p_sync_endpoint_deferred() {
-    printf '\''p2p_sync_endpoint_deferred\n'\'' >>"${EVENT_LOG}"
-}
-teardown_system_impl() {
-    printf '\''teardown_start\n'\'' >>"${EVENT_LOG}"
-}
-gcm_cmd_connect --foreground
-'
+    local worker="${REPO_ROOT}/tests/helpers/interruptible_sleep_worker.sh"
 
     PATH="${stub_bin}:${PATH}" \
         REPO_ROOT="${REPO_ROOT}" \
@@ -265,8 +194,8 @@ gcm_cmd_connect --foreground
         python3 -c '
 import os, signal, sys
 signal.signal(signal.SIGINT, signal.SIG_DFL)
-os.execvp("bash", ["bash", "-c", sys.argv[1]])
-' "${script}" >/dev/null 2>"${err_log}" &
+os.execvp("bash", ["bash", sys.argv[1], "fg_delta_sig"])
+' "${worker}" >/dev/null 2>"${err_log}" &
     local proc_pid="$!"
 
     _wait_for_file "${pid_file}"
@@ -318,50 +247,7 @@ PATH="${stub_bin}:${PATH}" \
     GCM_RECONCILE_LOCK="${fg_bal_lock}" \
     DELTA_PID_FILE="${fg_bal_pid_file}" \
     TRAP_LOG="${fg_bal_trap_log}" \
-    bash -c '
-set -euo pipefail
-IFS=$'\''\n\t'\''
-export GCM_STRICT_TRAPS=1
-export GCM_DRY_RUN=0
-source "${REPO_ROOT}/lib/reconciler.sh"
-gcm_init_traps
-eval "$(declare -f gcm_interruptible_sleep |
-    sed '\''1s/^gcm_interruptible_sleep/_real_gcm_interruptible_sleep/'\'')"
-iter=0
-usr1_seen=0
-trap '\''usr1_seen=1'\'' USR1
-gcm_interruptible_sleep() {
-    if [[ "${1:-}" == "45" ]]; then
-        iter=$((iter + 1))
-        if ((iter == 4)); then
-            printf '\''iter=%d traps=%d usr1=%d\n'\'' \
-                "${iter}" "${#_GCM_TRAP_CMDS[@]}" "${usr1_seen}" \
-                >>"${TRAP_LOG}"
-            exit 0
-        fi
-        printf '\''iter=%d traps=%d\n'\'' \
-            "${iter}" "${#_GCM_TRAP_CMDS[@]}" >>"${TRAP_LOG}"
-        return 0
-    fi
-    _real_gcm_interruptible_sleep "$@"
-}
-require_root() { :; }
-require_commands() { :; }
-reconcile_init_impl() { :; }
-reconcile_delta_impl() {
-    case "${iter}" in
-    1) return 0 ;;
-    2) return 1 ;;
-    3)
-        printf '\''%s\n'\'' "${BASHPID}" >"${DELTA_PID_FILE}.tmp"
-        mv -f "${DELTA_PID_FILE}.tmp" "${DELTA_PID_FILE}"
-        gcm_interruptible_sleep 30
-        ;;
-    esac
-}
-teardown_system_impl() { :; }
-gcm_cmd_connect --foreground
-' >/dev/null 2>"${fg_bal_err_log}" &
+    bash "${_worker}" fg_delta_balance >/dev/null 2>"${fg_bal_err_log}" &
 fg_bal_proc="$!"
 
 _wait_for_file "${fg_bal_pid_file}"
@@ -397,51 +283,13 @@ fg_ext_err="${tmp_dir}/fg_ext_err.log"
 rm -f "${fg_ext_events}" "${fg_ext_delta_pid_f}" "${fg_ext_sleep_pid_f}" \
     "${fg_ext_lock}" "${fg_ext_err}"
 
-fg_ext_script='
-set -euo pipefail
-IFS=$'\''\n\t'\''
-export GCM_STRICT_TRAPS=1
-export GCM_DRY_RUN=0
-source "${REPO_ROOT}/lib/reconciler.sh"
-gcm_init_traps
-gcm_interruptible_sleep() {
-    [[ "${1:-}" == "45" ]] && return 0
-    return 0
-}
-require_root() { :; }
-require_commands() { :; }
-reconcile_init_impl() {
-    printf '\''init\n'\'' >>"${EVENT_LOG}"
-}
-reconcile_delta_impl() {
-    local -n _r="$1" _p="$2"
-    _r=("app1")
-    _p=("198.51.100.1")
-    gcm_push_trap "printf '\''delta_cleanup\n'\'' >>\"\${EVENT_LOG}\""
-    printf '\''delta_enter\n'\'' >>"${EVENT_LOG}"
-    printf '\''%s\n'\'' "${BASHPID}" >"${DELTA_PID_FILE}.tmp"
-    mv -f "${DELTA_PID_FILE}.tmp" "${DELTA_PID_FILE}"
-    sleep 30
-}
-app_restart_batch() {
-    printf '\''app_restart_batch\n'\'' >>"${EVENT_LOG}"
-}
-p2p_sync_endpoint_deferred() {
-    printf '\''p2p_sync_endpoint_deferred\n'\'' >>"${EVENT_LOG}"
-}
-teardown_system_impl() {
-    printf '\''teardown_start\n'\'' >>"${EVENT_LOG}"
-}
-gcm_cmd_connect --foreground
-'
-
 PATH="${stub_bin}:${PATH}" \
     REPO_ROOT="${REPO_ROOT}" \
     GCM_RECONCILE_LOCK="${fg_ext_lock}" \
     EVENT_LOG="${fg_ext_events}" \
     DELTA_PID_FILE="${fg_ext_delta_pid_f}" \
     SLEEP_PID_FILE="${fg_ext_sleep_pid_f}" \
-    bash -c "${fg_ext_script}" >/dev/null 2>"${fg_ext_err}" &
+    bash "${_worker}" fg_delta_ext >/dev/null 2>"${fg_ext_err}" &
 fg_ext_proc="$!"
 
 _wait_for_file "${fg_ext_delta_pid_f}"

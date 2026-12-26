@@ -19,20 +19,13 @@ pf_tmp_f="${tmp_dir}/pf_tmp.path"
 create_directory "${pf_state}"
 : >"${pf_pids_f}"
 : >"${pf_tmp_f}"
-bash -c '
-    set -euo pipefail
-    IFS=$'\''\n\t'\''
-    repo="$1"
-    rec_lock="$2"
-    st_dir="$3"
-    pids_f="$4"
-    tmp_f="$5"
-    source "${repo}/lib/common.sh"
-    source "${repo}/lib/ws_awg.sh"
+(
+    # shellcheck source=../lib/ws_awg.sh
+    source "${REPO_ROOT}/lib/ws_awg.sh"
     gcm_init_traps
 
     ws_http_call() {
-        printf "%s\n" "${BASHPID}" >>"${pids_f}"
+        printf '%s\n' "${BASHPID}" >>"${pf_pids_f}"
         sleep 30
     }
 
@@ -40,7 +33,7 @@ bash -c '
         local run_tmp="" p2p_pid=""
         local pub="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         gcm_mktemp_dir run_tmp
-        printf "%s\n" "${run_tmp}" >"${tmp_f}"
+        printf '%s\n' "${run_tmp}" >"${pf_tmp_f}"
         (
             gcm_init_traps
             ws_wg_init "valid-sess-hash" "${pub}" "dev-p2p" 0 \
@@ -48,13 +41,12 @@ bash -c '
         ) &
         p2p_pid=$!
         ws_prefetch_tunnel_api "valid-sess-hash" "${run_tmp}/inv" "${pub}" \
-            "dev-inet" "${run_tmp}/init_inet.json" "${st_dir}" \
+            "dev-inet" "${run_tmp}/init_inet.json" "${pf_state}" \
             "${run_tmp}/awg_pre.json" "${run_tmp}/awg_meta.txt" "${p2p_pid}"
     }
 
-    with_flock "${rec_lock}" _run_prefetch
-' _ "${REPO_ROOT}" "${pf_rec_lock}" "${pf_state}" "${pf_pids_f}" \
-    "${pf_tmp_f}" >/dev/null 2>&1 &
+    with_flock "${pf_rec_lock}" _run_prefetch
+) >/dev/null 2>&1 &
 p_pf="$!"
 
 for ((_i = 0; _i < 100; _i++)); do
@@ -93,27 +85,22 @@ inv_pids_f="${tmp_dir}/inv_workers.pids"
 inv_tmp_f="${tmp_dir}/inv_tmp.path"
 : >"${inv_pids_f}"
 : >"${inv_tmp_f}"
-bash -c '
-    set -euo pipefail
-    IFS=$'\''\n\t'\''
-    repo="$1"
-    pids_f="$2"
-    tmp_f="$3"
-    source "${repo}/lib/common.sh"
-    source "${repo}/lib/ws_inventory.sh"
+(
+    # shellcheck source=../lib/ws_inventory.sh
+    source "${REPO_ROOT}/lib/ws_inventory.sh"
     gcm_init_traps
 
     ws_http_call() {
-        printf "%s\n" "${BASHPID}" >>"${pids_f}"
+        printf '%s\n' "${BASHPID}" >>"${inv_pids_f}"
         sleep 30
     }
 
     run_tmp=""
     gcm_mktemp_dir run_tmp
-    printf "%s\n" "${run_tmp}" >"${tmp_f}"
+    printf '%s\n' "${run_tmp}" >"${inv_tmp_f}"
     _ws_fetch_inventory "valid-sess-hash" "${run_tmp}/pmap.json" \
         "${run_tmp}/locs.json" "${run_tmp}/srvs.json"
-' _ "${REPO_ROOT}" "${inv_pids_f}" "${inv_tmp_f}" >/dev/null 2>&1 &
+) >/dev/null 2>&1 &
 p_inv="$!"
 
 for ((_i = 0; _i < 100; _i++)); do
@@ -170,40 +157,32 @@ printf '%s\n' 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' \
 : >"${ri_pid_f}"
 
 ri_rc=0
-bash -c '
-    set -euo pipefail
-    IFS=$'\''\n\t'\''
-    repo="$1"
-    cfg_dir="$2"
-    state_dir="$3"
-    rec_lock="$4"
-    pid_f="$5"
-    export GCM_CONFIG_DIR="${cfg_dir}"
-    export GCM_STATE_DIR="${state_dir}"
-    export GCM_RECONCILE_LOCK="${rec_lock}"
-    source "${repo}/lib/common.sh"
-    source "${repo}/lib/reconciler.sh"
+(
+    export GCM_CONFIG_DIR="${ri_cfg}"
+    export GCM_STATE_DIR="${ri_state}"
+    export GCM_RECONCILE_LOCK="${ri_lock}"
+    # shellcheck source=../lib/reconciler.sh
+    source "${REPO_ROOT}/lib/reconciler.sh"
     gcm_init_traps
 
     dns_require_resolved() { return 0; }
-    api_host_and_port() { printf "api.windscribe.com|443\n"; }
+    api_host_and_port() { printf 'api.windscribe.com|443\n'; }
     recover_begin() { return 0; }
     ws_wg_init() {
-        printf "%s\n" "${BASHPID}" >"${pid_f}"
+        printf '%s\n' "${BASHPID}" >"${ri_pid_f}"
         sleep 30
     }
     _reconcile_provision_ws_inet() {
         local _k
         for ((_k = 0; _k < 100; _k++)); do
-            [[ -s "${pid_f}" ]] && break
+            [[ -s "${ri_pid_f}" ]] && break
             sleep 0.05
         done
         die "simulated pre-prefetch failure"
     }
 
-    with_flock "${rec_lock}" reconcile_init_impl
-' _ "${REPO_ROOT}" "${ri_cfg}" "${ri_state}" "${ri_lock}" "${ri_pid_f}" \
-    >/dev/null 2>&1 &
+    with_flock "${ri_lock}" reconcile_init_impl
+) >/dev/null 2>&1 &
 wait "$!" || ri_rc=$?
 ((ri_rc != 0)) || die "Expected non-zero exit on reconcile_init_impl error"
 ri_p2p_pid="$(<"${ri_pid_f}")"
