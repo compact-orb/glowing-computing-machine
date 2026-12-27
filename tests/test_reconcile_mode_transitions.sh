@@ -305,19 +305,20 @@ EOF
             >"${tmp_d}/node_inet.json"
         _mp_awg=""
         _mp_dev=(
-            [cidr_v4]="100.64.0.0/16" [dns]="10.255.255.1"
-            [effective_v6]="0" [ep_ip]="198.51.100.10" [ep_port]="443"
-            [ip_v4]="100.64.0.2/32" [ip_v6]="" [outer_mtu]="1420"
-            [peer_key]="inet-peer-k"
+            ["cidr_v4"]="100.64.0.0/16" ["dns"]="10.255.255.1"
+            ["effective_v6"]="0" ["ep_ip"]="198.51.100.10" ["ep_port"]="443"
+            ["ip_v4"]="100.64.0.2/32" ["ip_v6"]="" ["outer_mtu"]="1420"
+            ["peer_key"]="inet-peer-k"
         )
         LIVE_WS_INET=1
     }
     init_ws_p2p_transport() {
         local -n _mp2_dev="$1"
         _mp2_dev=(
-            [awg_json]="" [cidr_v4]="100.65.0.0/16" [ep_ip]="198.51.100.20"
-            [ep_port]="443" [ip_v4]="100.65.0.2/32" [outer_mtu]="1420"
-            [peer_key]="p2p-peer-k"
+            ["awg_json"]="" ["cidr_v4"]="100.65.0.0/16"
+            ["ep_ip"]="198.51.100.20" ["ep_port"]="443"
+            ["ip_v4"]="100.65.0.2/32" ["outer_mtu"]="1420"
+            ["peer_key"]="p2p-peer-k"
         )
         LIVE_NS_P2P=1
         LIVE_WS_P2P=1
