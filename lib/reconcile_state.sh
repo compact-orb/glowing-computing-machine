@@ -69,6 +69,20 @@ build_ws_inet_json() {
         }'
 }
 
+reconcile_host_mode() {
+    local rt_mode="${1:-$(gcm_runtime_mode)}"
+    local ws_p2p="${2:-${WS_P2P_ENABLED:-0}}"
+    if [[ "${rt_mode}" == "full_tunnel" ]]; then
+        if ((ws_p2p == 1)); then
+            printf 'full_tunnel:ws_p2p\n'
+        else
+            printf 'full_tunnel:ws_inet\n'
+        fi
+    else
+        printf '%s\n' "${rt_mode}"
+    fi
+}
+
 reconcile_persist_state() {
     local state_dir="$1"
     local rt_mode="$2"
@@ -93,6 +107,10 @@ reconcile_persist_state() {
     [[ -n "${ws_inet_json}" ]] || ws_inet_json="null"
     [[ -n "${ws_p2p_json}" ]] || ws_p2p_json="null"
 
+    local ws_p2p_enabled=0 host_mode=""
+    [[ "${ws_p2p_json}" != "null" ]] && ws_p2p_enabled=1
+    host_mode="$(reconcile_host_mode "${rt_mode}" "${ws_p2p_enabled}")"
+
     local api_json="[]"
     if ((${#api_ips[@]} > 0)); then
         api_json="$(
@@ -106,15 +124,19 @@ reconcile_persist_state() {
     meta_json="$(
         jq --null-input \
             --arg cfg_hash "${cfg_hash}" \
+            --arg host_mode "${host_mode}" \
             --arg proto "${WS_PROTOCOL:-wireguard}" \
             --arg rt_mode "${rt_mode}" \
             --argjson api_ips "${api_json}" \
             --argjson awg "${awg_sum}" \
             --argjson ws_inet "${ws_inet_json}" \
             --argjson ws_p2p "${ws_p2p_json}" \
+            --argjson ws_p2p_enabled "${ws_p2p_enabled}" \
             '{
               schema_version: 1,
               p2p_mode: $rt_mode,
+              host_mode: $host_mode,
+              ws_p2p_enabled: $ws_p2p_enabled,
               protocol: $proto,
               config_hash: $cfg_hash,
               awg: $awg,
@@ -135,6 +157,30 @@ _reconcile_state_parse_json() {
 
     local _rsp_filter='{
         p2p_mode: (.p2p_mode // ""),
+        ws_p2p_enabled: (
+            if (.ws_p2p_enabled? != null) then
+                (if (.ws_p2p_enabled == true or .ws_p2p_enabled == 1)
+                 then 1 else 0 end)
+            elif (.ws_p2p != null) then 1
+            elif (.p2p_mode == "ws_p2p" or .p2p_mode == "ws_p2p_only")
+            then 1
+            else 0 end
+        ),
+        host_mode: (
+            if (.host_mode? // "") != "" then .host_mode
+            elif .p2p_mode == "direct_wan" then "direct_wan"
+            elif .p2p_mode == "ws_p2p_only" then "ws_p2p_only"
+            elif .p2p_mode == "ws_p2p" then "full_tunnel:ws_p2p"
+            elif .p2p_mode == "ws_inet" then "full_tunnel:ws_inet"
+            elif .p2p_mode == "full_tunnel" then
+                (if (.ws_p2p != null) then "full_tunnel:ws_p2p"
+                 else "full_tunnel:ws_inet" end)
+            elif (.ws_inet != null) then
+                (if (.ws_p2p != null) then "full_tunnel:ws_p2p"
+                 else "full_tunnel:ws_inet" end)
+            elif (.ws_p2p != null) then "ws_p2p_only"
+            else "" end
+        ),
         config_hash: (.config_hash // ""),
         awg_s4: (.awg.s4 // 0),
         ws_inet_ipv4: (.ws_inet.ipv4 // ""),

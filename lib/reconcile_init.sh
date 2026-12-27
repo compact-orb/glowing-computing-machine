@@ -153,10 +153,10 @@ reconcile_init_p2p_only() {
                 source "${GCM_LIB_DIR}/android_net.sh"
             fi
             android_net_destroy_vpn
+            reconcile_teardown_ws_inet 0
         else
-            dns_revert "${GCM_IF_INET}" || true
+            reconcile_teardown_ws_inet 1
         fi
-        run_ip link del "${GCM_IF_INET}" 2>/dev/null || true
         fw_teardown
         dns_require_resolved
         has_ws_p2p=1
@@ -247,6 +247,8 @@ _reconcile_init_p2p_layers() {
         _ripl_ws_key="${_ripl_p2p_dev[peer_key]}"
         _ripl_ws_json="$(build_ws_p2p_json _ripl_p2p_dev \
             "${WS_PROTOCOL:-wireguard}" "${_ripl_s4}")"
+    else
+        reconcile_teardown_ws_p2p
     fi
 
     local _ripl_has_wg=0 _ripl_wg_ip="" _ripl_peers_f=""

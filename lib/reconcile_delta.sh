@@ -111,16 +111,49 @@ _reconcile_protocol_drifted() {
         (-z "${prev_hash}" && "${want_proto}" == "amneziawg") ]]
 }
 
+_reconcile_host_mode_drifted() {
+    local want_mode="${1:?missing want_mode}"
+    local prev_mode="${2:-}"
+    if [[ -n "${prev_mode}" && "${prev_mode}" != "${want_mode}" ]]; then
+        if ! [[ "${prev_mode}" == "full_tunnel" &&
+            "${want_mode}" == full_tunnel:* ]]; then
+            return 0
+        fi
+    fi
+    local p2p_ns=""
+    gcm_p2p_netns p2p_ns
+    case "${want_mode}" in
+    direct_wan)
+        [[ "${prev_mode}" == "direct_wan" ]] || return 0
+        wg_link_exists "${GCM_IF_INET}" && return 0
+        wg_link_exists "${GCM_IF_WSP2P}" "${p2p_ns}" && return 0
+        ;;
+    ws_p2p_only)
+        wg_link_exists "${GCM_IF_INET}" && return 0
+        wg_link_exists "${GCM_IF_WSP2P}" "${p2p_ns}" || return 0
+        ;;
+    full_tunnel:ws_inet)
+        wg_link_exists "${GCM_IF_INET}" || return 0
+        wg_link_exists "${GCM_IF_WSP2P}" "${p2p_ns}" && return 0
+        ;;
+    full_tunnel:ws_p2p)
+        wg_link_exists "${GCM_IF_INET}" || return 0
+        wg_link_exists "${GCM_IF_WSP2P}" "${p2p_ns}" || return 0
+        ;;
+    *)
+        return 0
+        ;;
+    esac
+    return 1
+}
+
 _reconcile_delta_direct_wan() {
     local cfg_dir="$1" state_dir="$2" restart_var="$3" sync_var="$4"
     local force_ep="$5"
     local -A prev_state=()
     reconcile_state_load prev_state "${state_dir}" || true
-    local p2p_ns=""
-    gcm_p2p_netns p2p_ns
-    if [[ "${prev_state[p2p_mode]:-}" != "direct_wan" ]] ||
-        wg_link_exists "${GCM_IF_INET}" ||
-        wg_link_exists "${GCM_IF_WSP2P}" "${p2p_ns}"; then
+    if _reconcile_host_mode_drifted "direct_wan" \
+        "${prev_state[host_mode]:-${prev_state[p2p_mode]:-}}"; then
         reconcile_init_p2p_only "${cfg_dir}" "${state_dir}" "${sync_var}"
         return 0
     fi
@@ -133,16 +166,16 @@ _reconcile_delta_ws_p2p_only() {
     local restart_var="$5" sync_var="$6" force_ep="$7"
     local -A prev_state=()
     reconcile_state_load prev_state "${state_dir}" || true
+    if _reconcile_host_mode_drifted "ws_p2p_only" \
+        "${prev_state[host_mode]:-${prev_state[p2p_mode]:-}}"; then
+        reconcile_init_p2p_only "${cfg_dir}" "${state_dir}" "${sync_var}"
+        return 0
+    fi
     local wsp2p_kind="" p2p_ns=""
     gcm_p2p_netns p2p_ns
     wsp2p_kind="$(wg_link_kind "${GCM_IF_WSP2P}" "${p2p_ns}")"
-    local prev_mode="${prev_state[p2p_mode]:-}"
-    if [[ "${prev_mode}" == "full_tunnel" ||
-        "${prev_mode}" == "direct_wan" ||
-        "${prev_mode}" == "ws_inet" ]] ||
-        wg_link_exists "${GCM_IF_INET}" ||
-        _reconcile_protocol_drifted "${wsp2p_kind}" "${want_proto}" \
-            "${prev_state[config_hash]:-}" "${want_hash}" ||
+    if _reconcile_protocol_drifted "${wsp2p_kind}" "${want_proto}" \
+        "${prev_state[config_hash]:-}" "${want_hash}" ||
         wg_has_stale_handshake "${HANDSHAKE_STALE_SEC}" \
             "${GCM_IF_WSP2P}" "${p2p_ns}" "" "${wsp2p_kind}"; then
         reconcile_init_p2p_only "${cfg_dir}" "${state_dir}" "${sync_var}"
@@ -158,18 +191,12 @@ _reconcile_delta_full_tunnel() {
     local cfg_dir="$1" state_dir="$2" want_proto="$3" want_hash="$4"
     local restart_var="$5" sync_var="$6" force_ep="$7"
 
-    if ! wg_link_exists "${GCM_IF_INET}"; then
-        reconcile_init_impl "${sync_var}"
-        return 0
-    fi
-
     local -A prev_state=()
-    local has_prev=0 inet_kind="" wsp2p_kind=""
+    local has_prev=0 inet_kind="" wsp2p_kind="" want_mode=""
     reconcile_state_load prev_state "${state_dir}" && has_prev=1 || true
-    if [[ "${prev_state[p2p_mode]:-}" == "ws_p2p_only" ||
-        "${prev_state[p2p_mode]:-}" == "direct_wan" ]]; then
-        log_info "Runtime mode changed (${prev_state[p2p_mode]:-none} ->" \
-            "full_tunnel); re-initializing tunnels."
+    want_mode="$(reconcile_host_mode "full_tunnel")"
+    if _reconcile_host_mode_drifted "${want_mode}" \
+        "${prev_state[host_mode]:-${prev_state[p2p_mode]:-}}"; then
         reconcile_init_impl "${sync_var}"
         return 0
     fi
