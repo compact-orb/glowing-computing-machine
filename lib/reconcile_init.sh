@@ -138,6 +138,7 @@ reconcile_init_p2p_only() {
             die "WS_P2P_ENABLED=1 or P2P_DIRECT_WAN=1 required when" \
                 "WS_INET_ENABLED=0."
         dns_require_resolved
+        reconcile_teardown_ws_inet 1
         has_ws_p2p=1
         if [[ "${WS_PROTOCOL:-wireguard}" == "amneziawg" ]]; then
             awg_preflight
@@ -223,6 +224,8 @@ _reconcile_init_p2p_layers() {
         _ripl_ws_key="${_ripl_p2p_dev[peer_key]}"
         _ripl_ws_json="$(build_ws_p2p_json _ripl_p2p_dev \
             "${WS_PROTOCOL:-wireguard}" "${_ripl_s4}")"
+    else
+        reconcile_teardown_ws_p2p
     fi
 
     local _ripl_has_wg=0 _ripl_wg_ip="" _ripl_peers_f=""

@@ -394,9 +394,8 @@ setup_wg_p2p_overlay() {
     if [[ "${rt_mode}" == "direct_wan" ]]; then
         inner_mtu="$(wg_compute_direct_wan_mtu)"
         listen_port="$(p2p_ensure_direct_port "${state_dir}")"
-        if ! wg_link_exists "${GCM_IF_P2P}"; then
-            run_ip link add "${GCM_IF_P2P}" type wireguard
-        fi
+        run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
+        run_ip link add "${GCM_IF_P2P}" type wireguard
     elif [[ "${rt_mode}" == "ws_p2p_only" || "${WS_P2P_ENABLED}" == "1" ]]; then
         inner_mtu="$(wg_compute_inner_mtu "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
         listen_port="$(_p2p_port_from_peers "${p2p_json}")"
@@ -409,9 +408,8 @@ setup_wg_p2p_overlay() {
     else
         inner_mtu="$(wg_compute_inner_mtu "${GCM_IF_INET}")"
         listen_port="$(_p2p_port_from_peers "${p2p_json}")"
-        if ! wg_link_exists "${GCM_IF_P2P}"; then
-            run_ip link add "${GCM_IF_P2P}" type wireguard
-        fi
+        run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
+        run_ip link add "${GCM_IF_P2P}" type wireguard
     fi
 
     run_ip -4 addr flush dev "${GCM_IF_P2P}" 2>/dev/null || true

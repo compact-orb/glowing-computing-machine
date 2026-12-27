@@ -254,6 +254,7 @@ printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=\n' \
     >"${state_mock}/wg_peers_live"
 
 # === Test 7: P2P-only and direct_wan modes gate idle ticks ===
+rm -f "${state_mock}/link_ws_inet"
 cat >"${cfg_dir}/config.env" <<'EOF'
 P2P_SUBNET=198.19.240.0/24
 WS_INET_ENABLED=0

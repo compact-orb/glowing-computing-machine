@@ -221,7 +221,7 @@ EOF
 P2P_ASSIGNED_IP=198.18.0.10
 EOF
 
-    # 2c) direct_wan creates link when missing, no apps -> no sysctl
+    # 2c) direct_wan deletes and recreates link in root netns, no sysctl
     _reset_log
     WS_INET_ENABLED=0
     WS_P2P_ENABLED=0
@@ -229,7 +229,7 @@ EOF
     setup_wg_p2p_overlay "${g2_cfg}" "${g2_state}" "${peers_valid}"
     expected_2c="wg_compute_direct_wan_mtu
 p2p_ensure_direct_port ${g2_state}
-wg_link_exists ${GCM_IF_P2P}
+run_ip link del ${GCM_IF_P2P}
 run_ip link add ${GCM_IF_P2P} type wireguard
 run_ip -4 addr flush dev ${GCM_IF_P2P}
 run_ip -4 addr add 198.18.0.10/32 dev ${GCM_IF_P2P}
@@ -238,19 +238,20 @@ wg_apply_peers|${GCM_IF_P2P}|${g2_cfg}/wg_p2p.key|51890|${peers_valid}"
     _assert_eq "${expected_2c}" "$(<"${call_log}")" \
         "direct_wan creates link with direct MTU/port and skips sysctl"
 
-    # 2d) direct_wan reuses existing link when wg_link_exists succeeds
+    # 2d) direct_wan deletes and recreates existing link to reset netns anchor
     _reset_log
     MOCK_LINK_EXISTS=1
     setup_wg_p2p_overlay "${g2_cfg}" "${g2_state}" "${peers_valid}"
     expected_2d="wg_compute_direct_wan_mtu
 p2p_ensure_direct_port ${g2_state}
-wg_link_exists ${GCM_IF_P2P}
+run_ip link del ${GCM_IF_P2P}
+run_ip link add ${GCM_IF_P2P} type wireguard
 run_ip -4 addr flush dev ${GCM_IF_P2P}
 run_ip -4 addr add 198.18.0.10/32 dev ${GCM_IF_P2P}
 run_ip link set ${GCM_IF_P2P} mtu 1420 up
 wg_apply_peers|${GCM_IF_P2P}|${g2_cfg}/wg_p2p.key|51890|${peers_valid}"
     _assert_eq "${expected_2d}" "$(<"${call_log}")" \
-        "direct_wan reuses existing wg-p2p link"
+        "direct_wan recreates existing wg-p2p link in root netns"
 
     # 2e) ws_p2p_only creates link inside GCM_P2P_NS and moves to root $$
     _reset_log
@@ -299,7 +300,7 @@ wg_apply_peers|${GCM_IF_P2P}|${g2_cfg}/wg_p2p.key|0|"
     printf '{"name":"app1"}\n' >"${apps_dir}/app1.json"
     setup_wg_p2p_overlay "${g2_cfg}" "${g2_state}" "${peers_valid}"
     expected_2g="wg_compute_inner_mtu|${GCM_IF_INET}|
-wg_link_exists ${GCM_IF_P2P}
+run_ip link del ${GCM_IF_P2P}
 run_ip link add ${GCM_IF_P2P} type wireguard
 run_ip -4 addr flush dev ${GCM_IF_P2P}
 run_ip -4 addr add 198.18.0.10/32 dev ${GCM_IF_P2P}
@@ -309,19 +310,20 @@ sysctl -w net.ipv4.conf.${GCM_IF_P2P}.forwarding=1"
     _assert_eq "${expected_2g}" "$(<"${call_log}")" \
         "full_tunnel uses GCM_IF_INET MTU and enables sysctl with app JSON"
 
-    # 2h) full_tunnel reuses link and skips sysctl when apps_run_dir empty
+    # 2h) full_tunnel recreates link and skips sysctl when apps_run_dir empty
     _reset_log
     rm -f "${apps_dir}/app1.json"
     MOCK_LINK_EXISTS=1
     setup_wg_p2p_overlay "${g2_cfg}" "${g2_state}" "${peers_valid}"
     expected_2h="wg_compute_inner_mtu|${GCM_IF_INET}|
-wg_link_exists ${GCM_IF_P2P}
+run_ip link del ${GCM_IF_P2P}
+run_ip link add ${GCM_IF_P2P} type wireguard
 run_ip -4 addr flush dev ${GCM_IF_P2P}
 run_ip -4 addr add 198.18.0.10/32 dev ${GCM_IF_P2P}
 run_ip link set ${GCM_IF_P2P} mtu 1340 up
 wg_apply_peers|${GCM_IF_P2P}|${g2_cfg}/wg_p2p.key|51900|${peers_valid}"
     _assert_eq "${expected_2h}" "$(<"${call_log}")" \
-        "full_tunnel reuses link and skips sysctl when no app JSON exists"
+        "full_tunnel recreates link in root netns and skips sysctl"
 )
 
 # === Group 3: reconcile_init_p2p_only & _reconcile_p2p_only_cleanup ===
@@ -354,6 +356,9 @@ wg_apply_peers|${GCM_IF_P2P}|${g2_cfg}/wg_p2p.key|51900|${peers_valid}"
     }
     find_peers_json() {
         printf '%s\n' "${g3_peers}"
+    }
+    reconcile_teardown_ws_inet() {
+        printf 'reconcile_teardown_ws_inet %s\n' "$1" >>"${call_log}"
     }
     reconcile_teardown_ws_links() {
         printf 'reconcile_teardown_ws_links %s\n' "$1" >>"${call_log}"
@@ -485,6 +490,7 @@ reconcile_queue_p2p_sync|sync_var_3a|${g3_cfg}|${g3_state}|${g3_peers}|1"
     expected_3c="gcm_fp_clear ${fp_domains}
 clear_gcm_rules
 dns_require_resolved
+reconcile_teardown_ws_inet 1
 init_ws_p2p_transport|p2p_dev|${g3_cfg}|
 reconcile_check_p2p_collision|198.18.0.0/16|100.64.30.0/24
 setup_wg_p2p_overlay|${g3_cfg}|${g3_state}|${g3_peers}
@@ -513,6 +519,7 @@ reconcile_queue_p2p_sync|sync_var_3c|${g3_cfg}|${g3_state}|${g3_peers}|1"
     expected_3d="gcm_fp_clear ${fp_domains}
 clear_gcm_rules
 dns_require_resolved
+reconcile_teardown_ws_inet 1
 awg_preflight
 init_ws_p2p_transport|p2p_dev|${g3_cfg}|awg_path
 reconcile_check_p2p_collision|198.18.0.0/16|100.64.30.0/24
@@ -649,6 +656,9 @@ EOF
     find_peers_json() {
         printf '%s\n' "${g4_peers}"
     }
+    reconcile_teardown_ws_p2p() {
+        printf 'reconcile_teardown_ws_p2p\n' >>"${call_log}"
+    }
     setup_wg_p2p_overlay() {
         printf 'setup_wg_p2p_overlay|%s|%s|%s\n' "$1" "$2" "$3" >>"${call_log}"
     }
@@ -680,16 +690,18 @@ setup_wg_p2p_overlay|${g4_cfg}|${g4_state}|${g4_peers}"
     _assert_eq "ws-p2p-layer-key" "${out_4a["ws_p2p_peer_key"]}" \
         "4a ws_p2p_peer_key populated"
 
-    # 4b) Full-tunnel with WS_P2P_ENABLED=0: skips ws-p2p init, sets overlay
+    # 4b) Full-tunnel with WS_P2P_ENABLED=0: tears down ws-p2p + ns_p2p,
+    #     then sets overlay
     _reset_log
     export WS_P2P_ENABLED=0
     declare -A out_4b=()
     _reconcile_init_p2p_layers out_4b "${g4_cfg}" "${g4_state}" "${g4_tmp}" \
         "" "0" "" "10.64.0.0/16"
-    expected_4b="run_ip -4 route show table main
+    expected_4b="reconcile_teardown_ws_p2p
+run_ip -4 route show table main
 setup_wg_p2p_overlay|${g4_cfg}|${g4_state}|${g4_peers}"
     _assert_eq "${expected_4b}" "$(<"${call_log}")" \
-        "WS_P2P_ENABLED=0 skips ws-p2p init and sets up overlay"
+        "WS_P2P_ENABLED=0 tears down ws-p2p/ns_p2p and sets up overlay"
     _assert_eq "1" "${out_4b["has_wg_p2p"]}" "4b has_wg_p2p=1"
     _assert_eq "198.18.1.5/32" "${out_4b["wg_p2p_ip"]}" "4b wg_p2p_ip set"
     _assert_eq "null" "${out_4b["ws_p2p_json"]}" "4b ws_p2p_json is null"

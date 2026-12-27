@@ -324,6 +324,18 @@ WS_INET_ENABLED=1
 WS_P2P_ENABLED=0
 P2P_SUBNET=198.18.0.0/16
 EOF
+    cat >"${rc_st}/tunnels.json" <<'EOF'
+{
+  "config_hash": "",
+  "ws_inet": {
+    "endpoint_ip": "203.0.113.1",
+    "ipv6": "",
+    "dns": "10.255.255.1"
+  },
+  "ws_p2p": null,
+  "awg": {"s4": 0}
+}
+EOF
     cat >"${rc_cfg}/auth.env" <<'EOF'
 SESSION_AUTH_HASH=valid-sess-hash
 DEVICE_ID_INET=dev-rec-p2p

@@ -40,15 +40,24 @@ readonly -a _GCM_RECONCILE_FP_DOMAINS=(
     wg_peers dns_guard wg_raw_pre dns_apply apps_nft
 )
 
-reconcile_teardown_ws_links() {
+reconcile_teardown_ws_inet() {
     local revert_dns="${1:-0}"
     if ((revert_dns == 1)); then
         dns_revert "${GCM_IF_INET}" || true
     fi
     run_ip link del "${GCM_IF_INET}" 2>/dev/null || true
+}
+
+reconcile_teardown_ws_p2p() {
     ns_ip "${GCM_P2P_NS}" link del "${GCM_IF_WSP2P}" 2>/dev/null || true
     run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
     run_ip netns del "${GCM_P2P_NS}" 2>/dev/null || true
+}
+
+reconcile_teardown_ws_links() {
+    local revert_dns="${1:-0}"
+    reconcile_teardown_ws_inet "${revert_dns}"
+    reconcile_teardown_ws_p2p
 }
 
 teardown_system_impl() {
