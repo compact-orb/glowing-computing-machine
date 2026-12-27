@@ -626,16 +626,21 @@ wg_has_stale_handshake() {
     local link_kind="${5:-}"
     local now
     printf -v now '%(%s)T' -1
+    local seen_peer=0
     local pub ts
     while IFS=$'\t' read -r pub ts; do
         [[ -n "${pub}" && -n "${ts}" ]] || continue
         [[ -z "${expected_peer}" || "${pub}" == "${expected_peer}" ]] ||
             continue
         [[ "${ts}" =~ ^[0-9]+$ ]] || continue
+        seen_peer=1
         if ((ts == 0 || now - ts >= stale_sec)); then
             return 0
         fi
     done < <(wg_latest_handshakes "${iface}" "${netns_name}" "${link_kind}")
+    if ((seen_peer == 0)); then
+        return 0
+    fi
     return 1
 }
 
