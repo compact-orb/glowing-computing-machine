@@ -79,7 +79,7 @@ fi
 
 _gcm_find_wg_tool() {
     _tool="$1"
-    for _dir in /system/bin /vendor/bin "${GCM_TERMUX_USR}/bin"; do
+    for _dir in /system/bin /vendor/bin; do
         if [ -x "${_dir}/${_tool}" ] && [ ! -d "${_dir}/${_tool}" ]; then
             printf '%s\n' "${_dir}/${_tool}"
             return 0
@@ -118,9 +118,9 @@ if [ -n "${_wg_path}" ]; then
     ui_print "- Found wg CLI: ${_wg_path}"
 else
     ui_print "! Notice: 'wg' CLI not found."
-    ui_print "  Install wireguard-tools in Termux:"
-    ui_print "    pkg install wireguard-tools"
-    ui_print "  or install a WireGuard module before running 'gcm connect'."
+    ui_print "  Install a root-owned WireGuard binary (/system/bin/wg or"
+    ui_print "  a Magisk/KernelSU/APatch WireGuard module) before running"
+    ui_print "  'gcm connect'."
 fi
 if [ -n "${_awg_path}" ]; then
     ui_print "- Found awg CLI: ${_awg_path}"

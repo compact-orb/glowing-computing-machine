@@ -792,12 +792,19 @@ static void test_cli_and_mock_binder(const char *bin)
 static void test_print_usage_and_dns_set_validation(void)
 {
     FILE *fp = tmpfile();
-    char buf[256];
+    char buf[512];
     size_t n;
     char *bad_argc[] = { "h", "dns-set", "100" };
     char *bad_netid[] = { "h", "dns-set", "99", "1.1.1.1" };
     char *bad_srv[] = { "h", "dns-set", "100", "bad" };
     char *bad_dom[] = { "h", "dns-set", "100", "1.1.1.1", "bad domain" };
+    char *bad_ti_argc[] = { "h", "termux-install", "/tmp/src" };
+    char *bad_ti_src[] = {
+        "h", "termux-install", "/nonexistent/gcm-src", "/nonexistent/termux/usr"
+    };
+    char *bad_tu_argc[] = { "h", "termux-uninstall" };
+    char *bad_tu_rel[] = { "h", "termux-uninstall", "relative/usr" };
+    char *missing_tu[] = { "h", "termux-uninstall", "/nonexistent/termux/usr" };
 
     assert(fp != NULL);
     print_usage(fp, "gcm-android-helper");
@@ -807,11 +814,19 @@ static void test_print_usage_and_dns_set_validation(void)
     buf[n] = '\0';
     assert(strstr(buf, "dns-set") != NULL);
     assert(strstr(buf, "resolve") != NULL);
+    assert(strstr(buf, "termux-install") != NULL);
+    assert(strstr(buf, "termux-uninstall") != NULL);
 
     assert(cmd_dns_set(3, bad_argc) == 1);
     assert(cmd_dns_set(4, bad_netid) == 1);
     assert(cmd_dns_set(4, bad_srv) == 1);
     assert(cmd_dns_set(5, bad_dom) == 1);
+
+    assert(cmd_termux_install(3, bad_ti_argc) == 1);
+    assert(cmd_termux_install(4, bad_ti_src) == 1);
+    assert(cmd_termux_uninstall(2, bad_tu_argc) == 1);
+    assert(cmd_termux_uninstall(3, bad_tu_rel) == 1);
+    assert(cmd_termux_uninstall(3, missing_tu) == 0);
 }
 
 int main(int argc, char **argv)
