@@ -186,7 +186,7 @@ EOF
         "curl_common_args uses --cacert for readable CA file"
 )
 
-# === 5. wg_exec Termux scoped LD_LIBRARY_PATH & Android fwmark constants ===
+# === 5. Android fwmark constants, trusted wg_exec & lookup caching ===
 (
     export GCM_PLATFORM="android"
     # shellcheck source=../lib/net_exec.sh
@@ -223,29 +223,268 @@ set -euo pipefail
 printf 'WG_LD=%s ARGS=%s\n' "\${LD_LIBRARY_PATH:-}" "\$*" >>'${ld_log}'
 EOF
 
-    # Termux-located wg scopes LD_LIBRARY_PATH only to child invocation.
+    # 5a) wg_exec never injects Termux LD_LIBRARY_PATH and rejects Termux wg.
     export LD_LIBRARY_PATH="/usr/lib/orig"
-    gcm_find_wg_bin() {
-        printf '/data/data/com.termux/files/usr/bin/wg\n'
-    }
-    wg_exec --netns "${run_dir}/netns/ns_p2p" wg show wg-p2p
-    _assert_eq "/usr/lib/orig" "${LD_LIBRARY_PATH}" \
-        "parent LD_LIBRARY_PATH preserved after Termux wg_exec"
-    _assert_contains "$(<"${ld_log}")" \
-        "LD=/data/data/com.termux/files/usr/lib:/usr/lib/orig" \
-        "Termux wg_exec scopes LD_LIBRARY_PATH to child"
-    _assert_contains "$(<"${ld_log}")" \
-        "/data/data/com.termux/files/usr/bin/wg show wg-p2p" \
-        "Termux wg_exec invokes discovered Termux binary"
+    tmx_u="${tmp_dir}/fake_termux/files/usr"
+    tmx_canary="${tmp_dir}/termux_wg_canary"
+    sym_bin="${tmp_dir}/sym_to_tmx"
+    create_directory "${tmx_u}/bin" "${sym_bin}"
+    cat >"${tmx_u}/bin/wg" <<EOF
+#!/usr/bin/env bash
+printf 'EXECUTED\n' >'${tmx_canary}'
+exit 0
+EOF
+    chmod 0755 "${tmx_u}/bin/wg"
+    ln -sf "${tmx_u}/bin/wg" "${sym_bin}/wg"
+    (
+        export GCM_TERMUX_USR="${tmx_u}"
+        gcm_clear_wg_bin_cache
+        PATH="${tmx_u}/bin"
+        if gcm_find_wg_bin wg >/dev/null 2>&1; then
+            die "gcm_find_wg_bin accepted Termux wg binary"
+        fi
+        rc=0
+        wg_exec wg show ws-inet >/dev/null 2>&1 || rc=$?
+        _assert_eq "127" "${rc}" "wg_exec rejects Termux-only wg with 127"
+        [[ ! -e "${tmx_canary}" ]] ||
+            die "wg_exec executed untrusted Termux wg canary"
 
-    # Non-Termux wg does not inject Termux LD_LIBRARY_PATH.
+        # Symlink in PATH pointing into Termux is also rejected.
+        PATH="${sym_bin}:/usr/bin:/bin"
+        if gcm_find_wg_bin wg >/dev/null 2>&1; then
+            die "gcm_find_wg_bin accepted symlink to Termux wg"
+        fi
+    )
+
+    # Non-Termux wg leaves LD_LIBRARY_PATH untouched across direct and netns.
     : >"${ld_log}"
-    gcm_find_wg_bin() {
-        printf '%s/wg\n' "${stub_bin}"
-    }
+    gcm_clear_wg_bin_cache
     wg_exec wg show ws-inet
     _assert_contains "$(<"${ld_log}")" "WG_LD=/usr/lib/orig ARGS=show ws-inet" \
-        "non-Termux wg_exec leaves LD_LIBRARY_PATH untouched"
+        "wg_exec leaves LD_LIBRARY_PATH untouched"
+    : >"${ld_log}"
+    wg_exec --netns "${run_dir}/netns/ns_p2p" wg show wg-p2p
+    _assert_contains "$(<"${ld_log}")" "LD=/usr/lib/orig" \
+        "wg_exec --netns leaves LD_LIBRARY_PATH untouched"
+    _assert_not_contains "$(<"${ld_log}")" "com.termux" \
+        "wg_exec --netns never injects Termux LD_LIBRARY_PATH"
+
+    # 5b) EUID == 0 trust enforcement (non-root, writable file/parent, symlink).
+    trust_script="${tmp_dir}/check_trusted_wg.sh"
+    cat >"${trust_script}" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+source "${REPO_ROOT}/lib/platform.sh"
+export GCM_PLATFORM=android
+gcm_is_trusted_wg_bin "\$1"
+EOF
+    chmod 0755 "${trust_script}"
+    if ((EUID == 0)) || {
+        command -v unshare >/dev/null 2>&1 &&
+            unshare -r bash -c '((EUID == 0))' >/dev/null 2>&1
+    }; then
+        _run_as_root() {
+            if ((EUID == 0)); then
+                "$@"
+            else
+                unshare -r "$@"
+            fi
+        }
+        # File inside /tmp (1777 parent) must be rejected when EUID == 0.
+        if _run_as_root bash "${trust_script}" "${stub_bin}/wg" \
+            2>/dev/null; then
+            die "gcm_is_trusted_wg_bin accepted binary under /tmp"
+        fi
+        # Real root accepts /usr/bin/true; userns sees host root as 65534
+        # (non-root) and must reject it.
+        if [[ -x /usr/bin/true && ! -L /usr/bin/true ]]; then
+            if ((EUID == 0)); then
+                gcm_is_trusted_wg_bin "/usr/bin/true" ||
+                    die "gcm_is_trusted_wg_bin rejected /usr/bin/true"
+            else
+                if _run_as_root bash "${trust_script}" "/usr/bin/true" \
+                    2>/dev/null; then
+                    die "gcm_is_trusted_wg_bin accepted non-root /usr/bin/true"
+                fi
+            fi
+        fi
+        # Termux path must be rejected when EUID == 0.
+        if _run_as_root bash "${trust_script}" \
+            "/data/data/com.termux/files/usr/bin/wg" 2>/dev/null; then
+            die "gcm_is_trusted_wg_bin accepted /data/data/com.termux path"
+        fi
+        # Detailed permission & symlink tests in isolated mount+user namespace.
+        if command -v unshare >/dev/null 2>&1 &&
+            unshare -rm sh -c 'mount -t tmpfs tmpfs /mnt' >/dev/null 2>&1; then
+            root_perm_script="${tmp_dir}/check_root_perms.sh"
+            cat >"${root_perm_script}" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+source "${REPO_ROOT}/lib/platform.sh"
+export GCM_PLATFORM=android
+mount -t tmpfs tmpfs /mnt
+chmod 0755 /mnt
+mkdir -p /mnt/ok /mnt/wdir
+chmod 0755 /mnt/ok
+chmod 0775 /mnt/wdir
+printf '#!/bin/sh\nexit 0\n' >/mnt/ok/wg
+printf '#!/bin/sh\nexit 0\n' >/mnt/wdir/wg
+chmod 0755 /mnt/ok/wg /mnt/wdir/wg
+ln -s /mnt/wdir/wg /mnt/ok/sym_bad
+ln -s /mnt/ok/wg /mnt/ok/sym_ok
+
+# In an unprivileged userns, host '/' maps to 65534; normalize '/' to 0 755
+# while using real kernel stat for all /mnt tmpfs files and directories.
+stat() {
+    local fmt="" a=""
+    local -a out=()
+    while ((\$# > 0)); do
+        case "\$1" in
+        -c) fmt="\$2"; shift 2 ;;
+        --) shift; break ;;
+        *) break ;;
+        esac
+    done
+    for a in "\$@"; do
+        if [[ "\${a}" == "/" ]]; then
+            if [[ "\${fmt}" == "%u" ]]; then
+                printf '0\n'
+            else
+                printf '0 755\n'
+            fi
+        else
+            command stat -c "\${fmt}" -- "\${a}"
+        fi
+    done
+}
+
+gcm_is_trusted_wg_bin /mnt/ok/wg
+gcm_is_trusted_wg_bin /mnt/ok/sym_ok
+! gcm_is_trusted_wg_bin /mnt/wdir/wg
+! gcm_is_trusted_wg_bin /mnt/ok/sym_bad
+chmod 0775 /mnt/ok/wg
+! gcm_is_trusted_wg_bin /mnt/ok/wg
+chmod 0777 /mnt/ok/wg
+! gcm_is_trusted_wg_bin /mnt/ok/wg
+EOF
+            chmod 0755 "${root_perm_script}"
+            unshare -rm bash "${root_perm_script}" ||
+                die "EUID==0 root permission/symlink trust checks failed"
+        fi
+    fi
+
+    # 5c) Proof check: bin/gcm --dry-run status never executes Termux wg canary.
+    rm -f "${tmx_canary}"
+    GCM_PLATFORM="android" GCM_TERMUX_USR="${tmx_u}" \
+        GCM_RUN_DIR="${run_dir}" GCM_MOD_DIR="${tmp_dir}/mod_proof" \
+        GCM_ANDROID_HAS_NETNS="0" \
+        bash "${REPO_ROOT}/bin/gcm" --dry-run \
+        -c "${cfg_dir}" -s "${state_dir}" status >/dev/null 2>&1 || true
+    [[ ! -e "${tmx_canary}" ]] ||
+        die "bin/gcm --dry-run status executed untrusted Termux wg canary"
+
+    # 5d) gcm_resolve_wg_bin caching: 0 re-lookups, < <(...) inheritance,
+    #     env invalidation, deleted/chmod invalidation, and function override.
+    cache_dir_a="${tmp_dir}/cache_wg_a"
+    cache_dir_b="${tmp_dir}/cache_wg_b"
+    create_directory "${cache_dir_a}" "${cache_dir_b}"
+    cat >"${cache_dir_a}/wg" <<'EOF'
+#!/bin/sh
+printf 'A:%s\n' "$*"
+EOF
+    cat >"${cache_dir_b}/wg" <<'EOF'
+#!/bin/sh
+printf 'B:%s\n' "$*"
+EOF
+    chmod 0755 "${cache_dir_a}/wg" "${cache_dir_b}/wg"
+    (
+        export GCM_PLATFORM="android"
+        export GCM_MOD_DIR="${tmp_dir}/cache_mod_1"
+        _orig_path="${PATH}"
+        PATH="${cache_dir_a}"
+        gcm_clear_wg_bin_cache
+        find_cnt_file="${tmp_dir}/find_cnt"
+        printf '0\n' >"${find_cnt_file}"
+        _orig_find_wg_bin="$(declare -f gcm_find_wg_bin)"
+        eval "_real_${_orig_find_wg_bin}"
+        gcm_find_wg_bin() {
+            local c
+            c="$(<"${find_cnt_file}")"
+            printf '%s\n' "$((c + 1))" >"${find_cnt_file}"
+            _real_gcm_find_wg_bin "$@"
+        }
+
+        # First call misses cache and populates it in parent shell.
+        resolved_wg=""
+        gcm_resolve_wg_bin wg resolved_wg
+        _assert_eq "${cache_dir_a}/wg" "${resolved_wg}" \
+            "gcm_resolve_wg_bin resolves wg to cache_dir_a/wg"
+        printf '0\n' >"${find_cnt_file}"
+
+        # Subsequent calls in parent and < <(...) hit cache with 0 lookups.
+        resolved_wg=""
+        gcm_resolve_wg_bin wg resolved_wg
+        _assert_eq "${cache_dir_a}/wg" "${resolved_wg}" \
+            "gcm_resolve_wg_bin returns cached path on hit"
+        _assert_eq "0" "$(<"${find_cnt_file}")" \
+            "gcm_resolve_wg_bin cache hit performs zero gcm_find_wg_bin calls"
+
+        sub_line="" sub_out=""
+        while IFS= read -r sub_line; do
+            sub_out="${sub_line}"
+        done < <(wg_exec wg from_procsub)
+        _assert_eq "A:from_procsub" "${sub_out}" \
+            "wg_exec works inside < <(...) process substitution"
+        _assert_eq "0" "$(<"${find_cnt_file}")" \
+            "< <(...) inherits warm wg cache with zero gcm_find_wg_bin calls"
+
+        # PATH change invalidates cache.
+        PATH="${cache_dir_b}"
+        resolved_wg=""
+        gcm_resolve_wg_bin wg resolved_wg
+        _assert_eq "${cache_dir_b}/wg" "${resolved_wg}" \
+            "PATH change invalidates wg cache"
+        _assert_eq "1" "$(<"${find_cnt_file}")" \
+            "PATH change triggers single re-lookup"
+
+        # GCM_MOD_DIR change invalidates cache.
+        export GCM_MOD_DIR="${tmp_dir}/cache_mod_2"
+        resolved_wg=""
+        gcm_resolve_wg_bin wg resolved_wg
+        _assert_eq "2" "$(<"${find_cnt_file}")" \
+            "GCM_MOD_DIR change invalidates wg cache"
+
+        # Losing +x invalidates cache and never caches negative lookup.
+        PATH="${_orig_path}" chmod 0644 "${cache_dir_b}/wg"
+        if gcm_resolve_wg_bin wg resolved_wg; then
+            die "gcm_resolve_wg_bin accepted non-executable cached binary"
+        fi
+        PATH="${_orig_path}" chmod 0755 "${cache_dir_b}/wg"
+        resolved_wg=""
+        gcm_resolve_wg_bin wg resolved_wg
+        _assert_eq "${cache_dir_b}/wg" "${resolved_wg}" \
+            "negative lookup is not cached; restored binary resolves"
+
+        # Deleting cached binary invalidates cache.
+        PATH="${_orig_path}" rm -f "${cache_dir_b}/wg"
+        if gcm_resolve_wg_bin wg resolved_wg; then
+            die "gcm_resolve_wg_bin accepted deleted cached binary"
+        fi
+
+        # Shell function override always takes precedence over cached binary.
+        PATH="${cache_dir_a}"
+        gcm_resolve_wg_bin wg resolved_wg
+        _assert_eq "${cache_dir_a}/wg" "${resolved_wg}" \
+            "cache re-warmed with cache_dir_a/wg"
+        wg() { printf 'FN:%s\n' "$*"; }
+        resolved_wg=""
+        gcm_resolve_wg_bin wg resolved_wg
+        _assert_eq "wg" "${resolved_wg}" \
+            "shell function override takes precedence over cached binary"
+        _assert_eq "FN:hello" "$(wg_exec wg hello)" \
+            "wg_exec invokes shell function override over cached binary"
+        unset -f wg
+    )
 )
 
 # === 6. bin/gcm rejects gcm app on Android ===

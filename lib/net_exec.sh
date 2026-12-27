@@ -158,38 +158,29 @@ wg_exec() {
     fi
     local tool="${1:?missing wg tool}"
     shift
-    local bin="${tool}" ld_prefix=""
+    local bin="${tool}"
     if gcm_is_android; then
         if declare -F "${tool}" >/dev/null 2>&1; then
             bin="${tool}"
         else
-            bin="$(gcm_find_wg_bin "${tool}" || true)"
-            [[ -n "${bin}" ]] || bin="${tool}"
-            local termux_usr
-            termux_usr="${GCM_TERMUX_USR:-/data/data/com.termux/files/usr}"
-            termux_usr="${termux_usr%/}"
-            if [[ "${bin}" == "${termux_usr}/"* ||
-                "${bin}" == /data/data/com.termux/* ]]; then
-                ld_prefix="${termux_usr}/lib"
-                if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then
-                    ld_prefix+=":${LD_LIBRARY_PATH}"
-                fi
+            bin=""
+            if ! gcm_resolve_wg_bin "${tool}" bin || [[ -z "${bin}" ]]; then
+                return 127
             fi
         fi
+    elif ((EUID == 0)) && ! declare -F "${tool}" >/dev/null 2>&1; then
+        local resolved=""
+        resolved="$(command -v "${tool}" 2>/dev/null || true)"
+        if [[ -z "${resolved}" ]] ||
+            ! gcm_is_trusted_wg_bin "${resolved}"; then
+            return 127
+        fi
+        bin="${resolved}"
     fi
     if [[ -n "${netns_path}" ]]; then
-        if [[ -n "${ld_prefix}" ]]; then
-            LD_LIBRARY_PATH="${ld_prefix}" \
-                nsenter --net="${netns_path}" -- "${bin}" "$@"
-        else
-            nsenter --net="${netns_path}" -- "${bin}" "$@"
-        fi
+        nsenter --net="${netns_path}" -- "${bin}" "$@"
     else
-        if [[ -n "${ld_prefix}" ]]; then
-            LD_LIBRARY_PATH="${ld_prefix}" "${bin}" "$@"
-        else
-            "${bin}" "$@"
-        fi
+        "${bin}" "$@"
     fi
 }
 
