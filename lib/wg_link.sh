@@ -668,6 +668,7 @@ wg_has_stale_handshake() {
             return 0
         fi
     done < <(wg_latest_handshakes "${iface}" "${netns_name}" "${link_kind}")
+    # Fail closed: treat missing peers or wg show errors as stale.
     if ((seen_peer == 0)); then
         return 0
     fi
