@@ -54,10 +54,16 @@ test_require_tools() {
     fi
 }
 
+# Note: when /tmp is mounted noexec, set TMPDIR to an exec-capable directory
+# so generated executable stubs in stub_bin can run.
 test_init_sandbox() {
     if ! declare -F gcm_init_traps >/dev/null 2>&1; then
         # shellcheck source=../lib/common.sh
         source "${REPO_ROOT}/lib/common.sh"
+    fi
+    if ! declare -F test_guard_host_daemons >/dev/null 2>&1; then
+        # shellcheck source=./test_stubs.sh
+        source "${REPO_ROOT}/tests/test_stubs.sh"
     fi
     gcm_init_traps
 
@@ -81,6 +87,10 @@ test_init_sandbox() {
     export GCM_FORCE_REFRESH=0
     export MOCK_CALL_LOG="${call_log}"
     export MOCK_STATE_DIR="${mock_state}"
+
+    if [[ "${TEST_ALLOW_REAL_SYSTEM_PATH:-0}" != "1" ]]; then
+        test_guard_host_daemons "${stub_bin}"
+    fi
 }
 
 _reset_log() {

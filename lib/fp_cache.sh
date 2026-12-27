@@ -28,7 +28,8 @@ gcm_fp_hash() {
 
 gcm_fp_path() {
     local name="${1:?missing fingerprint name}"
-    printf '%s/fp_%s\n' "${GCM_RUN_DIR:-/run/gcm}" "${name}"
+    local run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+    printf '%s/fp_%s\n' "${run_dir}" "${name}"
 }
 
 gcm_fp_matches() {

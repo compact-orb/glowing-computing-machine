@@ -169,6 +169,11 @@ assert_unset() {
     fi
 )
 
+# shellcheck disable=SC2034
+tmp_dir="" stub_bin="" cfg_dir="" state_dir="" run_dir=""
+mock_state="" call_log=""
+test_init_sandbox
+
 # === Test 2: Shared ws_provision_parse_tunnel for ws-inet, ws-p2p, ws-pf ===
 (
     # shellcheck source=../lib/common.sh

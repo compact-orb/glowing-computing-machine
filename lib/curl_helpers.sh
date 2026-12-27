@@ -56,7 +56,21 @@ curl_common_args() {
     fi
     local _cca_ca="${GCM_CURL_CA_FILE:-${WS_CURL_CA_FILE:-}}"
     if [[ -n "${_cca_ca}" ]]; then
-        _cca_args+=(--cacert "${_cca_ca}")
+        if [[ -d "${_cca_ca}" ]]; then
+            _cca_args+=(--capath "${_cca_ca}")
+        else
+            _cca_args+=(--cacert "${_cca_ca}")
+        fi
+    elif gcm_is_android; then
+        local _cca_bundle=""
+        _cca_bundle="$(gcm_ca_bundle)"
+        if [[ -n "${_cca_bundle}" ]]; then
+            _cca_args+=(--cacert "${_cca_bundle}")
+        elif [[ -d /apex/com.android.conscrypt/cacerts ]]; then
+            _cca_args+=(--capath /apex/com.android.conscrypt/cacerts)
+        else
+            _cca_args+=(--capath /system/etc/security/cacerts)
+        fi
     fi
     local _cca_iface="${GCM_CURL_INTERFACE:-${WS_CURL_INTERFACE:-}}"
     if [[ -n "${_cca_iface}" ]]; then

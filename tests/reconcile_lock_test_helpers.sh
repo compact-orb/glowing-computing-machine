@@ -173,7 +173,8 @@ _run_mocked_p2p_delta_body() {
             [[ -e "${link_flag}" ]]
             return $?
         fi
-        return 0
+        [[ "$1" == "${GCM_IF_INET}" || "$1" == "${GCM_IF_P2P}" ||
+            ("$1" == "${GCM_IF_WSP2P}" && "${WS_P2P_ENABLED:-1}" == "1") ]]
     }
     wg_link_kind() { printf 'wireguard\n'; }
     wg_has_stale_handshake() { return 1; }

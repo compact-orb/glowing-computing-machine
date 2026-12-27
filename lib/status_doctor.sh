@@ -58,9 +58,14 @@ _wg_iface_json() {
         kind="$(wg_link_kind "${iface}" "${netns_name}")"
     fi
 
-    local tool
+    local tool has_tool=0
     tool="$(wg_tool_for_kind "${kind:-wireguard}")"
-    if ((link_up == 1)) && command -v "${tool}" >/dev/null 2>&1; then
+    if gcm_is_android; then
+        gcm_find_wg_bin "${tool}" >/dev/null 2>&1 && has_tool=1
+    elif command -v "${tool}" >/dev/null 2>&1; then
+        has_tool=1
+    fi
+    if ((link_up == 1 && has_tool == 1)); then
         local now dump_lines=""
         printf -v now '%(%s)T' -1
         if [[ -n "${netns_name}" ]]; then
@@ -113,7 +118,9 @@ _wg_iface_json() {
 
 _status_collect_sync_json() {
     local sync_def='{"schema_version":1,"status":"inactive","revision":0}'
-    local sync_state_f="${GCM_SYNC_RUN_DIR:-/run/gcm-sync}/state.json"
+    local def_sync_run
+    def_sync_run="$(gcm_default_sync_run_dir)"
+    local sync_state_f="${GCM_SYNC_RUN_DIR:-${def_sync_run}}/state.json"
     if [[ -r "${sync_state_f}" ]]; then
         local raw_sync
         raw_sync="$(<"${sync_state_f}")"
@@ -127,44 +134,76 @@ _status_collect_sync_json() {
 
 _status_collect_fw_json() {
     local nft_present=0 api_count=0 dns_drops=0
-    if command -v nft >/dev/null 2>&1 &&
-        run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1; then
-        nft_present=1
-        local nft_json _api_cnt="" _dns_drops="" _nft_ok=0 _nft_rc=0
-        nft_json="$(run_nft -j list table "${GCM_NFT_TABLE}" 2>/dev/null ||
-            printf '{}')"
-        if {
-            IFS= read -r -d '' _api_cnt &&
-                IFS= read -r -d '' _dns_drops
-        } < <(
-            jq -rj '
-                [
-                    ([.nftables[]?.set? | select(.name=="api_ips") |
-                      (.elem // []) | length] | .[0] // 0),
-                    ([.nftables[]?.rule? |
-                      select(.chain=="output" or .chain=="dns_guard") |
-                      select(any(.expr[]?; has("drop"))) |
-                      .expr[]?.counter?.packets // 0] | add // 0)
-                ] | map(tostring) | join("\u0000") + "\u0000"
-            ' <<<"${nft_json}" 2>/dev/null
-        ); then
-            _nft_ok=1
-        fi
-        wait "$!" || _nft_rc=$?
-        if ((_nft_ok == 1 && _nft_rc == 0)); then
-            api_count="${_api_cnt:-0}"
-            dns_drops="${_dns_drops:-0}"
-        fi
-    fi
-
     local rule_count=0 has_pref600=0 _r_line _rule_re
-    local IFS='|'
-    _rule_re="^(${GCM_RULE_PREFS[*]}):"
-    while IFS= read -r _r_line; do
-        [[ "${_r_line}" =~ ${_rule_re} ]] &&
-            rule_count=$((rule_count + 1))
-        [[ "${_r_line}" == 600:* ]] && has_pref600=1
-    done < <(run_ip rule list 2>/dev/null || true)
+    if gcm_is_android; then
+        if command -v iptables >/dev/null 2>&1 &&
+            iptables -w -t filter -L gcm_output -n >/dev/null 2>&1; then
+            nft_present=1
+            api_count="$(
+                iptables -w -t filter -S gcm_api_ips 2>/dev/null |
+                    awk '/^-A gcm_api_ips / { c++ } END { print c + 0 }'
+            )"
+            dns_drops="$(
+                {
+                    iptables -w -t filter -L gcm_output -n -v -x 2>/dev/null ||
+                        true
+                    iptables -w -t filter -L gcm_dns_guard -n -v -x \
+                        2>/dev/null || true
+                } | awk '$3 == "DROP" && $1 ~ /^[0-9]+$/ { s += $1 }
+                    END { print s + 0 }'
+            )"
+        fi
+        if [[ -z "${_GCM_ANDROID_NET_LOADED:-}" ]]; then
+            # shellcheck source=../lib/android_net.sh
+            source "${GCM_LIB_DIR}/android_net.sh"
+        fi
+        _rule_re='^(100|101|200|300|301|490|491|500|501):'
+        local _vpn_re=""
+        _vpn_re="$(android_net_vpn_rule_regex)"
+        while IFS= read -r _r_line; do
+            [[ "${_r_line}" =~ ${_rule_re} ]] &&
+                rule_count=$((rule_count + 1))
+            [[ "${_r_line}" =~ ${_vpn_re} ]] && has_pref600=1
+        done < <(run_ip rule list 2>/dev/null || true)
+    else
+        if command -v nft >/dev/null 2>&1 &&
+            run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1; then
+            nft_present=1
+            local nft_json _api_cnt="" _dns_drops="" _nft_ok=0 _nft_rc=0
+            nft_json="$(run_nft -j list table "${GCM_NFT_TABLE}" \
+                2>/dev/null || printf '{}')"
+            if {
+                IFS= read -r -d '' _api_cnt &&
+                    IFS= read -r -d '' _dns_drops
+            } < <(
+                jq -rj '
+                    [
+                        ([.nftables[]?.set? | select(.name=="api_ips") |
+                          (.elem // []) | length] | .[0] // 0),
+                        ([.nftables[]?.rule? |
+                          select(.chain=="output" or .chain=="dns_guard") |
+                          select(any(.expr[]?; has("drop"))) |
+                          .expr[]?.counter?.packets // 0] | add // 0)
+                    ] | map(tostring) | join("\u0000") + "\u0000"
+                ' <<<"${nft_json}" 2>/dev/null
+            ); then
+                _nft_ok=1
+            fi
+            wait "$!" || _nft_rc=$?
+            if ((_nft_ok == 1 && _nft_rc == 0)); then
+                api_count="${_api_cnt:-0}"
+                dns_drops="${_dns_drops:-0}"
+            fi
+        fi
+
+        local IFS='|'
+        _rule_re="^(${GCM_RULE_PREFS[*]}):"
+        while IFS= read -r _r_line; do
+            [[ "${_r_line}" =~ ${_rule_re} ]] &&
+                rule_count=$((rule_count + 1))
+            [[ "${_r_line}" == 600:* ]] && has_pref600=1
+        done < <(run_ip rule list 2>/dev/null || true)
+    fi
 
     jq --null-input \
         --argjson active "${nft_present}" \
@@ -183,24 +222,71 @@ _status_collect_fw_json() {
 
 _status_collect_dns_json() {
     local stub_ok=0 res_status=""
-    local rc_path="${GCM_RESOLV_CONF:-/etc/resolv.conf}"
-    local stub_re='^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.53\b'
-    if [[ -r "${rc_path}" ]] && grep -Eq "${stub_re}" "${rc_path}"; then
-        stub_ok=1
-    fi
-    if command -v resolvectl >/dev/null 2>&1; then
-        local _res_line _dns_if="${GCM_IF_INET}"
-        ((WS_INET_ENABLED == 0)) && _dns_if="${GCM_IF_P2P}"
-        while IFS= read -r _res_line; do
-            if [[ "${_res_line}" == *"DNS Servers:"* ]]; then
-                res_status="${_res_line}"
-                break
-            fi
-        done < <(resolvectl status "${_dns_if}" 2>/dev/null || true)
-    fi
     local peers_f="" dns_mode="" _dns_dom="" _dns_ups=""
     peers_f="$(find_peers_json || true)"
     dns_effective_policy "${peers_f}" dns_mode _dns_dom _dns_ups
+    if gcm_is_android; then
+        local run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+        local nid_f="${run_dir}/android_netid" nid=""
+        if [[ -r "${nid_f}" ]]; then
+            IFS= read -r nid <"${nid_f}" || true
+            nid="${nid//[$'\r\n\t ']/}"
+        fi
+        if [[ "${nid}" =~ ^[0-9]+$ ]]; then
+            local ds_raw="" ds_out="" ds_re=""
+            if command -v dumpsys >/dev/null 2>&1; then
+                ds_raw="$(dumpsys dnsresolver 2>/dev/null || true)"
+            fi
+            if [[ "${ds_raw}" == *[Nn]et[Ii]d* ]]; then
+                ds_re="^[[:space:]]*([Nn]et[Ii]d[:=][[:space:]]*)${nid}"
+                ds_re+="([^0-9]|$)"
+                ds_out="$(
+                    awk -v n="${ds_re}" '
+                        $0 ~ n { f=1; cnt=0 }
+                        f { print; cnt++; if (/^$/ || cnt > 60) exit }
+                    ' <<<"${ds_raw}" || true
+                )"
+                if [[ -n "${ds_out}" ]]; then
+                    stub_ok=1
+                    res_status="netId=${nid} (dnsresolver)"
+                else
+                    res_status="stale_netid=${nid}"
+                fi
+            else
+                if [[ -z "${_GCM_ANDROID_NET_LOADED:-}" ]]; then
+                    # shellcheck source=../lib/android_net.sh
+                    source "${GCM_LIB_DIR}/android_net.sh"
+                fi
+                if android_net_vpn_is_live "${nid}"; then
+                    stub_ok=1
+                    res_status="netId=${nid}"
+                else
+                    res_status="stale_netid=${nid}"
+                fi
+            fi
+        fi
+        local ub_pid_f="${GCM_UNBOUND_PIDFILE:-${run_dir}/unbound.pid}"
+        local ub_pid=""
+        if gcm_pidfile_matches "${ub_pid_f}" "unbound" ub_pid; then
+            res_status="${res_status:+${res_status} }unbound=${ub_pid}"
+        fi
+    else
+        local rc_path="${GCM_RESOLV_CONF:-/etc/resolv.conf}"
+        local stub_re='^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.53\b'
+        if [[ -r "${rc_path}" ]] && grep -Eq "${stub_re}" "${rc_path}"; then
+            stub_ok=1
+        fi
+        if command -v resolvectl >/dev/null 2>&1; then
+            local _res_line _dns_if="${GCM_IF_INET}"
+            ((WS_INET_ENABLED == 0)) && _dns_if="${GCM_IF_P2P}"
+            while IFS= read -r _res_line; do
+                if [[ "${_res_line}" == *"DNS Servers:"* ]]; then
+                    res_status="${_res_line}"
+                    break
+                fi
+            done < <(resolvectl status "${_dns_if}" 2>/dev/null || true)
+        fi
+    fi
     jq --null-input \
         --argjson stub "${stub_ok}" \
         --arg res "${res_status}" \
@@ -257,7 +343,11 @@ _status_collect_awg_mod_info() {
     local _sam_loaded_out="$1" _sam_ver_out="$2"
     local _sam_loaded=0 _sam_ver=""
     local _sam_dir="${GCM_SYS_MODULE_DIR:-/sys/module}/amneziawg"
-    [[ -d "${_sam_dir}" ]] && _sam_loaded=1
+    if [[ -d "${_sam_dir}" ]]; then
+        _sam_loaded=1
+    elif gcm_is_android && gcm_android_probe_wg_kernel amneziawg; then
+        _sam_loaded=1
+    fi
     if command -v modinfo >/dev/null 2>&1; then
         _sam_ver="$(modinfo -F version amneziawg 2>/dev/null || true)"
     fi
@@ -271,10 +361,12 @@ _collect_status_json() {
     config_load "${cfg_dir}"
 
     local inet_j p2p_tr_j wg_p2p_j sync_j fw_j dns_j meta_j direct_j
+    local p2p_ns=""
+    gcm_p2p_netns p2p_ns
     inet_j="$(_wg_iface_json "${GCM_IF_INET}")"
     if ((WS_P2P_ENABLED == 1)) ||
-        wg_link_exists "${GCM_IF_WSP2P}" "${GCM_P2P_NS}"; then
-        p2p_tr_j="$(_wg_iface_json "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
+        wg_link_exists "${GCM_IF_WSP2P}" "${p2p_ns}"; then
+        p2p_tr_j="$(_wg_iface_json "${GCM_IF_WSP2P}" "${p2p_ns}")"
     else
         p2p_tr_j="null"
     fi
@@ -326,7 +418,9 @@ _collect_status_json() {
 
 _print_status_human() {
     local payload="$1"
-    jq -r '
+    local is_android=0
+    gcm_is_android && is_android=1
+    jq -r --arg is_android "${is_android}" '
         "mode:    \(.p2p_mode) proto=\(.ws_protocol)" +
             (if .ws_protocol == "amneziawg" then
                 " (mod=\(.awg.module_loaded)" +
@@ -351,7 +445,18 @@ _print_status_human() {
             " rules=\(.firewall.gcm_rule_count)" +
             " api_ips=\(.firewall.api_ips_count)",
         "dns:     mode=\(.dns.mode)" +
-            " stub_127.0.0.53=\(.dns.resolv_conf_stub_127_0_0_53)",
+            (if $is_android == "1" then
+                " android_dns=\(
+                    if (.dns.ws_inet_dns // "") != "" then
+                        .dns.ws_inet_dns
+                    else "inactive" end
+                )"
+             elif ((.dns.ws_inet_dns // "") |
+                   startswith("netId=") or startswith("stale_netid=")) then
+                " android_dns=\(.dns.ws_inet_dns)"
+             else
+                " stub_127.0.0.53=\(.dns.resolv_conf_stub_127_0_0_53)"
+             end),
         "sync:    status=\(.sync.status) rev=\(.sync.revision)" +
             " http=\(.sync.http_code // 0) req=\(.sync.request_id // "-")"
     ' <<<"${payload}"
@@ -395,7 +500,13 @@ _doctor_check_awg_runtime() {
                 "is not loaded."
             rc=1
         }
-        command -v awg >/dev/null 2>&1 || {
+        local has_awg=0
+        if gcm_is_android; then
+            gcm_find_wg_bin awg >/dev/null 2>&1 && has_awg=1
+        elif command -v awg >/dev/null 2>&1; then
+            has_awg=1
+        fi
+        ((has_awg == 1)) || {
             log_error "WS_PROTOCOL=amneziawg but 'awg' CLI is missing."
             rc=1
         }
@@ -415,27 +526,51 @@ _doctor_check_full_tunnel() {
         "${_doc_st[ws_inet_up]}" "${_doc_st[ws_inet_kind]}" || rc=1
     _doctor_check_awg_kind "${GCM_IF_WSP2P}" "${_doc_st[ws_protocol]}" \
         "${_doc_st[ws_p2p_up]}" "${_doc_st[ws_p2p_kind]}" || rc=1
-    [[ "${_doc_st[fw_table_present]}" == "true" ]] || {
-        log_error "nftables table 'inet gcm' is absent;" \
-            "run 'gcm reconcile --init'."
-        rc=1
-    }
-    ((${_doc_st[fw_api_ips_count]:-0} == 0)) || {
-        log_error "nftables api_ips bootstrap set is non-empty" \
-            "(${_doc_st[fw_api_ips_count]}); run 'gcm reconcile --init'" \
-            "to flush."
-        rc=1
-    }
-    ((${_doc_st[fw_rule_count]:-0} >= 4)) || {
-        log_error "Missing gcm policy routing rules" \
-            "(${_doc_st[fw_rule_count]}); run 'gcm reconcile --init'."
-        rc=1
-    }
-    [[ "${_doc_st[fw_has_pref600]}" == "true" ]] || {
-        log_error "Catch-all policy rule pref 600 is absent;" \
-            "run 'gcm reconcile --init'."
-        rc=1
-    }
+    if gcm_is_android; then
+        [[ "${_doc_st[fw_table_present]}" == "true" ]] || {
+            log_error "iptables gcm_output chain is absent;" \
+                "run 'gcm reconcile --init'."
+            rc=1
+        }
+        ((${_doc_st[fw_api_ips_count]:-0} == 0)) || {
+            log_error "iptables gcm_api_ips chain is non-empty" \
+                "(${_doc_st[fw_api_ips_count]}); run 'gcm reconcile --init'" \
+                "to flush."
+            rc=1
+        }
+        ((${_doc_st[fw_rule_count]:-0} >= 2)) || {
+            log_error "Missing gcm policy routing rules" \
+                "(${_doc_st[fw_rule_count]}); run 'gcm reconcile --init'."
+            rc=1
+        }
+        [[ "${_doc_st[fw_has_pref600]}" == "true" ]] || {
+            log_error "Android ndc VPN rule is absent;" \
+                "run 'gcm reconcile --init'."
+            rc=1
+        }
+    else
+        [[ "${_doc_st[fw_table_present]}" == "true" ]] || {
+            log_error "nftables table 'inet gcm' is absent;" \
+                "run 'gcm reconcile --init'."
+            rc=1
+        }
+        ((${_doc_st[fw_api_ips_count]:-0} == 0)) || {
+            log_error "nftables api_ips bootstrap set is non-empty" \
+                "(${_doc_st[fw_api_ips_count]}); run 'gcm reconcile --init'" \
+                "to flush."
+            rc=1
+        }
+        ((${_doc_st[fw_rule_count]:-0} >= 4)) || {
+            log_error "Missing gcm policy routing rules" \
+                "(${_doc_st[fw_rule_count]}); run 'gcm reconcile --init'."
+            rc=1
+        }
+        [[ "${_doc_st[fw_has_pref600]}" == "true" ]] || {
+            log_error "Catch-all policy rule pref 600 is absent;" \
+                "run 'gcm reconcile --init'."
+            rc=1
+        }
+    fi
     return "${rc}"
 }
 
@@ -499,6 +634,38 @@ _doctor_check_sync_and_dns() {
         rc=1
     elif [[ "${_doc_st[sync_status]}" == "backoff" ]]; then
         log_warn "gcm-sync is in backoff (HTTP ${_doc_st[sync_http_code]})."
+    fi
+    if gcm_is_android; then
+        local run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+        local cfg_dir="${GCM_CONFIG_DIR:-$(gcm_default_config_dir)}"
+        if [[ -e "${cfg_dir}/enabled" ]]; then
+            if ! gcm_pidfile_matches "${run_dir}/supervisor.pid" "gcm"; then
+                log_warn "gcm supervisor is not running while enabled=1."
+            fi
+        fi
+        if [[ -r "${cfg_dir}/p2p.token" &&
+            "${_doc_st[sync_status]}" != "auth_error" ]]; then
+            if ! gcm_pidfile_matches "${run_dir}/sync.pid" "p2p sync"; then
+                log_warn "gcm p2p sync daemon is not running."
+            fi
+        fi
+        if [[ "${_doc_st[ws_inet_enabled]}" == "true" ||
+            "${_doc_st[wg_p2p_up]}" == "true" ]]; then
+            local ub_pid_f="${GCM_UNBOUND_PIDFILE:-${run_dir}/unbound.pid}"
+            if ! gcm_pidfile_matches "${ub_pid_f}" "unbound"; then
+                log_error "unbound is not running;" \
+                    "run 'gcm reconcile --init'."
+                rc=1
+            fi
+            if [[ "${_doc_st[dns_stub_ok]}" != "true" ||
+                -z "${_doc_st[dns_ws_inet]}" ||
+                "${_doc_st[dns_ws_inet]}" == stale_netid=* ]]; then
+                log_error "No active Android netId/DNS configuration;" \
+                    "run 'gcm reconcile --init'."
+                rc=1
+            fi
+        fi
+        return "${rc}"
     fi
     if ((${GCM_SKIP_RESOLVECTL:-0} == 0)) &&
         command -v resolvectl >/dev/null 2>&1; then

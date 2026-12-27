@@ -100,13 +100,28 @@ wg_host_links_clear() {
 ns_ip() {
     local ns="${1:?missing netns}"
     shift
+    local netns_dir
+    netns_dir="$(gcm_netns_run_dir)"
     log_debug "netns(${ns}): ip $*"
-    nsenter --net="${GCM_NETNS_RUN_DIR:-/run/netns}/${ns}" -- ip "$@"
+    nsenter --net="${netns_dir}/${ns}" -- ip "$@"
+}
+
+wg_sysctl_set() {
+    local key="${1:?missing sysctl key}"
+    local val="${2:?missing sysctl value}"
+    if command -v sysctl >/dev/null 2>&1 &&
+        sysctl -w "${key}=${val}" >/dev/null 2>&1; then
+        return 0
+    fi
+    local proc_path="/proc/sys/${key//.//}"
+    if [[ -w "${proc_path}" ]]; then
+        printf '%s\n' "${val}" >"${proc_path}" 2>/dev/null || true
+    fi
 }
 
 run_wg() {
     log_debug "wg $*"
-    wg "$@"
+    wg_exec wg "$@"
 }
 
 wg_get_iface_mtu() {
@@ -199,20 +214,31 @@ run_wg_kind() {
     local tool
     tool="$(wg_tool_for_kind "${kind}")"
     log_debug "${tool} $*"
-    "${tool}" "$@"
+    wg_exec "${tool}" "$@"
 }
 
 ns_wg_kind() {
     local ns="${1:?missing netns}"
     local kind="${2:?missing kind}"
     shift 2
-    local tool
+    local tool netns_dir
     tool="$(wg_tool_for_kind "${kind}")"
+    netns_dir="$(gcm_netns_run_dir)"
     log_debug "netns(${ns}): ${tool} $*"
-    nsenter --net="${GCM_NETNS_RUN_DIR:-/run/netns}/${ns}" -- "${tool}" "$@"
+    wg_exec --netns "${netns_dir}/${ns}" "${tool}" "$@"
 }
 
 awg_preflight() {
+    if gcm_is_android; then
+        gcm_find_wg_bin awg >/dev/null ||
+            die "WS_PROTOCOL=amneziawg requires 'awg' (install" \
+                "amneziawg-tools via Termux or an AmneziaWG module)."
+        gcm_android_probe_wg_kernel amneziawg ||
+            die "AmneziaWG kernel support is unavailable on this device;" \
+                "install an AmneziaWG kernel/module or set" \
+                "WS_PROTOCOL=wireguard."
+        return 0
+    fi
     command -v awg >/dev/null 2>&1 ||
         die "WS_PROTOCOL=amneziawg requires 'awg' (net-vpn/amneziawg-tools)."
     if [[ ! -d /sys/module/amneziawg ]]; then
@@ -523,6 +549,7 @@ wg_apply_peers() {
     local priv_key_file="${2:?missing priv key file}"
     local listen_port="${3:-0}"
     local peers_json_file="${4:-}"
+    local fwmark="${5:-}"
 
     local own_pub cur_peers_raw cur_count=0
     own_pub="$(run_wg pubkey <"${priv_key_file}")"
@@ -543,7 +570,7 @@ wg_apply_peers() {
         peers_hash="${peers_hash%% *}"
     fi
     fp="$(gcm_fp_hash "${iface}" "${own_pub}" "${norm_port}" \
-        "${P2P_SUBNET:-}" "${peers_hash}")"
+        "${P2P_SUBNET:-}" "${peers_hash}" "${fwmark}")"
     if ((cur_count > 0)) && gcm_fp_matches "wg_peers" "${fp}"; then
         log_debug "wg_peers fingerprint unchanged; skipping wg syncconf."
         return 0
@@ -560,6 +587,9 @@ wg_apply_peers() {
             printf '[Interface]\n'
             printf 'PrivateKey = %s\n' "${priv_key}"
             printf 'ListenPort = %s\n' "${norm_port}"
+            if [[ -n "${fwmark}" ]]; then
+                printf 'FwMark = %s\n' "${fwmark}"
+            fi
         } >"${cfg_file}"
     )
 

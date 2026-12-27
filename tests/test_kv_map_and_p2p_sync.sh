@@ -394,4 +394,56 @@ test_init_sandbox
     fi
 )
 
+# === Test 8: _p2p_sync_stop_pipe terminates subshell and descendants ===
+(
+    # shellcheck source=../lib/p2p_sync.sh
+    source "${REPO_ROOT}/lib/p2p_sync.sh"
+
+    gcm_init_traps
+    pipe_child_f="${tmp_dir}/pipe_child.pid"
+    rm -f "${pipe_child_f}"
+    (
+        sleep 30 &
+        printf '%s\n' "$!" >"${pipe_child_f}"
+        wait
+    ) &
+    pipe_pid="$!"
+    gcm_push_trap "gcm_terminate_pids ${pipe_pid}"
+
+    for ((i = 0; i < 40; i++)); do
+        [[ -s "${pipe_child_f}" ]] && break
+        sleep 0.02
+    done
+    [[ -s "${pipe_child_f}" ]] || {
+        printf 'FAIL: pipeline child pid file not created\n' >&2
+        exit 1
+    }
+    child_pid="$(<"${pipe_child_f}")"
+    kill -0 "${pipe_pid}" 2>/dev/null || {
+        printf 'FAIL: pipeline subshell not running before stop\n' >&2
+        exit 1
+    }
+    kill -0 "${child_pid}" 2>/dev/null || {
+        printf 'FAIL: pipeline child not running before stop\n' >&2
+        exit 1
+    }
+
+    _p2p_sync_stop_pipe "${pipe_pid}"
+    for ((i = 0; i < 40; i++)); do
+        kill -0 "${child_pid}" 2>/dev/null || break
+        sleep 0.02
+    done
+    if kill -0 "${pipe_pid}" 2>/dev/null; then
+        printf 'FAIL: _p2p_sync_stop_pipe left subshell %s alive\n' \
+            "${pipe_pid}" >&2
+        exit 1
+    fi
+    if kill -0 "${child_pid}" 2>/dev/null; then
+        kill -KILL "${child_pid}" 2>/dev/null || true
+        printf 'FAIL: _p2p_sync_stop_pipe left child %s alive\n' \
+            "${child_pid}" >&2
+        exit 1
+    fi
+)
+
 printf 'PASS: jq_read_kv_map and _p2p_sync_endpoint unit tests verified.\n'

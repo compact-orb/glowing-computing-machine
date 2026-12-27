@@ -4,6 +4,22 @@
 [[ -n "${_GCM_COMMON_CORE_LOADED:-}" ]] && return 0
 readonly _GCM_COMMON_CORE_LOADED=1
 
+if [[ -z "${GCM_LIB_DIR:-}" ]]; then
+    if [[ ! -L "${BASH_SOURCE[0]}" &&
+        -r "${BASH_SOURCE[0]%/*}/lib_dir.sh" ]]; then
+        # shellcheck source=../lib/lib_dir.sh
+        source "${BASH_SOURCE[0]%/*}/lib_dir.sh"
+    else
+        _gcm_self="$(realpath "${BASH_SOURCE[0]}")"
+        GCM_LIB_DIR="${_gcm_self%/*}"
+        unset _gcm_self
+    fi
+fi
+if [[ -z "${_GCM_PLATFORM_LOADED:-}" ]]; then
+    # shellcheck source=../lib/platform.sh
+    source "${GCM_LIB_DIR}/platform.sh"
+fi
+
 declare -ga _GCM_TRAP_ORDER=()
 declare -gA _GCM_TRAP_CMDS=()
 declare -gA _GCM_TRAP_IDX=()
@@ -12,7 +28,9 @@ declare -gA _GCM_TRAP_IDX=()
 declare -gA _GCM_HELD_LOCKS=()
 _GCM_TRAP_SEQ=0
 _GCM_TRAP_OWNER_PID=""
-: "${GCM_RUN_DIR:=/run/gcm}"
+if [[ -z "${GCM_RUN_DIR:-}" ]]; then
+    GCM_RUN_DIR="$(gcm_default_run_dir)"
+fi
 
 # === Runtime & Lock Path Resolvers ===
 
@@ -20,7 +38,8 @@ _gcm_resolve_run_path() {
     local _grp_override="${1:-}"
     local _grp_subpath="${2:?missing subpath}"
     local _grp_out_var="${3:-}"
-    local _grp_val="${_grp_override:-${GCM_RUN_DIR:-/run/gcm}/${_grp_subpath}}"
+    local _grp_run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+    local _grp_val="${_grp_override:-${_grp_run_dir}/${_grp_subpath}}"
     if [[ -n "${_grp_out_var}" ]]; then
         local -n _grp_out="${_grp_out_var}"
         # shellcheck disable=SC2034
@@ -89,11 +108,13 @@ _gcm_run_traps() {
         "${_GCM_TRAP_OWNER_PID}" != "${BASHPID}" ]]; then
         return "${rc}"
     fi
+    trap '' INT TERM
     local -a idxs=("${!_GCM_TRAP_ORDER[@]}")
     local pos idx handle cmd
     for ((pos = ${#idxs[@]} - 1; pos >= 0; pos--)); do
         idx="${idxs[${pos}]}"
-        handle="${_GCM_TRAP_ORDER[${idx}]}"
+        handle="${_GCM_TRAP_ORDER[${idx}]-}"
+        [[ -n "${handle}" ]] || continue
         cmd="${_GCM_TRAP_CMDS[${handle}]-}"
         unset "_GCM_TRAP_ORDER[${idx}]"
         unset "_GCM_TRAP_CMDS[${handle}]"
@@ -191,21 +212,53 @@ gcm_interruptible_sleep() {
 gcm_collect_descendants() {
     local -n _gcd_out="${1:?missing out array}"
     shift
+    (($# > 0)) || return 0
+    local IFS=' '
     local -a _gcd_queue=("$@")
-    local -A _gcd_seen=()
-    local _gcd_cur _gcd_f _gcd_line _gcd_child
-    local -a _gcd_kids=()
+    local -A _gcd_seen=() _gcd_kids_by_ppid=()
+    local _gcd_cur _gcd_f _gcd_line _gcd_child _gcd_p _gcd_ppid
+    local -a _gcd_kids=() _gcd_chunks=()
+    local _gcd_use_children=0
+    if ((${GCM_TEST_FORCE_PROC_STAT:-0} == 0)) &&
+        [[ -r "/proc/${BASHPID}/task/${BASHPID}/children" ]]; then
+        _gcd_use_children=1
+    else
+        for _gcd_f in /proc/[0-9]*/stat; do
+            [[ -r "${_gcd_f}" ]] || continue
+            _gcd_p="${_gcd_f#/proc/}"
+            _gcd_p="${_gcd_p%/stat}"
+            _gcd_line=""
+            { IFS= read -r _gcd_line <"${_gcd_f}"; } 2>/dev/null || true
+            [[ -n "${_gcd_line}" ]] || continue
+            _gcd_line="${_gcd_line##*) }"
+            _gcd_ppid=""
+            read -r _ _gcd_ppid _ <<<"${_gcd_line}" || continue
+            [[ "${_gcd_ppid}" =~ ^[1-9][0-9]*$ ]] || continue
+            if [[ -n "${_gcd_kids_by_ppid[${_gcd_ppid}]:-}" ]]; then
+                _gcd_kids_by_ppid["${_gcd_ppid}"]+=" ${_gcd_p}"
+            else
+                _gcd_kids_by_ppid["${_gcd_ppid}"]="${_gcd_p}"
+            fi
+        done
+    fi
     while ((${#_gcd_queue[@]} > 0)); do
         _gcd_cur="${_gcd_queue[0]}"
         _gcd_queue=("${_gcd_queue[@]:1}")
         [[ "${_gcd_cur}" =~ ^[0-9]+$ ]] || continue
-        for _gcd_f in /proc/"${_gcd_cur}"/task/*/children; do
-            [[ -r "${_gcd_f}" ]] || continue
-            _gcd_line=""
-            IFS= read -r _gcd_line 2>/dev/null <"${_gcd_f}" || true
-            [[ -n "${_gcd_line}" ]] || continue
+        _gcd_chunks=()
+        if ((_gcd_use_children == 1)); then
+            for _gcd_f in /proc/"${_gcd_cur}"/task/*/children; do
+                [[ -r "${_gcd_f}" ]] || continue
+                _gcd_line=""
+                { IFS= read -r _gcd_line <"${_gcd_f}"; } 2>/dev/null || true
+                [[ -n "${_gcd_line}" ]] && _gcd_chunks+=("${_gcd_line}")
+            done
+        elif [[ -n "${_gcd_kids_by_ppid[${_gcd_cur}]:-}" ]]; then
+            _gcd_chunks=("${_gcd_kids_by_ppid[${_gcd_cur}]}")
+        fi
+        for _gcd_line in "${_gcd_chunks[@]}"; do
             _gcd_kids=()
-            IFS=' ' read -r -a _gcd_kids <<<"${_gcd_line}" || true
+            read -r -a _gcd_kids <<<"${_gcd_line}" || true
             for _gcd_child in "${_gcd_kids[@]}"; do
                 [[ "${_gcd_child}" =~ ^[0-9]+$ ]] || continue
                 [[ -z "${_gcd_seen["${_gcd_child}"]:-}" ]] || continue
@@ -246,15 +299,102 @@ gcm_pid_list_remove() {
     _gpr_list=("${_gpr_next[@]}")
 }
 
+gcm_pidfile_matches() {
+    local _gpm_file="${1:?missing pidfile}"
+    local _gpm_sub="${2:?missing cmdline substring}"
+    local _gpm_out="${3:-}"
+    [[ -r "${_gpm_file}" ]] || return 1
+    local _gpm_pid=""
+    IFS= read -r _gpm_pid <"${_gpm_file}" || true
+    _gpm_pid="${_gpm_pid//[$'\r\n\t ']/}"
+    [[ "${_gpm_pid}" =~ ^[1-9][0-9]*$ ]] || return 1
+    kill -0 "${_gpm_pid}" 2>/dev/null || return 1
+    if [[ -r /proc/self/cmdline ]]; then
+        [[ -r "/proc/${_gpm_pid}/cmdline" ]] || return 1
+        local IFS=' '
+        local -a _gpm_args=()
+        { mapfile -d '' -t _gpm_args <"/proc/${_gpm_pid}/cmdline"; } \
+            2>/dev/null || return 1
+        local _gpm_cmd="${_gpm_args[*]}"
+        [[ "${_gpm_cmd}" == *"${_gpm_sub}"* ]] || return 1
+    fi
+    if [[ -n "${_gpm_out}" ]]; then
+        printf -v "${_gpm_out}" '%s' "${_gpm_pid}"
+    fi
+    return 0
+}
+
+gcm_stop_pidfile() {
+    local _gsp_file="${1:?missing pidfile}"
+    local _gsp_pat="${2:?missing cmdline substring}"
+    local _gsp_max="${3:-20}"
+    [[ "${_gsp_max}" =~ ^[1-9][0-9]*$ ]] ||
+        die "Invalid max_polls '${_gsp_max}'; must be a positive integer."
+    local _gsp_pid=""
+    if ! gcm_pidfile_matches "${_gsp_file}" "${_gsp_pat}" _gsp_pid; then
+        force_remove "${_gsp_file}"
+        return 0
+    fi
+    kill -TERM "${_gsp_pid}" 2>/dev/null || true
+    local _gsp_i=0 _gsp_st="" _gsp_stat=""
+    while ((_gsp_i < _gsp_max)); do
+        if [[ -r "/proc/${_gsp_pid}/stat" ]]; then
+            _gsp_stat=""
+            { IFS= read -r _gsp_stat <"/proc/${_gsp_pid}/stat"; } \
+                2>/dev/null || true
+            _gsp_stat="${_gsp_stat##*) }"
+            read -r _gsp_st _ <<<"${_gsp_stat}" || _gsp_st=""
+            if [[ "${_gsp_st}" == "Z" ]]; then
+                wait "${_gsp_pid}" 2>/dev/null || true
+            fi
+        fi
+        if ! kill -0 "${_gsp_pid}" 2>/dev/null; then
+            force_remove "${_gsp_file}"
+            return 0
+        fi
+        sleep 0.1
+        _gsp_i=$((_gsp_i + 1))
+    done
+    kill -KILL "${_gsp_pid}" 2>/dev/null || true
+    sleep 0.1
+    wait "${_gsp_pid}" 2>/dev/null || true
+    force_remove "${_gsp_file}"
+}
+
+_gcm_resolve_tmp_base() {
+    local _rtb_out="${1:?missing outvar}"
+    local _rtb_base="${TMPDIR:-}"
+    if [[ "${_rtb_base}" == /* && -d "${_rtb_base}" &&
+        -w "${_rtb_base}" ]]; then
+        if ! gcm_is_android || ((EUID != 0)) || [[ -O "${_rtb_base}" ]]; then
+            printf -v "${_rtb_out}" '%s' "${_rtb_base}"
+            return 0
+        fi
+    fi
+    if [[ -d /tmp && -w /tmp ]] &&
+        { ! gcm_is_android || ((EUID != 0)) || [[ -O /tmp ]]; }; then
+        printf -v "${_rtb_out}" '%s' "/tmp"
+        return 0
+    fi
+    local _rtb_run="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+    local _rtb_fb="${_rtb_run}/tmp"
+    if [[ ! -d "${_rtb_run}" ]]; then
+        mkdir --parents -- "${_rtb_run}" 2>/dev/null || true
+        chmod 0700 -- "${_rtb_run}" 2>/dev/null || true
+    fi
+    if [[ ! -d "${_rtb_fb}" ]]; then
+        mkdir --parents -- "${_rtb_fb}" 2>/dev/null || true
+        chmod 0700 -- "${_rtb_fb}" 2>/dev/null || true
+    fi
+    printf -v "${_rtb_out}" '%s' "${_rtb_fb}"
+}
+
 gcm_run_rollback_step() {
     local step="${1:?missing rollback step name}"
     shift
     (($# > 0)) || return 0
-    local tmp_base="${TMPDIR:-/tmp}"
-    if [[ "${tmp_base}" != /* || ! -d "${tmp_base}" ||
-        ! -w "${tmp_base}" ]]; then
-        tmp_base="/tmp"
-    fi
+    local tmp_base=""
+    _gcm_resolve_tmp_base tmp_base
     local err_file="" rc=0 err_raw="" err_msg=""
     err_file="$(
         umask 077
@@ -283,11 +423,8 @@ gcm_run_rollback_step() {
 gcm_mktemp_dir() {
     local _mk_out="${1:-}"
     local _mk_trap_out="${2:-}"
-    local _mk_base="${TMPDIR:-/tmp}"
-    if [[ "${_mk_base}" != /* || ! -d "${_mk_base}" ||
-        ! -w "${_mk_base}" ]]; then
-        _mk_base="/tmp"
-    fi
+    local _mk_base=""
+    _gcm_resolve_tmp_base _mk_base
     local _mk_dir
     _mk_dir="$(
         umask 077
@@ -387,12 +524,33 @@ write_file_atomic() {
         gcm_cleanup_tmp "${tmp}" "${_wf_trap}"
         return 1
     fi
-    local resolved_parent
-    resolved_parent="$(
-        realpath "${parent}" 2>/dev/null || printf '%s' "${parent}"
-    )"
-    if [[ "${resolved_parent}" != "/run" &&
-        "${resolved_parent}" != /run/* ]]; then
+    local run_root resolved_parent="" resolved_run="" need_sync=1
+    run_root="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+    run_root="${run_root%/}"
+    [[ -n "${run_root}" ]] || run_root="/"
+    if [[ "${parent}" == /* && "${parent}" != *//* &&
+        "${parent}" != */./* && "${parent}" != */. &&
+        "${parent}" != */../* && "${parent}" != */.. &&
+        ! -L "${parent}" && ! -L "${run_root}" ]] &&
+        { [[ "${parent}" == "/run" || "${parent}" == /run/* ]] ||
+            [[ "${parent}" == "${run_root}" ||
+                "${parent}" == "${run_root}/"* ]]; }; then
+        need_sync=0
+    else
+        resolved_parent="$(
+            realpath "${parent}" 2>/dev/null || printf '%s' "${parent}"
+        )"
+        resolved_run="$(
+            realpath "${run_root}" 2>/dev/null || printf '%s' "${run_root}"
+        )"
+        if [[ "${resolved_parent}" == "/run" ||
+            "${resolved_parent}" == /run/* ||
+            "${resolved_parent}" == "${resolved_run}" ||
+            "${resolved_parent}" == "${resolved_run}/"* ]]; then
+            need_sync=0
+        fi
+    fi
+    if ((need_sync == 1)); then
         if ! sync -- "${tmp}"; then
             gcm_cleanup_tmp "${tmp}" "${_wf_trap}"
             return 1
@@ -423,7 +581,11 @@ require_commands() {
             continue
         fi
         seen["${cmd}"]=1
-        if ! command -v "${cmd}" >/dev/null 2>&1; then
+        if [[ "${cmd}" == "wg" || "${cmd}" == "awg" ]] && gcm_is_android; then
+            if ! gcm_find_wg_bin "${cmd}" >/dev/null 2>&1; then
+                missing+=("${cmd}")
+            fi
+        elif ! command -v "${cmd}" >/dev/null 2>&1; then
             missing+=("${cmd}")
         fi
     done
@@ -606,8 +768,18 @@ with_flock() {
     fi
     if [[ "${_wf_lock_file}" == */* ]]; then
         local _wf_lock_dir="${_wf_lock_file%/*}"
-        [[ -d "${_wf_lock_dir:-/}" ]] ||
-            install_directory 0755 "${_wf_lock_dir:-/}" || return 1
+        _wf_lock_dir="${_wf_lock_dir:-/}"
+        if [[ ! -d "${_wf_lock_dir}" ]]; then
+            local _wf_dir_mode="0755"
+            local _wf_sdir="${GCM_STATE_DIR:-$(gcm_default_state_dir)}"
+            _wf_sdir="${_wf_sdir%/}"
+            if gcm_is_android || [[ -n "${_wf_sdir}" &&
+                ("${_wf_lock_dir}" == "${_wf_sdir}" ||
+                "${_wf_lock_dir}" == "${_wf_sdir}/"*) ]]; then
+                _wf_dir_mode="0700"
+            fi
+            install_directory "${_wf_dir_mode}" "${_wf_lock_dir}" || return 1
+        fi
     fi
     local _wf_fd=""
     exec {_wf_fd}>"${_wf_lock_file}" || return 1

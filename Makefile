@@ -25,11 +25,17 @@ SYSTEMD_UNITS := $(sort $(wildcard \
 
 SHELL_TEST_TARGETS := $(addprefix run-shell-test/,$(SHELL_TESTS))
 
-.PHONY: all check clean control-server install install-reload lint test \
-	test-control-server test-python test-shell uninstall \
-	$(SHELL_TEST_TARGETS)
+.PHONY: all android-tools android-zip check clean control-server install \
+	install-reload lint test test-control-server test-python test-shell \
+	uninstall $(SHELL_TEST_TARGETS)
 
 all: control-server
+
+android-tools:
+	$(MAKE) -C android tools
+
+android-zip:
+	./android/pack_module.sh
 
 control-server:
 	$(MAKE) -C control-server all
@@ -38,6 +44,7 @@ check: lint test
 
 clean:
 	$(MAKE) -C control-server clean
+	rm -rf dist
 
 lint:
 	./tests/lint.sh --require-tools
@@ -47,6 +54,7 @@ test: test-control-server test-shell test-python
 test-control-server:
 	$(MAKE) -C control-server test
 
+# If /tmp is mounted noexec, set TMPDIR to an executable directory.
 test-shell: $(SHELL_TEST_TARGETS)
 
 ifneq ($(strip $(SHELL_TEST_TARGETS)),)

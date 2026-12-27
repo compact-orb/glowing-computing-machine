@@ -37,7 +37,7 @@ if [[ -z "${GCM_RECONCILE_LOCK:-}" ]]; then
 fi
 readonly GCM_RECONCILE_LOCK
 readonly -a _GCM_RECONCILE_FP_DOMAINS=(
-    wg_peers dns_guard wg_raw_pre dns_apply apps_nft
+    wg_peers dns_guard wg_raw_pre dns_apply apps_nft android_rules
 )
 
 reconcile_teardown_ws_links() {
@@ -46,9 +46,15 @@ reconcile_teardown_ws_links() {
         dns_revert "${GCM_IF_INET}" || true
     fi
     run_ip link del "${GCM_IF_INET}" 2>/dev/null || true
-    ns_ip "${GCM_P2P_NS}" link del "${GCM_IF_WSP2P}" 2>/dev/null || true
-    run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
-    run_ip netns del "${GCM_P2P_NS}" 2>/dev/null || true
+    local p2p_ns=""
+    gcm_p2p_netns p2p_ns
+    if [[ -n "${p2p_ns}" ]]; then
+        ns_ip "${p2p_ns}" link del "${GCM_IF_WSP2P}" 2>/dev/null || true
+        run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
+        run_ip netns del "${p2p_ns}" 2>/dev/null || true
+    else
+        run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
+    fi
 }
 
 teardown_system_impl() {
@@ -59,15 +65,27 @@ teardown_system_impl() {
         return 0
     fi
     local failed=0
-    dns_revert "${GCM_IF_INET}" || failed=1
-    dns_revert "${GCM_IF_P2P}" || failed=1
-    if command -v systemctl >/dev/null 2>&1; then
-        systemctl stop gcm-unbound.service 2>/dev/null || true
+    if gcm_is_android; then
+        if [[ -z "${_GCM_ANDROID_DNS_LOADED:-}" ]]; then
+            # shellcheck source=../lib/android_dns.sh
+            source "${GCM_LIB_DIR}/android_dns.sh"
+        fi
+        android_dns_revert || failed=1
+        force_remove "${GCM_UNBOUND_CONF}" "${GCM_STATE_DIR}/p2p_endpoint" \
+            "${GCM_STATE_DIR}/p2p_endpoint.refresh" || failed=1
+        gcm_fp_clear "${_GCM_RECONCILE_FP_DOMAINS[@]}" || failed=1
+        rules_teardown 1 || failed=1
+    else
+        dns_revert "${GCM_IF_INET}" || failed=1
+        dns_revert "${GCM_IF_P2P}" || failed=1
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl stop gcm-unbound.service 2>/dev/null || true
+        fi
+        force_remove "${GCM_UNBOUND_CONF}" "${GCM_STATE_DIR}/p2p_endpoint" \
+            "${GCM_STATE_DIR}/p2p_endpoint.refresh" || failed=1
+        gcm_fp_clear "${_GCM_RECONCILE_FP_DOMAINS[@]}" || failed=1
+        rules_teardown || failed=1
     fi
-    force_remove "${GCM_UNBOUND_CONF}" "${GCM_STATE_DIR}/p2p_endpoint" \
-        "${GCM_STATE_DIR}/p2p_endpoint.refresh" || failed=1
-    gcm_fp_clear "${_GCM_RECONCILE_FP_DOMAINS[@]}" || failed=1
-    rules_teardown || failed=1
     fw_teardown || failed=1
     run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
     reconcile_teardown_ws_links 0

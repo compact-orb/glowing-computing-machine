@@ -1,0 +1,6 @@
+id=gcm
+name=glowing-computing-machine
+version=v0.4.0
+versionCode=400
+author=compact-orb
+description=Windscribe WireGuard/AmneziaWG client, P2P mesh, and local Unbound DNS for rooted Android 11+

@@ -1,0 +1,581 @@
+# shellcheck shell=bash
+# Android daemon supervisor, netmon watcher, and connect/disconnect handlers.
+
+[[ -n "${_GCM_ANDROID_SUPERVISOR_LOADED:-}" ]] && return 0
+readonly _GCM_ANDROID_SUPERVISOR_LOADED=1
+
+if [[ -z "${GCM_LIB_DIR:-}" ]]; then
+    if [[ ! -L "${BASH_SOURCE[0]}" &&
+        -r "${BASH_SOURCE[0]%/*}/lib_dir.sh" ]]; then
+        # shellcheck source=../lib/lib_dir.sh
+        source "${BASH_SOURCE[0]%/*}/lib_dir.sh"
+    else
+        _gcm_self="$(realpath "${BASH_SOURCE[0]}")"
+        GCM_LIB_DIR="${_gcm_self%/*}"
+        unset _gcm_self
+    fi
+fi
+if [[ -z "${_GCM_COMMON_LOADED:-}" ]]; then
+    # shellcheck source=../lib/common.sh
+    source "${GCM_LIB_DIR}/common.sh"
+fi
+if [[ -z "${_GCM_CONFIG_LOADED:-}" ]]; then
+    # shellcheck source=../lib/config.sh
+    source "${GCM_LIB_DIR}/config.sh"
+fi
+
+_GCM_SIGUSR1_DIRTY=0
+_ASUP_NETMON_PID=""
+_ASUP_SYNC_PID=""
+_ASUP_SYNC_AUTH_ERR=0
+_ASUP_SYNC_TOK_SUM=""
+_ASUP_SYNC_FAILS=0
+_ASUP_SYNC_NEXT_TS=0
+
+_asup_stop_stray_gcm_procs() {
+    local IFS=' '
+    local cfg_dir="${1:?missing cfg dir}"
+    local def_cfg=""
+    def_cfg="$(gcm_default_config_dir)"
+    local -A skip_pids=()
+    local cur="${BASHPID}" stat_line="" ppid="" steps=0
+    while [[ "${cur}" =~ ^[1-9][0-9]*$ ]] &&
+        [[ -z "${skip_pids[${cur}]:-}" ]] && ((steps < 64)); do
+        skip_pids["${cur}"]=1
+        [[ -r "/proc/${cur}/stat" ]] || break
+        { IFS= read -r stat_line <"/proc/${cur}/stat"; } 2>/dev/null || break
+        stat_line="${stat_line##*) }"
+        read -r _ ppid _ <<<"${stat_line}" || break
+        cur="${ppid}"
+        steps=$((steps + 1))
+    done
+
+    local -a strays=() args=()
+    local f="" p="" cmd=""
+    for f in /proc/[0-9]*/cmdline; do
+        [[ -r "${f}" ]] || continue
+        p="${f#/proc/}"
+        p="${p%/cmdline}"
+        [[ "${p}" =~ ^[1-9][0-9]*$ ]] || continue
+        [[ -z "${skip_pids[${p}]:-}" ]] || continue
+        args=()
+        { mapfile -d '' -t args <"${f}"; } 2>/dev/null || true
+        ((${#args[@]} > 0)) || continue
+        cmd="${args[*]}"
+        [[ "${cmd}" == *gcm* ]] || continue
+        [[ "${cmd}" == *"connect --foreground"* ||
+            "${cmd}" == *"p2p sync"* ]] || continue
+        if [[ "${cmd}" == *"${cfg_dir}"* ]] ||
+            [[ "${cfg_dir}" == "${def_cfg}" && "${cmd}" == *"/bin/gcm"* &&
+                "${cmd}" != *" -c "* && "${cmd}" != *" --config-dir"* ]]; then
+            strays+=("${p}")
+        fi
+    done
+    if ((${#strays[@]} > 0)); then
+        gcm_terminate_pids "${strays[@]}"
+    fi
+}
+
+_asup_gcm_bin() {
+    if [[ -n "${GCM_BIN:-}" && -r "${GCM_BIN}" ]]; then
+        printf '%s\n' "${GCM_BIN}"
+        return 0
+    fi
+    if [[ -r "${0}" && "${0##*/}" == "gcm" ]]; then
+        realpath "${0}" 2>/dev/null || printf '%s\n' "${0}"
+        return 0
+    fi
+    local mod_bin
+    mod_bin="$(gcm_mod_dir)/bin/gcm"
+    local cand
+    for cand in "${GCM_LIB_DIR%/*}/bin/gcm" "${mod_bin}" \
+        "$(command -v gcm 2>/dev/null || true)"; do
+        if [[ -n "${cand}" && -r "${cand}" ]]; then
+            printf '%s\n' "${cand}"
+            return 0
+        fi
+    done
+    die "Unable to locate gcm entrypoint binary."
+}
+
+_asup_wait_child() {
+    local pid="${1:?missing pid}"
+    local rc=0
+    while true; do
+        rc=0
+        wait "${pid}" || rc=$?
+        if ((rc > 128)) && kill -0 "${pid}" 2>/dev/null; then
+            continue
+        fi
+        return "${rc}"
+    done
+}
+
+_asup_stop_pid_tree() {
+    local pid="${1:-}"
+    [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || return 0
+    local -a desc=()
+    gcm_collect_descendants desc "${pid}"
+    gcm_terminate_pids "${pid}" "${desc[@]}"
+}
+
+_asup_sync_reconcile() {
+    local cfg_dir="${1:?missing cfg dir}"
+    local run_dir="${2:?missing run dir}"
+    local lock_fd="${3:-}"
+    local tok_f="${cfg_dir}/p2p.token"
+
+    if [[ ! -f "${tok_f}" ]]; then
+        if [[ -n "${_ASUP_SYNC_PID}" ]]; then
+            _asup_stop_pid_tree "${_ASUP_SYNC_PID}"
+            _ASUP_SYNC_PID=""
+        fi
+        force_remove "${run_dir}/sync.pid"
+        _ASUP_SYNC_AUTH_ERR=0
+        _ASUP_SYNC_TOK_SUM=""
+        _ASUP_SYNC_FAILS=0
+        _ASUP_SYNC_NEXT_TS=0
+        return 0
+    fi
+
+    local cur_tok="" tok_changed=0
+    if [[ -r "${tok_f}" ]]; then
+        IFS= read -r -d '' cur_tok <"${tok_f}" || true
+    fi
+    if [[ -n "${cur_tok}" && "${cur_tok}" != "${_ASUP_SYNC_TOK_SUM}" ]]; then
+        _ASUP_SYNC_TOK_SUM="${cur_tok}"
+        _ASUP_SYNC_AUTH_ERR=0
+        _ASUP_SYNC_FAILS=0
+        _ASUP_SYNC_NEXT_TS=0
+        tok_changed=1
+    fi
+    ((_ASUP_SYNC_AUTH_ERR == 0)) || return 0
+
+    if [[ -n "${_ASUP_SYNC_PID}" ]] &&
+        kill -0 "${_ASUP_SYNC_PID}" 2>/dev/null; then
+        ((tok_changed == 0)) && return 0
+        _asup_stop_pid_tree "${_ASUP_SYNC_PID}"
+        _ASUP_SYNC_PID=""
+        force_remove "${run_dir}/sync.pid"
+    elif [[ -n "${_ASUP_SYNC_PID}" ]]; then
+        local sync_rc=0
+        wait "${_ASUP_SYNC_PID}" || sync_rc=$?
+        _ASUP_SYNC_PID=""
+        force_remove "${run_dir}/sync.pid"
+        if ((tok_changed == 0)); then
+            if ((sync_rc == 78)); then
+                log_error "gcm p2p sync rejected (exit 78 auth_error);" \
+                    "run 'gcm p2p register' to recover."
+                _ASUP_SYNC_AUTH_ERR=1
+                return 0
+            fi
+            _ASUP_SYNC_FAILS=$((_ASUP_SYNC_FAILS + 1))
+            local delay=$((2 ** (_ASUP_SYNC_FAILS > 5 ? 5 : _ASUP_SYNC_FAILS)))
+            ((delay > 60)) && delay=60
+            _ASUP_SYNC_NEXT_TS=$((SECONDS + delay))
+            log_warn "gcm p2p sync exited (${sync_rc}); retrying in ${delay}s."
+            return 0
+        fi
+    fi
+
+    ((SECONDS >= _ASUP_SYNC_NEXT_TS)) || return 0
+
+    local gcm_bin="" state_dir="${GCM_STATE_DIR:-$(gcm_default_state_dir)}"
+    gcm_bin="$(_asup_gcm_bin)"
+    (
+        if [[ -n "${lock_fd}" ]]; then
+            exec {lock_fd}>&- 2>/dev/null || true
+        fi
+        exec "${gcm_bin}" -c "${cfg_dir}" -s "${state_dir}" p2p sync \
+            >>"${run_dir}/gcm-sync.log" 2>&1
+    ) &
+    _ASUP_SYNC_PID="$!"
+    write_file_atomic "${run_dir}/sync.pid" "0600" \
+        "${_ASUP_SYNC_PID}"$'\n' || true
+}
+
+_asup_start_netmon() {
+    local sup_pid="${1:?missing supervisor pid}"
+    local run_dir="${2:?missing run dir}"
+    local cfg_dir="${3:?missing cfg dir}"
+    local lock_fd="${4:-}"
+    command -v ip >/dev/null 2>&1 || return 0
+
+    (
+        gcm_init_traps
+        if [[ -n "${lock_fd}" ]]; then
+            exec {lock_fd}>&- 2>/dev/null || true
+        fi
+        local ev="" ignore_re="" rule_re="" debounce_end=0
+        ignore_re="(${GCM_IF_INET}|${GCM_IF_WSP2P}|${GCM_IF_P2P}"
+        ignore_re+="|${TABLE_INET:-51801}|${TABLE_P2P:-51802}"
+        ignore_re+="|${GCM_TABLE_WSP2P}|127\\.0\\.53\\.1)"
+        rule_re="^(\[(RULE|ROUTE|LINK)\][[:space:]]*)?(Deleted[[:space:]]+)?"
+        rule_re+="(50|100|101|200|300|301|490|491|500|501):[[:space:]]"
+        while [[ -e "${cfg_dir}/enabled" ]] &&
+            kill -0 "${sup_pid}" 2>/dev/null; do
+            local mon_dir="" mon_trap="" mon_fifo="" mon_pid=""
+            local mon_kill_trap=""
+            gcm_mktemp_dir mon_dir mon_trap
+            mon_fifo="${mon_dir}/mon.fifo"
+            mkfifo --mode=0600 "${mon_fifo}"
+            ip monitor link route rule >"${mon_fifo}" 2>/dev/null &
+            mon_pid="$!"
+            gcm_push_trap "gcm_terminate_pids ${mon_pid}" mon_kill_trap
+            while IFS= read -r ev; do
+                [[ -e "${cfg_dir}/enabled" ]] || break
+                kill -0 "${sup_pid}" 2>/dev/null || break
+                [[ "${ev}" =~ ${ignore_re} || "${ev}" =~ ${rule_re} ]] &&
+                    continue
+                debounce_end=$((SECONDS + 2))
+                while ((SECONDS < debounce_end)) &&
+                    [[ -e "${cfg_dir}/enabled" ]] &&
+                    kill -0 "${sup_pid}" 2>/dev/null &&
+                    IFS= read -r -t 1 _; do
+                    :
+                done
+                [[ -e "${cfg_dir}/enabled" ]] || break
+                kill -0 "${sup_pid}" 2>/dev/null || break
+                kill -USR1 "${sup_pid}" 2>/dev/null || break
+            done <"${mon_fifo}"
+            gcm_terminate_pids "${mon_pid}"
+            gcm_disarm_trap "${mon_kill_trap}"
+            gcm_cleanup_tmp "${mon_dir}" "${mon_trap}"
+            [[ -e "${cfg_dir}/enabled" ]] || break
+            kill -0 "${sup_pid}" 2>/dev/null || break
+            gcm_interruptible_sleep 2 || true
+        done
+    ) &
+    _ASUP_NETMON_PID="$!"
+    write_file_atomic "${run_dir}/netmon.pid" "0600" \
+        "${_ASUP_NETMON_PID}"$'\n' || true
+}
+
+_asup_cleanup() {
+    local run_dir="${1:?missing run dir}"
+    local lock_fd="${2:-}"
+    if [[ -n "${_ASUP_NETMON_PID}" ]]; then
+        _asup_stop_pid_tree "${_ASUP_NETMON_PID}"
+        _ASUP_NETMON_PID=""
+    fi
+    if [[ -n "${_ASUP_SYNC_PID}" ]]; then
+        _asup_stop_pid_tree "${_ASUP_SYNC_PID}"
+        _ASUP_SYNC_PID=""
+    fi
+    force_remove "${run_dir}/netmon.pid" "${run_dir}/sync.pid" \
+        "${run_dir}/supervisor.pid"
+    if [[ -n "${lock_fd}" ]]; then
+        flock -u "${lock_fd}" 2>/dev/null || true
+        exec {lock_fd}>&- 2>/dev/null || true
+    fi
+}
+
+_asup_release_fd() {
+    local fd="${1:-}"
+    [[ -n "${fd}" ]] || return 0
+    flock -u "${fd}" 2>/dev/null || true
+    exec {fd}>&- 2>/dev/null || true
+}
+
+android_supervisor_run() {
+    local fg="${1:-0}"
+    local cfg_dir="${GCM_CONFIG_DIR:-$(gcm_default_config_dir)}"
+    local run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+
+    if ((${GCM_DRY_RUN:-0} == 1)); then
+        log_info "Dry-run: would run Android supervisor loop"
+        return 0
+    fi
+    create_directory "${cfg_dir}" "${run_dir}" || return 1
+
+    local sup_lock_fd=""
+    exec {sup_lock_fd}>"${run_dir}/supervisor.lock" || return 1
+    if ! flock --nonblock "${sup_lock_fd}"; then
+        exec {sup_lock_fd}>&-
+        log_info "Android gcm supervisor already running;" \
+            "skipping duplicate instance."
+        return 0
+    fi
+
+    if ((${_GCM_ANDROID_CONNECT_SPAWNED:-0} == 1)) &&
+        [[ ! -e "${cfg_dir}/enabled" ]]; then
+        _asup_release_fd "${sup_lock_fd}"
+        return 0
+    fi
+
+    local fg_trap="" sup_trap="" run_q=""
+    if ((fg == 1)); then
+        local _fg_cfg_q=""
+        printf -v _fg_cfg_q '%q' "${cfg_dir}"
+        gcm_push_trap \
+            "[[ ! -e ${_fg_cfg_q}/enabled ]] || android_cmd_disconnect 1" \
+            fg_trap
+    fi
+    printf -v run_q '%q' "${run_dir}"
+    gcm_push_trap "_asup_cleanup ${run_q} ${sup_lock_fd}" sup_trap
+
+    if ((${_GCM_ANDROID_CONNECT_SPAWNED:-0} == 0)); then
+        write_file_atomic "${cfg_dir}/enabled" "0644" $'1\n' || return 1
+    fi
+    if [[ -z "${GCM_ANDROID_HAS_NETNS:-}" ]]; then
+        if gcm_android_has_netns >/dev/null 2>&1; then
+            GCM_ANDROID_HAS_NETNS=1
+        else
+            GCM_ANDROID_HAS_NETNS=0
+        fi
+    fi
+    export GCM_ANDROID_HAS_NETNS
+
+    if [[ -z "${_GCM_RECONCILE_DELTA_LOADED:-}" ]]; then
+        # shellcheck source=../lib/reconcile_delta.sh
+        source "${GCM_LIB_DIR}/reconcile_delta.sh"
+    fi
+
+    _GCM_SIGUSR1_DIRTY=0
+    _ASUP_NETMON_PID=""
+    _ASUP_SYNC_PID=""
+    _ASUP_SYNC_AUTH_ERR=0
+    _ASUP_SYNC_TOK_SUM=""
+    _ASUP_SYNC_FAILS=0
+    _ASUP_SYNC_NEXT_TS=0
+
+    trap '_GCM_SIGUSR1_DIRTY=1' USR1
+    local sup_pid="${BASHPID}"
+    write_file_atomic "${run_dir}/supervisor.pid" "0600" "${sup_pid}"$'\n' ||
+        return 1
+    _asup_start_netmon "${sup_pid}" "${run_dir}" "${cfg_dir}" "${sup_lock_fd}"
+
+    local init_ok=0 backoff=2 waited_sec=0 warned_wg=0
+    while [[ -e "${cfg_dir}/enabled" ]]; do
+        if ! gcm_find_wg_bin wg >/dev/null 2>&1 &&
+            ((waited_sec >= 60 && warned_wg == 0)); then
+            log_warn "wg CLI unavailable after ${waited_sec}s; install" \
+                "wireguard-tools in Termux or unlock device storage." \
+                "Run 'gcm disconnect' (or Magisk/KSU/APatch Action) to" \
+                "clear the active kill-switch firewall, or 'gcm config" \
+                "boot-lock off' to disable it on boot."
+            warned_wg=1
+        fi
+        local init_rc=0 init_pid="" init_trap=""
+        (
+            gcm_init_traps
+            exec {sup_lock_fd}>&- 2>/dev/null || true
+            gcm_cmd_reconcile --init
+        ) &
+        init_pid="$!"
+        gcm_push_trap "gcm_terminate_pids ${init_pid}" init_trap
+        _asup_wait_child "${init_pid}" || init_rc=$?
+        gcm_disarm_trap "${init_trap}"
+        if ((init_rc == 0)); then
+            init_ok=1
+            break
+        fi
+        [[ -e "${cfg_dir}/enabled" ]] || break
+        if ((_GCM_SIGUSR1_DIRTY == 1)); then
+            _GCM_SIGUSR1_DIRTY=0
+            backoff=2
+            gcm_interruptible_sleep 1 || true
+            waited_sec=$((waited_sec + 1))
+            continue
+        fi
+        log_warn "reconcile --init failed (exit ${init_rc});" \
+            "retrying in ${backoff}s."
+        gcm_interruptible_sleep "${backoff}" || true
+        if ((_GCM_SIGUSR1_DIRTY == 1)); then
+            _GCM_SIGUSR1_DIRTY=0
+            backoff=2
+        else
+            waited_sec=$((waited_sec + backoff))
+            backoff=$((backoff * 2))
+            ((backoff > 30)) && backoff=30
+        fi
+    done
+
+    if ((init_ok == 0)); then
+        _asup_cleanup "${run_dir}" "${sup_lock_fd}"
+        gcm_disarm_trap "${sup_trap}"
+        if [[ -n "${fg_trap}" ]]; then
+            gcm_disarm_trap "${fg_trap}"
+        fi
+        return 0
+    fi
+
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" "${sup_lock_fd}"
+
+    local poll_sec="${GCM_SUPERVISOR_POLL_SEC:-45}"
+    [[ "${poll_sec}" =~ ^[1-9][0-9]*$ ]] || poll_sec=45
+    while [[ -e "${cfg_dir}/enabled" ]]; do
+        _asup_sync_reconcile "${cfg_dir}" "${run_dir}" "${sup_lock_fd}"
+        if ((_GCM_SIGUSR1_DIRTY == 0)); then
+            gcm_interruptible_sleep "${poll_sec}" || true
+        fi
+        [[ -e "${cfg_dir}/enabled" ]] || break
+
+        local force_flag=0
+        if ((_GCM_SIGUSR1_DIRTY == 1)); then
+            _GCM_SIGUSR1_DIRTY=0
+            force_flag=1
+        fi
+
+        local d_rc=0 d_pid="" d_trap=""
+        (
+            gcm_init_traps
+            exec {sup_lock_fd}>&- 2>/dev/null || true
+            GCM_FORCE_REFRESH="${force_flag}" gcm_cmd_reconcile --delta
+        ) &
+        d_pid="$!"
+        gcm_push_trap "gcm_terminate_pids ${d_pid}" d_trap
+        _asup_wait_child "${d_pid}" || d_rc=$?
+        gcm_disarm_trap "${d_trap}"
+        if ((d_rc != 0)); then
+            log_warn "Supervisor delta reconcile failed (exit ${d_rc});" \
+                "will retry."
+        fi
+    done
+
+    _asup_cleanup "${run_dir}" "${sup_lock_fd}"
+    gcm_disarm_trap "${sup_trap}"
+    if [[ -n "${fg_trap}" ]]; then
+        gcm_disarm_trap "${fg_trap}"
+    fi
+}
+
+android_cmd_connect() {
+    local fg="${1:-0}"
+    local cfg_dir="${GCM_CONFIG_DIR:-$(gcm_default_config_dir)}"
+    local run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+
+    if ((${GCM_DRY_RUN:-0} == 1)); then
+        log_info "Dry-run: would enable and start Android gcm supervisor"
+        return 0
+    fi
+
+    create_directory "${cfg_dir}" "${run_dir}" || return 1
+    if ((${_GCM_ANDROID_CONNECT_SPAWNED:-0} == 0)); then
+        write_file_atomic "${cfg_dir}/enabled" "0644" $'1\n' || return 1
+    elif [[ ! -e "${cfg_dir}/enabled" ]]; then
+        return 0
+    fi
+
+    if ((fg == 1)); then
+        android_supervisor_run 1
+        return $?
+    fi
+
+    local start_fd="" start_trap=""
+    exec {start_fd}>"${run_dir}/supervisor.start.lock" || return 1
+    gcm_push_trap "_asup_release_fd ${start_fd}" start_trap
+    flock "${start_fd}" || {
+        _asup_release_fd "${start_fd}"
+        gcm_disarm_trap "${start_trap}"
+        return 1
+    }
+
+    local existing_pid="" lock_busy=0 probe_fd=""
+    if ! (
+        exec {probe_fd}>"${run_dir}/supervisor.lock" &&
+            flock --nonblock "${probe_fd}"
+    ); then
+        lock_busy=1
+    fi
+    if gcm_pidfile_matches "${run_dir}/supervisor.pid" "gcm" existing_pid ||
+        ((lock_busy == 1)); then
+        if [[ -n "${existing_pid}" ]]; then
+            log_info "Android gcm supervisor already running" \
+                "(PID ${existing_pid})."
+            kill -USR1 "${existing_pid}" 2>/dev/null || true
+        else
+            log_info "Android gcm supervisor already running."
+        fi
+        _asup_release_fd "${start_fd}"
+        gcm_disarm_trap "${start_trap}"
+        return 0
+    fi
+
+    local gcm_bin="" state_dir="${GCM_STATE_DIR:-$(gcm_default_state_dir)}"
+    gcm_bin="$(_asup_gcm_bin)"
+    local log_f="${run_dir}/gcm.log"
+    if command -v setsid >/dev/null 2>&1; then
+        (
+            exec {start_fd}>&- 2>/dev/null || true
+            export _GCM_ANDROID_CONNECT_SPAWNED=1
+            exec setsid "${gcm_bin}" -c "${cfg_dir}" -s "${state_dir}" \
+                connect --foreground
+        ) </dev/null >>"${log_f}" 2>&1 &
+    else
+        (
+            exec {start_fd}>&- 2>/dev/null || true
+            export _GCM_ANDROID_CONNECT_SPAWNED=1
+            exec nohup "${gcm_bin}" -c "${cfg_dir}" -s "${state_dir}" \
+                connect --foreground
+        ) </dev/null >>"${log_f}" 2>&1 &
+    fi
+    local child_pid="$!"
+    local i=0
+    while ((i < 20)); do
+        if gcm_pidfile_matches "${run_dir}/supervisor.pid" "gcm"; then
+            break
+        fi
+        kill -0 "${child_pid}" 2>/dev/null || break
+        sleep 0.1
+        i=$((i + 1))
+    done
+    _asup_release_fd "${start_fd}"
+    gcm_disarm_trap "${start_trap}"
+    log_info "Started Android gcm supervisor (log: ${log_f})."
+}
+
+android_cmd_disconnect() {
+    local sys_mode="${1:-0}"
+    local cfg_dir="${GCM_CONFIG_DIR:-$(gcm_default_config_dir)}"
+    local run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+
+    if ((sys_mode == 1)); then
+        if [[ -z "${_GCM_RECONCILE_TEARDOWN_LOADED:-}" ]]; then
+            # shellcheck source=../lib/reconcile_teardown.sh
+            source "${GCM_LIB_DIR}/reconcile_teardown.sh"
+        fi
+        with_flock "${GCM_RECONCILE_LOCK}" teardown_system_impl
+        return $?
+    fi
+
+    if ((${GCM_DRY_RUN:-0} == 1)); then
+        log_info "Dry-run: would disable and stop Android gcm supervisor"
+        return 0
+    fi
+
+    create_directory "${run_dir}" || return 1
+    local stop_fd="" stop_trap=""
+    exec {stop_fd}>"${run_dir}/supervisor.start.lock" || return 1
+    gcm_push_trap "_asup_release_fd ${stop_fd}" stop_trap
+    flock "${stop_fd}" || {
+        _asup_release_fd "${stop_fd}"
+        gcm_disarm_trap "${stop_trap}"
+        return 1
+    }
+    force_remove "${cfg_dir}/enabled"
+    gcm_stop_pidfile "${run_dir}/supervisor.pid" "gcm"
+    local sync_pid=""
+    if gcm_pidfile_matches "${run_dir}/sync.pid" "p2p sync" sync_pid; then
+        _asup_stop_pid_tree "${sync_pid}"
+    fi
+    gcm_stop_pidfile "${run_dir}/sync.pid" "p2p sync"
+    local nm_pid=""
+    if gcm_pidfile_matches "${run_dir}/netmon.pid" "gcm" nm_pid; then
+        _asup_stop_pid_tree "${nm_pid}"
+    fi
+    force_remove "${run_dir}/netmon.pid"
+    _asup_stop_stray_gcm_procs "${cfg_dir}"
+    _asup_release_fd "${stop_fd}"
+    gcm_disarm_trap "${stop_trap}"
+    if [[ -z "${_GCM_ANDROID_DNS_LOADED:-}" ]]; then
+        # shellcheck source=../lib/android_dns.sh
+        source "${GCM_LIB_DIR}/android_dns.sh"
+    fi
+    android_unbound_stop
+    if [[ -z "${_GCM_RECONCILE_TEARDOWN_LOADED:-}" ]]; then
+        # shellcheck source=../lib/reconcile_teardown.sh
+        source "${GCM_LIB_DIR}/reconcile_teardown.sh"
+    fi
+    with_flock "${GCM_RECONCILE_LOCK}" teardown_system_impl
+}

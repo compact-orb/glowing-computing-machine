@@ -4,11 +4,15 @@ IFS=$'\n\t'
 
 # shellcheck source=./test_helpers.sh
 source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
+# shellcheck source=./test_stubs.sh
+source "${REPO_ROOT}/tests/test_stubs.sh"
 
 test_require_tools curl jq openssl python3
 
-tmp_dir="" cfg_dir="" state_dir=""
+tmp_dir="" cfg_dir="" state_dir="" stub_bin="" call_log=""
 test_init_sandbox
+stub_systemctl
+export PATH="${stub_bin}:${PATH}"
 
 export GCM_SYNC_STATE_DIR="${tmp_dir}/var-sync"
 export GCM_SYNC_RUN_DIR="${tmp_dir}/run-sync"
@@ -99,11 +103,16 @@ if (config_load_app "${bad_app}" 2>/dev/null); then
 fi
 
 # Unregister remote (200) cleans local credentials and state.
+_assert_eq "${stub_bin}/systemctl" "$(command -v systemctl)" \
+    "systemctl resolves to stub"
+_reset_log
 wg_link_exists() { return 1; }
 run_ip() { return 0; }
 del_rules_for_prefs() { return 0; }
 dns_revert() { return 0; }
 _p2p_unregister_impl "${cfg_dir}" "${state_dir}" 0 >/dev/null 2>&1
+_assert_contains "$(<"${call_log}")" "systemctl stop gcm-sync.service" \
+    "unregister calls stubbed systemctl"
 [[ ! -e "${cfg_dir}/p2p.env" && ! -e "${cfg_dir}/p2p.token" &&
     ! -e "${cfg_dir}/wg_p2p.key" && ! -e "${state_dir}/p2p_port" ]] ||
     die "Remote unregister left local P2P files behind"

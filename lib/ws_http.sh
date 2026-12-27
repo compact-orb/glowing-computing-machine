@@ -4,6 +4,22 @@
 [[ -n "${_GCM_WS_HTTP_LOADED:-}" ]] && return 0
 readonly _GCM_WS_HTTP_LOADED=1
 
+if [[ -z "${GCM_LIB_DIR:-}" ]]; then
+    if [[ ! -L "${BASH_SOURCE[0]}" &&
+        -r "${BASH_SOURCE[0]%/*}/lib_dir.sh" ]]; then
+        # shellcheck source=../lib/lib_dir.sh
+        source "${BASH_SOURCE[0]%/*}/lib_dir.sh"
+    else
+        _gcm_self="$(realpath "${BASH_SOURCE[0]}")"
+        GCM_LIB_DIR="${_gcm_self%/*}"
+        unset _gcm_self
+    fi
+fi
+if [[ -z "${_GCM_PLATFORM_LOADED:-}" ]]; then
+    # shellcheck source=../lib/platform.sh
+    source "${GCM_LIB_DIR}/platform.sh"
+fi
+
 readonly WS_APP_VER="2.26.4"
 readonly WS_PLATFORM="linux_deb_x64_cli"
 
@@ -83,7 +99,9 @@ ws_http_call() {
     done
     local -a ns_prefix=()
     if [[ -n "${WS_NETNS:-}" ]]; then
-        ns_prefix=(nsenter --net="/run/netns/${WS_NETNS}" --)
+        local netns_dir
+        netns_dir="$(gcm_netns_run_dir)"
+        ns_prefix=(nsenter --net="${netns_dir}/${WS_NETNS}" --)
     fi
     "${ns_prefix[@]}" curl \
         --config <(printf '%s\n' "${curl_cfg[@]}") \
@@ -209,9 +227,10 @@ ws_myip() {
     hc="$(ws_http_call GET "MyIp" "0" "${body}" "$@")" || rc=$?
     ((rc == 0)) || die "MyIp request failed (curl exit ${rc}, HTTP ${hc:-000})."
     local ip
-    ip="$(jq -r '.data.user_ip // empty' "${body}")"
+    ip="$(jq -r '.data.user_ip // empty' "${body}" 2>/dev/null || true)"
     is_valid_ipv4 "${ip}" ||
-        die "Failed to obtain valid public IP from Windscribe MyIp."
+        die "Failed to obtain valid public IP from Windscribe MyIp" \
+            "(HTTP ${hc:-000})."
     gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
     printf '%s\n' "${ip}"
 }

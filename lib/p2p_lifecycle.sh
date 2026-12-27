@@ -59,6 +59,7 @@ _p2p_write_env() {
 }
 
 _p2p_sync_apps_root_nft() {
+    gcm_is_android && return 0
     local cfg_dir="$1"
     local use_lock="${2:-0}"
     local apps_run_dir=""
@@ -103,7 +104,10 @@ _p2p_register_commit() {
     force_remove "${state_dir}/p2p_endpoint"
     p2p_mark_refresh_pending "${state_dir}" \
         "${state_dir}/p2p_endpoint.refresh"
-    if command -v systemctl >/dev/null 2>&1 &&
+    if gcm_is_android; then
+        local run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+        gcm_stop_pidfile "${run_dir}/sync.pid" "p2p sync"
+    elif command -v systemctl >/dev/null 2>&1 &&
         systemctl is-active --quiet gcm-sync.service 2>/dev/null; then
         systemctl stop gcm-sync.service ||
             log_warn "Failed to stop gcm-sync.service before seeding peers."
@@ -143,6 +147,10 @@ _p2p_register_validate() {
 
 _p2p_register_post_sync() {
     local cfg_dir="${1:?missing config dir}"
+    if gcm_is_android; then
+        p2p_notify_android_supervisor
+        return 0
+    fi
     if command -v systemctl >/dev/null 2>&1 &&
         systemctl is-active --quiet gcm-tunnel.service 2>/dev/null; then
         systemctl restart gcm-sync.service ||
@@ -271,7 +279,15 @@ _p2p_cmd_register() {
     cli_parse "$@"
 
     ((${GCM_DRY_RUN:-0} == 1)) || require_root
-    require_commands curl jq openssl wg ip flock
+    if gcm_is_android; then
+        require_commands curl jq openssl ip flock
+        if ((${GCM_DRY_RUN:-0} == 0)); then
+            gcm_find_wg_bin wg >/dev/null ||
+                die "Missing required command: wg (install wireguard-tools)."
+        fi
+    else
+        require_commands curl jq openssl wg ip flock
+    fi
     p2p_register_device "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
         "${control_url}" "${device_id}"
 }
@@ -279,10 +295,16 @@ _p2p_cmd_register() {
 _p2p_unregister_local_teardown() {
     local cfg_dir="${1:?missing config dir}"
     local state_dir="${2:?missing state dir}"
-    local sync_state_dir="${GCM_SYNC_STATE_DIR:-/var/lib/gcm-sync}"
-    local sync_run_dir="${GCM_SYNC_RUN_DIR:-/run/gcm-sync}"
+    local def_sync_state def_sync_run
+    def_sync_state="$(gcm_default_sync_state_dir)"
+    def_sync_run="$(gcm_default_sync_run_dir)"
+    local sync_state_dir="${GCM_SYNC_STATE_DIR:-${def_sync_state}}"
+    local sync_run_dir="${GCM_SYNC_RUN_DIR:-${def_sync_run}}"
 
-    if command -v systemctl >/dev/null 2>&1; then
+    if gcm_is_android; then
+        local run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+        gcm_stop_pidfile "${run_dir}/sync.pid" "p2p sync"
+    elif command -v systemctl >/dev/null 2>&1; then
         systemctl stop gcm-sync.service 2>/dev/null || true
     fi
     if wg_link_exists "${GCM_IF_P2P}"; then
@@ -332,7 +354,13 @@ _p2p_unregister_local_teardown() {
     else
         del_rules_for_prefs 100 101
         dns_revert "${GCM_IF_P2P}" || true
-        if command -v systemctl >/dev/null 2>&1; then
+        if gcm_is_android; then
+            if [[ -z "${_GCM_ANDROID_DNS_LOADED:-}" ]]; then
+                # shellcheck source=../lib/android_dns.sh
+                source "${GCM_LIB_DIR}/android_dns.sh"
+            fi
+            android_unbound_stop
+        elif command -v systemctl >/dev/null 2>&1; then
             systemctl stop gcm-unbound.service 2>/dev/null || true
         fi
         local unbound_conf=""
@@ -453,7 +481,12 @@ _p2p_cmd_unregister() {
             "(local_only=${local_only})."
         return 0
     fi
-    require_commands curl jq ip nft openssl flock
+    if gcm_is_android; then
+        require_commands curl jq ip iptables ip6tables iptables-restore \
+            ip6tables-restore openssl flock
+    else
+        require_commands curl jq ip nft openssl flock
+    fi
     local rec_lock="" apps_lock="" sync_lock=""
     gcm_reconcile_lock_path rec_lock
     gcm_apps_lock_path apps_lock
@@ -505,7 +538,13 @@ _p2p_cmd_rotate_port() {
         log_info "Dry-run: would rotate direct-WAN P2P UDP port."
         return 0
     fi
-    require_commands curl jq openssl wg ip flock
+    if gcm_is_android; then
+        require_commands curl jq openssl ip flock
+        gcm_find_wg_bin wg >/dev/null ||
+            die "Missing required command: wg (install wireguard-tools)."
+    else
+        require_commands curl jq openssl wg ip flock
+    fi
     local rec_lock=""
     gcm_reconcile_lock_path rec_lock
     local -A rot_res=()
@@ -549,7 +588,12 @@ _p2p_cmd_refresh_endpoint() {
         log_info "Dry-run: would refresh and publish P2P endpoint."
         return 0
     fi
-    require_commands curl jq ip nft openssl flock
+    if gcm_is_android; then
+        require_commands curl jq ip iptables ip6tables iptables-restore \
+            ip6tables-restore openssl flock
+    else
+        require_commands curl jq ip nft openssl flock
+    fi
     _p2p_refresh_endpoint_impl "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}"
 }
 

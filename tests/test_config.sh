@@ -7,6 +7,9 @@ source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 
 test_require_tools awk base64 curl flock jq openssl python3
 
+tmp_dir=""
+test_init_sandbox
+
 # shellcheck source=../lib/common.sh
 source "${REPO_ROOT}/lib/common.sh"
 # shellcheck source=../lib/config.sh
@@ -18,8 +21,16 @@ source "${REPO_ROOT}/lib/routing_fw.sh"
 # shellcheck source=../lib/apps_pf.sh
 source "${REPO_ROOT}/lib/apps_pf.sh"
 
-tmp_dir=""
-test_init_sandbox
+for _iso_path in "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" "${GCM_RUN_DIR}" \
+    "${GCM_APPS_RUN_DIR}" "${GCM_UNBOUND_CONF}" "${GCM_UPLINK_LINKS_FILE}" \
+    "$(gcm_reconcile_lock_path)"; do
+    [[ "${_iso_path}" == "${tmp_dir}/"* ]] || {
+        printf 'FAIL [sandbox isolation]: %s outside %s\n' \
+            "${_iso_path}" "${tmp_dir}" >&2
+        exit 1
+    }
+done
+unset _iso_path
 
 _assert_fails() {
     local label="$1"
@@ -745,5 +756,108 @@ gcm_out="$(
     "${gcm_out}" == *"Dry-run: would remove ${dry_cfg}/p2p/wg_inet.psk"* &&
     "${gcm_out}" == *"Dry-run: would remove ${dry_cfg}/p2p/wg_inet.pub"* ]] ||
     die "bin/gcm -n p2p logout -p unexpected output: ${gcm_out}"
+
+# Linux gcm config: boot-lock rejection, show output, excludes idempotency,
+# and config.lock serialization across concurrent set invocations.
+cfg_linux="${tmp_dir}/cfg_linux"
+run_linux="${tmp_dir}/run_linux"
+create_directory "${cfg_linux}" "${run_linux}"
+printf 'WS_INET_ENABLED=1\nWS_PROTOCOL=wireguard\n' >"${cfg_linux}/config.env"
+printf '192.0.2.0/24\n' >"${cfg_linux}/excludes.cidr"
+
+boot_err="${tmp_dir}/linux_boot_lock.err"
+boot_rc=0
+GCM_PLATFORM=linux "${REPO_ROOT}/bin/gcm" --dry-run -c "${cfg_linux}" \
+    -s "${dry_st}" config boot-lock on >/dev/null 2>"${boot_err}" ||
+    boot_rc=$?
+((boot_rc != 0)) || die "Expected Linux gcm config boot-lock to fail"
+_assert_contains "$(<"${boot_err}")" "Android-only" \
+    "Linux gcm config boot-lock explains Android-only restriction"
+
+show_linux="$(
+    GCM_PLATFORM=linux "${REPO_ROOT}/bin/gcm" --dry-run -c "${cfg_linux}" \
+        -s "${dry_st}" config show
+)"
+_assert_contains "${show_linux}" "# excludes=192.0.2.0/24" \
+    "Linux gcm config show includes excludes"
+if [[ "${show_linux}" == *"# boot_killswitch="* ||
+    "${show_linux}" == *"# enabled="* ]]; then
+    die "Linux gcm config show emitted Android-only fields: ${show_linux}"
+fi
+
+(
+    export GCM_PLATFORM="linux"
+    export GCM_CONFIG_DIR="${cfg_linux}"
+    export GCM_RUN_DIR="${run_linux}"
+    export GCM_DRY_RUN=0
+    require_root() { return 0; }
+
+    # excludes add is idempotent without duplicating existing CIDRs.
+    config_cmd_android excludes add "198.51.100.0/24"
+    config_cmd_android excludes add "198.51.100.0/24"
+    _assert_eq "1" "$(grep -c '^198\.51\.100\.0/24$' \
+        "${cfg_linux}/excludes.cidr")" \
+        "Linux config excludes add is idempotent"
+
+    # config.lock blocks concurrent config set until lock holder releases.
+    lock_hold_ready="${tmp_dir}/cfg_lock.ready"
+    lock_release="${tmp_dir}/cfg_lock.release"
+    (
+        exec {cfd}>"${run_linux}/config.lock"
+        flock "${cfd}"
+        : >"${lock_hold_ready}"
+        for ((_i = 0; _i < 100; _i++)); do
+            [[ -e "${lock_release}" ]] && break
+            sleep 0.02
+        done
+    ) &
+    p_hold="$!"
+    for ((_i = 0; _i < 50; _i++)); do
+        [[ -e "${lock_hold_ready}" ]] && break
+        sleep 0.02
+    done
+    [[ -e "${lock_hold_ready}" ]] || die "config.lock holder did not acquire"
+
+    config_cmd_android set WS_LOCATION CA &
+    p_waiter="$!"
+    sleep 0.1
+    if grep -q '^WS_LOCATION=CA$' "${cfg_linux}/config.env"; then
+        die "config set mutated config.env while config.lock was held"
+    fi
+    : >"${lock_release}"
+    wait "${p_hold}"
+    wait "${p_waiter}"
+    _assert_eq "CA" "$(config_cmd_android get WS_LOCATION)" \
+        "config set completed after config.lock release"
+
+    # Concurrent config set calls serialize cleanly without clobbering.
+    config_cmd_android set WS_LOCATION US &
+    p_c1="$!"
+    config_cmd_android set WS_PORT 443 &
+    p_c2="$!"
+    wait "${p_c1}"
+    wait "${p_c2}"
+    _assert_eq "US" "$(config_cmd_android get WS_LOCATION)" \
+        "concurrent config set preserved WS_LOCATION"
+    _assert_eq "443" "$(config_cmd_android get WS_PORT)" \
+        "concurrent config set preserved WS_PORT"
+
+    # Linux config set creates missing GCM_RUN_DIR with mode 0755;
+    # Android creates it with mode 0700.
+    run_missing="${tmp_dir}/missing_cfg_run"
+    GCM_RUN_DIR="${run_missing}" config_cmd_android set WS_LOCATION DE
+    _assert_eq "755" "$(_mode_of "${run_missing}")" \
+        "Linux config set creates missing GCM_RUN_DIR with mode 0755"
+    _assert_eq "DE" "$(config_cmd_android get WS_LOCATION)" \
+        "Linux config set with new GCM_RUN_DIR persists key"
+
+    run_missing_and="${tmp_dir}/missing_cfg_run_android"
+    GCM_PLATFORM=android GCM_RUN_DIR="${run_missing_and}" \
+        config_cmd_android set WS_LOCATION FR
+    _assert_eq "700" "$(_mode_of "${run_missing_and}")" \
+        "Android config set creates missing GCM_RUN_DIR with mode 0700"
+    _assert_eq "FR" "$(config_cmd_android get WS_LOCATION)" \
+        "Android config set with new GCM_RUN_DIR persists key"
+)
 
 printf 'All test_config.sh tests passed.\n'

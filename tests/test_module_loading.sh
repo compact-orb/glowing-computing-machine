@@ -35,13 +35,19 @@ _trace_sources() {
     redundant=$((total - unique))
     _assert_eq "0" "${redundant}" "${label} redundant source count"
     _assert_eq "${expected_unique}" "${unique}" "${label} unique source count"
+    local and_mod=""
+    for and_mod in android_net.sh android_fw.sh android_dns.sh \
+        android_supervisor.sh; do
+        _assert_not_contains "${lines}" "${and_mod}" \
+            "${label} does not source ${and_mod} on linux"
+    done
     printf '%s\n' "${lines}"
 }
 
 # === Test 1: Zero redundant source calls and module isolation ===
 status_sources="$(
-    _trace_sources "lib/status_doctor.sh" 13 \
-        env -u GCM_LIB_DIR bash -x -c \
+    _trace_sources "lib/status_doctor.sh" 14 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x -c \
         "source '${REPO_ROOT}/lib/status_doctor.sh'"
 )"
 for forbidden in apps_ p2p_ reconciler.sh reconcile_ routing_fw.sh \
@@ -50,23 +56,26 @@ for forbidden in apps_ p2p_ reconciler.sh reconcile_ routing_fw.sh \
         "status_doctor.sh does not source ${forbidden}"
 done
 
-_trace_sources "lib/netns_wg.sh" 39 \
-    env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/netns_wg.sh'" \
+_trace_sources "lib/netns_wg.sh" 40 \
+    env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x -c \
+    "source '${REPO_ROOT}/lib/netns_wg.sh'" \
     >/dev/null
-_trace_sources "lib/apps_pf.sh" 23 \
-    env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/apps_pf.sh'" \
+_trace_sources "lib/apps_pf.sh" 24 \
+    env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x -c \
+    "source '${REPO_ROOT}/lib/apps_pf.sh'" \
     >/dev/null
-_trace_sources "lib/p2p_control.sh" 21 \
-    env -u GCM_LIB_DIR bash -x -c "source '${REPO_ROOT}/lib/p2p_control.sh'" \
+_trace_sources "lib/p2p_control.sh" 22 \
+    env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x -c \
+    "source '${REPO_ROOT}/lib/p2p_control.sh'" \
     >/dev/null
-_trace_sources "lib/windscribe_api.sh" 9 \
-    env -u GCM_LIB_DIR bash -x -c \
+_trace_sources "lib/windscribe_api.sh" 10 \
+    env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x -c \
     "source '${REPO_ROOT}/lib/windscribe_api.sh'" \
     >/dev/null
 
 apps_state_sources="$(
-    _trace_sources "lib/apps_state.sh" 11 \
-        env -u GCM_LIB_DIR bash -x -c \
+    _trace_sources "lib/apps_state.sh" 12 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x -c \
         "source '${REPO_ROOT}/lib/apps_state.sh'"
 )"
 _assert_contains "${apps_state_sources}" "net_exec.sh" \
@@ -77,8 +86,8 @@ for forbidden in routing_fw.sh unbound_dns.sh ws_http.sh; do
 done
 
 wg_link_sources="$(
-    _trace_sources "lib/wg_link.sh" 3 \
-        env -u GCM_LIB_DIR bash -x -c \
+    _trace_sources "lib/wg_link.sh" 4 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x -c \
         "source '${REPO_ROOT}/lib/wg_link.sh'"
 )"
 _assert_contains "${wg_link_sources}" "net_exec.sh" \
@@ -89,8 +98,8 @@ for forbidden in routing_fw.sh unbound_dns.sh ws_http.sh; do
 done
 
 reconciler_sources="$(
-    _trace_sources "lib/reconciler.sh" 30 \
-        env -u GCM_LIB_DIR bash -x -c \
+    _trace_sources "lib/reconciler.sh" 31 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x -c \
         "source '${REPO_ROOT}/lib/reconciler.sh'"
 )"
 _assert_contains "${reconciler_sources}" "p2p_proto.sh" \
@@ -101,8 +110,8 @@ for forbidden in p2p_control.sh p2p_sync.sh apps_pf.sh; do
 done
 
 rec_td_sources="$(
-    _trace_sources "lib/reconcile_teardown.sh" 15 \
-        env -u GCM_LIB_DIR bash -x -c \
+    _trace_sources "lib/reconcile_teardown.sh" 16 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x -c \
         "source '${REPO_ROOT}/lib/reconcile_teardown.sh'"
 )"
 _assert_contains "${rec_td_sources}" "routing_fw.sh" \
@@ -116,8 +125,8 @@ for forbidden in ws_provision.sh wg_recover.sh windscribe_api.sh \
 done
 
 rec_init_sources="$(
-    _trace_sources "lib/reconcile_init.sh" 27 \
-        env -u GCM_LIB_DIR bash -x -c \
+    _trace_sources "lib/reconcile_init.sh" 28 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x -c \
         "source '${REPO_ROOT}/lib/reconcile_init.sh'"
 )"
 _assert_contains "${rec_init_sources}" "p2p_proto.sh" \
@@ -129,8 +138,8 @@ for forbidden in apps_ p2p_control.sh p2p_sync.sh reconcile_delta.sh \
 done
 
 rec_delta_sources="$(
-    _trace_sources "lib/reconcile_delta.sh" 28 \
-        env -u GCM_LIB_DIR bash -x -c \
+    _trace_sources "lib/reconcile_delta.sh" 29 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x -c \
         "source '${REPO_ROOT}/lib/reconcile_delta.sh'"
 )"
 _assert_contains "${rec_delta_sources}" "p2p_proto.sh" \
@@ -141,8 +150,8 @@ for forbidden in apps_ p2p_control.sh p2p_sync.sh reconcile_cli.sh; do
 done
 
 rec_cli_sources="$(
-    _trace_sources "lib/reconcile_cli.sh" 11 \
-        env -u GCM_LIB_DIR bash -x -c \
+    _trace_sources "lib/reconcile_cli.sh" 12 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x -c \
         "source '${REPO_ROOT}/lib/reconcile_cli.sh'"
 )"
 for forbidden in routing_fw.sh wg_link.sh netns_wg.sh apps_ p2p_ \
@@ -153,8 +162,8 @@ for forbidden in routing_fw.sh wg_link.sh netns_wg.sh apps_ p2p_ \
 done
 
 p2p_proto_sources="$(
-    _trace_sources "lib/p2p_proto.sh" 11 \
-        env -u GCM_LIB_DIR bash -x -c \
+    _trace_sources "lib/p2p_proto.sh" 12 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x -c \
         "source '${REPO_ROOT}/lib/p2p_proto.sh'"
 )"
 for forbidden in p2p_sync.sh p2p_api.sh p2p_endpoint.sh p2p_lifecycle.sh \
@@ -164,16 +173,16 @@ for forbidden in p2p_sync.sh p2p_api.sh p2p_endpoint.sh p2p_lifecycle.sh \
 done
 
 p2p_sync_sources="$(
-    _trace_sources "lib/p2p_sync.sh" 12 \
-        env -u GCM_LIB_DIR bash -x -c \
+    _trace_sources "lib/p2p_sync.sh" 13 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x -c \
         "source '${REPO_ROOT}/lib/p2p_sync.sh'"
 )"
 _assert_contains "${p2p_sync_sources}" "p2p_proto.sh" \
     "p2p_sync.sh sources p2p_proto.sh"
 
 p2p_ep_sources="$(
-    _trace_sources "lib/p2p_endpoint.sh" 17 \
-        env -u GCM_LIB_DIR bash -x -c \
+    _trace_sources "lib/p2p_endpoint.sh" 18 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x -c \
         "source '${REPO_ROOT}/lib/p2p_endpoint.sh'"
 )"
 _assert_contains "${p2p_ep_sources}" "p2p_proto.sh" \
@@ -184,8 +193,8 @@ for forbidden in windscribe_api.sh p2p_sync.sh; do
 done
 
 p2p_lc_sources="$(
-    _trace_sources "lib/p2p_lifecycle.sh" 19 \
-        env -u GCM_LIB_DIR bash -x -c \
+    _trace_sources "lib/p2p_lifecycle.sh" 20 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x -c \
         "source '${REPO_ROOT}/lib/p2p_lifecycle.sh'"
 )"
 _assert_contains "${p2p_lc_sources}" "p2p_proto.sh" \
@@ -196,8 +205,9 @@ for forbidden in windscribe_api.sh p2p_sync.sh; do
 done
 
 app_sources="$(
-    _trace_sources "bin/gcm app --help" 22 \
-        env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" app --help
+    _trace_sources "bin/gcm app --help" 23 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x \
+        "${REPO_ROOT}/bin/gcm" app --help
 )"
 _assert_contains "${app_sources}" "apps_pf.sh" \
     "gcm app sources apps_pf.sh"
@@ -210,9 +220,9 @@ _assert_not_contains "${app_sources}" "routing_fw.sh" \
 
 for diag_cmd in status doctor; do
     diag_sources="$(
-        _trace_sources "bin/gcm ${diag_cmd} --help" 12 \
-            env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" \
-            "${diag_cmd}" --help
+        _trace_sources "bin/gcm ${diag_cmd} --help" 13 \
+            env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x \
+            "${REPO_ROOT}/bin/gcm" "${diag_cmd}" --help
     )"
     for forbidden in routing_fw.sh ws_http.sh; do
         _assert_not_contains "${diag_sources}" "${forbidden}" \
@@ -220,9 +230,9 @@ for diag_cmd in status doctor; do
     done
 done
 p2p_rot_sources="$(
-    _trace_sources "bin/gcm p2p rotate-port --help" 18 \
-        env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" \
-        p2p rotate-port --help
+    _trace_sources "bin/gcm p2p rotate-port --help" 19 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x \
+        "${REPO_ROOT}/bin/gcm" p2p rotate-port --help
 )"
 _assert_contains "${p2p_rot_sources}" "p2p_proto.sh" \
     "gcm p2p rotate-port sources p2p_proto.sh"
@@ -231,16 +241,18 @@ for forbidden in windscribe_api.sh p2p_sync.sh; do
         "gcm p2p rotate-port does not source ${forbidden}"
 done
 p2p_reg_sources="$(
-    _trace_sources "bin/gcm p2p register --help" 20 \
-        env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" p2p register --help
+    _trace_sources "bin/gcm p2p register --help" 21 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x \
+        "${REPO_ROOT}/bin/gcm" p2p register --help
 )"
 _assert_contains "${p2p_reg_sources}" "p2p_proto.sh" \
     "gcm p2p register sources p2p_proto.sh"
 _assert_not_contains "${p2p_reg_sources}" "p2p_sync.sh" \
     "gcm p2p register does not source p2p_sync.sh"
 p2p_sync_cli_sources="$(
-    _trace_sources "bin/gcm --dry-run p2p sync" 11 \
-        env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" --dry-run p2p sync
+    _trace_sources "bin/gcm --dry-run p2p sync" 12 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x \
+        "${REPO_ROOT}/bin/gcm" --dry-run p2p sync
 )"
 _assert_contains "${p2p_sync_cli_sources}" "p2p_sync.sh" \
     "gcm p2p sync sources p2p_sync.sh"
@@ -248,9 +260,9 @@ _assert_contains "${p2p_sync_cli_sources}" "p2p_proto.sh" \
     "gcm p2p sync sources p2p_proto.sh"
 for lc_cmd in reconcile disconnect switch connect; do
     lc_sources="$(
-        _trace_sources "bin/gcm ${lc_cmd} --help" 10 \
-            env -u GCM_LIB_DIR bash -x "${REPO_ROOT}/bin/gcm" \
-            "${lc_cmd}" --help
+        _trace_sources "bin/gcm ${lc_cmd} --help" 11 \
+            env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x \
+            "${REPO_ROOT}/bin/gcm" "${lc_cmd}" --help
     )"
     _assert_contains "${lc_sources}" "reconcile_cli.sh" \
         "gcm ${lc_cmd} --help sources reconcile_cli.sh"
@@ -277,8 +289,9 @@ done
 
 for sd_cmd in connect disconnect; do
     sd_sources="$(
-        _trace_sources "bin/gcm --dry-run ${sd_cmd}" 10 \
-            env -u GCM_LIB_DIR "PATH=${lazy_bin}:${PATH}" \
+        _trace_sources "bin/gcm --dry-run ${sd_cmd}" 11 \
+            env -u GCM_LIB_DIR GCM_PLATFORM=linux \
+            "PATH=${lazy_bin}:${PATH}" \
             bash -x "${REPO_ROOT}/bin/gcm" --dry-run \
             -c "${lazy_cfg}" -s "${lazy_st}" "${sd_cmd}"
     )"
@@ -287,8 +300,9 @@ for sd_cmd in connect disconnect; do
 done
 
 td_sys_sources="$(
-    _trace_sources "bin/gcm --dry-run disconnect --system" 15 \
-        env -u GCM_LIB_DIR "PATH=${lazy_bin}:${PATH}" \
+    _trace_sources "bin/gcm --dry-run disconnect --system" 16 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux \
+        "PATH=${lazy_bin}:${PATH}" \
         "GCM_RUN_DIR=${lazy_run}" \
         bash -x "${REPO_ROOT}/bin/gcm" --dry-run \
         -c "${lazy_cfg}" -s "${lazy_st}" disconnect --system
@@ -302,8 +316,9 @@ for forbidden in ws_provision.sh wg_recover.sh p2p_ apps_pf.sh \
 done
 
 boot_lock_sources="$(
-    _trace_sources "bin/gcm --dry-run reconcile --boot-lock" 15 \
-        env -u GCM_LIB_DIR "PATH=${lazy_bin}:${PATH}" \
+    _trace_sources "bin/gcm --dry-run reconcile --boot-lock" 16 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux \
+        "PATH=${lazy_bin}:${PATH}" \
         "GCM_RUN_DIR=${lazy_run}" \
         bash -x "${REPO_ROOT}/bin/gcm" --dry-run \
         -c "${lazy_cfg}" -s "${lazy_st}" reconcile --boot-lock
@@ -317,8 +332,9 @@ for forbidden in ws_provision.sh wg_recover.sh p2p_ apps_pf.sh \
 done
 
 init_cli_sources="$(
-    _trace_sources "bin/gcm --dry-run reconcile --init" 27 \
-        env -u GCM_LIB_DIR "PATH=${lazy_bin}:${PATH}" \
+    _trace_sources "bin/gcm --dry-run reconcile --init" 28 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux \
+        "PATH=${lazy_bin}:${PATH}" \
         "GCM_RUN_DIR=${lazy_run}" \
         bash -x "${REPO_ROOT}/bin/gcm" --dry-run \
         -c "${lazy_cfg}" -s "${lazy_st}" reconcile --init
@@ -333,8 +349,9 @@ for forbidden in apps_pf.sh p2p_control.sh p2p_sync.sh reconcile_delta.sh; do
 done
 
 switch_cli_sources="$(
-    _trace_sources "bin/gcm --dry-run switch -l US" 27 \
-        env -u GCM_LIB_DIR "PATH=${lazy_bin}:${PATH}" \
+    _trace_sources "bin/gcm --dry-run switch -l US" 28 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux \
+        "PATH=${lazy_bin}:${PATH}" \
         "GCM_RUN_DIR=${lazy_run}" \
         bash -x "${REPO_ROOT}/bin/gcm" --dry-run \
         -c "${lazy_cfg}" -s "${lazy_st}" switch -l US
@@ -349,8 +366,9 @@ for forbidden in apps_pf.sh p2p_control.sh p2p_sync.sh reconcile_delta.sh; do
 done
 
 delta_idle_sources="$(
-    _trace_sources "bin/gcm --dry-run reconcile --delta (no apps)" 28 \
-        env -u GCM_LIB_DIR "PATH=${lazy_bin}:${PATH}" \
+    _trace_sources "bin/gcm --dry-run reconcile --delta (no apps)" 29 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux \
+        "PATH=${lazy_bin}:${PATH}" \
         "GCM_RUN_DIR=${lazy_run}" \
         bash -x "${REPO_ROOT}/bin/gcm" --dry-run \
         -c "${lazy_cfg}" -s "${lazy_st}" reconcile --delta
@@ -366,8 +384,9 @@ _assert_not_contains "${delta_idle_sources}" "p2p_sync.sh" \
 
 printf '{}\n' >"${lazy_run}/apps/app1.json"
 delta_json_sources="$(
-    _trace_sources "bin/gcm --dry-run reconcile --delta (app json)" 33 \
-        env -u GCM_LIB_DIR "PATH=${lazy_bin}:${PATH}" \
+    _trace_sources "bin/gcm --dry-run reconcile --delta (app json)" 34 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux \
+        "PATH=${lazy_bin}:${PATH}" \
         "GCM_RUN_DIR=${lazy_run}" \
         bash -x "${REPO_ROOT}/bin/gcm" --dry-run \
         -c "${lazy_cfg}" -s "${lazy_st}" reconcile --delta
@@ -380,8 +399,9 @@ rm -f "${lazy_run}/apps/app1.json"
 
 printf 'stale\n' >"${lazy_run}/fp_apps_nft"
 delta_fp_sources="$(
-    _trace_sources "bin/gcm --dry-run reconcile --delta (fp_apps_nft)" 33 \
-        env -u GCM_LIB_DIR "PATH=${lazy_bin}:${PATH}" \
+    _trace_sources "bin/gcm --dry-run reconcile --delta (fp_apps_nft)" 34 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux \
+        "PATH=${lazy_bin}:${PATH}" \
         "GCM_RUN_DIR=${lazy_run}" \
         bash -x "${REPO_ROOT}/bin/gcm" --dry-run \
         -c "${lazy_cfg}" -s "${lazy_st}" reconcile --delta

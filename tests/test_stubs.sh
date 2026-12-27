@@ -54,6 +54,65 @@ exec ${q_real} "\$@"
 EOF
 }
 
+test_guard_host_daemons() {
+    # shellcheck disable=SC2154
+    local dir="${1:-${stub_bin:?stub_bin is not set}}"
+    stub_write systemctl "${dir}" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "${TEST_DAEMON_GUARD_LOG:-}" ]]; then
+    printf 'systemctl %s\n' "$*" >>"${TEST_DAEMON_GUARD_LOG}"
+fi
+verb=""
+for arg in "$@"; do
+    case "${arg}" in
+    -*) ;;
+    *)
+        verb="${arg}"
+        break
+        ;;
+    esac
+done
+case "${verb}" in
+is-active | is-enabled | show)
+    exit 1
+    ;;
+*)
+    exit 0
+    ;;
+esac
+EOF
+    stub_write resolvectl "${dir}" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "${TEST_DAEMON_GUARD_LOG:-}" ]]; then
+    printf 'resolvectl %s\n' "$*" >>"${TEST_DAEMON_GUARD_LOG}"
+fi
+exit 0
+EOF
+    stub_write nmcli "${dir}" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "--probe-exec" ]]; then
+    exit 0
+fi
+if [[ -n "${TEST_DAEMON_GUARD_LOG:-}" ]]; then
+    printf 'nmcli %s\n' "$*" >>"${TEST_DAEMON_GUARD_LOG}"
+fi
+if [[ "${1:-}" == "-t" ]]; then
+    exit 1
+fi
+exit 0
+EOF
+    if ! "${dir}/nmcli" --probe-exec >/dev/null 2>&1; then
+        die "TMPDIR (${TMPDIR:-/tmp}) is mounted noexec;" \
+            "set TMPDIR to an exec-capable directory."
+    fi
+    if [[ "${PATH%%:*}" != "${dir}" ]]; then
+        export PATH="${dir}:${PATH}"
+    fi
+}
+
 stub_systemctl() {
     local mode="${1:-unit}"
     if [[ "${mode}" == "unbound" ]]; then
