@@ -36,6 +36,8 @@ printf 'stale-fp\n' >"${ad_run}/fp_apps_nft"
 _run_app_down_race_body() {
     local cfg_d="$1" st_d="$2" run_d="$3" apps_d="$4" app_l="$5"
     local nft_f="$6" hold_s="$7" ent_f="$8"
+    local rel_fifo="${9:-}" wait_f="${10:-}"
+    local _orig_wf=""
     export GCM_CONFIG_DIR="${cfg_d}" GCM_STATE_DIR="${st_d}"
     export GCM_RUN_DIR="${run_d}" GCM_APPS_RUN_DIR="${apps_d}"
     export GCM_APPS_LOCK="${app_l}" GCM_DRY_RUN=0
@@ -45,11 +47,23 @@ _run_app_down_race_body() {
     source "${REPO_ROOT}/lib/netns_wg.sh"
     gcm_init_traps
     _mock_root_and_commands
+    if [[ -n "${wait_f}" ]]; then
+        _orig_wf="$(declare -f with_flock)"
+        eval "_real_${_orig_wf}"
+        with_flock() {
+            if [[ "${1:-}" == "${app_l}" ]]; then
+                printf 'waiting\n' >"${wait_f}"
+            fi
+            _real_with_flock "$@"
+        }
+    fi
     _app_teardown_ns() {
         if [[ -n "${ent_f}" ]]; then
             printf 'down_locked\n' >"${ent_f}"
         fi
-        if [[ "${hold_s}" != "0" ]]; then
+        if [[ -n "${rel_fifo}" ]]; then
+            _wait_for_fifo_release "${rel_fifo}"
+        elif [[ "${hold_s}" != "0" ]]; then
             sleep "${hold_s}" &
             wait "$!"
         fi
@@ -80,6 +94,8 @@ _run_app_down_race() {
 _run_delta_real_apps_body() {
     local cfg_d="$1" st_d="$2" run_d="$3" apps_d="$4" rec_l="$5" app_l="$6"
     local nft_f="$7" nft_log="$8" hold_s="${9:-0}" ent_f="${10:-}"
+    local rel_fifo="${11:-}" wait_f="${12:-}"
+    local _orig_wf=""
     export GCM_CONFIG_DIR="${cfg_d}" GCM_STATE_DIR="${st_d}"
     export GCM_RUN_DIR="${run_d}" GCM_APPS_RUN_DIR="${apps_d}"
     export GCM_RECONCILE_LOCK="${rec_l}" GCM_APPS_LOCK="${app_l}"
@@ -90,6 +106,16 @@ _run_delta_real_apps_body() {
     source "${REPO_ROOT}/lib/netns_wg.sh"
     gcm_init_traps
     _mock_root_and_commands
+    if [[ -n "${wait_f}" ]]; then
+        _orig_wf="$(declare -f with_flock)"
+        eval "_real_${_orig_wf}"
+        with_flock() {
+            if [[ "${1:-}" == "${app_l}" ]]; then
+                printf 'waiting\n' >"${wait_f}"
+            fi
+            _real_with_flock "$@"
+        }
+    fi
     find_peers_json() { return 0; }
     _mock_wg_link_only "ws-inet"
     wg_link_kind() { printf 'wireguard\n'; }
@@ -118,7 +144,9 @@ _run_delta_real_apps_body() {
         if [[ -n "${ent_f}" && "$1" == "-f" ]]; then
             printf 'delta_nft\n' >"${ent_f}"
         fi
-        if [[ "${hold_s}" != "0" && "$1" == "-f" ]]; then
+        if [[ -n "${rel_fifo}" && "$1" == "-f" ]]; then
+            _wait_for_fifo_release "${rel_fifo}"
+        elif [[ "${hold_s}" != "0" && "$1" == "-f" ]]; then
             sleep "${hold_s}" &
             wait "$!"
         fi
@@ -144,38 +172,48 @@ _run_delta_real_apps() {
 }
 
 # 16a: gcm app down holds apps.lock while reconcile --delta waits.
+ad_down_rel="${tmp_dir}/ad_down.rel"
+ad_delta_wait="${tmp_dir}/ad_delta.wait"
+mkfifo "${ad_down_rel}"
 _run_app_down_race "${ad_cfg}" "${ad_st}" "${ad_run}" "${ad_apps}" \
-    "${ad_app_l}" "${ad_nft_state}" "0.4" "${ad_down_ent}" >/dev/null 2>&1 &
+    "${ad_app_l}" "${ad_nft_state}" "0" "${ad_down_ent}" "${ad_down_rel}" \
+    >/dev/null 2>&1 &
 p_ad_down="$!"
-for ((_i = 0; _i < 60; _i++)); do
-    [[ -s "${ad_down_ent}" ]] && break
-    sleep 0.05
-done
-[[ -s "${ad_down_ent}" ]] || die "gcm app down did not acquire apps.lock"
+_wait_for_nonempty "${ad_down_ent}" "gcm app down did not acquire apps.lock"
 
 _run_delta_real_apps "${ad_cfg}" "${ad_st}" "${ad_run}" "${ad_apps}" \
-    "${ad_rec_l}" "${ad_app_l}" "${ad_nft_state}" "" "0" "" >/dev/null 2>&1
+    "${ad_rec_l}" "${ad_app_l}" "${ad_nft_state}" "" "0" "" "" \
+    "${ad_delta_wait}" >/dev/null 2>&1 &
+p_ad_delta_w="$!"
+_wait_for_nonempty "${ad_delta_wait}" \
+    "reconcile --delta did not reach apps.lock"
+printf 'go\n' >"${ad_down_rel}"
 wait "${p_ad_down}"
+wait "${p_ad_delta_w}"
 [[ ! -e "${ad_apps}/app1.json" && ! -e "${ad_nft_state}" &&
     ! -e "${ad_run}/fp_apps_nft" ]] ||
     die "reconcile --delta resurrected inet gcm_apps after gcm app down"
 
 # 16b: reconcile --delta holds apps.lock in app_sync_root_nft while
 #      gcm app down waits and then removes table inet gcm_apps cleanly.
+ad_delta_rel="${tmp_dir}/ad_delta.rel"
+ad_down_wait="${tmp_dir}/ad_down.wait"
+mkfifo "${ad_delta_rel}"
 _write_active_app_json "${ad_apps}" "app1" 21 "9151"
 _run_delta_real_apps "${ad_cfg}" "${ad_st}" "${ad_run}" "${ad_apps}" \
-    "${ad_rec_l}" "${ad_app_l}" "${ad_nft_state}" "" "0.4" "${ad_delta_ent}" \
-    >/dev/null 2>&1 &
+    "${ad_rec_l}" "${ad_app_l}" "${ad_nft_state}" "" "0" "${ad_delta_ent}" \
+    "${ad_delta_rel}" >/dev/null 2>&1 &
 p_ad_delta="$!"
-for ((_i = 0; _i < 60; _i++)); do
-    [[ -s "${ad_delta_ent}" ]] && break
-    sleep 0.05
-done
-[[ -s "${ad_delta_ent}" ]] || die "reconcile --delta did not enter nft sync"
+_wait_for_nonempty "${ad_delta_ent}" "reconcile --delta did not enter nft sync"
 
 _run_app_down_race "${ad_cfg}" "${ad_st}" "${ad_run}" "${ad_apps}" \
-    "${ad_app_l}" "${ad_nft_state}" "0" "" >/dev/null 2>&1
+    "${ad_app_l}" "${ad_nft_state}" "0" "" "" "${ad_down_wait}" \
+    >/dev/null 2>&1 &
+p_ad_down_w="$!"
+_wait_for_nonempty "${ad_down_wait}" "gcm app down did not reach apps.lock"
+printf 'go\n' >"${ad_delta_rel}"
 wait "${p_ad_delta}"
+wait "${p_ad_down_w}"
 [[ ! -e "${ad_apps}/app1.json" && ! -e "${ad_nft_state}" &&
     ! -e "${ad_run}/fp_apps_nft" ]] ||
     die "concurrent gcm app down left stale inet gcm_apps or fp_apps_nft"
