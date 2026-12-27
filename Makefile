@@ -26,8 +26,8 @@ SYSTEMD_UNITS := $(sort $(wildcard \
 SHELL_TEST_TARGETS := $(addprefix run-shell-test/,$(SHELL_TESTS))
 
 .PHONY: all android-tools android-zip check clean control-server install \
-	install-reload lint test test-control-server test-python test-shell \
-	uninstall $(SHELL_TEST_TARGETS)
+	install-reload lint test test-android-helper test-control-server \
+	test-python test-shell uninstall $(SHELL_TEST_TARGETS)
 
 all: control-server
 
@@ -44,12 +44,16 @@ check: lint test
 
 clean:
 	$(MAKE) -C control-server clean
+	$(MAKE) -C android clean-host
 	rm -rf dist
 
 lint:
 	./tests/lint.sh --require-tools
 
-test: test-control-server test-shell test-python
+test: test-control-server test-android-helper test-shell test-python
+
+test-android-helper:
+	$(MAKE) -C android test-helper
 
 test-control-server:
 	$(MAKE) -C control-server test
