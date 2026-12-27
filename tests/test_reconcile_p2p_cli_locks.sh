@@ -52,9 +52,12 @@ rp_rec_l="${tmp_dir}/rp_rec.lock"
 rp_sync_l="${tmp_dir}/rp_sync.lock"
 rp_d_ent="${tmp_dir}/rp_delta.entered"
 rp_r_ent="${tmp_dir}/rp_rot.entered"
+rp_d_rel="${tmp_dir}/rp_delta.rel"
+rp_r_rel="${tmp_dir}/rp_rot.rel"
 rp_pub_log="${tmp_dir}/rp_pub.log"
 rp_mk_chk="${tmp_dir}/rp_marker.chk"
 _setup_direct_wan_env "${rp_cfg}" "${rp_st}" "${rp_run}" "41111"
+mkfifo "${rp_d_rel}" "${rp_r_rel}"
 
 # Start slow direct_wan delta sync holding GCM_P2P_SYNC_LOCK.
 (
@@ -80,8 +83,7 @@ _setup_direct_wan_env "${rp_cfg}" "${rp_st}" "${rp_run}" "41111"
     app_reconcile_active() { return 0; }
     p2p_publish_endpoint() {
         printf 'delta_entered\n' >"${rp_d_ent}"
-        sleep 0.6 &
-        wait "$!"
+        _wait_for_fifo_release "${rp_d_rel}"
         printf 'delta:%s\n' "$3" >>"${rp_pub_log}"
         printf -v "$5" '%s' "203.0.113.50"
         return 0
@@ -90,11 +92,7 @@ _setup_direct_wan_env "${rp_cfg}" "${rp_st}" "${rp_run}" "41111"
 ) >/dev/null 2>&1 &
 p_rp_delta="$!"
 
-for ((_i = 0; _i < 60; _i++)); do
-    [[ -s "${rp_d_ent}" ]] && break
-    sleep 0.05
-done
-[[ -s "${rp_d_ent}" ]] || die "slow direct_wan delta did not enter publish"
+_wait_for_nonempty "${rp_d_ent}" "slow direct_wan delta did not enter publish"
 
 # Start rotate-port concurrently while slow delta holds GCM_P2P_SYNC_LOCK.
 (
@@ -113,8 +111,7 @@ done
     p2p_pick_random_port() { printf '42222\n'; }
     p2p_publish_endpoint() {
         printf 'rot_entered\n' >"${rp_r_ent}"
-        sleep 0.3 &
-        wait "$!"
+        _wait_for_fifo_release "${rp_r_rel}"
         printf 'rotate:%s\n' "$3" >>"${rp_pub_log}"
         printf -v "$5" '%s' "203.0.113.50"
         return 0
@@ -131,26 +128,20 @@ done
 ) >/dev/null 2>&1 &
 p_rp_rot="$!"
 
-for ((_i = 0; _i < 60; _i++)); do
-    [[ -s "${rp_mk_chk}" ]] && break
-    sleep 0.05
-done
-[[ -s "${rp_mk_chk}" ]] ||
-    die "rotate-port did not mark p2p_endpoint.refresh before sync wait"
+_wait_for_nonempty "${rp_mk_chk}" \
+    "rotate-port did not mark p2p_endpoint.refresh before sync wait"
 flock --nonblock "${rp_rec_l}" true ||
     die "reconcile.lock held while rotate-port waited on GCM_P2P_SYNC_LOCK"
 flock --nonblock "${rp_st}/state.lock" true ||
     die "state.lock held while rotate-port waited on GCM_P2P_SYNC_LOCK"
+printf 'go\n' >"${rp_d_rel}"
 
-for ((_i = 0; _i < 60; _i++)); do
-    [[ -s "${rp_r_ent}" ]] && break
-    sleep 0.05
-done
-[[ -s "${rp_r_ent}" ]] || die "rotate-port did not enter publish I/O"
+_wait_for_nonempty "${rp_r_ent}" "rotate-port did not enter publish I/O"
 flock --nonblock "${rp_rec_l}" true ||
     die "reconcile.lock held during rotate-port publish HTTP I/O"
 flock --nonblock "${rp_st}/state.lock" true ||
     die "state.lock held during rotate-port publish HTTP I/O"
+printf 'go\n' >"${rp_r_rel}"
 
 wait "${p_rp_delta}"
 wait "${p_rp_rot}"
@@ -171,19 +162,19 @@ rf_rec_l="${tmp_dir}/rf_rec.lock"
 rf_sync_l="${tmp_dir}/rf_sync.lock"
 rf_d_ent="${tmp_dir}/rf_delta.entered"
 rf_r_ent="${tmp_dir}/rf_ref.entered"
+rf_wait="${tmp_dir}/rf_ref.wait"
+rf_d_rel="${tmp_dir}/rf_delta.rel"
+rf_r_rel="${tmp_dir}/rf_ref.rel"
 rf_pub_log="${tmp_dir}/rf_pub.log"
 _setup_p2p_delta_env "${rf_cfg}" "${rf_st}" "${rf_run}"
+mkfifo "${rf_d_rel}" "${rf_r_rel}"
 
 _run_mocked_p2p_delta "${rf_cfg}" "${rf_st}" "${rf_run}" \
-    "${rf_rec_l}" "${rf_sync_l}" 0 "0.6" "${rf_d_ent}" "${rf_pub_log}" \
-    "" "" "198.51.100.11" >/dev/null 2>&1 &
+    "${rf_rec_l}" "${rf_sync_l}" 0 "0" "${rf_d_ent}" "${rf_pub_log}" \
+    "" "" "198.51.100.11" "0" "${rf_d_rel}" >/dev/null 2>&1 &
 p_rf_delta="$!"
 
-for ((_i = 0; _i < 60; _i++)); do
-    [[ -s "${rf_d_ent}" ]] && break
-    sleep 0.05
-done
-[[ -s "${rf_d_ent}" ]] || die "slow delta for refresh-endpoint did not start"
+_wait_for_nonempty "${rf_d_ent}" "slow delta for refresh-endpoint did not start"
 
 (
     export GCM_CONFIG_DIR="${rf_cfg}" GCM_STATE_DIR="${rf_st}"
@@ -200,27 +191,32 @@ done
     fw_resolve_api_ips() { printf '203.0.113.10\n'; }
     ws_myip() {
         printf 'ref_entered\n' >"${rf_r_ent}"
-        sleep 0.3 &
-        wait "$!"
+        _wait_for_fifo_release "${rf_r_rel}"
         printf '198.51.100.22\n'
     }
     p2p_publish_endpoint() {
         printf 'pub:%s:%s\n' "$2" "$3" >>"${rf_pub_log}"
         return 0
     }
+    _orig_deferred="$(declare -f p2p_sync_endpoint_deferred)"
+    eval "_real_${_orig_deferred}"
+    p2p_sync_endpoint_deferred() {
+        printf 'waiting\n' >"${rf_wait}"
+        _real_p2p_sync_endpoint_deferred "$@"
+    }
     gcm_cmd_p2p refresh-endpoint
 ) >/dev/null 2>&1 &
 p_rf_cmd="$!"
 
-for ((_i = 0; _i < 60; _i++)); do
-    [[ -s "${rf_r_ent}" ]] && break
-    sleep 0.05
-done
-[[ -s "${rf_r_ent}" ]] || die "refresh-endpoint did not enter ws_myip I/O"
+_wait_for_nonempty "${rf_wait}" "refresh-endpoint did not reach deferred sync"
+printf 'go\n' >"${rf_d_rel}"
+
+_wait_for_nonempty "${rf_r_ent}" "refresh-endpoint did not enter ws_myip I/O"
 flock --nonblock "${rf_rec_l}" true ||
     die "reconcile.lock held during refresh-endpoint I/O"
 flock --nonblock "${rf_st}/state.lock" true ||
     die "state.lock held during refresh-endpoint I/O"
+printf 'go\n' >"${rf_r_rel}"
 
 wait "${p_rf_delta}"
 wait "${p_rf_cmd}"
@@ -236,6 +232,7 @@ printf 'PASS: refresh-endpoint serializes on sync lock without lock hold.\n'
 _run_mocked_reconcile_mode_body() {
     local mode_flag="$1" cfg_d="$2" st_d="$3" run_d="$4" rec_l="$5" sync_l="$6"
     local ent_f="$7" pub_log="$8" mk_chk="$9" mock_exit_ip="${10}"
+    local release_fifo="${11:-}"
     export GCM_CONFIG_DIR="${cfg_d}" GCM_STATE_DIR="${st_d}"
     export GCM_RUN_DIR="${run_d}" GCM_RECONCILE_LOCK="${rec_l}"
     export GCM_P2P_SYNC_LOCK="${sync_l}"
@@ -279,8 +276,9 @@ _run_mocked_reconcile_mode_body() {
     fw_resolve_api_ips() { printf '203.0.113.10\n'; }
     ws_myip() {
         printf 'entered\n' >"${ent_f}"
-        sleep 0.3 &
-        wait "$!"
+        if [[ -n "${release_fifo}" ]]; then
+            _wait_for_fifo_release "${release_fifo}"
+        fi
         printf '%s\n' "${mock_exit_ip}"
     }
     p2p_publish_endpoint() {
@@ -315,9 +313,12 @@ for _rc_mode in "--init" "--inet-only"; do
     rc_sync_l="${tmp_dir}/rc_${_rc_tag}_sync.lock"
     rc_d_ent="${tmp_dir}/rc_${_rc_tag}_d.ent"
     rc_m_ent="${tmp_dir}/rc_${_rc_tag}_m.ent"
+    rc_d_rel="${tmp_dir}/rc_${_rc_tag}_d.rel"
+    rc_m_rel="${tmp_dir}/rc_${_rc_tag}_m.rel"
     rc_mk="${tmp_dir}/rc_${_rc_tag}.mk"
     rc_log="${tmp_dir}/rc_${_rc_tag}.log"
     _setup_p2p_delta_env "${rc_cfg}" "${rc_st}" "${rc_run}"
+    mkfifo "${rc_d_rel}" "${rc_m_rel}"
     cat >"${rc_cfg}/config.env" <<'EOF'
 WS_INET_ENABLED=1
 WS_P2P_ENABLED=0
@@ -331,38 +332,28 @@ EOF
     printf 'dummy-inet-key\n' >"${rc_cfg}/wg_inet.key"
 
     _run_mocked_p2p_delta "${rc_cfg}" "${rc_st}" "${rc_run}" \
-        "${rc_rec_l}" "${rc_sync_l}" 0 "0.6" "${rc_d_ent}" "${rc_log}" \
-        "" "" "198.51.100.31" >/dev/null 2>&1 &
+        "${rc_rec_l}" "${rc_sync_l}" 0 "0" "${rc_d_ent}" "${rc_log}" \
+        "" "" "198.51.100.31" "0" "${rc_d_rel}" >/dev/null 2>&1 &
     p_rc_d="$!"
-    for ((_i = 0; _i < 60; _i++)); do
-        [[ -s "${rc_d_ent}" ]] && break
-        sleep 0.05
-    done
-    [[ -s "${rc_d_ent}" ]] || die "slow delta for ${_rc_mode} did not start"
+    _wait_for_nonempty "${rc_d_ent}" "slow delta for ${_rc_mode} did not start"
 
     _run_mocked_reconcile_mode "${_rc_mode}" "${rc_cfg}" "${rc_st}" \
         "${rc_run}" "${rc_rec_l}" "${rc_sync_l}" "${rc_m_ent}" "${rc_log}" \
-        "${rc_mk}" "198.51.100.32" >/dev/null 2>&1 &
+        "${rc_mk}" "198.51.100.32" "${rc_m_rel}" >/dev/null 2>&1 &
     p_rc_m="$!"
 
-    for ((_i = 0; _i < 60; _i++)); do
-        [[ -s "${rc_mk}" ]] && break
-        sleep 0.05
-    done
-    [[ -s "${rc_mk}" ]] ||
-        die "${_rc_mode} did not mark p2p_endpoint.refresh before sync"
+    _wait_for_nonempty "${rc_mk}" \
+        "${_rc_mode} did not mark p2p_endpoint.refresh before sync"
     flock --nonblock "${rc_rec_l}" true ||
         die "reconcile.lock held while ${_rc_mode} waited on sync lock"
     flock --nonblock "${rc_st}/state.lock" true ||
         die "state.lock held while ${_rc_mode} waited on sync lock"
+    printf 'go\n' >"${rc_d_rel}"
 
-    for ((_i = 0; _i < 60; _i++)); do
-        [[ -s "${rc_m_ent}" ]] && break
-        sleep 0.05
-    done
-    [[ -s "${rc_m_ent}" ]] || die "${_rc_mode} did not enter P2P ws_myip I/O"
+    _wait_for_nonempty "${rc_m_ent}" "${_rc_mode} did not enter P2P ws_myip I/O"
     flock --nonblock "${rc_rec_l}" true ||
         die "reconcile.lock held during ${_rc_mode} P2P I/O"
+    printf 'go\n' >"${rc_m_rel}"
 
     wait "${p_rc_d}"
     wait "${p_rc_m}"
@@ -384,8 +375,11 @@ un_rec_l="${tmp_dir}/un_rec.lock"
 un_app_l="${tmp_dir}/un_app.lock"
 un_sync_l="${tmp_dir}/un_sync.lock"
 un_ent="${tmp_dir}/un.entered"
+un_wait="${tmp_dir}/un.wait"
+un_rel="${tmp_dir}/un.rel"
 un_ord="${tmp_dir}/un.order"
 _setup_p2p_delta_env "${un_cfg}" "${un_st}" "${un_run}"
+mkfifo "${un_rel}"
 printf '198.51.100.10:51820\n' >"${un_st}/p2p_endpoint"
 printf '1\n' >"${un_st}/p2p_endpoint.refresh"
 
@@ -395,19 +389,15 @@ printf '1\n' >"${un_st}/p2p_endpoint.refresh"
     _hold_sync() {
         printf 'sync_start\n' >>"${un_ord}"
         printf '1\n' >"${un_ent}"
-        sleep 0.5 &
-        wait "$!"
+        _wait_for_fifo_release "${un_rel}"
         printf 'sync_end\n' >>"${un_ord}"
     }
     with_flock "${un_sync_l}" _hold_sync
 ) &
 p_un_sync="$!"
 
-for ((_i = 0; _i < 60; _i++)); do
-    [[ -s "${un_ent}" ]] && break
-    sleep 0.05
-done
-[[ -s "${un_ent}" ]] || die "in-flight sync did not acquire GCM_P2P_SYNC_LOCK"
+_wait_for_nonempty "${un_ent}" \
+    "in-flight sync did not acquire GCM_P2P_SYNC_LOCK"
 
 (
     export GCM_CONFIG_DIR="${un_cfg}" GCM_STATE_DIR="${un_st}"
@@ -432,8 +422,19 @@ done
         printf 'unreg_remote\n' >>"${un_ord}"
         return 0
     }
+    _orig_unreg="$(declare -f _p2p_unregister_impl)"
+    eval "_real_${_orig_unreg}"
+    _p2p_unregister_impl() {
+        printf '1\n' >"${un_wait}"
+        _real__p2p_unregister_impl "$@"
+    }
     gcm_cmd_p2p unregister
-) >/dev/null 2>&1
+) >/dev/null 2>&1 &
+p_un_cmd="$!"
+
+_wait_for_nonempty "${un_wait}" "unregister did not reach sync lock wait"
+printf 'go\n' >"${un_rel}"
+wait "${p_un_cmd}"
 wait "${p_un_sync}"
 _assert_eq $'sync_start\nsync_end\nunreg_remote' "$(<"${un_ord}")" \
     "unregister waited for in-flight sync before remote unregister"
@@ -447,27 +448,25 @@ fb_st="${tmp_dir}/fb_st"
 fb_run="${tmp_dir}/fb_run"
 fb_sync_l="${tmp_dir}/fb_sync.lock"
 fb_ent="${tmp_dir}/fb.entered"
+fb_wait="${tmp_dir}/fb.wait"
+fb_rel="${tmp_dir}/fb.rel"
 fb_ord="${tmp_dir}/fb.order"
 _setup_p2p_delta_env "${fb_cfg}" "${fb_st}" "${fb_run}"
+mkfifo "${fb_rel}"
 
 (
     gcm_init_traps
     _hold_fb() {
         printf 'hold_start\n' >>"${fb_ord}"
         printf '1\n' >"${fb_ent}"
-        sleep 0.4 &
-        wait "$!"
+        _wait_for_fifo_release "${fb_rel}"
         printf 'hold_end\n' >>"${fb_ord}"
     }
     with_flock "${fb_sync_l}" _hold_fb
 ) &
 p_fb_hold="$!"
 
-for ((_i = 0; _i < 60; _i++)); do
-    [[ -s "${fb_ent}" ]] && break
-    sleep 0.05
-done
-[[ -s "${fb_ent}" ]] || die "fallback lock holder did not acquire lock"
+_wait_for_nonempty "${fb_ent}" "fallback lock holder did not acquire lock"
 
 (
     export GCM_CONFIG_DIR="${fb_cfg}" GCM_STATE_DIR="${fb_st}"
@@ -485,9 +484,21 @@ done
         printf 'fb_pub\n' >>"${fb_ord}"
         return 0
     }
+    _orig_deferred="$(declare -f p2p_sync_endpoint_deferred)"
+    eval "_real_${_orig_deferred}"
+    p2p_sync_endpoint_deferred() {
+        printf '1\n' >"${fb_wait}"
+        _real_p2p_sync_endpoint_deferred "$@"
+    }
     reconcile_queue_p2p_sync "" "${GCM_CONFIG_DIR}" "${GCM_STATE_DIR}" \
         "${GCM_RUN_DIR}/peers.json" 1
-) >/dev/null 2>&1
+) >/dev/null 2>&1 &
+p_fb_cmd="$!"
+
+_wait_for_nonempty "${fb_wait}" \
+    "reconcile_queue_p2p_sync did not reach sync lock"
+printf 'go\n' >"${fb_rel}"
+wait "${p_fb_cmd}"
 wait "${p_fb_hold}"
 _assert_eq $'hold_start\nhold_end\nfb_pub' "$(<"${fb_ord}")" \
     "reconcile_queue_p2p_sync fallback waited on GCM_P2P_SYNC_LOCK"
@@ -606,7 +617,10 @@ create_directory "${rd_ws_cfg}" "${rd_ws_st}" "${rd_ws_run}"
 rd_ser_run="${tmp_dir}/rd_ser_run"
 rd_ser_ord="${tmp_dir}/rd_ser.ord"
 rd_ser_rdy="${tmp_dir}/rd_ser.rdy"
+rd_ser_wait="${tmp_dir}/rd_ser.wait"
+rd_ser_rel="${tmp_dir}/rd_ser.rel"
 create_directory "${rd_ser_run}/apps"
+mkfifo "${rd_ser_rel}"
 : >"${rd_ser_ord}"
 (
     unset GCM_APPS_LOCK GCM_APPS_RUN_DIR
@@ -618,18 +632,14 @@ create_directory "${rd_ser_run}/apps"
     gcm_apps_lock_path apps_lock
     _hold() {
         printf 'app_hold_start\n' >>"${rd_ser_ord}"
-        : >"${rd_ser_rdy}"
-        sleep 0.4
+        printf '1\n' >"${rd_ser_rdy}"
+        _wait_for_fifo_release "${rd_ser_rel}"
         printf 'app_hold_end\n' >>"${rd_ser_ord}"
     }
     with_flock "${apps_lock}" _hold
 ) &
 p_rd_hold="$!"
-for ((_i = 0; _i < 50; _i++)); do
-    [[ -e "${rd_ser_rdy}" ]] && break
-    sleep 0.05
-done
-[[ -e "${rd_ser_rdy}" ]] || die "rd_ser holder did not acquire apps.lock"
+_wait_for_nonempty "${rd_ser_rdy}" "rd_ser holder did not acquire apps.lock"
 
 (
     unset GCM_RECONCILE_LOCK GCM_APPS_LOCK GCM_P2P_SYNC_LOCK \
@@ -645,11 +655,17 @@ done
         local -n _r="$7"
         # shellcheck disable=SC2034
         _r=0
+        printf '1\n' >"${rd_ser_wait}"
     }
     app_reconcile_active() { printf 'delta_apps\n' >>"${rd_ser_ord}"; }
     _reconcile_delta_p2p_and_apps "ws_p2p_only" "${GCM_CONFIG_DIR}" \
         "${GCM_STATE_DIR}" "" "" 0 0 ""
-) >/dev/null 2>&1
+) >/dev/null 2>&1 &
+p_rd_cmd="$!"
+
+_wait_for_nonempty "${rd_ser_wait}" "reconciler did not reach apps.lock wait"
+printf 'go\n' >"${rd_ser_rel}"
+wait "${p_rd_cmd}"
 wait "${p_rd_hold}"
 _assert_eq $'app_hold_start\napp_hold_end\ndelta_apps' "$(<"${rd_ser_ord}")" \
     "apps_lifecycle and reconciler serialize on GCM_RUN_DIR/apps.lock"
@@ -665,8 +681,10 @@ rg_run="${tmp_dir}/rg_run"
 rg_rec_l="${tmp_dir}/rg_rec.lock"
 rg_sync_l="${tmp_dir}/rg_sync.lock"
 rg_rec_ent="${tmp_dir}/rg_rec.entered"
+rg_rec_rel="${tmp_dir}/rg_rec.rel"
 rg_ord="${tmp_dir}/rg.order"
 _setup_direct_wan_env "${rg_cfg}" "${rg_st}" "${rg_run}" "41111"
+mkfifo "${rg_rec_rel}"
 printf 'boot-sec\n' >"${rg_cfg}/bootstrap.secret"
 set_permissions 0600 "${rg_cfg}/bootstrap.secret" "${rg_cfg}/control.secret"
 printf '203.0.113.50:41111\n' >"${rg_st}/p2p_endpoint"
@@ -677,19 +695,14 @@ printf '203.0.113.50:41111\n' >"${rg_st}/p2p_endpoint"
     _hold_rec() {
         printf 'rec_start\n' >>"${rg_ord}"
         printf '1\n' >"${rg_rec_ent}"
-        sleep 0.5 &
-        wait "$!"
+        _wait_for_fifo_release "${rg_rec_rel}"
         printf 'rec_end\n' >>"${rg_ord}"
     }
     with_flock "${rg_rec_l}" _hold_rec
 ) &
 p_rg_rec="$!"
 
-for ((_i = 0; _i < 60; _i++)); do
-    [[ -s "${rg_rec_ent}" ]] && break
-    sleep 0.05
-done
-[[ -s "${rg_rec_ent}" ]] || die "reconcile.lock holder did not start"
+_wait_for_nonempty "${rg_rec_ent}" "reconcile.lock holder did not start"
 
 (
     export GCM_CONFIG_DIR="${rg_cfg}" GCM_STATE_DIR="${rg_st}"
@@ -718,6 +731,7 @@ done
         _body='{"assigned_ip":"198.18.0.21","bearer_token":"tok-new",'
         _body+='"revision":2,"dns":null,"p2p_port":41111,"peers":[]}'
         printf 'post_start\n' >>"${rg_ord}"
+        printf 'go\n' >"${rg_rec_rel}"
         # shellcheck disable=SC2034
         _res=(
             ["http_code"]="200"
@@ -788,9 +802,11 @@ rs_run="${tmp_dir}/rs_run"
 rs_rec_l="${tmp_dir}/rs_rec.lock"
 rs_sync_l="${tmp_dir}/rs_sync.lock"
 rs_sync_ent="${tmp_dir}/rs_sync.entered"
+rs_sync_rel="${tmp_dir}/rs_sync.rel"
 rs_ord="${tmp_dir}/rs.order"
 rs_pub_log="${tmp_dir}/rs_pub.log"
 _setup_direct_wan_env "${rs_cfg}" "${rs_st}" "${rs_run}" "41111"
+mkfifo "${rs_sync_rel}"
 cat >"${rs_cfg}/p2p.env" <<'EOF'
 CONTROL_URL=https://control.example.test
 P2P_DEVICE_ID=old-dev
@@ -816,8 +832,7 @@ set_permissions 0600 "${rs_cfg}/bootstrap.secret" "${rs_cfg}/control.secret"
     p2p_publish_endpoint() {
         printf 'sync_old_start\n' >>"${rs_ord}"
         printf '1\n' >"${rs_sync_ent}"
-        sleep 0.5 &
-        wait "$!"
+        _wait_for_fifo_release "${rs_sync_rel}"
         printf 'pub:%s:%s\n' "${P2P_DEVICE_ID}" "$3" >>"${rs_pub_log}"
         printf -v "$5" '%s' "203.0.113.50"
         printf 'sync_old_end\n' >>"${rs_ord}"
@@ -827,11 +842,7 @@ set_permissions 0600 "${rs_cfg}/bootstrap.secret" "${rs_cfg}/control.secret"
 ) >/dev/null 2>&1 &
 p_rs_sync="$!"
 
-for ((_i = 0; _i < 60; _i++)); do
-    [[ -s "${rs_sync_ent}" ]] && break
-    sleep 0.05
-done
-[[ -s "${rs_sync_ent}" ]] || die "stale old-dev endpoint sync did not start"
+_wait_for_nonempty "${rs_sync_ent}" "stale old-dev endpoint sync did not start"
 
 # Concurrently register new-dev while old-dev sync holds p2p_sync.lock.
 (
@@ -863,6 +874,7 @@ done
         _body+='"bearer_token":"tok-new-dev","revision":4,'
         _body+='"dns":null,"p2p_port":41111,"peers":[]}'
         printf 'reg_post\n' >>"${rs_ord}"
+        printf 'go\n' >"${rs_sync_rel}"
         # shellcheck disable=SC2034
         _res=(
             ["http_code"]="200"

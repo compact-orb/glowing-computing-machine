@@ -12,28 +12,6 @@ test_require_tools flock jq
 tmp_dir=""
 test_init_sandbox
 
-_wait_for_nonempty() {
-    local target="$1"
-    local err_msg="$2"
-    local _i=0
-    for ((_i = 0; _i < 200; _i++)); do
-        [[ -s "${target}" ]] && return 0
-        sleep 0.05
-    done
-    die "${err_msg}"
-}
-
-_wait_for_unlock() {
-    local lock_f="$1"
-    local err_msg="$2"
-    local _i=0
-    for ((_i = 0; _i < 100; _i++)); do
-        flock --nonblock "${lock_f}" true && return 0
-        sleep 0.05
-    done
-    die "${err_msg}"
-}
-
 # 11. gcm reconcile --delta releases GCM_RECONCILE_LOCK and runs
 #     fw_sync_dns_guard before slow deferred _p2p_sync_endpoint finishes.
 p2p_cfg="${tmp_dir}/p2p_cfg"
