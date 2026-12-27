@@ -656,6 +656,10 @@ wg_has_stale_handshake() {
     local link_kind="${5:-}"
     local now
     printf -v now '%(%s)T' -1
+    if gcm_is_android; then
+        local _wg_warm=""
+        gcm_resolve_wg_bin "${link_kind:-wireguard}" _wg_warm || true
+    fi
     local seen_peer=0
     local pub ts
     while IFS=$'\t' read -r pub ts; do
@@ -668,6 +672,7 @@ wg_has_stale_handshake() {
             return 0
         fi
     done < <(wg_latest_handshakes "${iface}" "${netns_name}" "${link_kind}")
+    # Fail closed: treat missing peers or wg show errors as stale.
     if ((seen_peer == 0)); then
         return 0
     fi
@@ -686,6 +691,10 @@ wg_wait_handshake() {
     while true; do
         if [[ -z "${link_kind}" ]]; then
             link_kind="$(wg_link_kind "${iface}" "${netns_name}")"
+        fi
+        if gcm_is_android; then
+            local _wg_warm=""
+            gcm_resolve_wg_bin "${link_kind:-wireguard}" _wg_warm || true
         fi
         local pub ts
         while IFS=$'\t' read -r pub ts; do

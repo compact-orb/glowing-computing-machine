@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <stdbool.h>
@@ -12,7 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/xattr.h>
+#include <unistd.h>
 
 /*
  * Stable AIDL / libbinder_ndk.so ABI definitions (Android 11+, API 30+).
@@ -37,8 +41,11 @@ enum {
     GCM_FIRST_CALL_TRANSACTION = 0x00000001u
 };
 
+/* IDnsResolver.aidl transaction indices (1-based: 3 and 8). */
 enum {
+    /* IDnsResolver.setResolverConfiguration (index 3) */
     GCM_TX_SET_RESOLVER_CONFIGURATION = GCM_FIRST_CALL_TRANSACTION + 2u,
+    /* IDnsResolver.createNetworkCache (index 8) */
     GCM_TX_CREATE_NETWORK_CACHE = GCM_FIRST_CALL_TRANSACTION + 7u
 };
 
@@ -116,8 +123,10 @@ static void print_usage(FILE *out, const char *prog)
             "Usage:\n"
             "  %s dns-set <netId> <servers_csv> [domains_csv]\n"
             "  %s resolve <hostname>\n"
+            "  %s termux-install <src_path> <termux_usr_dir>\n"
+            "  %s termux-uninstall <termux_usr_dir>\n"
             "  %s --help | -h\n",
-            prog, prog, prog);
+            prog, prog, prog, prog, prog);
 }
 
 static void free_string_vec(struct string_vec *vec)
@@ -531,15 +540,18 @@ static int set_resolver_configuration(const struct binder_ndk_api *api,
         return 1;
     }
 
+    /* ResolverParamsParcel: non-null parcelable marker (1). */
     if (api->AParcel_writeInt32(parcel_in, 1) != GCM_STATUS_OK)
         goto write_err;
 
+    /* Reserve parcelable size header; back-patched after payload. */
     start_pos = api->AParcel_getDataPosition(parcel_in);
     if (start_pos < 0)
         goto write_err;
     if (api->AParcel_writeInt32(parcel_in, 0) != GCM_STATUS_OK)
         goto write_err;
 
+    /* Seven int32 fields: netId + 6 resolver sampling/timeout params. */
     if (api->AParcel_writeInt32(parcel_in, netid) != GCM_STATUS_OK ||
         api->AParcel_writeInt32(
             parcel_in, GCM_DNS_SAMPLE_VALIDITY_SEC) != GCM_STATUS_OK ||
@@ -555,11 +567,13 @@ static int set_resolver_configuration(const struct binder_ndk_api *api,
             parcel_in, GCM_DNS_RETRY_COUNT) != GCM_STATUS_OK)
         goto write_err;
 
+    /* String[] servers: upstream DNS server addresses. */
     if (api->AParcel_writeStringArray(
             parcel_in, servers->items, servers->count,
             string_array_getter) != GCM_STATUS_OK)
         goto write_err;
 
+    /* String[] domains: DNS search domains (empty array if none). */
     domains_ptr = domains->count > 0
         ? (const void *)domains->items
         : (const void *)empty_str_arr;
@@ -569,6 +583,7 @@ static int set_resolver_configuration(const struct binder_ndk_api *api,
             string_array_getter) != GCM_STATUS_OK)
         goto write_err;
 
+    /* Empty TLS fields: tlsName, tlsServers, tlsFingerprints. */
     if (api->AParcel_writeString(parcel_in, "", 0) != GCM_STATUS_OK)
         goto write_err;
 
@@ -580,6 +595,7 @@ static int set_resolver_configuration(const struct binder_ndk_api *api,
             parcel_in, empty_str_arr, 0, string_array_getter) != GCM_STATUS_OK)
         goto write_err;
 
+    /* Back-patch total parcelable byte length at start_pos. */
     end_pos = api->AParcel_getDataPosition(parcel_in);
     if (end_pos < start_pos)
         goto write_err;
@@ -810,6 +826,413 @@ static int cmd_resolve(int argc, char **argv)
     return 0;
 }
 
+static bool split_abs_path(const char *path, struct string_vec *out)
+{
+    const char *p;
+    int32_t count = 0;
+    int32_t cap = 0;
+    char **items = NULL;
+
+    out->items = NULL;
+    out->count = 0;
+
+    if (!path || path[0] != '/')
+        return false;
+
+    p = path;
+    while (*p) {
+        const char *slash;
+        size_t len;
+        char *comp;
+        char **tmp;
+
+        while (*p == '/')
+            p++;
+        if (!*p)
+            break;
+
+        slash = strchr(p, '/');
+        len = slash ? (size_t)(slash - p) : strlen(p);
+        if (len == 0 || len > 255) {
+            free_string_vec(out);
+            return false;
+        }
+        if ((len == 1 && p[0] == '.') ||
+            (len == 2 && p[0] == '.' && p[1] == '.')) {
+            free_string_vec(out);
+            return false;
+        }
+
+        comp = malloc(len + 1);
+        if (!comp) {
+            free_string_vec(out);
+            return false;
+        }
+        memcpy(comp, p, len);
+        comp[len] = '\0';
+
+        if (count == cap) {
+            int32_t next_cap = cap ? cap * 2 : 8;
+            if (next_cap > 256) {
+                free(comp);
+                free_string_vec(out);
+                return false;
+            }
+            tmp = realloc(items, (size_t)next_cap * sizeof(*items));
+            if (!tmp) {
+                free(comp);
+                free_string_vec(out);
+                return false;
+            }
+            items = tmp;
+            cap = next_cap;
+            out->items = items;
+        }
+        items[count++] = comp;
+        out->count = count;
+
+        if (!slash)
+            break;
+        p = slash + 1;
+    }
+
+    if (count < 2) {
+        free_string_vec(out);
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Walks every component from '/' to '<termux_usr_dir>/bin' using
+ * O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC and verifies that the
+ * final three directories (<files_parent>, <usr>, bin) share the same
+ * non-root owner UID and GID.
+ *
+ * Returns:
+ *   0  on success (*out_bin_fd and *out_bin_st populated)
+ *   1  when any directory component does not exist (ENOENT)
+ *  -1  on error (symlink/ELOOP, UID 0, owner mismatch, invalid path, etc.)
+ */
+static int open_termux_bin_dir(const char *termux_usr_dir,
+                               int *out_bin_fd,
+                               struct stat *out_bin_st)
+{
+    struct string_vec comps = { NULL, 0 };
+    int cur_fd = -1;
+    bool owner_set = false;
+    uid_t owner_uid = 0;
+    gid_t owner_gid = 0;
+    struct stat last_st;
+    int rc = -1;
+
+    *out_bin_fd = -1;
+    memset(&last_st, 0, sizeof(last_st));
+
+    if (!split_abs_path(termux_usr_dir, &comps)) {
+        fprintf(stderr, "Error: invalid Termux usr path '%s'\n",
+                termux_usr_dir ? termux_usr_dir : "");
+        return -1;
+    }
+
+    cur_fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (cur_fd < 0) {
+        fprintf(stderr, "Error: open('/'): %s\n", strerror(errno));
+        goto out;
+    }
+
+    for (int32_t i = 0; i <= comps.count; i++) {
+        const char *name = (i < comps.count) ? comps.items[i] : "bin";
+        int next_fd;
+        struct stat st;
+
+        next_fd = openat(cur_fd, name,
+                         O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next_fd < 0) {
+            int err = errno;
+            if (err == ENOENT) {
+                rc = 1;
+                goto out;
+            }
+            fprintf(stderr, "Error: refusing path component '%s': %s\n",
+                    name, strerror(err));
+            rc = -1;
+            goto out;
+        }
+        close(cur_fd);
+        cur_fd = next_fd;
+
+        if (fstat(cur_fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            fprintf(stderr, "Error: fstat('%s') failed or not a directory\n",
+                    name);
+            rc = -1;
+            goto out;
+        }
+
+        /*
+         * Verify the last three components: <files_parent> (comps.count - 2),
+         * <usr> (comps.count - 1), and bin (comps.count).
+         */
+        if (i >= comps.count - 2) {
+            if (st.st_uid == 0) {
+                fprintf(stderr,
+                        "Error: refusing root-owned Termux directory '%s'\n",
+                        name);
+                rc = -1;
+                goto out;
+            }
+            if (!owner_set) {
+                owner_uid = st.st_uid;
+                owner_gid = st.st_gid;
+                owner_set = true;
+            } else if (st.st_uid != owner_uid || st.st_gid != owner_gid) {
+                fprintf(stderr,
+                        "Error: mismatched ownership on Termux directory "
+                        "'%s'\n", name);
+                rc = -1;
+                goto out;
+            }
+        }
+        last_st = st;
+    }
+
+    *out_bin_fd = cur_fd;
+    *out_bin_st = last_st;
+    cur_fd = -1;
+    rc = 0;
+
+out:
+    if (cur_fd >= 0)
+        close(cur_fd);
+    free_string_vec(&comps);
+    return rc;
+}
+
+static bool write_all_fd(int fd, const unsigned char *buf, size_t len)
+{
+    size_t off = 0;
+
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (n == 0)
+            return false;
+        off += (size_t)n;
+    }
+    return true;
+}
+
+static int copy_selinux_xattr(int src_fd, int dst_fd)
+{
+    char xbuf[4096];
+    ssize_t xlen;
+
+    xlen = fgetxattr(src_fd, "security.selinux", xbuf, sizeof(xbuf));
+    if (xlen < 0) {
+        if (errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENODATA)
+            return 0;
+        fprintf(stderr, "Error: fgetxattr(security.selinux): %s\n",
+                strerror(errno));
+        return -1;
+    }
+    if (xlen == 0)
+        return 0;
+
+    if (fsetxattr(dst_fd, "security.selinux", xbuf, (size_t)xlen, 0) != 0) {
+        if (errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENODATA)
+            return 0;
+        if (errno == EPERM && geteuid() != 0)
+            return 0;
+        fprintf(stderr, "Error: fsetxattr(security.selinux): %s\n",
+                strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static int cmd_termux_install(int argc, char **argv)
+{
+    const char *src_path;
+    const char *termux_usr;
+    int src_fd = -1;
+    int bin_fd = -1;
+    int tmp_fd = -1;
+    struct stat src_st;
+    struct stat bin_st;
+    struct stat dst_st;
+    char tmp_name[64];
+    bool tmp_created = false;
+    unsigned char buf[8192];
+    int open_rc;
+    int rc = 1;
+
+    if (argc != 4) {
+        fprintf(stderr,
+                "Error: termux-install requires <src_path> "
+                "<termux_usr_dir>\n");
+        return 1;
+    }
+
+    src_path = argv[2];
+    termux_usr = argv[3];
+
+    src_fd = open(src_path, O_RDONLY | O_CLOEXEC);
+    if (src_fd < 0) {
+        fprintf(stderr, "Error: open('%s'): %s\n", src_path, strerror(errno));
+        return 1;
+    }
+    if (fstat(src_fd, &src_st) != 0 || !S_ISREG(src_st.st_mode)) {
+        fprintf(stderr, "Error: source '%s' is not a regular file\n",
+                src_path);
+        goto out;
+    }
+
+    open_rc = open_termux_bin_dir(termux_usr, &bin_fd, &bin_st);
+    if (open_rc > 0) {
+        rc = 0;
+        goto out;
+    }
+    if (open_rc < 0)
+        goto out;
+
+    if (fstatat(bin_fd, "gcm", &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISDIR(dst_st.st_mode)) {
+            fprintf(stderr, "Error: destination 'gcm' is a directory\n");
+            goto out;
+        }
+    } else if (errno != ENOENT) {
+        fprintf(stderr, "Error: fstatat('gcm'): %s\n", strerror(errno));
+        goto out;
+    }
+
+    for (unsigned int attempt = 0; attempt < 64; attempt++) {
+        int n = snprintf(tmp_name, sizeof(tmp_name), ".gcm.tmp.%ld.%u",
+                         (long)getpid(), attempt);
+        if (n <= 0 || (size_t)n >= sizeof(tmp_name))
+            goto out;
+        tmp_fd = openat(bin_fd, tmp_name,
+                        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                        0755);
+        if (tmp_fd >= 0) {
+            tmp_created = true;
+            break;
+        }
+        if (errno != EEXIST) {
+            fprintf(stderr, "Error: openat('%s'): %s\n",
+                    tmp_name, strerror(errno));
+            goto out;
+        }
+    }
+    if (!tmp_created) {
+        fprintf(stderr, "Error: failed to create unique temp file\n");
+        goto out;
+    }
+
+    for (;;) {
+        ssize_t nread = read(src_fd, buf, sizeof(buf));
+        if (nread < 0) {
+            if (errno == EINTR)
+                continue;
+            fprintf(stderr, "Error: read('%s'): %s\n",
+                    src_path, strerror(errno));
+            goto out;
+        }
+        if (nread == 0)
+            break;
+        if (!write_all_fd(tmp_fd, buf, (size_t)nread)) {
+            fprintf(stderr, "Error: write('%s'): %s\n",
+                    tmp_name, strerror(errno));
+            goto out;
+        }
+    }
+
+    if (fchmod(tmp_fd, 0755) != 0) {
+        fprintf(stderr, "Error: fchmod('%s'): %s\n",
+                tmp_name, strerror(errno));
+        goto out;
+    }
+
+    if (fchown(tmp_fd, bin_st.st_uid, bin_st.st_gid) != 0) {
+        if (errno != EPERM || geteuid() == 0) {
+            fprintf(stderr, "Error: fchown('%s'): %s\n",
+                    tmp_name, strerror(errno));
+            goto out;
+        }
+    }
+
+    if (copy_selinux_xattr(bin_fd, tmp_fd) != 0)
+        goto out;
+
+    if (close(tmp_fd) != 0) {
+        tmp_fd = -1;
+        fprintf(stderr, "Error: close('%s'): %s\n",
+                tmp_name, strerror(errno));
+        goto out;
+    }
+    tmp_fd = -1;
+
+    if (fstatat(bin_fd, "gcm", &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISDIR(dst_st.st_mode)) {
+            fprintf(stderr, "Error: destination 'gcm' is a directory\n");
+            goto out;
+        }
+    } else if (errno != ENOENT) {
+        fprintf(stderr, "Error: fstatat('gcm'): %s\n", strerror(errno));
+        goto out;
+    }
+
+    if (renameat(bin_fd, tmp_name, bin_fd, "gcm") != 0) {
+        fprintf(stderr, "Error: renameat('%s', 'gcm'): %s\n",
+                tmp_name, strerror(errno));
+        goto out;
+    }
+    tmp_created = false;
+    rc = 0;
+
+out:
+    if (tmp_fd >= 0)
+        close(tmp_fd);
+    if (tmp_created && bin_fd >= 0)
+        unlinkat(bin_fd, tmp_name, 0);
+    if (bin_fd >= 0)
+        close(bin_fd);
+    if (src_fd >= 0)
+        close(src_fd);
+    return rc;
+}
+
+static int cmd_termux_uninstall(int argc, char **argv)
+{
+    int bin_fd = -1;
+    struct stat bin_st;
+    int open_rc;
+
+    if (argc != 3) {
+        fprintf(stderr,
+                "Error: termux-uninstall requires <termux_usr_dir>\n");
+        return 1;
+    }
+
+    open_rc = open_termux_bin_dir(argv[2], &bin_fd, &bin_st);
+    if (open_rc > 0)
+        return 0;
+    if (open_rc < 0)
+        return 1;
+
+    if (unlinkat(bin_fd, "gcm", 0) != 0 && errno != ENOENT) {
+        fprintf(stderr, "Error: unlinkat('gcm'): %s\n", strerror(errno));
+        close(bin_fd);
+        return 1;
+    }
+
+    close(bin_fd);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *prog =
@@ -832,6 +1255,12 @@ int main(int argc, char **argv)
 
     if (strcmp(argv[1], "resolve") == 0)
         return cmd_resolve(argc, argv);
+
+    if (strcmp(argv[1], "termux-install") == 0)
+        return cmd_termux_install(argc, argv);
+
+    if (strcmp(argv[1], "termux-uninstall") == 0)
+        return cmd_termux_uninstall(argc, argv);
 
     fprintf(stderr, "Error: unknown subcommand '%s'\n", argv[1]);
     print_usage(stderr, prog);

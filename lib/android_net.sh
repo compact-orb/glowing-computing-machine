@@ -215,12 +215,14 @@ android_net_create_vpn() {
     local -a create_args=()
     while ((attempt < 8 && tries < 64)); do
         tries=$((tries + 1))
+        # Pick a 16-bit netId in 10000..60000 (above AOSP reserved IDs <100).
         cand=$((10000 + (((RANDOM << 15) ^ RANDOM) % 50001)))
         if [[ -n "${used_nids[${cand}]:-}" ]]; then
             continue
         fi
         used_nids["${cand}"]=1
         attempt=$((attempt + 1))
+        # Android 11 (SDK < 31) takes two VPN flags; Android 12+ takes one.
         if ((sdk < 31)); then
             create_args=(network create "${cand}" vpn 1 1)
         else
@@ -296,6 +298,8 @@ android_net_add_routes_and_users() {
         }
     fi
 
+    # 0-99999999 covers multi-user/work-profile UIDs; fall back to 0-99999
+    # on older ROMs that cap the netd UID range.
     if ! android_ndc network users add "${netid}" 0-99999999; then
         ndc_det="${_GCM_ANDROID_LAST_NDC_OUT}"
         log_warn "ndc users add 0-99999999" \
@@ -350,6 +354,7 @@ _anet_is_excluded_table() {
     local _aet_tok="${1:-}"
     local _aet_rt_var="${2:-}"
     local _aet_rev_var="${3:-}"
+    # Table 97 is AOSP's built-in local_network routing table ID.
     case "${_aet_tok}" in
     "" | "${GCM_IF_INET}" | "${GCM_IF_WSP2P}" | "${GCM_IF_P2P}" | \
         local | main | default | unspec | dummy0 | local_network | \
@@ -432,6 +437,8 @@ android_net_phys_tables() {
     fi
     [[ -n "${_anpt_rules}" ]] || return 0
 
+    # AOSP RouteController tiers: 31000 primary default, 29000 fallback,
+    # 26000 non-default physical ("all" only), 23000 legacy/OEM default.
     local -a _anpt_tiers=()
     if [[ "${_anpt_mode}" == "all" ]]; then
         _anpt_tiers=("31000 29000 26000 23000")
@@ -453,6 +460,8 @@ android_net_phys_tables() {
             *) continue ;;
             esac
             _anet_rule_includes_uid0 "${_anpt_line}" || continue
+            # In default mode, gate only 31000/29000 on GCM's outer marks so
+            # restricted default rules fall back to a reachable tier (23000).
             if [[ "${_anpt_mode}" == "default" ]] &&
                 [[ "${_anpt_pref}" == "31000" ||
                     "${_anpt_pref}" == "29000" ]]; then

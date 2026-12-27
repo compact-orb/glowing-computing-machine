@@ -329,11 +329,11 @@ _asup_init_loop() {
     while [[ -e "${cfg_dir}/enabled" ]]; do
         if ! gcm_find_wg_bin wg >/dev/null 2>&1 &&
             ((waited_sec >= 60 && warned_wg == 0)); then
-            log_warn "wg CLI unavailable after ${waited_sec}s; install" \
-                "wireguard-tools in Termux or unlock device storage." \
-                "Run 'gcm disconnect' (or Magisk/KSU/APatch Action) to" \
-                "clear the active kill-switch firewall, or 'gcm config" \
-                "boot-lock off' to disable it on boot."
+            log_warn "wg CLI unavailable after ${waited_sec}s; install a" \
+                "root-owned wg binary (/system/bin/wg or a WireGuard" \
+                "module). Run 'gcm disconnect' (or Magisk/KSU/APatch" \
+                "Action) to clear the active kill-switch firewall, or" \
+                "'gcm config boot-lock off' to disable it on boot."
             warned_wg=1
         fi
         local init_rc=0
@@ -492,6 +492,9 @@ android_supervisor_run() {
     _asup_start_netmon "${sup_pid}" "${run_dir}" "${cfg_dir}" "${sup_lock_fd}"
 
     if _asup_init_loop "${cfg_dir}" "${sup_lock_fd}"; then
+        local _asup_wg=""
+        gcm_resolve_wg_bin wg _asup_wg || true
+        gcm_resolve_wg_bin awg _asup_wg || true
         _asup_delta_loop "${cfg_dir}" "${run_dir}" "${sup_lock_fd}"
     fi
     _asup_teardown_run_state "${run_dir}" "${sup_lock_fd}" \
