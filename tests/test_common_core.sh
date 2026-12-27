@@ -437,4 +437,68 @@ for p_chk in "${ps_root}" "${ps_mid}" "${ps_leaf}"; do
 done
 printf 'PASS: gcm_collect_descendants and gcm_terminate_pids /proc/*/stat.\n'
 
+# 30. /proc/*/stat comm with spaces/parens + 1x gcm_collect_descendants scan.
+(
+    comm_script="${tmp_dir}/w (x) y"
+    cat >"${comm_script}" <<'EOF'
+#!/usr/bin/env bash
+sleep 30 &
+wait
+EOF
+    chmod 0755 "${comm_script}"
+    comm_child_f="${tmp_dir}/comm_child.pid"
+    (
+        "${comm_script}" &
+        printf '%s\n' "$!" >"${comm_child_f}"
+        wait
+    ) &
+    comm_root="$!"
+    gcm_push_trap "GCM_TEST_FORCE_PROC_STAT=1 gcm_terminate_pids ${comm_root}"
+    for ((i = 0; i < 40; i++)); do
+        [[ -s "${comm_child_f}" ]] && break
+        sleep 0.02
+    done
+    [[ -s "${comm_child_f}" ]] || die "comm child did not write PID"
+    comm_child="$(<"${comm_child_f}")"
+    for ((i = 0; i < 40; i++)); do
+        stat_line=""
+        { IFS= read -r stat_line <"/proc/${comm_child}/stat"; } \
+            2>/dev/null || true
+        [[ "${stat_line}" == *"(w (x) y)"* ]] && break
+        sleep 0.02
+    done
+
+    _real_gcd_def="$(declare -f gcm_collect_descendants)"
+    eval "_real_${_real_gcd_def}"
+    gcd_calls=0
+    gcm_collect_descendants() {
+        gcd_calls=$((gcd_calls + 1))
+        _real_gcm_collect_descendants "$@"
+    }
+
+    declare -a comm_desc=()
+    GCM_TEST_FORCE_PROC_STAT=1 gcm_collect_descendants comm_desc "${comm_root}"
+    comm_joined=$'\n'"${comm_desc[*]}"$'\n'
+    [[ "${comm_joined}" == *$'\n'"${comm_child}"$'\n'* ]] ||
+        die "comm with spaces/parens missed child ${comm_child}"
+    _assert_eq "1" "${gcd_calls}" \
+        "gcm_collect_descendants called once directly"
+
+    gcd_calls=0
+    GCM_TEST_FORCE_PROC_STAT=1 gcm_terminate_pids "${comm_root}"
+    _assert_eq "1" "${gcd_calls}" \
+        "gcm_terminate_pids calls gcm_collect_descendants once"
+    for p_chk in "${comm_root}" "${comm_child}"; do
+        for ((i = 0; i < 40; i++)); do
+            kill -0 "${p_chk}" 2>/dev/null || break
+            sleep 0.02
+        done
+        if kill -0 "${p_chk}" 2>/dev/null; then
+            kill -KILL "${p_chk}" 2>/dev/null || true
+            die "comm with spaces/parens left PID ${p_chk} alive"
+        fi
+    done
+)
+printf 'PASS: /proc/*/stat comm with spaces/parens and 1x scan count.\n'
+
 printf 'All test_common_core.sh tests passed.\n'

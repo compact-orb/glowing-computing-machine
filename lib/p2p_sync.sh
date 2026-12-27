@@ -548,9 +548,7 @@ _p2p_sse_run_pipeline() {
 _p2p_sync_stop_pipe() {
     local pid="${1:-}"
     [[ -n "${pid}" ]] || return 0
-    local -a desc=()
-    gcm_collect_descendants desc "${pid}"
-    gcm_terminate_pids "${pid}" "${desc[@]}"
+    gcm_terminate_pids "${pid}"
 }
 
 p2p_sync_loop() {

@@ -112,11 +112,14 @@ _asup_wait_child() {
 }
 
 _asup_stop_pid_tree() {
-    local pid="${1:-}"
-    [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || return 0
-    local -a desc=()
-    gcm_collect_descendants desc "${pid}"
-    gcm_terminate_pids "${pid}" "${desc[@]}"
+    local -a pids=()
+    local pid=""
+    for pid in "$@"; do
+        [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || continue
+        pids+=("${pid}")
+    done
+    ((${#pids[@]} > 0)) || return 0
+    gcm_terminate_pids "${pids[@]}"
 }
 
 _asup_sync_reconcile() {
@@ -254,13 +257,17 @@ _asup_start_netmon() {
 _asup_cleanup() {
     local run_dir="${1:?missing run dir}"
     local lock_fd="${2:-}"
+    local -a child_pids=()
     if [[ -n "${_ASUP_NETMON_PID}" ]]; then
-        _asup_stop_pid_tree "${_ASUP_NETMON_PID}"
+        child_pids+=("${_ASUP_NETMON_PID}")
         _ASUP_NETMON_PID=""
     fi
     if [[ -n "${_ASUP_SYNC_PID}" ]]; then
-        _asup_stop_pid_tree "${_ASUP_SYNC_PID}"
+        child_pids+=("${_ASUP_SYNC_PID}")
         _ASUP_SYNC_PID=""
+    fi
+    if ((${#child_pids[@]} > 0)); then
+        _asup_stop_pid_tree "${child_pids[@]}"
     fi
     force_remove "${run_dir}/netmon.pid" "${run_dir}/sync.pid" \
         "${run_dir}/supervisor.pid"
@@ -555,15 +562,18 @@ android_cmd_disconnect() {
     }
     force_remove "${cfg_dir}/enabled"
     gcm_stop_pidfile "${run_dir}/supervisor.pid" "gcm"
-    local sync_pid=""
+    local sync_pid="" nm_pid=""
+    local -a child_pids=()
     if gcm_pidfile_matches "${run_dir}/sync.pid" "p2p sync" sync_pid; then
-        _asup_stop_pid_tree "${sync_pid}"
+        child_pids+=("${sync_pid}")
+    fi
+    if gcm_pidfile_matches "${run_dir}/netmon.pid" "gcm" nm_pid; then
+        child_pids+=("${nm_pid}")
+    fi
+    if ((${#child_pids[@]} > 0)); then
+        _asup_stop_pid_tree "${child_pids[@]}"
     fi
     gcm_stop_pidfile "${run_dir}/sync.pid" "p2p sync"
-    local nm_pid=""
-    if gcm_pidfile_matches "${run_dir}/netmon.pid" "gcm" nm_pid; then
-        _asup_stop_pid_tree "${nm_pid}"
-    fi
     force_remove "${run_dir}/netmon.pid"
     _asup_stop_stray_gcm_procs "${cfg_dir}"
     _asup_release_fd "${stop_fd}"
