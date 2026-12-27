@@ -41,8 +41,11 @@ enum {
     GCM_FIRST_CALL_TRANSACTION = 0x00000001u
 };
 
+/* IDnsResolver.aidl transaction indices (1-based: 3 and 8). */
 enum {
+    /* IDnsResolver.setResolverConfiguration (index 3) */
     GCM_TX_SET_RESOLVER_CONFIGURATION = GCM_FIRST_CALL_TRANSACTION + 2u,
+    /* IDnsResolver.createNetworkCache (index 8) */
     GCM_TX_CREATE_NETWORK_CACHE = GCM_FIRST_CALL_TRANSACTION + 7u
 };
 
@@ -537,15 +540,18 @@ static int set_resolver_configuration(const struct binder_ndk_api *api,
         return 1;
     }
 
+    /* ResolverParamsParcel: non-null parcelable marker (1). */
     if (api->AParcel_writeInt32(parcel_in, 1) != GCM_STATUS_OK)
         goto write_err;
 
+    /* Reserve parcelable size header; back-patched after payload. */
     start_pos = api->AParcel_getDataPosition(parcel_in);
     if (start_pos < 0)
         goto write_err;
     if (api->AParcel_writeInt32(parcel_in, 0) != GCM_STATUS_OK)
         goto write_err;
 
+    /* Seven int32 fields: netId + 6 resolver sampling/timeout params. */
     if (api->AParcel_writeInt32(parcel_in, netid) != GCM_STATUS_OK ||
         api->AParcel_writeInt32(
             parcel_in, GCM_DNS_SAMPLE_VALIDITY_SEC) != GCM_STATUS_OK ||
@@ -561,11 +567,13 @@ static int set_resolver_configuration(const struct binder_ndk_api *api,
             parcel_in, GCM_DNS_RETRY_COUNT) != GCM_STATUS_OK)
         goto write_err;
 
+    /* String[] servers: upstream DNS server addresses. */
     if (api->AParcel_writeStringArray(
             parcel_in, servers->items, servers->count,
             string_array_getter) != GCM_STATUS_OK)
         goto write_err;
 
+    /* String[] domains: DNS search domains (empty array if none). */
     domains_ptr = domains->count > 0
         ? (const void *)domains->items
         : (const void *)empty_str_arr;
@@ -575,6 +583,7 @@ static int set_resolver_configuration(const struct binder_ndk_api *api,
             string_array_getter) != GCM_STATUS_OK)
         goto write_err;
 
+    /* Empty TLS fields: tlsName, tlsServers, tlsFingerprints. */
     if (api->AParcel_writeString(parcel_in, "", 0) != GCM_STATUS_OK)
         goto write_err;
 
@@ -586,6 +595,7 @@ static int set_resolver_configuration(const struct binder_ndk_api *api,
             parcel_in, empty_str_arr, 0, string_array_getter) != GCM_STATUS_OK)
         goto write_err;
 
+    /* Back-patch total parcelable byte length at start_pos. */
     end_pos = api->AParcel_getDataPosition(parcel_in);
     if (end_pos < start_pos)
         goto write_err;
