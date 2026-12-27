@@ -6,6 +6,8 @@ IFS=$'\n\t'
 source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 # shellcheck source=./test_stubs.sh
 source "${REPO_ROOT}/tests/test_stubs.sh"
+# shellcheck source=./reconcile_lock_test_helpers.sh
+source "${REPO_ROOT}/tests/reconcile_lock_test_helpers.sh"
 
 test_require_tools curl flock jq openssl python3
 
@@ -123,7 +125,7 @@ _run_mocked_app_up_body() {
             if [[ -n "${hs_entered}" ]]; then
                 printf '%s\n' "${ns}" >"${hs_entered}"
             fi
-            read -r -t 30 <>"${fifo}" || true
+            _wait_for_fifo_release "${fifo}"
         else
             if [[ -n "${hs_entered}" ]]; then
                 printf '%s\n' "${ns}" >"${hs_entered}"
@@ -165,28 +167,28 @@ app_run="${tmp_dir}/app_run"
 app_lock="${tmp_dir}/apps_parallel.lock"
 hs_log="${tmp_dir}/hs.log"
 hs_ent1="${tmp_dir}/hs1.entered"
+hs_ent2="${tmp_dir}/hs2.entered"
 create_directory "${app_cfg}" "${app_st}" "${app_run}"
 
 _setup_app_env "${app_cfg}" "app1" 1 "8081"
 _setup_app_env "${app_cfg}" "app2" 2 "8082"
 
 _run_mocked_app_up "${app_cfg}" "${app_st}" "${app_run}" "${app_lock}" \
-    "app1" "1.5" "${hs_log}" "${hs_ent1}" "" >/dev/null 2>&1 &
+    "app1" "block" "${hs_log}" "${hs_ent1}" "" >/dev/null 2>&1 &
 p1="$!"
 _run_mocked_app_up "${app_cfg}" "${app_st}" "${app_run}" "${app_lock}" \
-    "app2" "1.5" "${hs_log}" "" "" >/dev/null 2>&1 &
+    "app2" "block" "${hs_log}" "${hs_ent2}" "" >/dev/null 2>&1 &
 p2="$!"
 
-for ((_i = 0; _i < 50; _i++)); do
-    [[ -e "${hs_ent1}" ]] && break
-    sleep 0.05
-done
-[[ -e "${hs_ent1}" ]] || die "app1 did not enter wg_wait_handshake"
+_wait_for_nonempty "${hs_ent1}" "app1 did not enter wg_wait_handshake"
+_wait_for_nonempty "${hs_ent2}" "app2 did not enter wg_wait_handshake"
 
 # Verify GCM_APPS_LOCK is free while apps wait in wg_wait_handshake.
 flock --nonblock "${app_lock}" true ||
     die "GCM_APPS_LOCK was held during wg_wait_handshake"
 
+printf 'go\n' >"${app_run}/app1.hs.fifo"
+printf 'go\n' >"${app_run}/app2.hs.fifo"
 wait "${p1}"
 wait "${p2}"
 
@@ -257,13 +259,10 @@ _setup_app_env "${col_cfg2}" "beta" 5 "9002"
 _setup_app_env "${col_cfg3}" "gamma" 6 "9001"
 
 _run_mocked_app_up "${col_cfg1}" "${app_st}" "${col_run}" "${col_lock}" \
-    "alpha" "1.0" "" "${col_ent}" "" >/dev/null 2>&1 &
+    "alpha" "block" "" "${col_ent}" "" >/dev/null 2>&1 &
 p_alpha="$!"
 
-for ((_i = 0; _i < 50; _i++)); do
-    [[ -e "${col_ent}" ]] && break
-    sleep 0.05
-done
+_wait_for_nonempty "${col_ent}" "alpha did not enter wg_wait_handshake"
 [[ -e "${col_run}/alpha.pending" ]] ||
     die "Expected alpha.pending while alpha is waiting for handshake"
 
@@ -276,6 +275,7 @@ if _run_mocked_app_up "${col_cfg3}" "${app_st}" "${col_run}" "${col_lock}" \
     die "Expected duplicate APP_LOCAL_PORTS=9001 to fail against alpha.pending"
 fi
 
+printf 'go\n' >"${col_run}/alpha.hs.fifo"
 wait "${p_alpha}"
 [[ -r "${col_run}/alpha.json" && ! -e "${col_run}/alpha.pending" ]] ||
     die "alpha should commit cleanly after colliding starts fail"
@@ -294,10 +294,7 @@ _run_mocked_app_up "${sig_cfg}" "${app_st}" "${sig_run}" "${sig_lock}" \
     "delta" "10" "" "${sig_ent}" "${sig_log}" >/dev/null 2>&1 &
 p_delta="$!"
 
-for ((_i = 0; _i < 50; _i++)); do
-    [[ -e "${sig_ent}" ]] && break
-    sleep 0.05
-done
+_wait_for_nonempty "${sig_ent}" "delta did not enter wg_wait_handshake"
 [[ -e "${sig_run}/delta.pending" ]] ||
     die "Expected delta.pending before SIGTERM"
 
@@ -453,10 +450,7 @@ TMPDIR="${tmp_dir}" _run_mocked_app_up "${ku_cfg}" "${app_st}" "${ku_run}" \
     "${ku_lock}" "killup" "block" "" "${ku_ent}" "" "up" >/dev/null 2>&1 &
 p_ku="$!"
 
-for ((_i = 0; _i < 50; _i++)); do
-    [[ -e "${ku_ent}" ]] && break
-    sleep 0.05
-done
+_wait_for_nonempty "${ku_ent}" "killup did not enter wg_wait_handshake"
 [[ -e "${ku_run}/killup.pending" ]] ||
     die "Expected killup.pending before SIGKILL"
 
@@ -508,10 +502,7 @@ TMPDIR="${tmp_dir}" _run_mocked_app_up "${kr_cfg}" "${app_st}" "${kr_run}" \
     >/dev/null 2>&1 &
 p_kr="$!"
 
-for ((_i = 0; _i < 50; _i++)); do
-    [[ -e "${kr_ent1}" ]] && break
-    sleep 0.05
-done
+_wait_for_nonempty "${kr_ent1}" "killrst did not enter wg_wait_handshake"
 [[ -e "${kr_run}/killrst.pending" ]] ||
     die "Expected killrst.pending during restart before SIGKILL"
 
@@ -556,10 +547,7 @@ TMPDIR="${tmp_dir}" _run_mocked_app_up "${kl_cfg}" "${app_st}" "${kl_run}" \
     "${kl_lock}" "killout" "block" "" "${kl_ent}" "" "up" >/dev/null 2>&1 &
 p_kl="$!"
 
-for ((_i = 0; _i < 50; _i++)); do
-    [[ -e "${kl_ent}" ]] && break
-    sleep 0.05
-done
+_wait_for_nonempty "${kl_ent}" "killout did not enter wg_wait_handshake"
 [[ -e "${kl_run}/killout.pending" ]] ||
     die "Expected killout.pending before SIGKILL"
 
