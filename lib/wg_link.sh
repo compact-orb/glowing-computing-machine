@@ -577,10 +577,15 @@ wg_apply_peers() {
         fi
     fi
 
+    local apply_rc=0
     if ((cur_count == 0 || target_has_peers == 0)); then
-        run_wg setconf "${iface}" "${cfg_file}"
+        run_wg setconf "${iface}" "${cfg_file}" || apply_rc=$?
     else
-        run_wg syncconf "${iface}" "${cfg_file}"
+        run_wg syncconf "${iface}" "${cfg_file}" || apply_rc=$?
+    fi
+    if ((apply_rc != 0)); then
+        gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
+        return 1
     fi
     gcm_fp_write "wg_peers" "${fp}"
     gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"

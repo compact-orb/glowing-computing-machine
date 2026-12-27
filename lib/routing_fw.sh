@@ -204,7 +204,7 @@ fw_sync_dns_guard() {
                 "${GCM_NFT_TABLE}" "${d6_str}"
         _fw_emit_dns_guard_rules "${GCM_NFT_TABLE}" "${dns_mode}" "${has_v6}" \
             "${#dns4[@]}" "${#dns6[@]}"
-    } | run_nft -f -
+    } | run_nft -f - || return 1
     gcm_fp_write "dns_guard" "${fp}"
 }
 

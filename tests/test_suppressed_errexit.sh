@@ -921,3 +921,131 @@ printf 'bearer-token\n' >"${p2p_h_cfg}/p2p.token"
     [[ ! -e "${marker}" ]] || exit 138
 )
 printf 'PASS: P2P endpoint helpers propagate failures under suppressed -e.\n'
+
+# === 12. fw_sync_dns_guard and wg_apply_peers apply failure ===
+apply_dir="${tmp_dir}/apply_guards"
+apply_run="${apply_dir}/run"
+apply_tmp="${apply_dir}/tmp"
+apply_sync_run="${apply_dir}/sync_run"
+apply_sync_state="${apply_dir}/sync_state"
+create_directory "${apply_run}" "${apply_tmp}" \
+    "${apply_sync_run}" "${apply_sync_state}"
+
+wg_key_file="${apply_dir}/wg.key"
+printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n' >"${wg_key_file}"
+chmod 0600 "${wg_key_file}"
+
+wg_peers_file="${apply_dir}/peers.json"
+cat >"${wg_peers_file}" <<'EOF'
+{
+  "peers": [
+    {
+      "wg_p2p_pubkey": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=",
+      "assigned_ip": "198.19.240.2",
+      "endpoint_ip": "203.0.113.5",
+      "endpoint_port": 51820
+    }
+  ]
+}
+EOF
+
+(
+    export GCM_RUN_DIR="${apply_run}"
+    export GCM_SYNC_RUN_DIR="${apply_sync_run}"
+    export GCM_SYNC_STATE_DIR="${apply_sync_state}"
+    export GCM_DRY_RUN=0
+    export TMPDIR="${apply_tmp}"
+
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/routing_fw.sh
+    source "${REPO_ROOT}/lib/routing_fw.sh"
+    # shellcheck source=../lib/wg_link.sh
+    source "${REPO_ROOT}/lib/wg_link.sh"
+    gcm_init_traps
+    config_load "${apply_run}"
+
+    # 12a. fw_sync_dns_guard: failing run_nft -f - must not write fp_dns_guard
+    nft_apply_log="${apply_dir}/nft_apply.log"
+    : >"${nft_apply_log}"
+    run_nft() {
+        if [[ "${1:-}" == "list" && "${2:-}" == "table" ]]; then
+            return 0
+        fi
+        if [[ "${1:-}" == "-f" && "${2:-}" == "-" ]]; then
+            cat >/dev/null
+            printf 'apply\n' >>"${nft_apply_log}"
+            return 1
+        fi
+        return 0
+    }
+    rc=0
+    fw_sync_dns_guard 0 2>/dev/null || rc=$?
+    ((rc == 1)) || exit 141
+    if fw_sync_dns_guard 0 2>/dev/null; then
+        exit 142
+    fi
+    nft_apply_calls="$(wc -l <"${nft_apply_log}")"
+    ((nft_apply_calls == 2)) || exit 143
+    [[ ! -e "${apply_run}/fp_dns_guard" ]] || exit 144
+
+    # 12b. wg_apply_peers (setconf failure): rc=1, no fp_wg_peers, no tmp leak
+    setconf_calls=0
+    run_wg() {
+        case "${1:-}" in
+        pubkey)
+            printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n'
+            return 0
+            ;;
+        show)
+            return 0
+            ;;
+        setconf)
+            setconf_calls=$((setconf_calls + 1))
+            return 1
+            ;;
+        esac
+        return 0
+    }
+    rc=0
+    wg_apply_peers wg-p2p "${wg_key_file}" 51820 "" 2>/dev/null || rc=$?
+    ((rc == 1)) || exit 145
+    if wg_apply_peers wg-p2p "${wg_key_file}" 51820 "" 2>/dev/null; then
+        exit 146
+    fi
+    ((setconf_calls == 2)) || exit 147
+    [[ ! -e "${apply_run}/fp_wg_peers" ]] || exit 148
+    [[ -z "$(ls -A "${apply_tmp}")" ]] || exit 149
+
+    # 12c. wg_apply_peers (syncconf failure): rc=1, no fp_wg_peers, no tmp leak
+    syncconf_calls=0
+    run_wg() {
+        case "${1:-}" in
+        pubkey)
+            printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n'
+            return 0
+            ;;
+        show)
+            printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=\n'
+            return 0
+            ;;
+        syncconf)
+            syncconf_calls=$((syncconf_calls + 1))
+            return 1
+            ;;
+        esac
+        return 0
+    }
+    rc=0
+    wg_apply_peers wg-p2p "${wg_key_file}" 51820 "${wg_peers_file}" \
+        2>/dev/null || rc=$?
+    ((rc == 1)) || exit 150
+    if wg_apply_peers wg-p2p "${wg_key_file}" 51820 "${wg_peers_file}" \
+        2>/dev/null; then
+        exit 151
+    fi
+    ((syncconf_calls == 2)) || exit 152
+    [[ ! -e "${apply_run}/fp_wg_peers" ]] || exit 153
+    [[ -z "$(ls -A "${apply_tmp}")" ]] || exit 154
+)
+printf 'PASS: fw_sync_dns_guard and wg_apply_peers guard failed applies.\n'
