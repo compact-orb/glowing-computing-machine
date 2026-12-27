@@ -582,4 +582,116 @@ EOF
         "out-of-range exponent port 1e5 dropped"
 )
 
+# wg_has_stale_handshake: fail closed on empty output, wg errors, missing
+# expected_peer, or malformed timestamps; evaluate fresh vs stale peers.
+(
+    gcm_init_traps
+    # shellcheck source=../lib/wg_link.sh
+    source "${REPO_ROOT}/lib/wg_link.sh"
+
+    hs_dir="${stage_dir}/wg_stale_hs"
+    hs_bin="${hs_dir}/bin"
+    create_directory "${hs_dir}" "${hs_bin}"
+
+    hs_out="${hs_dir}/latest_handshakes"
+    hs_rc="${hs_dir}/wg_rc"
+    printf '0\n' >"${hs_rc}"
+    : >"${hs_out}"
+
+    export WG_HS_TEST_OUT="${hs_out}"
+    export WG_HS_TEST_RC="${hs_rc}"
+
+    cat >"${hs_bin}/wg" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+rc="$(<"${WG_HS_TEST_RC}")"
+if ((rc != 0)); then
+    printf 'Unable to access interface: No such device\n' >&2
+    exit "${rc}"
+fi
+if [[ -s "${WG_HS_TEST_OUT}" ]]; then
+    cat "${WG_HS_TEST_OUT}"
+fi
+EOF
+    chmod 0755 "${hs_bin}/wg"
+    export PATH="${hs_bin}:${PATH}"
+
+    peer_a="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    peer_b="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA="
+    now_ts=""
+    printf -v now_ts '%(%s)T' -1
+    fresh_ts=$((now_ts - 10))
+    stale_ts=$((now_ts - 200))
+
+    # Empty latest-handshakes output fails closed (returns 0 / stale)
+    : >"${hs_out}"
+    printf '0\n' >"${hs_rc}"
+    if ! wg_has_stale_handshake 180 "ws-inet" "" "" "wireguard"; then
+        die "empty latest-handshakes should be treated as stale"
+    fi
+    if ! wg_has_stale_handshake 180 "ws-inet" "" "${peer_a}" "wireguard"; then
+        die "empty latest-handshakes with expected_peer should be stale"
+    fi
+
+    # wg inspection failure fails closed (returns 0 / stale)
+    printf '%s\t%s\n' "${peer_a}" "${fresh_ts}" >"${hs_out}"
+    printf '1\n' >"${hs_rc}"
+    if ! wg_has_stale_handshake 180 "ws-inet" "" "${peer_a}" "wireguard"; then
+        die "wg command failure should be treated as stale"
+    fi
+    printf '0\n' >"${hs_rc}"
+
+    # Missing expected_peer (only another fresh peer present) fails closed
+    printf '%s\t%s\n' "${peer_b}" "${fresh_ts}" >"${hs_out}"
+    if ! wg_has_stale_handshake 180 "ws-inet" "" "${peer_a}" "wireguard"; then
+        die "missing expected_peer should be treated as stale"
+    fi
+
+    # Malformed and non-numeric timestamp lines do not count as valid peers
+    {
+        printf '%s\tnot-a-number\n' "${peer_a}"
+        printf '%s\t\n' "${peer_a}"
+        printf '\t%s\n' "${fresh_ts}"
+        printf '%s\t%s\textra\n' "${peer_a}" "${fresh_ts}"
+    } >"${hs_out}"
+    if ! wg_has_stale_handshake 180 "ws-inet" "" "" "wireguard"; then
+        die "malformed/non-numeric timestamps should be treated as stale"
+    fi
+    if ! wg_has_stale_handshake 180 "ws-inet" "" "${peer_a}" "wireguard"; then
+        die "malformed expected_peer timestamps should be treated as stale"
+    fi
+
+    # Fresh peer returns 1 (healthy) with and without expected_peer
+    printf '%s\t%s\n' "${peer_a}" "${fresh_ts}" >"${hs_out}"
+    if wg_has_stale_handshake 180 "ws-inet" "" "" "wireguard"; then
+        die "fresh peer without expected_peer should be healthy"
+    fi
+    if wg_has_stale_handshake 180 "ws-inet" "" "${peer_a}" "wireguard"; then
+        die "fresh matching expected_peer should be healthy"
+    fi
+
+    # Fresh expected_peer ignores unrelated stale peer
+    {
+        printf '%s\t0\n' "${peer_b}"
+        printf '%s\t%s\n' "${peer_a}" "${fresh_ts}"
+    } >"${hs_out}"
+    if wg_has_stale_handshake 180 "ws-inet" "" "${peer_a}" "wireguard"; then
+        die "fresh expected_peer should ignore unrelated stale peer"
+    fi
+
+    # Stale peer (expired timestamp and zero timestamp) returns 0 (stale)
+    printf '%s\t%s\n' "${peer_a}" "${stale_ts}" >"${hs_out}"
+    if ! wg_has_stale_handshake 180 "ws-inet" "" "" "wireguard"; then
+        die "expired handshake without expected_peer should be stale"
+    fi
+    if ! wg_has_stale_handshake 180 "ws-inet" "" "${peer_a}" "wireguard"; then
+        die "expired expected_peer handshake should be stale"
+    fi
+
+    printf '%s\t0\n' "${peer_a}" >"${hs_out}"
+    if ! wg_has_stale_handshake 180 "ws-inet" "" "${peer_a}" "wireguard"; then
+        die "zero handshake timestamp should be stale"
+    fi
+)
+
 printf 'All test_wg_link.sh tests passed.\n'
