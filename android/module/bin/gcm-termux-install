@@ -5,61 +5,8 @@ case "${MODDIR}" in
 "$0") MODDIR="." ;;
 esac
 SRC="${1:-${MODDIR}/gcm-termux}"
+HELPER="${MODDIR}/gcm-android-helper"
 TERMUX_USR="${GCM_TERMUX_USR:-/data/data/com.termux/files/usr}"
-while [ "${TERMUX_USR}" != "/" ] &&
-    [ "${TERMUX_USR%/}" != "${TERMUX_USR}" ]; do
-    TERMUX_USR="${TERMUX_USR%/}"
-done
-TERMUX_BIN="${TERMUX_USR%/}/bin"
-DST="${TERMUX_BIN}/gcm"
 
-[ -d "${TERMUX_BIN}" ] || exit 0
-if [ -L "${TERMUX_USR}" ] || [ -L "${TERMUX_BIN}" ]; then
-    exit 1
-fi
-[ -r "${SRC}" ] || exit 1
-
-TMP="$(mktemp "${TERMUX_BIN}/.gcm.tmp.XXXXXX")" || exit 1
-trap 'rm -f "${TMP}"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-cat "${SRC}" >"${TMP}" || exit 1
-chmod 0755 "${TMP}" || exit 1
-
-OWNER=""
-if command -v stat >/dev/null 2>&1; then
-    OWNER="$(stat -c '%u:%g' "${TERMUX_BIN}" 2>/dev/null || true)"
-fi
-case "${OWNER}" in
-"" | *[!0-9:]* | :* | *: | *:*:*) ;;
-*) chown "${OWNER}" "${TMP}" 2>/dev/null || true ;;
-esac
-if command -v chcon >/dev/null 2>&1; then
-    CTX=""
-    if command -v stat >/dev/null 2>&1; then
-        CTX="$(stat -c '%C' "${TERMUX_BIN}" 2>/dev/null || true)"
-    fi
-    case "${CTX}" in
-    "" | "?" | "(null)")
-        if [ -x /system/bin/stat ]; then
-            CTX="$(/system/bin/stat -c '%C' "${TERMUX_BIN}" 2>/dev/null ||
-                true)"
-        fi
-        ;;
-    esac
-    case "${CTX}" in
-    "" | "?" | "(null)")
-        chcon --reference="${TERMUX_BIN}" "${TMP}" 2>/dev/null || true
-        ;;
-    *)
-        chcon "${CTX}" "${TMP}" 2>/dev/null ||
-            chcon --reference="${TERMUX_BIN}" "${TMP}" 2>/dev/null || true
-        ;;
-    esac
-fi
-if [ -d "${DST}" ] && [ ! -L "${DST}" ]; then
-    printf 'ERROR: %s is a directory\n' "${DST}" >&2
-    exit 1
-fi
-mv -f "${TMP}" "${DST}" || exit 1
-trap - EXIT INT TERM
+[ -x "${HELPER}" ] || exit 1
+exec "${HELPER}" termux-install "${SRC}" "${TERMUX_USR}"

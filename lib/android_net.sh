@@ -259,12 +259,14 @@ android_net_create_vpn() {
     local -a create_args=()
     while ((attempt < 8 && tries < 64)); do
         tries=$((tries + 1))
+        # Pick a 16-bit netId in 10000..60000 (above AOSP reserved IDs <100).
         cand=$((10000 + (((RANDOM << 15) ^ RANDOM) % 50001)))
         if [[ -n "${used_nids[${cand}]:-}" ]]; then
             continue
         fi
         used_nids["${cand}"]=1
         attempt=$((attempt + 1))
+        # Android 11 (SDK < 31) takes two VPN flags; Android 12+ takes one.
         if ((sdk < 31)); then
             create_args=(network create "${cand}" vpn 1 1)
         else
@@ -333,6 +335,8 @@ android_net_add_routes_and_users() {
         }
     fi
 
+    # 0-99999999 covers multi-user/work-profile UIDs; fall back to 0-99999
+    # on older ROMs that cap the netd UID range.
     if ! android_ndc network users add "${netid}" 0-99999999; then
         log_warn "ndc users add 0-99999999 rejected; falling back to 0-99999."
         android_ndc network users add "${netid}" 0-99999 || {
@@ -406,6 +410,7 @@ _anet_build_excluded_set() {
     _abes_out=()
 
     local _abes_tok="" _abes_tid=""
+    # Table 97 is AOSP's built-in local_network routing table ID.
     for _abes_tok in \
         "${GCM_IF_INET}" "${GCM_IF_WSP2P}" "${GCM_IF_P2P}" \
         local main default unspec dummy0 local_network \
@@ -494,6 +499,8 @@ _anet_analyze_rules() {
     printf -v "${_aar_hnd_out}" '%d' 0
     [[ -n "${_aar_rules}" ]] || return 0
 
+    # AOSP RouteController tiers: 31000 primary default, 29000 fallback,
+    # 26000 non-default physical ("all" only), 23000 legacy/OEM default.
     local -a _aar_t31=() _aar_t29=() _aar_t23=()
     local -A _aar_s_all=() _aar_s31=() _aar_s29=() _aar_s23=()
     local _aar_lre='[[:space:]]lookup[[:space:]]+([^[:space:]]+)'
@@ -512,6 +519,8 @@ _anet_analyze_rules() {
             _aar_s_all["${_aar_res}"]=1
             _aar_all+=("${_aar_res}")
         fi
+        # In default mode, gate only 31000/29000 on GCM's outer marks so
+        # restricted default rules fall back to a reachable tier (23000).
         case "${_aar_pref}" in
         31000)
             _anet_rule_matches_gcm_marks "${_aar_line}" || continue

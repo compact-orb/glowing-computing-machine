@@ -129,6 +129,8 @@ _reconcile_host_mode_drifted() {
     local want_mode="${1:?missing want_mode}"
     local prev_mode="${2:-}"
     if [[ -n "${prev_mode}" && "${prev_mode}" != "${want_mode}" ]]; then
+        # Preserve compatibility with older tunnels.json storing "full_tunnel"
+        # without ":ws_inet"/":ws_p2p"; defer to live link checks below.
         if ! [[ "${prev_mode}" == "full_tunnel" &&
             "${want_mode}" == full_tunnel:* ]]; then
             return 0
