@@ -116,6 +116,22 @@ for bad_name in wg awg wireguard-go amneziawg-go wireguard.ko \
         "pack_module error message for ${bad_name}"
 done
 
+# Deterministic ZIP: identical SHA-256 across different input file mtimes.
+repro_zip_a="${tmp_dir}/dist/repro-a.zip"
+repro_zip_b="${tmp_dir}/dist/repro-b.zip"
+find "${stage_root}" -exec touch -h -d '@1700000100' {} +
+SOURCE_DATE_EPOCH=1700000000 GCM_ANDROID_STAGING_ROOT="${stage_root}" \
+    "${REPO_ROOT}/android/pack_module.sh" \
+    --output "${repro_zip_a}" --version v1.2.3 >/dev/null
+find "${stage_root}" -exec touch -h -d '@1710000200' {} +
+SOURCE_DATE_EPOCH=1700000000 GCM_ANDROID_STAGING_ROOT="${stage_root}" \
+    "${REPO_ROOT}/android/pack_module.sh" \
+    --output "${repro_zip_b}" --version v1.2.3 >/dev/null
+sha_a="$(sha256sum "${repro_zip_a}" | awk '{print $1}')"
+sha_b="$(sha256sum "${repro_zip_b}" | awk '{print $1}')"
+_assert_eq "${sha_a}" "${sha_b}" \
+    "pack_module produces byte-identical ZIP across different file mtimes"
+
 # === 2. android/module/customize.sh under POSIX sh ===
 _extract_zip() {
     local zp="$1" dest="$2"

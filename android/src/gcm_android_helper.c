@@ -810,6 +810,7 @@ static int cmd_resolve(int argc, char **argv)
     return 0;
 }
 
+#ifndef GCM_ANDROID_HELPER_TEST
 int main(int argc, char **argv)
 {
     const char *prog =
@@ -837,3 +838,4 @@ int main(int argc, char **argv)
     print_usage(stderr, prog);
     return 1;
 }
+#endif
