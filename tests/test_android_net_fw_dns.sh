@@ -1622,7 +1622,7 @@ EOF
         _mock_has_wsp2p=1
         reconcile_state_load() {
             local -n _ms="$1"
-            _ms=([p2p_mode]="${_mock_prev_mode}" [config_hash]="h1")
+            _ms=(["p2p_mode"]="${_mock_prev_mode}" ["config_hash"]="h1")
         }
         gcm_p2p_netns() { printf -v "$1" '%s' ""; }
         wg_link_exists() {
@@ -1703,8 +1703,8 @@ EOF
         init_ws_p2p_transport() {
             local -n _p2p_out="$1"
             _p2p_out=(
-                [cidr_v4]="10.0.0.0/8"
-                [peer_key]="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                ["cidr_v4"]="10.0.0.0/8"
+                ["peer_key"]="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
             )
         }
         reconcile_init_p2p_only "${cfg_dir}" "${state_dir}"
