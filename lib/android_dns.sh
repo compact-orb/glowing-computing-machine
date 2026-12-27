@@ -67,9 +67,24 @@ android_resolve_api_ips() {
         log_error "Missing gcm-android-helper for Android DNS resolution."
         return 1
     }
-    local raw="" line=""
+    local tmp_dir="" tmp_trap="" err_f="" raw="" err_msg="" rc=0
+    gcm_mktemp_dir tmp_dir tmp_trap
+    err_f="${tmp_dir}/resolve.err"
+    raw="$("${helper}" resolve "${host}" 2>"${err_f}")" || rc=$?
+    if ((rc != 0)); then
+        if [[ -r "${err_f}" ]]; then
+            IFS= read -r -d '' err_msg <"${err_f}" || true
+            err_msg="${err_msg//$'\r'/ }"
+            err_msg="${err_msg//$'\n'/ }"
+            trim_ws "${err_msg}" err_msg
+        fi
+        log_warn "gcm-android-helper resolve '${host}' failed" \
+            "(exit ${rc}${err_msg:+: ${err_msg}})."
+    fi
+    gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
+
+    local line=""
     local -A seen=()
-    raw="$("${helper}" resolve "${host}" 2>/dev/null || true)"
     while IFS= read -r line; do
         line="${line//[$'\r\n\t ']/}"
         [[ -n "${line}" ]] || continue

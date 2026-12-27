@@ -16,6 +16,18 @@ NO_BUILD_IMAGE=0
 VERIFY_ONLY=0
 IN_CONTAINER=0
 
+_usage() {
+    cat <<'EOF'
+Usage: android/build_tools.sh [options]
+
+Options:
+  --helper-only      Build only gcm-android-helper
+  --no-build-image   Skip rebuilding the NDK Docker image
+  --verify-only      Verify staged tool binaries without rebuilding
+  -h, --help         Show this help message
+EOF
+}
+
 while (($# > 0)); do
     case "$1" in
     --helper-only)
@@ -31,12 +43,12 @@ while (($# > 0)); do
         IN_CONTAINER=1
         ;;
     --help | -h)
-        printf 'Usage: %s [--helper-only] [--no-build-image]' "$0"
-        printf ' [--verify-only]\n'
+        _usage
         exit 0
         ;;
     *)
         printf 'Unknown option: %s\n' "$1" >&2
+        _usage >&2
         exit 1
         ;;
     esac

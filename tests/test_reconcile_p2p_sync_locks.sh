@@ -274,4 +274,100 @@ grep -Eq '^[^|]+:443:203\.0\.113\.1\|1\|1$' "${bnd_edge_log}" ||
     die "Expected first probe to run with 1s timeout clamp"
 printf 'PASS: _p2p_detect_exit_ip handles second-boundary tick with budget=1.\n'
 
+# 17. Android no-netns _p2p_detect_exit_ip: resolved-IP retries, single-shot
+#     fallback, android_fw_sync_api_ips_p2p pinning, and cleanup on success
+#     and failure.
+and_pin_log="${tmp_dir}/p2p_and_pin.log"
+and_myip_log="${tmp_dir}/p2p_and_myip.log"
+: >"${and_pin_log}"
+: >"${and_myip_log}"
+(
+    export GCM_PLATFORM="android"
+    export GCM_ANDROID_HAS_NETNS=0
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/windscribe_api.sh
+    source "${REPO_ROOT}/lib/windscribe_api.sh"
+    # shellcheck source=../lib/netns_wg.sh
+    source "${REPO_ROOT}/lib/netns_wg.sh"
+
+    unset WS_API_BASE WS_CURL_RESOLVE
+    # shellcheck disable=SC2034
+    WS_P2P_ENABLED=1
+    # shellcheck disable=SC2034
+    WS_INET_ENABLED=1
+    _GCM_ANDROID_FW_LOADED=1
+    android_fw_sync_api_ips_p2p() {
+        printf 'pin:%s\n' "$*" >>"${and_pin_log}"
+    }
+    fw_resolve_api_ips() {
+        printf '203.0.113.10\n203.0.113.11\n'
+    }
+    ws_myip() {
+        printf '%s|%s\n' "${WS_CURL_INTERFACE:-}" "${WS_CURL_RESOLVE:-}" \
+            >>"${and_myip_log}"
+        if [[ "${WS_CURL_RESOLVE:-}" == *":203.0.113.11" ]]; then
+            printf '198.51.100.77\n'
+            return 0
+        fi
+        return 1
+    }
+
+    got_ip="$(_p2p_detect_exit_ip "${p2p_st}")"
+    _assert_eq "198.51.100.77" "${got_ip}" \
+        "Android no-netns resolved-IP retry succeeded on second IP"
+
+    # All resolved IPs failing still cleans up gcm_api_ips_p2p.
+    ws_myip() { return 1; }
+    if _p2p_detect_exit_ip "${p2p_st}" >/dev/null 2>&1; then
+        die "Android no-netns resolved-IP probe succeeded when all IPs failed"
+    fi
+)
+exp_pins=$'pin:203.0.113.10\npin:\npin:203.0.113.11\npin:\n'
+exp_pins+=$'pin:203.0.113.10\npin:\npin:203.0.113.11\npin:'
+_assert_eq "${exp_pins}" "$(<"${and_pin_log}")" \
+    "Android resolved-IP retry pins each IP and unpins on success and fail"
+_assert_contains "$(<"${and_myip_log}")" "ws-p2p|" \
+    "Android no-netns probe binds WS_CURL_INTERFACE=ws-p2p"
+
+# Single-shot fallback (WS_CURL_RESOLVE set): pins and unpins on success/fail.
+: >"${and_pin_log}"
+(
+    export GCM_PLATFORM="android"
+    export GCM_ANDROID_HAS_NETNS=0
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/windscribe_api.sh
+    source "${REPO_ROOT}/lib/windscribe_api.sh"
+    # shellcheck source=../lib/netns_wg.sh
+    source "${REPO_ROOT}/lib/netns_wg.sh"
+
+    unset WS_API_BASE
+    export WS_CURL_RESOLVE="api.windscribe.com:443:203.0.113.20"
+    # shellcheck disable=SC2034
+    WS_P2P_ENABLED=1
+    # shellcheck disable=SC2034
+    WS_INET_ENABLED=1
+    _GCM_ANDROID_FW_LOADED=1
+    android_fw_sync_api_ips_p2p() {
+        printf 'pin:%s\n' "$*" >>"${and_pin_log}"
+    }
+    ws_myip() {
+        printf '198.51.100.88\n'
+        return 0
+    }
+    got_ip="$(_p2p_detect_exit_ip "${p2p_st}")"
+    _assert_eq "198.51.100.88" "${got_ip}" \
+        "Android single-shot fallback returned exit IP"
+
+    ws_myip() { return 1; }
+    if _p2p_detect_exit_ip "${p2p_st}" >/dev/null 2>&1; then
+        die "Android single-shot fallback succeeded when ws_myip failed"
+    fi
+)
+_assert_eq $'pin:203.0.113.20\npin:\npin:203.0.113.20\npin:' \
+    "$(<"${and_pin_log}")" \
+    "Android single-shot fallback pins and unpins on both success and failure"
+printf 'PASS: Android no-netns _p2p_detect_exit_ip pinning and cleanup.\n'
+
 printf 'All test_reconcile_p2p_sync_locks.sh tests passed.\n'

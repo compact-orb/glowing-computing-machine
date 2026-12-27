@@ -67,6 +67,8 @@ readonly GCM_APP_FWMARK_MAX
 readonly GCM_ROBERT_DNS_DEFAULT="10.255.255.1"
 # shellcheck disable=SC2034
 readonly GCM_ROBERT_DNS_SUBNET="10.255.255.0/24"
+# shellcheck disable=SC2034
+readonly GCM_UNBOUND_ADDR="127.0.53.1"
 
 # shellcheck disable=SC2034
 readonly GCM_NFT_TABLE="inet gcm"
@@ -99,6 +101,10 @@ readonly GCM_ANDROID_WGP2P_UL_SPEC="${_gcm_ul_spec}"
 unset _gcm_ul_spec
 # shellcheck disable=SC2034
 readonly GCM_TABLE_WSP2P="51803"
+# shellcheck disable=SC2034
+readonly -a GCM_ANDROID_RULE_PREFS=(
+    50 100 101 200 300 301 490 491 500 501 600
+)
 
 gcm_mark_inet() {
     if gcm_is_android; then

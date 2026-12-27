@@ -534,6 +534,35 @@ _afw_effective_dns_policy() {
     printf -v "${_edp_mode_out}" '%s' "${_edp_mode}"
 }
 
+_afw_restore_mangle() {
+    local fam="$1"
+    local rest_bin="$2"
+    local ws_inet_v4="$3"
+    local ws_inet_v6="$4"
+    local wg_p2p_v4="$5"
+
+    local m_rules="" err_out=""
+    m_rules="$(
+        _afw_emit_mangle "${fam}" "${ws_inet_v4}" "${ws_inet_v6}" \
+            "${wg_p2p_v4}" 1
+    )"
+    if err_out="$(
+        _afw_ipt_restore "${rest_bin}" <<<"${m_rules}" 2>&1 >/dev/null
+    )"; then
+        return 0
+    fi
+    err_out="${err_out//$'\r'/ }"
+    err_out="${err_out//$'\n'/ }"
+    trim_ws "${err_out}" err_out
+    log_warn "${rest_bin} mangle TCPMSS failed" \
+        "(${fam}${err_out:+: ${err_out}}); retrying without TCPMSS clamping."
+    m_rules="$(
+        _afw_emit_mangle "${fam}" "${ws_inet_v4}" "${ws_inet_v6}" \
+            "${wg_p2p_v4}" 0
+    )"
+    _afw_ipt_restore "${rest_bin}" <<<"${m_rules}" || return 1
+}
+
 android_fw_apply_ruleset() {
     local ws_inet_v4="${1:-}"
     local ws_inet_v6="${2:-}"
@@ -570,21 +599,10 @@ android_fw_apply_ruleset() {
     local has_v6=0
     [[ -n "${ws_inet_v6}" ]] && has_v6=1
 
-    local m4="" m6=""
-    m4="$(_afw_emit_mangle v4 "${ws_inet_v4}" "${ws_inet_v6}" \
-        "${wg_p2p_v4}" 1)"
-    if ! _afw_ipt_restore iptables-restore <<<"${m4}" 2>/dev/null; then
-        m4="$(_afw_emit_mangle v4 "${ws_inet_v4}" "${ws_inet_v6}" \
-            "${wg_p2p_v4}" 0)"
-        _afw_ipt_restore iptables-restore <<<"${m4}" || return 1
-    fi
-    m6="$(_afw_emit_mangle v6 "${ws_inet_v4}" "${ws_inet_v6}" \
-        "${wg_p2p_v4}" 1)"
-    if ! _afw_ipt_restore ip6tables-restore <<<"${m6}" 2>/dev/null; then
-        m6="$(_afw_emit_mangle v6 "${ws_inet_v4}" "${ws_inet_v6}" \
-            "${wg_p2p_v4}" 0)"
-        _afw_ipt_restore ip6tables-restore <<<"${m6}" || return 1
-    fi
+    _afw_restore_mangle v4 iptables-restore "${ws_inet_v4}" \
+        "${ws_inet_v6}" "${wg_p2p_v4}" || return 1
+    _afw_restore_mangle v6 ip6tables-restore "${ws_inet_v4}" \
+        "${ws_inet_v6}" "${wg_p2p_v4}" || return 1
 
     _afw_emit_filter_v4 "${dns_mode}" "${has_v6}" "${#dns6[@]}" "${api_port}" \
         "${#dns4[@]}" "${#api_ips[@]}" "${dns4[@]}" "${api_ips[@]}" |
@@ -657,21 +675,10 @@ android_fw_sync_wg_raw_pre() {
         return 0
     fi
 
-    local m4="" m6=""
-    m4="$(_afw_emit_mangle v4 "${ws_inet_v4}" "${ws_inet_v6}" \
-        "${wg_p2p_v4}" 1)"
-    if ! _afw_ipt_restore iptables-restore <<<"${m4}" 2>/dev/null; then
-        m4="$(_afw_emit_mangle v4 "${ws_inet_v4}" "${ws_inet_v6}" \
-            "${wg_p2p_v4}" 0)"
-        _afw_ipt_restore iptables-restore <<<"${m4}" || return 1
-    fi
-    m6="$(_afw_emit_mangle v6 "${ws_inet_v4}" "${ws_inet_v6}" \
-        "${wg_p2p_v4}" 1)"
-    if ! _afw_ipt_restore ip6tables-restore <<<"${m6}" 2>/dev/null; then
-        m6="$(_afw_emit_mangle v6 "${ws_inet_v4}" "${ws_inet_v6}" \
-            "${wg_p2p_v4}" 0)"
-        _afw_ipt_restore ip6tables-restore <<<"${m6}" || return 1
-    fi
+    _afw_restore_mangle v4 iptables-restore "${ws_inet_v4}" \
+        "${ws_inet_v6}" "${wg_p2p_v4}" || return 1
+    _afw_restore_mangle v6 ip6tables-restore "${ws_inet_v4}" \
+        "${ws_inet_v6}" "${wg_p2p_v4}" || return 1
 
     ((skip_hooks == 1)) || android_fw_ensure_hooks || return 1
     gcm_fp_write "wg_raw_pre" "${fp}"

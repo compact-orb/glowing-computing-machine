@@ -36,6 +36,15 @@ if [[ -z "${_GCM_WG_LINK_LOADED:-}" ]]; then
     source "${GCM_LIB_DIR}/wg_link.sh"
 fi
 
+_status_has_wg_tool() {
+    local tool="${1:?missing tool}"
+    if gcm_is_android; then
+        gcm_find_wg_bin "${tool}" >/dev/null 2>&1
+    else
+        command -v "${tool}" >/dev/null 2>&1
+    fi
+}
+
 _wg_iface_json() {
     local iface="$1"
     local netns_name="${2:-}"
@@ -60,11 +69,7 @@ _wg_iface_json() {
 
     local tool has_tool=0
     tool="$(wg_tool_for_kind "${kind:-wireguard}")"
-    if gcm_is_android; then
-        gcm_find_wg_bin "${tool}" >/dev/null 2>&1 && has_tool=1
-    elif command -v "${tool}" >/dev/null 2>&1; then
-        has_tool=1
-    fi
+    _status_has_wg_tool "${tool}" && has_tool=1
     if ((link_up == 1 && has_tool == 1)); then
         local now dump_lines=""
         printf -v now '%(%s)T' -1
@@ -140,8 +145,12 @@ _status_collect_fw_json() {
             iptables -w -t filter -L gcm_output -n >/dev/null 2>&1; then
             nft_present=1
             api_count="$(
-                iptables -w -t filter -S gcm_api_ips 2>/dev/null |
-                    awk '/^-A gcm_api_ips / { c++ } END { print c + 0 }'
+                {
+                    iptables -w -t filter -S gcm_api_ips 2>/dev/null || true
+                    iptables -w -t filter -S gcm_api_ips_p2p \
+                        2>/dev/null || true
+                } | awk '/^-A gcm_api_ips(_p2p)? / { c++ }
+                    END { print c + 0 }'
             )"
             dns_drops="$(
                 {
@@ -157,7 +166,8 @@ _status_collect_fw_json() {
             # shellcheck source=../lib/android_net.sh
             source "${GCM_LIB_DIR}/android_net.sh"
         fi
-        _rule_re='^(100|101|200|300|301|490|491|500|501):'
+        local IFS='|'
+        _rule_re="^(${GCM_ANDROID_RULE_PREFS[*]}):"
         local _vpn_re=""
         _vpn_re="$(android_net_vpn_rule_regex)"
         while IFS= read -r _r_line; do
@@ -500,13 +510,7 @@ _doctor_check_awg_runtime() {
                 "is not loaded."
             rc=1
         }
-        local has_awg=0
-        if gcm_is_android; then
-            gcm_find_wg_bin awg >/dev/null 2>&1 && has_awg=1
-        elif command -v awg >/dev/null 2>&1; then
-            has_awg=1
-        fi
-        ((has_awg == 1)) || {
+        _status_has_wg_tool awg || {
             log_error "WS_PROTOCOL=amneziawg but 'awg' CLI is missing."
             rc=1
         }
@@ -526,51 +530,36 @@ _doctor_check_full_tunnel() {
         "${_doc_st[ws_inet_up]}" "${_doc_st[ws_inet_kind]}" || rc=1
     _doctor_check_awg_kind "${GCM_IF_WSP2P}" "${_doc_st[ws_protocol]}" \
         "${_doc_st[ws_p2p_up]}" "${_doc_st[ws_p2p_kind]}" || rc=1
+    local fw_tbl_msg="" fw_api_msg="" fw_p600_msg="" min_rules=4
     if gcm_is_android; then
-        [[ "${_doc_st[fw_table_present]}" == "true" ]] || {
-            log_error "iptables gcm_output chain is absent;" \
-                "run 'gcm reconcile --init'."
-            rc=1
-        }
-        ((${_doc_st[fw_api_ips_count]:-0} == 0)) || {
-            log_error "iptables gcm_api_ips chain is non-empty" \
-                "(${_doc_st[fw_api_ips_count]}); run 'gcm reconcile --init'" \
-                "to flush."
-            rc=1
-        }
-        ((${_doc_st[fw_rule_count]:-0} >= 2)) || {
-            log_error "Missing gcm policy routing rules" \
-                "(${_doc_st[fw_rule_count]}); run 'gcm reconcile --init'."
-            rc=1
-        }
-        [[ "${_doc_st[fw_has_pref600]}" == "true" ]] || {
-            log_error "Android ndc VPN rule is absent;" \
-                "run 'gcm reconcile --init'."
-            rc=1
-        }
+        fw_tbl_msg="iptables gcm_output chain is absent;"
+        fw_api_msg="iptables gcm_api_ips/gcm_api_ips_p2p chain is non-empty"
+        fw_p600_msg="Android ndc VPN rule is absent;"
+        min_rules=2
     else
-        [[ "${_doc_st[fw_table_present]}" == "true" ]] || {
-            log_error "nftables table 'inet gcm' is absent;" \
-                "run 'gcm reconcile --init'."
-            rc=1
-        }
-        ((${_doc_st[fw_api_ips_count]:-0} == 0)) || {
-            log_error "nftables api_ips bootstrap set is non-empty" \
-                "(${_doc_st[fw_api_ips_count]}); run 'gcm reconcile --init'" \
-                "to flush."
-            rc=1
-        }
-        ((${_doc_st[fw_rule_count]:-0} >= 4)) || {
-            log_error "Missing gcm policy routing rules" \
-                "(${_doc_st[fw_rule_count]}); run 'gcm reconcile --init'."
-            rc=1
-        }
-        [[ "${_doc_st[fw_has_pref600]}" == "true" ]] || {
-            log_error "Catch-all policy rule pref 600 is absent;" \
-                "run 'gcm reconcile --init'."
-            rc=1
-        }
+        fw_tbl_msg="nftables table 'inet gcm' is absent;"
+        fw_api_msg="nftables api_ips bootstrap set is non-empty"
+        fw_p600_msg="Catch-all policy rule pref 600 is absent;"
+        min_rules=4
     fi
+    [[ "${_doc_st[fw_table_present]}" == "true" ]] || {
+        log_error "${fw_tbl_msg} run 'gcm reconcile --init'."
+        rc=1
+    }
+    ((${_doc_st[fw_api_ips_count]:-0} == 0)) || {
+        log_error "${fw_api_msg} (${_doc_st[fw_api_ips_count]});" \
+            "run 'gcm reconcile --init' to flush."
+        rc=1
+    }
+    ((${_doc_st[fw_rule_count]:-0} >= min_rules)) || {
+        log_error "Missing gcm policy routing rules" \
+            "(${_doc_st[fw_rule_count]}); run 'gcm reconcile --init'."
+        rc=1
+    }
+    [[ "${_doc_st[fw_has_pref600]}" == "true" ]] || {
+        log_error "${fw_p600_msg} run 'gcm reconcile --init'."
+        rc=1
+    }
     return "${rc}"
 }
 
