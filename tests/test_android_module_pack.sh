@@ -7,13 +7,18 @@ source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 # shellcheck source=./test_stubs.sh
 source "${REPO_ROOT}/tests/test_stubs.sh"
 
-test_require_tools python3 sh zip
+test_require_tools cc python3 sh zip
 
 # shellcheck disable=SC2034
 tmp_dir="" stub_bin="" cfg_dir="" state_dir="" run_dir=""
 # shellcheck disable=SC2034
 mock_state="" call_log=""
 test_init_sandbox
+
+helper_bin="${tmp_dir}/gcm-android-helper"
+cc -std=c11 -O2 -Wall -Wextra -Werror \
+    "${REPO_ROOT}/android/src/gcm_android_helper.c" \
+    -ldl -o "${helper_bin}"
 
 # === 1. android/pack_module.sh multi-ABI packaging and forbidden checks ===
 stage_root="${tmp_dir}/staging"
@@ -24,8 +29,7 @@ for abi in arm64-v8a x86_64; do
     create_directory "${abi_d}/bin" "${abi_d}/libexec/coreutils" \
         "${abi_d}/etc/ssl/certs"
     printf '#!/bin/sh\necho bash-%s\n' "${abi}" >"${abi_d}/bin/bash"
-    printf '#!/bin/sh\necho helper-%s\n' "${abi}" \
-        >"${abi_d}/bin/gcm-android-helper"
+    cp -f "${helper_bin}" "${abi_d}/bin/gcm-android-helper"
     printf 'abi=%s\n' "${abi}" >"${abi_d}/bin/tool_${abi}"
     chmod 0755 "${abi_d}/bin/bash" "${abi_d}/bin/gcm-android-helper" \
         "${abi_d}/bin/tool_${abi}"
@@ -203,8 +207,11 @@ _assert_eq "CUSTOM_CFG=1" "$(<"${data_arm64}/etc/config.env")" \
 [[ -x "${tmx_arm64}/bin/gcm" ]] ||
     die "customize did not install Termux wrapper"
 _assert_contains "$(<"${cust_arm64_out}")" \
+    "root-owned WireGuard binary" \
+    "customize prints root-owned wg prerequisite notice"
+_assert_not_contains "$(<"${cust_arm64_out}")" \
     "pkg install wireguard-tools" \
-    "customize prints wg prerequisite notice"
+    "customize does not recommend Termux wireguard-tools"
 
 # x64 install: flattens x86_64 and removes arm64-v8a.
 mod_x64="${tmp_dir}/mod_x64"
@@ -316,12 +323,14 @@ cp -f "${REPO_ROOT}/android/module/service.sh" "${rt_mod}/service.sh"
 cp -f "${REPO_ROOT}/android/module/action.sh" "${rt_mod}/action.sh"
 cp -f "${REPO_ROOT}/android/module/uninstall.sh" "${rt_mod}/uninstall.sh"
 cp -f "${REPO_ROOT}/android/module/bin/gcm-termux" "${rt_mod}/bin/gcm-termux"
+cp -f "${helper_bin}" "${rt_mod}/bin/gcm-android-helper"
 sed '1s|^#!/system/bin/sh$|#!/bin/sh|' \
     "${REPO_ROOT}/android/module/bin/gcm-termux-install" \
     >"${rt_mod}/bin/gcm-termux-install"
 chmod 0755 "${rt_mod}/post-fs-data.sh" "${rt_mod}/service.sh" \
     "${rt_mod}/action.sh" "${rt_mod}/uninstall.sh" \
-    "${rt_mod}/bin/gcm-termux" "${rt_mod}/bin/gcm-termux-install"
+    "${rt_mod}/bin/gcm-termux" "${rt_mod}/bin/gcm-termux-install" \
+    "${rt_mod}/bin/gcm-android-helper"
 
 printf '#!/bin/sh\n' >"${rt_mod}/bin/gcm"
 cat >"${rt_mod}/bin/bash" <<EOF
@@ -423,7 +432,7 @@ _assert_contains "$(<"${rt_log}")" "connect" \
 _assert_not_contains "$(<"${rt_log}")" "disconnect" \
     "action.sh must not disconnect on pid=0"
 
-# 4e) gcm-termux-install replaces pre-existing symlink safely via mktemp+mv.
+# 4e) gcm-termux-install replaces pre-existing symlink safely via renameat.
 sym_tgt="${rt_tmx}/target_marker"
 printf 'DO_NOT_OVERWRITE\n' >"${sym_tgt}"
 ln -sf "${sym_tgt}" "${rt_tmx}/bin/gcm"
@@ -431,10 +440,26 @@ GCM_TERMUX_USR="${rt_tmx}" sh "${rt_mod}/bin/gcm-termux-install" \
     "${rt_mod}/bin/gcm-termux"
 _assert_eq "DO_NOT_OVERWRITE" "$(<"${sym_tgt}")" \
     "gcm-termux-install does not clobber pre-existing symlink target"
-[[ ! -L "${rt_tmx}/bin/gcm" && -x "${rt_tmx}/bin/gcm" ]] ||
+[[ ! -L "${rt_tmx}/bin/gcm" && -f "${rt_tmx}/bin/gcm" ]] ||
     die "gcm-termux-install did not replace symlink with regular file"
+_assert_eq "755" "$(_mode_of "${rt_tmx}/bin/gcm")" \
+    "gcm-termux-install installs TERMUX_BIN/gcm with mode 0755"
+cmp -s "${rt_mod}/bin/gcm-termux" "${rt_tmx}/bin/gcm" ||
+    die "gcm-termux-install content mismatch"
 
-# gcm-termux-install rejects symlinked TERMUX_USR or TERMUX_BIN.
+# gcm-termux-install rejects symlinked parent (files), TERMUX_USR, or BIN.
+real_files="${tmp_dir}/real_tmx_files"
+sym_files="${tmp_dir}/sym_tmx_files"
+create_directory "${real_files}/usr/bin"
+printf 'KEEP_PARENT_SYM\n' >"${real_files}/usr/bin/gcm"
+ln -s "${real_files}" "${sym_files}"
+if GCM_TERMUX_USR="${sym_files}/usr" sh "${rt_mod}/bin/gcm-termux-install" \
+    "${rt_mod}/bin/gcm-termux" 2>/dev/null; then
+    die "gcm-termux-install accepted symlinked parent files dir"
+fi
+_assert_eq "KEEP_PARENT_SYM" "$(<"${real_files}/usr/bin/gcm")" \
+    "gcm-termux-install leaves target untouched on symlinked parent dir"
+
 sym_tmx_usr="${tmp_dir}/sym_tmx_usr"
 ln -s "${rt_tmx}" "${sym_tmx_usr}"
 if GCM_TERMUX_USR="${sym_tmx_usr}" sh "${rt_mod}/bin/gcm-termux-install" \
@@ -457,41 +482,30 @@ fi
 _assert_eq "KEEP_WRAPPER" "$(<"${real_tmx_bin}/gcm")" \
     "gcm-termux-install leaves target untouched on symlinked TERMUX_BIN"
 
-# gcm-termux-install falls back to chcon --reference= when stat -c '%C' is '?'.
-if [[ ! -e /system/bin/stat ]]; then
-    sel_tmx="${tmp_dir}/sel_tmx"
-    sel_bin="${tmp_dir}/sel_stub_bin"
-    sel_log="${tmp_dir}/sel_chcon.log"
-    create_directory "${sel_tmx}/bin" "${sel_bin}"
-    : >"${sel_log}"
-    cat >"${sel_bin}/stat" <<'EOF'
-#!/bin/sh
-if [ "${1:-}" = "-c" ] && [ "${2:-}" = "%C" ]; then
-    printf '?\n'
-    exit 0
+# Missing Termux directory returns exit 0 for both install and uninstall.
+missing_tmx="${tmp_dir}/no_such_termux/files/usr"
+GCM_TERMUX_USR="${missing_tmx}" sh "${rt_mod}/bin/gcm-termux-install" \
+    "${rt_mod}/bin/gcm-termux"
+"${helper_bin}" termux-uninstall "${missing_tmx}"
+
+# Root-owned directory (/usr/local or /usr) is rejected by helper.
+if "${helper_bin}" termux-install "${rt_mod}/bin/gcm-termux" \
+    "/usr/local" 2>/dev/null; then
+    die "gcm-android-helper termux-install accepted root-owned /usr/local"
 fi
-if [ "${1:-}" = "-c" ] && [ "${2:-}" = "%u:%g" ]; then
-    printf '%s:%s\n' "$(id -u)" "$(id -g)"
-    exit 0
+if "${helper_bin}" termux-uninstall "/usr/local" 2>/dev/null; then
+    die "gcm-android-helper termux-uninstall accepted root-owned /usr/local"
 fi
-exit 1
-EOF
-    cat >"${sel_bin}/chcon" <<EOF
-#!/bin/sh
-printf 'chcon %s\n' "\$*" >>'${sel_log}'
-exit 0
-EOF
-    chmod 0755 "${sel_bin}/stat" "${sel_bin}/chcon"
-    PATH="${sel_bin}:${PATH}" GCM_TERMUX_USR="${sel_tmx}" \
-        sh "${rt_mod}/bin/gcm-termux-install" "${rt_mod}/bin/gcm-termux"
-    _assert_contains "$(<"${sel_log}")" "chcon --reference=${sel_tmx}/bin " \
-        "gcm-termux-install falls back to chcon --reference= when stat -C is ?"
-    _assert_not_contains "$(<"${sel_log}")" "chcon ? " \
-        "gcm-termux-install does not pass '?' context to chcon"
-    [[ ! -L "${sel_tmx}/bin/gcm" && -f "${sel_tmx}/bin/gcm" ]] ||
-        die "gcm-termux-install did not install regular file"
-    _assert_eq "755" "$(_mode_of "${sel_tmx}/bin/gcm")" \
-        "gcm-termux-install installs TERMUX_BIN/gcm with mode 0755"
+
+# Missing gcm-android-helper fails closed in gcm-termux-install.
+no_helper_mod="${tmp_dir}/no_helper_mod"
+create_directory "${no_helper_mod}/bin"
+cp -f "${rt_mod}/bin/gcm-termux" "${no_helper_mod}/bin/gcm-termux"
+cp -f "${rt_mod}/bin/gcm-termux-install" \
+    "${no_helper_mod}/bin/gcm-termux-install"
+if GCM_TERMUX_USR="${rt_tmx}" sh "${no_helper_mod}/bin/gcm-termux-install" \
+    "${no_helper_mod}/bin/gcm-termux" 2>/dev/null; then
+    die "gcm-termux-install succeeded when gcm-android-helper is missing"
 fi
 
 # gcm-termux-install fails cleanly if TERMUX_BIN/gcm is an existing directory.
@@ -546,7 +560,11 @@ _assert_eq "KEEP_CFG=1" "$(<"${rt_data}/etc/config.env")" \
 _assert_eq '{"keep":1}' "$(<"${rt_data}/var/tunnels.json")" \
     "uninstall.sh preserves tunnels.json"
 
-# uninstall.sh refuses to unlink gcm through symlinked TERMUX_BIN or USR//.
+# uninstall.sh refuses to unlink gcm through symlinked parent, BIN, or USR//.
+GCM_DATA_DIR="${rt_data}" GCM_TERMUX_USR="${sym_files}/usr" \
+    _run_rt sh "${rt_mod}/uninstall.sh"
+_assert_eq "KEEP_PARENT_SYM" "$(<"${real_files}/usr/bin/gcm")" \
+    "uninstall.sh does not unlink through symlinked parent files dir"
 GCM_DATA_DIR="${rt_data}" GCM_TERMUX_USR="${sym_bin_usr}" \
     _run_rt sh "${rt_mod}/uninstall.sh"
 _assert_eq "KEEP_WRAPPER" "$(<"${real_tmx_bin}/gcm")" \
@@ -556,5 +574,13 @@ GCM_DATA_DIR="${rt_data}" GCM_TERMUX_USR="${sym_tmx_usr}//" \
     _run_rt sh "${rt_mod}/uninstall.sh"
 _assert_eq "KEEP_SYM_USR" "$(<"${rt_tmx}/bin/gcm")" \
     "uninstall.sh does not unlink through symlinked TERMUX_USR with slashes"
+
+# uninstall.sh does not fall back to shell rm if gcm-android-helper is missing.
+cp -f "${rt_mod}/uninstall.sh" "${no_helper_mod}/uninstall.sh"
+printf 'KEEP_NO_HELPER\n' >"${rt_tmx}/bin/gcm"
+GCM_DATA_DIR="${rt_data}" GCM_TERMUX_USR="${rt_tmx}" \
+    _run_rt sh "${no_helper_mod}/uninstall.sh"
+_assert_eq "KEEP_NO_HELPER" "$(<"${rt_tmx}/bin/gcm")" \
+    "uninstall.sh leaves Termux wrapper untouched when helper is missing"
 
 printf 'All test_android_module_pack.sh tests passed.\n'

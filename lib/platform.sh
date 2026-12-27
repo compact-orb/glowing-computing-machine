@@ -17,6 +17,10 @@ if [[ -z "${GCM_LIB_DIR:-}" ]]; then
 fi
 
 _GCM_ANDROID_HAS_NETNS_CACHE=""
+_GCM_WG_BIN_CACHE_WG=""
+_GCM_WG_BIN_CACHE_WG_KEY=""
+_GCM_WG_BIN_CACHE_AWG=""
+_GCM_WG_BIN_CACHE_AWG_KEY=""
 
 gcm_platform() {
     if [[ -n "${GCM_PLATFORM:-}" ]]; then
@@ -232,6 +236,97 @@ gcm_android_init_env() {
     fi
 }
 
+_gcm_is_termux_path() {
+    local p="${1:-}"
+    [[ -n "${p}" ]] || return 1
+    case "${p}" in
+    /data/data/com.termux | /data/data/com.termux/*)
+        return 0
+        ;;
+    esac
+    if [[ -n "${GCM_TERMUX_USR:-}" ]]; then
+        local tmx="${GCM_TERMUX_USR%/}"
+        if [[ -n "${tmx}" &&
+            ("${p}" == "${tmx}" || "${p}" == "${tmx}/"*) ]]; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+_gcm_stat_root_safe_paths() {
+    (($# > 0)) || return 0
+    local uid mode seen=0
+    while IFS=' ' read -r uid mode; do
+        [[ "${uid}" == "0" && "${mode}" =~ ^[0-7]+$ ]] || return 1
+        (((8#${mode} & 8#0022) == 0)) || return 1
+        seen=$((seen + 1))
+    done < <(stat -c '%u %a' -- "$@" 2>/dev/null || printf 'ERR\n')
+    ((seen == $#))
+}
+
+gcm_is_trusted_wg_bin() {
+    local path="${1:-}"
+    [[ -n "${path}" && -f "${path}" && -x "${path}" && ! -d "${path}" ]] ||
+        return 1
+
+    if gcm_is_android; then
+        if _gcm_is_termux_path "${path}"; then
+            return 1
+        fi
+        if [[ -L "${path}" ]]; then
+            local link_res=""
+            link_res="$(realpath -e -- "${path}" 2>/dev/null || true)"
+            [[ -n "${link_res}" ]] || return 1
+            if _gcm_is_termux_path "${link_res}"; then
+                return 1
+            fi
+        fi
+    fi
+
+    if ((EUID != 0)); then
+        return 0
+    fi
+
+    local resolved=""
+    resolved="$(realpath -e -- "${path}" 2>/dev/null || true)"
+    [[ -n "${resolved}" && "${resolved}" == /* ]] || return 1
+    if _gcm_is_termux_path "${resolved}"; then
+        return 1
+    fi
+    [[ -f "${resolved}" && -x "${resolved}" && ! -d "${resolved}" &&
+        -O "${resolved}" ]] || return 1
+
+    local -a check_paths=()
+    local cur="${resolved}"
+    while true; do
+        check_paths+=("${cur}")
+        [[ "${cur}" == "/" ]] && break
+        cur="${cur%/*}"
+        [[ -n "${cur}" ]] || cur="/"
+    done
+    _gcm_stat_root_safe_paths "${check_paths[@]}" || return 1
+
+    if [[ "${path}" != "${resolved}" ]]; then
+        local -a orig_paths=()
+        cur="${path}"
+        while true; do
+            if [[ -L "${cur}" ]]; then
+                local luid=""
+                luid="$(stat -c '%u' -- "${cur}" 2>/dev/null || true)"
+                [[ "${luid}" == "0" ]] || return 1
+            else
+                orig_paths+=("${cur}")
+            fi
+            [[ "${cur}" == "/" ]] && break
+            cur="${cur%/*}"
+            [[ -n "${cur}" ]] || cur="/"
+        done
+        _gcm_stat_root_safe_paths "${orig_paths[@]}" || return 1
+    fi
+    return 0
+}
+
 gcm_find_wg_bin() {
     local kind="${1:-wg}" bin="wg"
     case "${kind}" in
@@ -246,14 +341,14 @@ gcm_find_wg_bin() {
     fi
     local found=""
     found="$(command -v "${bin}" 2>/dev/null || true)"
-    if [[ -n "${found}" && -x "${found}" && ! -d "${found}" ]]; then
+    if [[ -n "${found}" ]] && gcm_is_trusted_wg_bin "${found}"; then
         printf '%s\n' "${found}"
         return 0
     fi
 
     local cand dir
     for cand in "/system/bin/${bin}" "/vendor/bin/${bin}"; do
-        if [[ -x "${cand}" && ! -d "${cand}" ]]; then
+        if gcm_is_trusted_wg_bin "${cand}"; then
             printf '%s\n' "${cand}"
             return 0
         fi
@@ -262,19 +357,95 @@ gcm_find_wg_bin() {
         [[ -d "${dir}" ]] || continue
         [[ ! -e "${dir}/disable" && ! -e "${dir}/remove" ]] || continue
         for cand in "${dir}/system/bin/${bin}" "${dir}/bin/${bin}"; do
-            if [[ -x "${cand}" && ! -d "${cand}" ]]; then
+            if gcm_is_trusted_wg_bin "${cand}"; then
                 printf '%s\n' "${cand}"
                 return 0
             fi
         done
     done
-    local termux_usr="${GCM_TERMUX_USR:-/data/data/com.termux/files/usr}"
-    cand="${termux_usr%/}/bin/${bin}"
-    if [[ -x "${cand}" && ! -d "${cand}" ]]; then
-        printf '%s\n' "${cand}"
+    return 1
+}
+
+gcm_clear_wg_bin_cache() {
+    _GCM_WG_BIN_CACHE_WG=""
+    _GCM_WG_BIN_CACHE_WG_KEY=""
+    _GCM_WG_BIN_CACHE_AWG=""
+    _GCM_WG_BIN_CACHE_AWG_KEY=""
+}
+
+gcm_resolve_wg_bin() {
+    local _grw_kind="${1:-wg}" _grw_out="${2:-}" _grw_bin="wg"
+    case "${_grw_kind}" in
+    wg | wireguard) _grw_bin="wg" ;;
+    awg | amneziawg) _grw_bin="awg" ;;
+    *) _grw_bin="${_grw_kind}" ;;
+    esac
+
+    if declare -F "${_grw_bin}" >/dev/null 2>&1; then
+        if [[ -n "${_grw_out}" ]]; then
+            printf -v "${_grw_out}" '%s' "${_grw_bin}"
+        else
+            printf '%s\n' "${_grw_bin}"
+        fi
         return 0
     fi
-    return 1
+
+    local _grw_key="" _grw_cached="" _grw_cached_key=""
+    if [[ "${_grw_bin}" == "wg" || "${_grw_bin}" == "awg" ]]; then
+        _grw_key="${GCM_PLATFORM:-}|${EUID}|${PATH:-}"
+        _grw_key+="|${GCM_MOD_DIR:-}|${GCM_TERMUX_USR:-}"
+        if [[ "${_grw_bin}" == "wg" ]]; then
+            _grw_cached="${_GCM_WG_BIN_CACHE_WG}"
+            _grw_cached_key="${_GCM_WG_BIN_CACHE_WG_KEY}"
+        else
+            _grw_cached="${_GCM_WG_BIN_CACHE_AWG}"
+            _grw_cached_key="${_GCM_WG_BIN_CACHE_AWG_KEY}"
+        fi
+        if [[ -n "${_grw_cached}" &&
+            "${_grw_cached_key}" == "${_grw_key}" ]]; then
+            if [[ -f "${_grw_cached}" && -x "${_grw_cached}" &&
+                ! -d "${_grw_cached}" ]] &&
+                { ((EUID != 0)) || [[ -O "${_grw_cached}" ]]; }; then
+                if [[ -n "${_grw_out}" ]]; then
+                    printf -v "${_grw_out}" '%s' "${_grw_cached}"
+                else
+                    printf '%s\n' "${_grw_cached}"
+                fi
+                return 0
+            fi
+            if [[ "${_grw_bin}" == "wg" ]]; then
+                _GCM_WG_BIN_CACHE_WG=""
+                _GCM_WG_BIN_CACHE_WG_KEY=""
+            else
+                _GCM_WG_BIN_CACHE_AWG=""
+                _GCM_WG_BIN_CACHE_AWG_KEY=""
+            fi
+        fi
+    fi
+
+    local _grw_found=""
+    _grw_found="$(gcm_find_wg_bin "${_grw_bin}" 2>/dev/null || true)"
+    if [[ -z "${_grw_found}" ]]; then
+        return 1
+    fi
+    if [[ "${_grw_found}" != "${_grw_bin}" ]]; then
+        if ! gcm_is_trusted_wg_bin "${_grw_found}"; then
+            return 1
+        fi
+        if [[ "${_grw_bin}" == "wg" ]]; then
+            _GCM_WG_BIN_CACHE_WG="${_grw_found}"
+            _GCM_WG_BIN_CACHE_WG_KEY="${_grw_key}"
+        elif [[ "${_grw_bin}" == "awg" ]]; then
+            _GCM_WG_BIN_CACHE_AWG="${_grw_found}"
+            _GCM_WG_BIN_CACHE_AWG_KEY="${_grw_key}"
+        fi
+    fi
+    if [[ -n "${_grw_out}" ]]; then
+        printf -v "${_grw_out}" '%s' "${_grw_found}"
+    else
+        printf '%s\n' "${_grw_found}"
+    fi
+    return 0
 }
 
 gcm_android_probe_wg_kernel() {
