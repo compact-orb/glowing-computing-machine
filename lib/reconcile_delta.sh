@@ -74,12 +74,26 @@ _reconcile_delta_p2p_and_apps() {
                 # shellcheck source=../lib/android_net.sh
                 source "${GCM_LIB_DIR}/android_net.sh"
             fi
-            android_rules_sync "${has_wg_p2p}" "${has_v6}"
+            local snap_rc=0
+            android_net_snapshot_begin
+            android_rules_sync "${has_wg_p2p}" "${has_v6}" || snap_rc=$?
+            if ((snap_rc == 0)) && [[ -n "${ws_inet_v4}" ]]; then
+                fw_sync_wg_raw_pre "${ws_inet_v4}" "${ws_inet_v6}" \
+                    "${wg_p2p_v4}" 1 || snap_rc=$?
+            fi
+            if ((snap_rc == 0)); then
+                dns_apply "${GCM_IF_INET}" "${cur_dns}" "${has_v6}" \
+                    "${peers_f}" || snap_rc=$?
+            fi
+            android_net_snapshot_end
+            ((snap_rc == 0)) || return "${snap_rc}"
+        else
+            if [[ -n "${ws_inet_v4}" ]]; then
+                fw_sync_wg_raw_pre "${ws_inet_v4}" "${ws_inet_v6}" \
+                    "${wg_p2p_v4}" 1
+            fi
+            dns_apply "${GCM_IF_INET}" "${cur_dns}" "${has_v6}" "${peers_f}"
         fi
-        if [[ -n "${ws_inet_v4}" ]]; then
-            fw_sync_wg_raw_pre "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}" 1
-        fi
-        dns_apply "${GCM_IF_INET}" "${cur_dns}" "${has_v6}" "${peers_f}"
     elif gcm_is_android && [[ "${mode}" == "ws_p2p_only" ]]; then
         local has_wg_p2p=0
         if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
