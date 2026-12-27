@@ -158,15 +158,29 @@ p2p_validate_and_filter_snapshot() {
 p2p_seed_sync_dirs() {
     local snap_json="${1:?missing snapshot json}"
     local revision="${2:?missing revision}"
-    local state_dir="${GCM_SYNC_STATE_DIR:-/var/lib/gcm-sync}"
-    local run_dir="${GCM_SYNC_RUN_DIR:-/run/gcm-sync}"
+    local def_state def_run
+    def_state="$(gcm_default_sync_state_dir)"
+    def_run="$(gcm_default_sync_run_dir)"
+    local state_dir="${GCM_SYNC_STATE_DIR:-${def_state}}"
+    local run_dir="${GCM_SYNC_RUN_DIR:-${def_run}}"
 
-    if [[ -n "${GCM_SYNC_STATE_DIR:-}" || -d "${state_dir}" ]]; then
+    if gcm_is_android ||
+        [[ -n "${GCM_SYNC_STATE_DIR:-}" || -d "${state_dir}" ]]; then
         write_file_atomic "${state_dir}/peers.json" "0644" "${snap_json}"$'\n'
         write_file_atomic "${state_dir}/last_event_id" "0644" \
             "${revision}"$'\n'
     fi
-    if [[ -n "${GCM_SYNC_RUN_DIR:-}" || -d "${run_dir}" ]]; then
+    if gcm_is_android ||
+        [[ -n "${GCM_SYNC_RUN_DIR:-}" || -d "${run_dir}" ]]; then
         write_file_atomic "${run_dir}/peers.json" "0644" "${snap_json}"$'\n'
+    fi
+}
+
+p2p_notify_android_supervisor() {
+    gcm_is_android || return 0
+    local run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+    local sup_pid=""
+    if gcm_pidfile_matches "${run_dir}/supervisor.pid" "gcm" sup_pid; then
+        kill -USR1 "${sup_pid}" 2>/dev/null || true
     fi
 }

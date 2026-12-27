@@ -1,0 +1,6 @@
+#!/system/bin/sh
+# shellcheck shell=sh
+unset LD_PRELOAD LD_LIBRARY_PATH BASH_ENV ENV CDPATH GLOBIGNORE IFS PS4
+unset SHELLOPTS BASHOPTS 2>/dev/null || true
+MOD_DIR="${GCM_MOD_DIR:-/data/adb/modules/gcm}"
+exec "${MOD_DIR}/bin/bash" "${MOD_DIR}/bin/gcm" "$@"

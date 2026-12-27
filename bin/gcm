@@ -34,24 +34,47 @@ source "${GCM_LIB_DIR}/common.sh"
 # shellcheck source=../lib/config.sh
 source "${GCM_LIB_DIR}/config.sh"
 
-GCM_CONFIG_DIR="${GCM_CONFIG_DIR:-/etc/gcm}"
-GCM_STATE_DIR="${GCM_STATE_DIR:-/var/lib/gcm}"
+GCM_CONFIG_DIR="${GCM_CONFIG_DIR:-$(gcm_default_config_dir)}"
+GCM_STATE_DIR="${GCM_STATE_DIR:-$(gcm_default_state_dir)}"
 export GCM_DRY_RUN=0
 export GCM_VERBOSE=0
 
-_GCM_SUBCOMMANDS_HELP="Subcommands:
-  app         Manage isolated per-app Windscribe port-forward namespaces
-  connect     Enable and start managed Windscribe and P2P systemd units
-  disconnect  Disable and stop managed tunnels and restore host routing/DNS
-  doctor      Verify routes, firewall rules, DNS, and sync health
-  locations   List available Windscribe WireGuard servers and IPs
-  login       Authenticate Windscribe ws-inet account and persist auth.env
-  logout      Revoke Windscribe ws-inet session and remove auth.env
-  p2p         Manage P2P Windscribe login, enrollment, and SSE sync
-  presets     List Windscribe AmneziaWG obfuscation presets
-  reconcile   Reconcile tunnels, routes, and firewall rules idempotently
-  status      Print redacted tunnel and P2P telemetry
-  switch      Switch ws-inet exit location in place"
+_build_subcommands_help() {
+    local connect_desc="Enable and start managed Windscribe and P2P"
+    connect_desc+=" systemd units"
+    _GCM_SUBCOMMANDS_HELP="Subcommands:"$'\n'
+    if gcm_is_android; then
+        connect_desc="Enable and start the Android gcm supervisor and"
+        connect_desc+=" managed tunnels"
+    else
+        _GCM_SUBCOMMANDS_HELP+="  app         Manage isolated per-app"
+        _GCM_SUBCOMMANDS_HELP+=" Windscribe port-forward namespaces"$'\n'
+    fi
+    _GCM_SUBCOMMANDS_HELP+="  config      View or update gcm configuration"
+    _GCM_SUBCOMMANDS_HELP+=" and excludes"$'\n'
+    _GCM_SUBCOMMANDS_HELP+="  connect     ${connect_desc}"$'\n'
+    _GCM_SUBCOMMANDS_HELP+="  disconnect  Disable and stop managed tunnels"
+    _GCM_SUBCOMMANDS_HELP+=" and restore host routing/DNS"$'\n'
+    _GCM_SUBCOMMANDS_HELP+="  doctor      Verify routes, firewall rules,"
+    _GCM_SUBCOMMANDS_HELP+=" DNS, and sync health"$'\n'
+    _GCM_SUBCOMMANDS_HELP+="  locations   List available Windscribe"
+    _GCM_SUBCOMMANDS_HELP+=" WireGuard servers and IPs"$'\n'
+    _GCM_SUBCOMMANDS_HELP+="  login       Authenticate Windscribe ws-inet"
+    _GCM_SUBCOMMANDS_HELP+=" account and persist auth.env"$'\n'
+    _GCM_SUBCOMMANDS_HELP+="  logout      Revoke Windscribe ws-inet"
+    _GCM_SUBCOMMANDS_HELP+=" session and remove auth.env"$'\n'
+    _GCM_SUBCOMMANDS_HELP+="  p2p         Manage P2P Windscribe login,"
+    _GCM_SUBCOMMANDS_HELP+=" enrollment, and SSE sync"$'\n'
+    _GCM_SUBCOMMANDS_HELP+="  presets     List Windscribe AmneziaWG"
+    _GCM_SUBCOMMANDS_HELP+=" obfuscation presets"$'\n'
+    _GCM_SUBCOMMANDS_HELP+="  reconcile   Reconcile tunnels, routes,"
+    _GCM_SUBCOMMANDS_HELP+=" and firewall rules idempotently"$'\n'
+    _GCM_SUBCOMMANDS_HELP+="  status      Print redacted tunnel and P2P"
+    _GCM_SUBCOMMANDS_HELP+=" telemetry"$'\n'
+    _GCM_SUBCOMMANDS_HELP+="  switch      Switch ws-inet exit location"
+    _GCM_SUBCOMMANDS_HELP+=" in place"
+}
+_build_subcommands_help
 
 _cmd_locations() {
     local loc_filter="" require_p2p=0
@@ -132,11 +155,18 @@ main() {
     set -- "${CLI_REMAINDER[@]}"
     local subcmd="$1"
     shift
+    if [[ "${subcmd}" != "help" ]]; then
+        gcm_android_init_env
+    fi
     case "${subcmd}" in
     app)
+        if gcm_is_android; then
+            die "gcm app is not supported on Android."
+        fi
         _load_module "apps_pf"
         gcm_cmd_app "$@"
         ;;
+    config) config_cmd_android "$@" ;;
     connect | disconnect | reconcile | switch)
         _load_module "reconcile_cli"
         "gcm_cmd_${subcmd}" "$@"
@@ -158,7 +188,7 @@ main() {
             ;;
         register | unregister)
             _load_module "p2p_lifecycle"
-            _load_module "apps_nft"
+            gcm_is_android || _load_module "apps_nft"
             gcm_cmd_p2p "$@"
             ;;
         *)

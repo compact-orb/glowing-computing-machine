@@ -21,8 +21,12 @@ if [[ -z "${_GCM_NET_EXEC_LOADED:-}" ]]; then
 fi
 
 readonly GCM_UNBOUND_ADDR="127.0.53.1"
-: "${GCM_UNBOUND_CONF:=${GCM_RUN_DIR:-/run/gcm}/unbound.conf}"
-: "${GCM_UPLINK_LINKS_FILE:=${GCM_RUN_DIR:-/run/gcm}/uplink_dns_links}"
+if [[ -z "${GCM_UNBOUND_CONF:-}" || -z "${GCM_UPLINK_LINKS_FILE:-}" ]]; then
+    _gcm_ub_run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+    : "${GCM_UNBOUND_CONF:=${_gcm_ub_run_dir}/unbound.conf}"
+    : "${GCM_UPLINK_LINKS_FILE:=${_gcm_ub_run_dir}/uplink_dns_links}"
+    unset _gcm_ub_run_dir
+fi
 readonly GCM_UNBOUND_CONF GCM_UPLINK_LINKS_FILE
 
 dns_effective_policy() {
@@ -129,9 +133,13 @@ dns_upstream_ips() {
     # shellcheck disable=SC2034
     _dui_v6=()
 
-    local _dui_mode="" _dui_dom="" _dui_raw=""
-    dns_effective_policy "${_dui_peers}" _dui_mode _dui_dom _dui_raw
-    [[ "${_dui_mode}" == "dot" && -n "${_dui_raw}" ]] || return 0
+    local _dui_mode="" _dui_dom="" _dui_raw="${4:-}"
+    if (($# >= 4)); then
+        [[ -n "${_dui_raw}" ]] || return 0
+    else
+        dns_effective_policy "${_dui_peers}" _dui_mode _dui_dom _dui_raw
+        [[ "${_dui_mode}" == "dot" && -n "${_dui_raw}" ]] || return 0
+    fi
     _dns_parse_upstreams "${_dui_raw}" 1 "${_dui_v4_name}" "${_dui_v6_name}"
 }
 
@@ -153,6 +161,8 @@ _unbound_render_conf() {
     local robert_dns="${5:-${GCM_ROBERT_DNS_DEFAULT}}"
     local cfg_dir="${6:-${GCM_CONFIG_DIR:-/etc/gcm}}"
     local peers_f="${7:-}"
+    local pidfile="${8-}"
+    local ca_bundle="${9-/etc/ssl/certs/ca-certificates.crt}"
 
     local do_ip6="no"
     ((has_v6 == 1)) && do_ip6="yes"
@@ -168,10 +178,17 @@ _unbound_render_conf() {
         '    hide-version: yes' \
         "    interface: ${GCM_UNBOUND_ADDR}" \
         '    module-config: "iterator"' \
-        '    pidfile: ""' \
+        "    pidfile: \"${pidfile}\"" \
         '    port: 53' \
-        '    qname-minimisation: yes' \
-        '    tls-cert-bundle: "/etc/ssl/certs/ca-certificates.crt"' \
+        '    qname-minimisation: yes'
+    if gcm_is_android; then
+        printf '    directory: "%s"\n' \
+            "${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+    fi
+    if [[ -n "${ca_bundle}" ]]; then
+        printf '    tls-cert-bundle: "%s"\n' "${ca_bundle}"
+    fi
+    printf '%s\n' \
         '    username: ""' \
         "    local-zone: \"${domain}.\" static"
 
@@ -225,6 +242,7 @@ _unbound_render_conf() {
 dns_require_resolved() {
     ((${GCM_DRY_RUN:-0} == 1)) && return 0
     ((${GCM_SKIP_RESOLVECTL:-0} == 1)) && return 0
+    gcm_is_android && return 0
     require_commands resolvectl systemctl
     systemctl is-active --quiet systemd-resolved.service 2>/dev/null ||
         die "systemd-resolved.service is inactive; enable it before gcm."
@@ -311,7 +329,7 @@ _dns_set_uplinks_default_route() {
             resolvectl default-route "${u}" no 2>/dev/null || true
             body+="${u}"$'\n'
         done
-        create_directory "${GCM_RUN_DIR:-/run/gcm}" || return 1
+        create_directory "${GCM_RUN_DIR:-$(gcm_default_run_dir)}" || return 1
         write_file_atomic "${GCM_UPLINK_LINKS_FILE}" "0644" "${body}" ||
             return 1
     elif [[ -r "${GCM_UPLINK_LINKS_FILE}" ]]; then
@@ -372,7 +390,7 @@ _unbound_sync_conf_file() {
         _us_changed=0
         return 0
     fi
-    create_directory "${GCM_RUN_DIR:-/run/gcm}" || return 1
+    create_directory "${GCM_RUN_DIR:-$(gcm_default_run_dir)}" || return 1
     if command -v unbound-checkconf >/dev/null 2>&1; then
         local chk_dir chk_trap="" chk_f chk_rc=0
         gcm_mktemp_dir chk_dir chk_trap || return 1
@@ -406,7 +424,27 @@ _unbound_apply_resolvectl() {
     resolvectl dnsovertls "${iface}" no || return 1
 }
 
+unbound_render_conf() {
+    _unbound_render_conf "$@"
+}
+
+unbound_sync_conf_file() {
+    _unbound_sync_conf_file "$@"
+}
+
+unbound_wait_listen() {
+    _unbound_wait_listen "$@"
+}
+
 unbound_dns_apply() {
+    if gcm_is_android; then
+        if [[ -z "${_GCM_ANDROID_DNS_LOADED:-}" ]]; then
+            # shellcheck source=../lib/android_dns.sh
+            source "${GCM_LIB_DIR}/android_dns.sh"
+        fi
+        android_dns_apply "$@"
+        return $?
+    fi
     local iface="${1:?missing iface}"
     local robert_dns="${2:-${GCM_ROBERT_DNS_DEFAULT}}"
     local has_v6="${3:-0}"
@@ -499,6 +537,14 @@ unbound_dns_apply() {
 }
 
 unbound_dns_revert() {
+    if gcm_is_android; then
+        if [[ -z "${_GCM_ANDROID_DNS_LOADED:-}" ]]; then
+            # shellcheck source=../lib/android_dns.sh
+            source "${GCM_LIB_DIR}/android_dns.sh"
+        fi
+        android_dns_revert "$@"
+        return $?
+    fi
     local iface="${1:?missing iface}"
     ((GCM_DRY_RUN == 1)) && return 0
     ((${GCM_SKIP_RESOLVECTL:-0} == 1)) && return 0

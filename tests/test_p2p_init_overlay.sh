@@ -363,6 +363,13 @@ wg_apply_peers|${GCM_IF_P2P}|${g2_cfg}/wg_p2p.key|51900|${peers_valid}"
     reconcile_teardown_ws_links() {
         printf 'reconcile_teardown_ws_links %s\n' "$1" >>"${call_log}"
     }
+    dns_revert() {
+        printf 'dns_revert|%s\n' "$1" >>"${call_log}"
+    }
+    run_ip() {
+        local IFS=' '
+        printf 'run_ip|%s\n' "$*" >>"${call_log}"
+    }
     dns_require_resolved() {
         printf 'dns_require_resolved\n' >>"${call_log}"
     }
@@ -449,9 +456,9 @@ EOF
     expected_3a="gcm_fp_clear ${fp_domains}
 clear_gcm_rules
 reconcile_teardown_ws_links 1
+fw_teardown
 reconcile_check_p2p_collision|198.18.0.0/16|
 setup_wg_p2p_overlay|${g3_cfg}|${g3_state}|${g3_peers}
-fw_teardown
 rules_install_p2p_only|0|1
 reconcile_persist_state|${g3_state}|direct_wan|cfg-hash-g3||null|null
 dns_apply|${GCM_IF_P2P}|${GCM_ROBERT_DNS_DEFAULT}|0|${g3_peers}
@@ -489,12 +496,12 @@ reconcile_queue_p2p_sync|sync_var_3a|${g3_cfg}|${g3_state}|${g3_peers}|1"
     )
     expected_3c="gcm_fp_clear ${fp_domains}
 clear_gcm_rules
-dns_require_resolved
 reconcile_teardown_ws_inet 1
+fw_teardown
+dns_require_resolved
 init_ws_p2p_transport|p2p_dev|${g3_cfg}|
 reconcile_check_p2p_collision|198.18.0.0/16|100.64.30.0/24
 setup_wg_p2p_overlay|${g3_cfg}|${g3_state}|${g3_peers}
-fw_teardown
 rules_install_p2p_only|1|1
 wg_wait_handshake_or_die|${GCM_IF_WSP2P}|15|${GCM_P2P_NS}|ws-p2p-peer-key\
 |wireguard|${GCM_IF_WSP2P} handshake
@@ -518,13 +525,13 @@ reconcile_queue_p2p_sync|sync_var_3c|${g3_cfg}|${g3_state}|${g3_peers}|1"
     )
     expected_3d="gcm_fp_clear ${fp_domains}
 clear_gcm_rules
-dns_require_resolved
 reconcile_teardown_ws_inet 1
+fw_teardown
+dns_require_resolved
 awg_preflight
 init_ws_p2p_transport|p2p_dev|${g3_cfg}|awg_path
 reconcile_check_p2p_collision|198.18.0.0/16|100.64.30.0/24
 setup_wg_p2p_overlay|${g3_cfg}|${g3_state}|${g3_peers}
-fw_teardown
 rules_install_p2p_only|1|1
 wg_wait_handshake_or_die|${GCM_IF_WSP2P}|15|${GCM_P2P_NS}|ws-p2p-peer-key\
 |amneziawg|${GCM_IF_WSP2P} handshake

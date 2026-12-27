@@ -15,9 +15,20 @@ mapfile -t SHELL_FILES < <(
         find "${REPO_ROOT}/bin" "${REPO_ROOT}/lib" "${REPO_ROOT}/systemd" \
             -maxdepth 1 -type f \
             \( -name '*.sh' -o -path '*/bin/gcm' \)
+        if [[ -d "${REPO_ROOT}/android" ]]; then
+            find "${REPO_ROOT}/android" -maxdepth 1 -type f -name '*.sh'
+        fi
         find "${REPO_ROOT}/tests" -maxdepth 2 -type f -name '*.sh'
     } | sort
 )
+
+POSIX_FILES=()
+if [[ -d "${REPO_ROOT}/android/module" ]]; then
+    mapfile -t POSIX_FILES < <(
+        find "${REPO_ROOT}/android/module" -maxdepth 3 -type f \
+            \( -name '*.sh' -o -name 'gcm' -o -name 'gcm-termux*' \) | sort
+    )
+fi
 
 if ((${#SHELL_FILES[@]} == 0)); then
     printf 'No shell files found to lint.\n' >&2
@@ -29,16 +40,27 @@ for f in "${SHELL_FILES[@]}"; do
     bash -n "${f}"
 done
 
+if ((${#POSIX_FILES[@]} > 0)); then
+    _sh_bin="$(command -v sh 2>/dev/null || printf '/bin/sh')"
+    printf 'Checking POSIX sh syntax...\n'
+    for f in "${POSIX_FILES[@]}"; do
+        "${_sh_bin}" -n "${f}"
+    done
+fi
+
 printf 'Checking line lengths (<=80), tabs, and sorted GNU long flags...\n'
-python3 - "${SHELL_FILES[@]}" <<'PY'
+python3 - "${REPO_ROOT}" "${SHELL_FILES[@]}" "${POSIX_FILES[@]}" <<'PY'
 import pathlib
 import re
 import sys
 
+root = pathlib.Path(sys.argv[1])
+
 EXCLUDED_CMDS = {
-    "awg", "awk", "flock", "ip", "jq", "mawk", "nft", "ns_ip", "ns_nft",
-    "ns_wg_kind", "nsenter", "od", "openssl", "resolvectl", "run_ip",
-    "run_nft", "run_sysctl", "run_wg", "run_wg_kind", "wg",
+    "awg", "awk", "docker", "flock", "ip", "ip6tables", "iptables", "jq",
+    "mawk", "ndc", "nft", "ns_ip", "ns_nft", "ns_wg_kind", "nsenter", "od",
+    "openssl", "resolvectl", "run_ip", "run_nft", "run_sysctl", "run_wg",
+    "run_wg_kind", "ss", "wg",
 }
 
 TUNNEL_LIT = (
@@ -88,7 +110,7 @@ TUNNEL_EXEC_RES = (
 )
 
 errors = []
-for raw_path in sys.argv[1:]:
+for raw_path in sys.argv[2:]:
     p = pathlib.Path(raw_path)
     raw = p.read_bytes()
     if raw.endswith(b"\n\n") or not raw.endswith(b"\n"):
@@ -102,7 +124,7 @@ for raw_path in sys.argv[1:]:
         ):
             errors.append(f"{p}:{idx}: line length {len(line)} > 80")
         if (
-            p.parent.name in {"lib", "bin"}
+            p.parent in {root / "lib", root / "bin"}
             and not line.lstrip().startswith("#")
         ):
             if re.search(r"/run/gcm/[^\s'\"{}]*\.lock\b", line):
@@ -112,13 +134,15 @@ for raw_path in sys.argv[1:]:
                 )
             if p.name != "net_exec.sh":
                 if re.search(
-                    r"\b(?:0x518[0-9a-f]{2}|0xfff00)\b",
+                    r"\b(?:0x518[0-9a-f]{2}|0xfff00"
+                    r"|0x0?(?:5[0-6]20000|f020000))\b",
                     line,
                     re.IGNORECASE,
                 ):
                     errors.append(
                         f"{p}:{idx}: hardcoded fwmark literal; "
-                        "use GCM_FWMARK_* constants in lib/net_exec.sh"
+                        "use GCM_FWMARK_*/GCM_ANDROID_* constants in "
+                        "lib/net_exec.sh"
                     )
                 if re.search(
                     r"(?<![0-9.])10\.255\.255\.[0-9]+(?:/[0-9]+)?"
@@ -179,7 +203,16 @@ for raw_path in sys.argv[1:]:
             tokens = seg.split()
             while tokens and (
                 tokens[0]
-                in {"if", "elif", "!", "while", "local", "readonly", "export"}
+                in {
+                    "if",
+                    "elif",
+                    "!",
+                    "while",
+                    "local",
+                    "readonly",
+                    "export",
+                    "exec",
+                }
                 or "=" in tokens[0]
             ):
                 tokens.pop(0)
@@ -259,11 +292,11 @@ def _strip_inline_comment(line):
 private_funcs = {}
 src_paths = [
     pathlib.Path(raw_path)
-    for raw_path in sys.argv[1:]
-    if pathlib.Path(raw_path).parent.name in {"lib", "bin"}
+    for raw_path in sys.argv[2:]
+    if pathlib.Path(raw_path).parent in {root / "lib", root / "bin"}
 ]
 for p in src_paths:
-    if p.parent.name != "lib":
+    if p.parent != root / "lib":
         continue
     for _, line in _iter_code_lines(p.read_text().splitlines()):
         m = PRIV_FUNC_DEF_RE.match(line)
@@ -335,7 +368,7 @@ def _find_closing_dq(text, start):
     return -1
 
 
-for raw_path in sys.argv[1:]:
+for raw_path in sys.argv[2:]:
     p = pathlib.Path(raw_path)
     if not (
         p.parent.name == "tests"
@@ -437,6 +470,16 @@ check_files = sorted(
     ]
     + list((root / "examples").glob("*"))
     + list((root / "systemd").glob("*"))
+    + [
+        root / "EGM.md",
+        root / "bin" / "EGM.md",
+        root / "lib" / "EGM.md",
+        root / "android" / "Makefile",
+        root / "android" / "Dockerfile.ndk",
+        root / "android" / "src" / "gcm_android_helper.c",
+        root / "android" / "module" / "module.prop",
+        root / "android" / "module" / "sepolicy.rule",
+    ]
     + list((root / "control-server").glob("Makefile"))
     + list((root / "control-server" / "src").glob("*.hpp"))
     + list((root / "control-server" / "src").glob("*.cpp"))
@@ -498,6 +541,7 @@ for p in check_files:
             root / "examples",
             root / "tests",
         }
+        or p == root / "android" / "src" / "gcm_android_helper.c"
         or (p.is_relative_to(root / "tests") and p.suffix == ".py")
         or (
             p.parent == root / "systemd"
@@ -586,7 +630,7 @@ PY
 
 if command -v shellcheck >/dev/null 2>&1; then
     printf 'Running shellcheck -S warning...\n'
-    shellcheck -S warning "${SHELL_FILES[@]}"
+    shellcheck -S warning "${SHELL_FILES[@]}" "${POSIX_FILES[@]}"
 else
     if ((REQUIRE_TOOLS == 1)); then
         printf 'ERROR: shellcheck is not installed\n' >&2
@@ -597,7 +641,7 @@ fi
 
 if command -v shfmt >/dev/null 2>&1; then
     printf 'Running shfmt -i 4 -d...\n'
-    shfmt -i 4 -d "${SHELL_FILES[@]}"
+    shfmt -i 4 -d "${SHELL_FILES[@]}" "${POSIX_FILES[@]}"
 else
     if ((REQUIRE_TOOLS == 1)); then
         printf 'ERROR: shfmt is not installed\n' >&2

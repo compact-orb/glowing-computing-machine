@@ -81,17 +81,82 @@ create_directory "${TMP_DIR}/srv" "${TMP_DIR}/cfg" "${TMP_DIR}/st" \
     "${TMP_DIR}/bin" /run/gcm-sync /var/lib/gcm-sync
 set_permissions 0755 "${TMP_DIR}" "${TMP_DIR}/srv" "${TMP_DIR}/bin"
 
-# Mock resolvectl and systemctl loggers inside PATH for isolated E2E tests.
+# Mock resolvectl, systemctl, and ss inside PATH for isolated E2E tests.
+REAL_SS="$(command -v ss 2>/dev/null || true)"
+if [[ -z "${REAL_SS}" ]]; then
+    for cand in /usr/bin/ss /bin/ss /usr/sbin/ss /sbin/ss; do
+        if [[ -x "${cand}" ]]; then
+            REAL_SS="${cand}"
+            break
+        fi
+    done
+fi
 cat >"${TMP_DIR}/bin/resolvectl" <<SH
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "${TMP_DIR}/resolvectl.log"
 SH
 cat >"${TMP_DIR}/bin/systemctl" <<SH
 #!/usr/bin/env bash
+set -euo pipefail
 printf '%s\n' "\$*" >> "${TMP_DIR}/systemctl.log"
+has_unbound=0
+has_resolved=0
+verb=""
+for arg in "\$@"; do
+    if [[ -z "\${verb}" && "\${arg}" != -* ]]; then
+        verb="\${arg}"
+    fi
+    case "\${arg}" in
+    gcm-unbound.service)
+        has_unbound=1
+        ;;
+    systemd-resolved.service)
+        has_resolved=1
+        ;;
+    esac
+done
+if ((has_unbound == 1)); then
+    case "\${verb}" in
+    start | reload-or-restart | restart)
+        : >"${TMP_DIR}/unbound.active"
+        ;;
+    stop)
+        rm -f "${TMP_DIR}/unbound.active"
+        ;;
+    is-active)
+        [[ -f "${TMP_DIR}/unbound.active" ]]
+        exit \$?
+        ;;
+    esac
+elif [[ "\${verb}" == "is-active" ]]; then
+    ((has_resolved == 1))
+    exit \$?
+fi
 exit 0
 SH
-set_permissions 0755 "${TMP_DIR}/bin/resolvectl" "${TMP_DIR}/bin/systemctl"
+cat >"${TMP_DIR}/bin/ss" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+rc=0
+if [[ -n "${REAL_SS}" && -x "${REAL_SS}" ]]; then
+    "${REAL_SS}" "\$@" || rc=\$?
+fi
+show_unbound=0
+for arg in "\$@"; do
+    case "\${arg}" in
+    --listening | -l | -[A-Za-z]*l*)
+        show_unbound=1
+        ;;
+    esac
+done
+if ((show_unbound == 1)) && [[ -f "${TMP_DIR}/unbound.active" ]]; then
+    printf 'UNCONN 0 0 127.0.53.1:53 0.0.0.0:*\n'
+    exit 0
+fi
+exit "\${rc}"
+SH
+set_permissions 0755 "${TMP_DIR}/bin/resolvectl" "${TMP_DIR}/bin/systemctl" \
+    "${TMP_DIR}/bin/ss"
 
 # Generate self-signed TLS 1.3 cert for mock Windscribe API inside NS_SRV.
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 \

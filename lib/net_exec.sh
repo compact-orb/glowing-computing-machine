@@ -4,6 +4,22 @@
 [[ -n "${_GCM_NET_EXEC_LOADED:-}" ]] && return 0
 readonly _GCM_NET_EXEC_LOADED=1
 
+if [[ -z "${GCM_LIB_DIR:-}" ]]; then
+    if [[ ! -L "${BASH_SOURCE[0]}" &&
+        -r "${BASH_SOURCE[0]%/*}/lib_dir.sh" ]]; then
+        # shellcheck source=../lib/lib_dir.sh
+        source "${BASH_SOURCE[0]%/*}/lib_dir.sh"
+    else
+        _gcm_self="$(realpath "${BASH_SOURCE[0]}")"
+        GCM_LIB_DIR="${_gcm_self%/*}"
+        unset _gcm_self
+    fi
+fi
+if [[ -z "${_GCM_PLATFORM_LOADED:-}" ]]; then
+    # shellcheck source=../lib/platform.sh
+    source "${GCM_LIB_DIR}/platform.sh"
+fi
+
 # shellcheck disable=SC2034
 readonly GCM_P2P_NS="ns_p2p"
 # shellcheck disable=SC2034
@@ -58,6 +74,114 @@ readonly GCM_NFT_TABLE="inet gcm"
 # 300-301=excludes, 500-501=fwmark bypass, 600=catchall.
 # shellcheck disable=SC2034
 readonly -a GCM_RULE_PREFS=(50 100 101 200 300 301 500 501 600)
+
+# Android AOSP RouteController / Fwmark.h compatible fwmarks:
+# bit 17 (protectedFromVpn) = 1, reserved bits 21..28, netId = 0.
+# shellcheck disable=SC2034
+readonly GCM_ANDROID_FWMARK_DOMAIN="0x05020000"
+# shellcheck disable=SC2034
+readonly GCM_ANDROID_FWMARK_MASK="0x0f020000"
+_gcm_afw_spec="${GCM_ANDROID_FWMARK_DOMAIN}/${GCM_ANDROID_FWMARK_MASK}"
+# shellcheck disable=SC2034
+readonly GCM_ANDROID_FWMARK_SPEC="${_gcm_afw_spec}"
+unset _gcm_afw_spec
+# shellcheck disable=SC2034
+readonly GCM_ANDROID_MARK_INET="0x05220000"
+# shellcheck disable=SC2034
+readonly GCM_ANDROID_MARK_P2P="0x05420000"
+# shellcheck disable=SC2034
+readonly GCM_ANDROID_MARK_WGP2P_UL="0x05620000"
+# shellcheck disable=SC2034
+readonly GCM_ANDROID_FWMARK_WGP2P_UL_MASK="0x0fe20000"
+_gcm_ul_spec="${GCM_ANDROID_MARK_WGP2P_UL}/${GCM_ANDROID_FWMARK_WGP2P_UL_MASK}"
+# shellcheck disable=SC2034
+readonly GCM_ANDROID_WGP2P_UL_SPEC="${_gcm_ul_spec}"
+unset _gcm_ul_spec
+# shellcheck disable=SC2034
+readonly GCM_TABLE_WSP2P="51803"
+
+gcm_mark_inet() {
+    if gcm_is_android; then
+        printf '%s\n' "${GCM_ANDROID_MARK_INET}"
+    else
+        printf '%s\n' "${GCM_FWMARK_INET_DEFAULT}"
+    fi
+}
+
+gcm_mark_p2p() {
+    if gcm_is_android; then
+        printf '%s\n' "${GCM_ANDROID_MARK_P2P}"
+    else
+        printf '%s\n' "${GCM_FWMARK_P2P_DEFAULT}"
+    fi
+}
+
+gcm_fwmark_domain() {
+    if gcm_is_android; then
+        printf '%s\n' "${GCM_ANDROID_FWMARK_DOMAIN}"
+    else
+        printf '%s\n' "${GCM_FWMARK_DOMAIN}"
+    fi
+}
+
+gcm_fwmark_mask() {
+    if gcm_is_android; then
+        printf '%s\n' "${GCM_ANDROID_FWMARK_MASK}"
+    else
+        printf '%s\n' "${GCM_FWMARK_MASK}"
+    fi
+}
+
+gcm_fwmark_spec() {
+    if gcm_is_android; then
+        printf '%s\n' "${GCM_ANDROID_FWMARK_SPEC}"
+    else
+        printf '%s\n' "${GCM_FWMARK_SPEC}"
+    fi
+}
+
+wg_exec() {
+    local netns_path=""
+    if [[ "${1:-}" == "--netns" ]]; then
+        netns_path="${2:?missing netns path}"
+        shift 2
+    fi
+    local tool="${1:?missing wg tool}"
+    shift
+    local bin="${tool}" ld_prefix=""
+    if gcm_is_android; then
+        if declare -F "${tool}" >/dev/null 2>&1; then
+            bin="${tool}"
+        else
+            bin="$(gcm_find_wg_bin "${tool}" || true)"
+            [[ -n "${bin}" ]] || bin="${tool}"
+            local termux_usr
+            termux_usr="${GCM_TERMUX_USR:-/data/data/com.termux/files/usr}"
+            termux_usr="${termux_usr%/}"
+            if [[ "${bin}" == "${termux_usr}/"* ||
+                "${bin}" == /data/data/com.termux/* ]]; then
+                ld_prefix="${termux_usr}/lib"
+                if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then
+                    ld_prefix+=":${LD_LIBRARY_PATH}"
+                fi
+            fi
+        fi
+    fi
+    if [[ -n "${netns_path}" ]]; then
+        if [[ -n "${ld_prefix}" ]]; then
+            LD_LIBRARY_PATH="${ld_prefix}" \
+                nsenter --net="${netns_path}" -- "${bin}" "$@"
+        else
+            nsenter --net="${netns_path}" -- "${bin}" "$@"
+        fi
+    else
+        if [[ -n "${ld_prefix}" ]]; then
+            LD_LIBRARY_PATH="${ld_prefix}" "${bin}" "$@"
+        else
+            "${bin}" "$@"
+        fi
+    fi
+}
 
 run_ip() {
     log_debug "ip $*"

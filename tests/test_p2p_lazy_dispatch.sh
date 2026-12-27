@@ -16,20 +16,22 @@ test_init_sandbox
     gcm_mktemp_dir lazy_dir
 
     sync_sources="$(
-        bash -x "${REPO_ROOT}/bin/gcm" --dry-run p2p sync 2>&1 >/dev/null |
+        GCM_PLATFORM=linux bash -x "${REPO_ROOT}/bin/gcm" --dry-run p2p sync \
+            2>&1 >/dev/null |
             awk '/^\++ source / { print $3 }'
     )"
     expected_sync_sources="$(
         printf '%s\n' \
             "${REPO_ROOT}/lib/common.sh" \
             "${REPO_ROOT}/lib/common_core.sh" \
+            "${REPO_ROOT}/lib/platform.sh" \
             "${REPO_ROOT}/lib/validate.sh" \
             "${REPO_ROOT}/lib/cli.sh" \
             "${REPO_ROOT}/lib/curl_helpers.sh" \
             "${REPO_ROOT}/lib/fp_cache.sh" \
             "${REPO_ROOT}/lib/wg_keys.sh" \
-            "${REPO_ROOT}/lib/config.sh" \
             "${REPO_ROOT}/lib/net_exec.sh" \
+            "${REPO_ROOT}/lib/config.sh" \
             "${REPO_ROOT}/lib/p2p_sync.sh" \
             "${REPO_ROOT}/lib/p2p_proto.sh"
     )"
@@ -37,23 +39,32 @@ test_init_sandbox
         "gcm p2p sync loads only common, config, net_exec, p2p_sync, p2p_proto"
 
     help_sources="$(
-        bash -x "${REPO_ROOT}/bin/gcm" help 2>&1 >/dev/null |
+        GCM_PLATFORM=linux bash -x "${REPO_ROOT}/bin/gcm" help \
+            2>&1 >/dev/null |
             awk '/^\++ source / { print $3 }'
     )"
     expected_help_sources="$(
         printf '%s\n' \
             "${REPO_ROOT}/lib/common.sh" \
             "${REPO_ROOT}/lib/common_core.sh" \
+            "${REPO_ROOT}/lib/platform.sh" \
             "${REPO_ROOT}/lib/validate.sh" \
             "${REPO_ROOT}/lib/cli.sh" \
             "${REPO_ROOT}/lib/curl_helpers.sh" \
             "${REPO_ROOT}/lib/fp_cache.sh" \
             "${REPO_ROOT}/lib/wg_keys.sh" \
-            "${REPO_ROOT}/lib/config.sh" \
-            "${REPO_ROOT}/lib/net_exec.sh"
+            "${REPO_ROOT}/lib/net_exec.sh" \
+            "${REPO_ROOT}/lib/config.sh"
     )"
     _assert_eq "${expected_help_sources}" "${help_sources}" \
         "gcm help does not eagerly load windscribe_api"
+    for and_mod in android_net.sh android_fw.sh android_dns.sh \
+        android_supervisor.sh; do
+        _assert_not_contains "${sync_sources}" "${and_mod}" \
+            "gcm p2p sync skips ${and_mod} on linux"
+        _assert_not_contains "${help_sources}" "${and_mod}" \
+            "gcm help skips ${and_mod} on linux"
+    done
 
     # Isolated sourcing of lib/validate.sh, common sub-modules, and P2P modules.
     for mod in validate curl_helpers fp_cache cli wg_keys p2p_proto \

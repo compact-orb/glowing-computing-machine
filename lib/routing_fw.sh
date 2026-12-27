@@ -28,6 +28,27 @@ if [[ -z "${_GCM_WS_HTTP_LOADED:-}" ]]; then
     source "${GCM_LIB_DIR}/ws_http.sh"
 fi
 
+_rfw_load_android_fw() {
+    if [[ -z "${_GCM_ANDROID_FW_LOADED:-}" ]]; then
+        # shellcheck source=../lib/android_fw.sh
+        source "${GCM_LIB_DIR}/android_fw.sh"
+    fi
+}
+
+_rfw_load_android_net() {
+    if [[ -z "${_GCM_ANDROID_NET_LOADED:-}" ]]; then
+        # shellcheck source=../lib/android_net.sh
+        source "${GCM_LIB_DIR}/android_net.sh"
+    fi
+}
+
+_rfw_load_android_dns() {
+    if [[ -z "${_GCM_ANDROID_DNS_LOADED:-}" ]]; then
+        # shellcheck source=../lib/android_dns.sh
+        source "${GCM_LIB_DIR}/android_dns.sh"
+    fi
+}
+
 api_host_and_port() {
     local url
     url="$(ws_api_base)"
@@ -63,10 +84,15 @@ fw_resolve_api_ips() {
         return 0
     fi
     local resolved
-    resolved="$(
-        getent ahostsv4 "${host}" 2>/dev/null |
-            awk '!seen[$1]++ {print $1}' || true
-    )"
+    if gcm_is_android; then
+        _rfw_load_android_dns
+        resolved="$(android_resolve_api_ips "${host}" || true)"
+    else
+        resolved="$(
+            getent ahostsv4 "${host}" 2>/dev/null |
+                awk '!seen[$1]++ {print $1}' || true
+        )"
+    fi
     if [[ -n "${resolved}" ]]; then
         printf '%s\n' "${resolved}"
         return 0
@@ -83,6 +109,11 @@ fw_cached_api_ips() {
 }
 
 fw_temp_allow_boot_dns() {
+    if gcm_is_android; then
+        _rfw_load_android_fw
+        android_fw_temp_allow_boot_dns
+        return $?
+    fi
     ((GCM_DRY_RUN == 1)) && return 0
     if run_nft list chain "${GCM_NFT_TABLE}" dns_guard >/dev/null 2>&1; then
         run_nft flush chain "${GCM_NFT_TABLE}" dns_guard
@@ -170,6 +201,11 @@ _fw_emit_dns_guard_rules() {
 }
 
 fw_sync_dns_guard() {
+    if gcm_is_android; then
+        _rfw_load_android_fw
+        android_fw_sync_dns_guard "$@"
+        return $?
+    fi
     local has_v6="${1:-0}"
     ((GCM_DRY_RUN == 1)) && return 0
     run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1 || return 0
@@ -178,7 +214,7 @@ fw_sync_dns_guard() {
     local peers_f="" dns_mode="" _dns_dom="" _dns_ups=""
     peers_f="$(find_peers_json || true)"
     dns_effective_policy "${peers_f}" dns_mode _dns_dom _dns_ups
-    dns_upstream_ips dns4 dns6 "${peers_f}"
+    dns_upstream_ips dns4 dns6 "${peers_f}" "${_dns_ups}"
 
     local d4_str="" d6_str=""
     _join_nft_elements d4_str "${dns4[@]}"
@@ -298,6 +334,11 @@ _fw_emit_wg_raw_pre_rules() {
 }
 
 fw_sync_wg_raw_pre() {
+    if gcm_is_android; then
+        _rfw_load_android_fw
+        android_fw_sync_wg_raw_pre "$@"
+        return $?
+    fi
     local ws_inet_v4="${1:-}"
     local ws_inet_v6="${2:-}"
     local wg_p2p_v4="${3:-}"
@@ -501,7 +542,7 @@ fw_render_ruleset() {
     local peers_f="" dns_mode="" _dns_dom="" _dns_ups=""
     peers_f="$(find_peers_json || true)"
     dns_effective_policy "${peers_f}" dns_mode _dns_dom _dns_ups
-    dns_upstream_ips dns4 dns6 "${peers_f}"
+    dns_upstream_ips dns4 dns6 "${peers_f}" "${_dns_ups}"
 
     local ex4_str ex6_str api_str d4_str d6_str
     _join_nft_elements ex4_str "${GCM_EXCLUDES_V4[@]}"
@@ -529,6 +570,11 @@ fw_render_ruleset() {
 }
 
 fw_apply_ruleset() {
+    if gcm_is_android; then
+        _rfw_load_android_fw
+        android_fw_apply_ruleset "$@"
+        return $?
+    fi
     local ws_inet_v4="${1:-}"
     local ws_inet_v6="${2:-}"
     local wg_p2p_v4="${3:-}"
@@ -557,11 +603,21 @@ fw_apply_ruleset() {
 }
 
 fw_flush_api_ips() {
+    if gcm_is_android; then
+        _rfw_load_android_fw
+        android_fw_flush_api_ips
+        return $?
+    fi
     ((GCM_DRY_RUN == 1)) && return 0
     run_nft flush set "${GCM_NFT_TABLE}" api_ips 2>/dev/null || true
 }
 
 fw_teardown() {
+    if gcm_is_android; then
+        _rfw_load_android_fw
+        android_fw_teardown
+        return $?
+    fi
     ((GCM_DRY_RUN == 1)) && return 0
     if run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1; then
         run_nft delete table "${GCM_NFT_TABLE}" || return 1
@@ -594,10 +650,20 @@ del_rules_for_prefs() {
 }
 
 clear_gcm_rules() {
+    if gcm_is_android; then
+        _rfw_load_android_net
+        android_rules_clear
+        return $?
+    fi
     del_rules_for_prefs "${GCM_RULE_PREFS[@]}"
 }
 
 rules_suspend_catchall() {
+    if gcm_is_android; then
+        _rfw_load_android_net
+        android_rules_suspend_catchall
+        return $?
+    fi
     ((GCM_DRY_RUN == 1)) && return 0
     del_rules_for_prefs 50 600
 }
@@ -609,6 +675,11 @@ fw_apply_boot_lock() {
 }
 
 rules_install() {
+    if gcm_is_android; then
+        _rfw_load_android_net
+        android_rules_install "$@"
+        return $?
+    fi
     local has_wg_p2p="${1:-0}"
     local has_v6="${2:-0}"
 
@@ -670,6 +741,11 @@ rules_install() {
 }
 
 rules_install_p2p_only() {
+    if gcm_is_android; then
+        _rfw_load_android_net
+        android_rules_install_p2p_only "$@"
+        return $?
+    fi
     local has_ws_p2p="${1:-0}"
     local has_wg_p2p="${2:-0}"
 
@@ -699,6 +775,11 @@ rules_install_p2p_only() {
 }
 
 rules_teardown() {
+    if gcm_is_android; then
+        _rfw_load_android_net
+        android_rules_teardown "$@"
+        return $?
+    fi
     ((GCM_DRY_RUN == 1)) && return 0
     clear_gcm_rules
     run_ip -4 route flush table "${TABLE_INET}" 2>/dev/null || true

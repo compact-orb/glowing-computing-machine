@@ -1,0 +1,558 @@
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=$'\n\t'
+
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
+# shellcheck source=./test_stubs.sh
+source "${REPO_ROOT}/tests/test_stubs.sh"
+
+test_require_tools jq
+
+tmp_dir="" stub_bin="" cfg_dir="" state_dir="" run_dir=""
+mock_state="" call_log=""
+test_init_sandbox
+
+# === 1. gcm_platform override and default path contracts ===
+(
+    export GCM_PLATFORM="linux"
+    _assert_eq "linux" "$(gcm_platform)" "gcm_platform linux"
+    _assert_eq "/etc/gcm" "$(gcm_default_config_dir)" "linux config dir"
+    _assert_eq "/var/lib/gcm" "$(gcm_default_state_dir)" "linux state dir"
+    _assert_eq "/run/gcm" "$(gcm_default_run_dir)" "linux run dir"
+    _assert_eq "/var/lib/gcm-sync" "$(gcm_default_sync_state_dir)" \
+        "linux sync state dir"
+    _assert_eq "/run/gcm-sync" "$(gcm_default_sync_run_dir)" \
+        "linux sync run dir"
+    _assert_eq "/run/netns" "$(gcm_netns_run_dir)" "linux netns run dir"
+    _assert_eq "ns_p2p" "$(gcm_p2p_netns)" "linux p2p netns"
+
+    export GCM_PLATFORM="android"
+    _assert_eq "android" "$(gcm_platform)" "gcm_platform android"
+    _assert_eq "/data/adb/gcm/etc" "$(gcm_default_config_dir)" \
+        "android config dir"
+    _assert_eq "/data/adb/gcm/var" "$(gcm_default_state_dir)" \
+        "android state dir"
+    _assert_eq "/data/adb/gcm/run" "$(gcm_default_run_dir)" \
+        "android run dir"
+    _assert_eq "/data/adb/gcm/var/sync" "$(gcm_default_sync_state_dir)" \
+        "android sync state dir"
+    _assert_eq "/data/adb/gcm/run/sync" "$(gcm_default_sync_run_dir)" \
+        "android sync run dir"
+    _assert_eq "${run_dir}/netns" "$(gcm_netns_run_dir)" \
+        "android netns run dir follows GCM_RUN_DIR"
+
+    export GCM_ANDROID_HAS_NETNS=1
+    _assert_eq "ns_p2p" "$(gcm_p2p_netns)" \
+        "android CONFIG_NET_NS=y returns ns_p2p"
+
+    export GCM_ANDROID_HAS_NETNS=0
+    _assert_eq "" "$(gcm_p2p_netns)" \
+        "android CONFIG_NET_NS=n returns empty p2p netns"
+
+    rc=0
+    (GCM_PLATFORM="darwin" gcm_platform) 2>/dev/null || rc=$?
+    _assert_eq "1" "${rc}" "invalid GCM_PLATFORM rejected"
+)
+
+# === 2. gcm_android_has_netns live probe caching ===
+(
+    export GCM_PLATFORM="android"
+    export GCM_DRY_RUN=0
+    unset GCM_ANDROID_HAS_NETNS
+    _GCM_ANDROID_HAS_NETNS_CACHE=""
+
+    if [[ -e /proc/self/ns/net ]]; then
+        stub_write ip <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'ip %s\n' "$*" >>"${MOCK_CALL_LOG}"
+if [[ "${1:-}" == "netns" && "${2:-}" == "add" ]]; then
+    [[ ! -f "${MOCK_STATE_DIR}/netns_fail" ]]
+    exit $?
+fi
+exit 0
+EOF
+        _reset_log
+        rm -f "${mock_state}/netns_fail"
+        gcm_android_has_netns
+        _assert_eq "ns_p2p" "$(gcm_p2p_netns)" "probed CONFIG_NET_NS=y"
+        _assert_contains "$(<"${call_log}")" "ip netns add gcm_nschk_" \
+            "has_netns probes ip netns add"
+        _assert_contains "$(<"${call_log}")" "ip netns del gcm_nschk_" \
+            "has_netns cleans probe netns"
+
+        # Second call uses cached result without re-probing ip.
+        _reset_log
+        gcm_android_has_netns
+        _assert_eq "" "$(<"${call_log}")" \
+            "has_netns caches positive probe"
+
+        _GCM_ANDROID_HAS_NETNS_CACHE=""
+        : >"${mock_state}/netns_fail"
+        if gcm_android_has_netns; then
+            die "Expected gcm_android_has_netns to return 1 on failure"
+        fi
+        _assert_eq "" "$(gcm_p2p_netns)" "probed CONFIG_NET_NS=n"
+    fi
+)
+
+# === 3. gcm_android_init_env (TMPDIR fallback, PATH, GCM_CURL_CA_FILE) ===
+(
+    export GCM_PLATFORM="android"
+    export GCM_DRY_RUN=0
+    mod_d="${tmp_dir}/mod_ca"
+    env_run="${tmp_dir}/env_run"
+    create_directory "${mod_d}/etc/ssl/certs" "${env_run}"
+    printf 'CERT\n' >"${mod_d}/etc/ssl/certs/ca-certificates.crt"
+
+    export GCM_MOD_DIR="${mod_d}"
+    export GCM_RUN_DIR="${env_run}"
+    unset GCM_CURL_CA_FILE
+    export TMPDIR="${tmp_dir}/missing_tmp"
+
+    gcm_android_init_env
+    _assert_eq "${env_run}/tmp" "${TMPDIR}" \
+        "android_init_env falls back TMPDIR to run_dir/tmp"
+    [[ -d "${env_run}/tmp" ]] || die "TMPDIR fallback dir not created"
+    _assert_eq "700" "$(_mode_of "${env_run}/tmp")" \
+        "TMPDIR fallback dir mode"
+    _assert_eq "${mod_d}/etc/ssl/certs/ca-certificates.crt" \
+        "${GCM_CURL_CA_FILE:-}" \
+        "android_init_env exports bundled GCM_CURL_CA_FILE"
+    _assert_contains "${PATH}" "${mod_d}/bin:/system/bin:/vendor/bin" \
+        "android_init_env prepends Android PATH"
+
+    # WS_CURL_CA_FILE is not shadowed by bundled CA auto-export.
+    unset GCM_CURL_CA_FILE
+    export WS_CURL_CA_FILE="/custom/ws.crt"
+    gcm_android_init_env
+    _assert_eq "" "${GCM_CURL_CA_FILE:-}" \
+        "android_init_env skips GCM_CURL_CA_FILE when WS_CURL_CA_FILE set"
+    _assert_eq "/custom/ws.crt" "${WS_CURL_CA_FILE}" \
+        "android_init_env preserves WS_CURL_CA_FILE"
+    unset WS_CURL_CA_FILE
+
+    # Without CA bundle, GCM_CURL_CA_FILE remains unset.
+    rm -f "${mod_d}/etc/ssl/certs/ca-certificates.crt"
+    unset GCM_CURL_CA_FILE
+    gcm_android_init_env
+    _assert_eq "" "${GCM_CURL_CA_FILE:-}" \
+        "android_init_env leaves GCM_CURL_CA_FILE empty without bundle"
+)
+
+# === 4. curl_common_args CA fallback (--cacert vs --capath) & interface ===
+(
+    export GCM_PLATFORM="android"
+    mod_empty="${tmp_dir}/mod_empty"
+    create_directory "${mod_empty}"
+    export GCM_MOD_DIR="${mod_empty}"
+    unset GCM_CURL_CA_FILE WS_CURL_CA_FILE GCM_CA_BUNDLE
+    unset GCM_CURL_INTERFACE WS_CURL_INTERFACE
+    unset GCM_CURL_FORCE_IPV4 WS_CURL_FORCE_IPV4
+    unset GCM_CURL_RESOLVE WS_CURL_RESOLVE
+
+    export WS_CURL_INTERFACE="ws-p2p"
+    declare -a args=()
+    curl_common_args args "https://api.windscribe.com/MyIP"
+    args_str="$(printf '%s ' "${args[@]}")"
+    _assert_contains "${args_str}" "--interface ws-p2p" \
+        "curl_common_args honors WS_CURL_INTERFACE"
+    _assert_contains "${args_str}" "--capath " \
+        "curl_common_args falls back to --capath when CA bundle absent"
+    _assert_not_contains "${args_str}" "--cacert" \
+        "curl_common_args avoids --cacert when CA bundle absent"
+
+    # Directory in GCM_CURL_CA_FILE uses --capath, never --cacert.
+    ca_dir="${tmp_dir}/ca_dir"
+    create_directory "${ca_dir}"
+    export GCM_CURL_CA_FILE="${ca_dir}"
+    args=()
+    curl_common_args args "https://api.windscribe.com/Session"
+    args_str="$(printf '%s ' "${args[@]}")"
+    _assert_contains "${args_str}" "--capath ${ca_dir}" \
+        "curl_common_args uses --capath for CA directory"
+    _assert_not_contains "${args_str}" "--cacert" \
+        "curl_common_args avoids --cacert for CA directory"
+
+    # Readable CA file uses --cacert.
+    ca_file="${tmp_dir}/ca.crt"
+    printf 'CERT\n' >"${ca_file}"
+    export GCM_CURL_CA_FILE="${ca_file}"
+    args=()
+    curl_common_args args "https://api.windscribe.com/Session"
+    args_str="$(printf '%s ' "${args[@]}")"
+    _assert_contains "${args_str}" "--cacert ${ca_file}" \
+        "curl_common_args uses --cacert for readable CA file"
+)
+
+# === 5. wg_exec Termux scoped LD_LIBRARY_PATH & Android fwmark constants ===
+(
+    export GCM_PLATFORM="android"
+    # shellcheck source=../lib/net_exec.sh
+    source "${REPO_ROOT}/lib/net_exec.sh"
+
+    _assert_eq "0x05220000" "$(gcm_mark_inet)" "android gcm_mark_inet"
+    _assert_eq "0x05420000" "$(gcm_mark_p2p)" "android gcm_mark_p2p"
+    _assert_eq "0x05020000/0x0f020000" "$(gcm_fwmark_spec)" \
+        "android gcm_fwmark_spec"
+
+    ld_log="${tmp_dir}/ld_exec.log"
+    stub_write nsenter <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'LD=%s ARGS=%s\n' "\${LD_LIBRARY_PATH:-}" "\$*" >>'${ld_log}'
+EOF
+    stub_write wg <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'WG_LD=%s ARGS=%s\n' "\${LD_LIBRARY_PATH:-}" "\$*" >>'${ld_log}'
+EOF
+
+    # Termux-located wg scopes LD_LIBRARY_PATH only to child invocation.
+    export LD_LIBRARY_PATH="/usr/lib/orig"
+    gcm_find_wg_bin() {
+        printf '/data/data/com.termux/files/usr/bin/wg\n'
+    }
+    wg_exec --netns "${run_dir}/netns/ns_p2p" wg show wg-p2p
+    _assert_eq "/usr/lib/orig" "${LD_LIBRARY_PATH}" \
+        "parent LD_LIBRARY_PATH preserved after Termux wg_exec"
+    _assert_contains "$(<"${ld_log}")" \
+        "LD=/data/data/com.termux/files/usr/lib:/usr/lib/orig" \
+        "Termux wg_exec scopes LD_LIBRARY_PATH to child"
+    _assert_contains "$(<"${ld_log}")" \
+        "/data/data/com.termux/files/usr/bin/wg show wg-p2p" \
+        "Termux wg_exec invokes discovered Termux binary"
+
+    # Non-Termux wg does not inject Termux LD_LIBRARY_PATH.
+    : >"${ld_log}"
+    gcm_find_wg_bin() {
+        printf '%s/wg\n' "${stub_bin}"
+    }
+    wg_exec wg show ws-inet
+    _assert_contains "$(<"${ld_log}")" "WG_LD=/usr/lib/orig ARGS=show ws-inet" \
+        "non-Termux wg_exec leaves LD_LIBRARY_PATH untouched"
+)
+
+# === 6. bin/gcm rejects gcm app on Android ===
+(
+    app_err="${tmp_dir}/app_android.err"
+    rc=0
+    GCM_PLATFORM=android "${REPO_ROOT}/bin/gcm" --dry-run \
+        -c "${cfg_dir}" -s "${state_dir}" app status \
+        >/dev/null 2>"${app_err}" || rc=$?
+    _assert_eq "1" "${rc}" "gcm app exits 1 on Android"
+    _assert_contains "$(<"${app_err}")" \
+        "gcm app is not supported on Android." \
+        "gcm app clear Android rejection message"
+)
+
+# === 7. gcm config show/get/set/boot-lock/excludes ===
+(
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+
+    cfg_a="${tmp_dir}/cfg_android"
+    create_directory "${cfg_a}"
+    cat >"${cfg_a}/config.env" <<'EOF'
+# User comment preserved
+WS_INET_ENABLED=1
+WS_PROTOCOL=wireguard
+EOF
+    cat >"${cfg_a}/excludes.cidr" <<'EOF'
+# Existing comment
+192.0.2.0/24
+EOF
+
+    # Non-dry-run CLI fails when not root.
+    if ((EUID != 0)); then
+        rc=0
+        GCM_PLATFORM=android "${REPO_ROOT}/bin/gcm" \
+            -c "${cfg_a}" -s "${state_dir}" config set WS_LOCATION CA \
+            >/dev/null 2>&1 || rc=$?
+        _assert_eq "1" "${rc}" "gcm config set requires root without dry-run"
+    fi
+
+    # Dry-run CLI works unprivileged.
+    show_out="$(
+        GCM_PLATFORM=android "${REPO_ROOT}/bin/gcm" --dry-run \
+            -c "${cfg_a}" -s "${state_dir}" config show
+    )"
+    _assert_contains "${show_out}" "WS_INET_ENABLED=1" "config show key"
+    _assert_contains "${show_out}" "# boot_killswitch=0" \
+        "config show boot_killswitch=0"
+    _assert_contains "${show_out}" "# excludes=192.0.2.0/24" \
+        "config show excludes"
+
+    get_out="$(
+        GCM_PLATFORM=android "${REPO_ROOT}/bin/gcm" --dry-run \
+            -c "${cfg_a}" -s "${state_dir}" config get WS_PROTOCOL
+    )"
+    _assert_eq "wireguard" "${get_out}" "config get WS_PROTOCOL"
+
+    # Test atomic mutations with require_root stubbed.
+    export GCM_PLATFORM="android"
+    export GCM_CONFIG_DIR="${cfg_a}"
+    export GCM_DRY_RUN=0
+    require_root() { return 0; }
+
+    config_cmd_android set WS_PROTOCOL amneziawg
+    config_cmd_android set WS_LOCATION "US East"
+    _assert_eq "640" "$(_mode_of "${cfg_a}/config.env")" \
+        "config set preserves 0640 mode"
+    _assert_eq "1" "$(grep -c '^WS_PROTOCOL=' "${cfg_a}/config.env")" \
+        "config set replaces key in place without duplicate"
+    _assert_contains "$(<"${cfg_a}/config.env")" "# User comment preserved" \
+        "config set preserves comments"
+    _assert_eq "amneziawg" "$(config_cmd_android get WS_PROTOCOL)" \
+        "config get after set"
+    _assert_eq "US East" "$(config_cmd_android get WS_LOCATION)" \
+        "config get quoted value after set"
+
+    # Invalid keys, invalid values, and cross-key config_validate failures.
+    for bad_args in \
+        "BAD_KEY:1" \
+        "WS_PROTOCOL:bogus" \
+        "WS_INET_ENABLED:maybe" \
+        "P2P_DIRECT_WAN:1"; do
+        bk="${bad_args%%:*}"
+        bv="${bad_args#*:}"
+        rc=0
+        (config_cmd_android set "${bk}" "${bv}") >/dev/null 2>&1 || rc=$?
+        _assert_eq "1" "${rc}" "config set rejects ${bk}=${bv}"
+    done
+    rc=0
+    (config_cmd_android set WS_LOCATION $'CA\nBAD=1') >/dev/null 2>&1 || rc=$?
+    _assert_eq "1" "${rc}" "config set rejects newline injection"
+    _assert_eq "amneziawg" "$(config_cmd_android get WS_PROTOCOL)" \
+        "rejected config set leaves valid config.env intact"
+
+    # Multi-pair atomic set and transition + odd arg count rejection.
+    config_cmd_android set WS_INET_ENABLED 0 WS_P2P_ENABLED 1
+    _assert_eq "640" "$(_mode_of "${cfg_a}/config.env")" \
+        "multi-pair config set preserves 0640 mode"
+    _assert_eq "0" "$(config_cmd_android get WS_INET_ENABLED)" \
+        "multi-pair set persists WS_INET_ENABLED=0"
+    _assert_eq "1" "$(config_cmd_android get WS_P2P_ENABLED)" \
+        "multi-pair set persists WS_P2P_ENABLED=1"
+
+    config_cmd_android set WS_P2P_ENABLED 0 P2P_DIRECT_WAN 1
+    _assert_eq "640" "$(_mode_of "${cfg_a}/config.env")" \
+        "atomic transition config set preserves 0640 mode"
+    _assert_eq "0" "$(config_cmd_android get WS_P2P_ENABLED)" \
+        "atomic transition persists WS_P2P_ENABLED=0"
+    _assert_eq "1" "$(config_cmd_android get P2P_DIRECT_WAN)" \
+        "atomic transition persists P2P_DIRECT_WAN=1"
+    (
+        config_load "${cfg_a}"
+        config_validate
+    )
+
+    rc=0
+    (config_cmd_android set WS_LOCATION) >/dev/null 2>&1 || rc=$?
+    _assert_eq "1" "${rc}" "config set rejects odd argument count"
+    _assert_eq "1" "$(config_cmd_android get P2P_DIRECT_WAN)" \
+        "odd-arg config set leaves config.env intact"
+
+    # boot-lock on | off + show
+    config_cmd_android boot-lock on
+    _assert_eq "1" "$(<"${cfg_a}/boot_killswitch")" \
+        "boot-lock on writes boot_killswitch=1"
+    _assert_eq "644" "$(_mode_of "${cfg_a}/boot_killswitch")" \
+        "boot_killswitch mode"
+    _assert_contains "$(config_cmd_android show)" "# boot_killswitch=1" \
+        "config show reflects boot_killswitch=1"
+    config_cmd_android boot-lock off
+    [[ ! -e "${cfg_a}/boot_killswitch" ]] ||
+        die "boot-lock off did not remove boot_killswitch"
+
+    # excludes list | add | del
+    config_cmd_android excludes add "198.51.100.0/24"
+    config_cmd_android excludes add "198.51.100.0/24"
+    _assert_eq "1" "$(grep -c '198.51.100.0/24' "${cfg_a}/excludes.cidr")" \
+        "excludes add deduplicates existing CIDR"
+    ex_list="$(config_cmd_android excludes list)"
+    _assert_contains "${ex_list}" "192.0.2.0/24" "excludes list keeps old"
+    _assert_contains "${ex_list}" "198.51.100.0/24" \
+        "excludes list shows added"
+    rc=0
+    (config_cmd_android excludes add "not-a-cidr") >/dev/null 2>&1 || rc=$?
+    _assert_eq "1" "${rc}" "excludes add rejects invalid CIDR"
+    config_cmd_android excludes del "192.0.2.0/24"
+    ex_list="$(config_cmd_android excludes list)"
+    _assert_not_contains "${ex_list}" "192.0.2.0/24" \
+        "excludes del removes CIDR"
+    _assert_contains "${ex_list}" "198.51.100.0/24" \
+        "excludes del keeps remaining CIDR"
+    _assert_contains "$(<"${cfg_a}/excludes.cidr")" "# Existing comment" \
+        "excludes.cidr comment preserved on disk"
+
+    # Android fwmark validation: zero low 16 bits and no 0x05620000 overlap.
+    cfg_fw="${tmp_dir}/cfg_and_fw"
+    create_directory "${cfg_fw}"
+    for fw_case in \
+        "MARK_INET=0x05220001|low 16 bits" \
+        "MARK_P2P=0x05420001|low 16 bits" \
+        "MARK_INET=0x05620000|underlay mark" \
+        "MARK_P2P=0x05620000|underlay mark"; do
+        fw_line="${fw_case%%|*}"
+        fw_exp="${fw_case#*|}"
+        printf '%s\n' "${fw_line}" >"${cfg_fw}/config.env"
+        fw_err=""
+        fw_rc=0
+        fw_err="$(config_load "${cfg_fw}" 2>&1)" || fw_rc=$?
+        _assert_eq "1" "${fw_rc}" "android fwmark rejects ${fw_line}"
+        _assert_contains "${fw_err}" "${fw_exp}" \
+            "android fwmark error for ${fw_line}"
+    done
+
+    # CONTROL_URL rejects backslash in p2p.env.
+    printf 'CONTROL_URL=https://ctl.example.com\\path\n' >"${cfg_fw}/p2p.env"
+    cu_err=""
+    cu_rc=0
+    cu_err="$(config_load_p2p "${cfg_fw}" 2>&1)" || cu_rc=$?
+    _assert_eq "1" "${cu_rc}" "CONTROL_URL rejects backslash"
+    _assert_contains "${cu_err}" "Invalid CONTROL_URL" \
+        "CONTROL_URL backslash error message"
+)
+
+# === 8. gcm_p2p_netns outvar, PATH head-anchoring, EUID==0 TMPDIR, wg bin ===
+(
+    export GCM_PLATFORM="android"
+    export GCM_DRY_RUN=0
+
+    # 8a) gcm_p2p_netns <out_var> assigns parent variable without subshell.
+    export GCM_ANDROID_HAS_NETNS=1
+    p2p_ns=""
+    gcm_p2p_netns p2p_ns
+    _assert_eq "ns_p2p" "${p2p_ns}" "gcm_p2p_netns outvar when netns=1"
+
+    export GCM_ANDROID_HAS_NETNS=0
+    p2p_ns="stale_val"
+    gcm_p2p_netns p2p_ns
+    _assert_eq "" "${p2p_ns}" "gcm_p2p_netns outvar cleared when netns=0"
+
+    # 8b) gcm_android_init_env head-anchors prefix in PATH without duplicating,
+    #     and rejects relative TMPDIR=".".
+    mod_h="${tmp_dir}/mod_head"
+    run_h="${tmp_dir}/run_head"
+    create_directory "${mod_h}/bin" "${run_h}"
+    export GCM_MOD_DIR="${mod_h}"
+    export GCM_RUN_DIR="${run_h}"
+    export TMPDIR="."
+    pfx="${mod_h}/bin:/system/bin:/vendor/bin"
+    export PATH="/usr/bin:${pfx}"
+    gcm_android_init_env
+    _assert_eq "${run_h}/tmp" "${TMPDIR}" \
+        "gcm_android_init_env rejects relative TMPDIR='.'"
+    case "${PATH}" in
+    "${pfx}:"*) ;;
+    *) die "gcm_android_init_env did not head-anchor PATH: ${PATH}" ;;
+    esac
+    path_once="${PATH}"
+    gcm_android_init_env
+    _assert_eq "${path_once}" "${PATH}" \
+        "gcm_android_init_env is idempotent when prefix is at PATH head"
+
+    # 8b2) gcm_android_has_netns creates missing GCM_RUN_DIR with mode 0700.
+    if [[ -e /proc/self/ns/net ]]; then
+        (
+            unset GCM_ANDROID_HAS_NETNS
+            _GCM_ANDROID_HAS_NETNS_CACHE=""
+            run_netns="${tmp_dir}/has_netns_run"
+            export GCM_RUN_DIR="${run_netns}"
+            ip() { return 0; }
+            gcm_android_has_netns
+            [[ -d "${run_netns}" ]] ||
+                die "gcm_android_has_netns did not create GCM_RUN_DIR"
+            _assert_eq "700" "$(_mode_of "${run_netns}")" \
+                "gcm_android_has_netns creates GCM_RUN_DIR with mode 0700"
+        )
+    fi
+
+    # 8c) gcm_android_init_env rejects non-owned TMPDIR when EUID == 0.
+    init_script="${tmp_dir}/and_init_euid0.sh"
+    cat >"${init_script}" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+source "${REPO_ROOT}/lib/platform.sh"
+gcm_android_init_env
+printf '%s\n' "\${TMPDIR}"
+EOF
+    chmod 0755 "${init_script}"
+    if ((EUID == 0)); then
+        bad_tmp="${tmp_dir}/non_owned_tmp"
+        create_directory "${bad_tmp}"
+        chown 65534:65534 "${bad_tmp}"
+        out_tmp="$(
+            GCM_PLATFORM=android GCM_DRY_RUN=0 GCM_RUN_DIR="${run_h}" \
+                GCM_MOD_DIR="${mod_h}" TMPDIR="${bad_tmp}" \
+                bash "${init_script}"
+        )"
+        _assert_eq "${run_h}/tmp" "${out_tmp}" \
+            "gcm_android_init_env rejects non-owned TMPDIR (root)"
+    elif command -v unshare >/dev/null 2>&1 &&
+        unshare -r bash -c '[[ -d /tmp && -w /tmp && ! -O /tmp ]]' \
+            >/dev/null 2>&1; then
+        out_tmp="$(
+            unshare -r env GCM_PLATFORM=android GCM_DRY_RUN=0 \
+                GCM_RUN_DIR="${run_h}" GCM_MOD_DIR="${mod_h}" \
+                TMPDIR=/tmp bash "${init_script}"
+        )"
+        _assert_eq "${run_h}/tmp" "${out_tmp}" \
+            "gcm_android_init_env rejects non-owned TMPDIR (userns)"
+    fi
+
+    # 8d) gcm_find_wg_bin edge cases: PATH dir ignored, aliases, function, miss.
+    wg_probe_bin="${tmp_dir}/wg_probe_bin"
+    create_directory "${wg_probe_bin}/wg"
+    cat >"${wg_probe_bin}/awg" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    chmod 0755 "${wg_probe_bin}/awg"
+    (
+        PATH="${wg_probe_bin}"
+        if gcm_find_wg_bin wireguard >/dev/null 2>&1; then
+            die "gcm_find_wg_bin accepted directory named wg"
+        fi
+        _assert_eq "${wg_probe_bin}/awg" "$(gcm_find_wg_bin amneziawg)" \
+            "gcm_find_wg_bin resolves amneziawg alias to awg"
+        wg() { return 0; }
+        _assert_eq "wg" "$(gcm_find_wg_bin wireguard)" \
+            "gcm_find_wg_bin prefers declared shell function"
+        if gcm_find_wg_bin nonexistent_wg_tool >/dev/null 2>&1; then
+            die "gcm_find_wg_bin returned 0 for missing tool"
+        fi
+    )
+)
+
+# === 9. GCM_SYS_MODULE_DIR override & gcm_pidfile_matches fail-closed ===
+(
+    export GCM_PLATFORM="android"
+    export GCM_DRY_RUN=1
+    sys_mod="${tmp_dir}/sys_modules"
+    create_directory "${sys_mod}"
+    export GCM_SYS_MODULE_DIR="${sys_mod}"
+    if gcm_android_probe_wg_kernel amneziawg; then
+        die "gcm_android_probe_wg_kernel succeeded without module dir"
+    fi
+    create_directory "${sys_mod}/amneziawg"
+    gcm_android_probe_wg_kernel amneziawg ||
+        die "gcm_android_probe_wg_kernel failed with GCM_SYS_MODULE_DIR"
+
+    if [[ -r /proc/self/cmdline ]]; then
+        (
+            pid_f="${run_dir}/unreadable_cmd.pid"
+            bogus_pid="999999999"
+            [[ ! -e "/proc/${bogus_pid}/cmdline" ]] || exit 0
+            printf '%s\n' "${bogus_pid}" >"${pid_f}"
+            kill() { return 0; }
+            if gcm_pidfile_matches "${pid_f}" "sleep"; then
+                die "gcm_pidfile_matches matched unreadable /proc cmdline"
+            fi
+        )
+    fi
+)
+
+printf 'All test_android_platform.sh tests passed.\n'

@@ -224,11 +224,16 @@ refresh_ws_p2p_mtu() {
     fi
     [[ -n "${ep_wsp2p}" ]] || return 0
     [[ -n "${awg_s4}" ]] || awg_s4=0
-    local wan_mtu_p2p cur_mtu_p2p=""
+    local wan_mtu_p2p cur_mtu_p2p="" p2p_ns=""
+    gcm_p2p_netns p2p_ns
     wan_mtu_p2p="$(wg_compute_outer_mtu "${ep_wsp2p}" "${MARK_P2P}" \
         "${awg_s4}")"
-    wg_get_iface_mtu "${GCM_IF_WSP2P}" "${GCM_P2P_NS}" cur_mtu_p2p
+    wg_get_iface_mtu "${GCM_IF_WSP2P}" "${p2p_ns}" cur_mtu_p2p
     if [[ -n "${cur_mtu_p2p}" && "${cur_mtu_p2p}" != "${wan_mtu_p2p}" ]]; then
-        ns_ip "${GCM_P2P_NS}" link set "${GCM_IF_WSP2P}" mtu "${wan_mtu_p2p}"
+        if [[ -n "${p2p_ns}" ]]; then
+            ns_ip "${p2p_ns}" link set "${GCM_IF_WSP2P}" mtu "${wan_mtu_p2p}"
+        else
+            run_ip link set "${GCM_IF_WSP2P}" mtu "${wan_mtu_p2p}"
+        fi
     fi
 }

@@ -92,8 +92,10 @@ _reconcile_activate_ws_inet() {
         "${_rawi_dev[peer_key]}" "${WS_PROTOCOL:-wireguard}" \
         "${_rawi_req[hs_label]}"
     if [[ -n "${_rawi_req[ws_p2p_peer_key]:-}" ]]; then
+        local _rawi_p2p_ns=""
+        gcm_p2p_netns _rawi_p2p_ns
         wg_wait_handshake_or_die "${GCM_IF_WSP2P}" "${HANDSHAKE_WAIT_SEC}" \
-            "${GCM_P2P_NS}" "${_rawi_req[ws_p2p_peer_key]}" \
+            "${_rawi_p2p_ns}" "${_rawi_req[ws_p2p_peer_key]}" \
             "${WS_PROTOCOL:-wireguard}" "${GCM_IF_WSP2P} handshake"
     fi
     recover_end
@@ -133,12 +135,30 @@ reconcile_init_p2p_only() {
 
     if [[ "${rt_mode}" == "direct_wan" ]]; then
         reconcile_teardown_ws_links 1
+        if gcm_is_android; then
+            if [[ -z "${_GCM_ANDROID_NET_LOADED:-}" ]]; then
+                # shellcheck source=../lib/android_net.sh
+                source "${GCM_LIB_DIR}/android_net.sh"
+            fi
+            android_net_destroy_vpn
+        fi
+        fw_teardown
     else
         ((WS_P2P_ENABLED == 1)) ||
             die "WS_P2P_ENABLED=1 or P2P_DIRECT_WAN=1 required when" \
                 "WS_INET_ENABLED=0."
+        if gcm_is_android; then
+            if [[ -z "${_GCM_ANDROID_NET_LOADED:-}" ]]; then
+                # shellcheck source=../lib/android_net.sh
+                source "${GCM_LIB_DIR}/android_net.sh"
+            fi
+            android_net_destroy_vpn
+            reconcile_teardown_ws_inet 0
+        else
+            reconcile_teardown_ws_inet 1
+        fi
+        fw_teardown
         dns_require_resolved
-        reconcile_teardown_ws_inet 1
         has_ws_p2p=1
         if [[ "${WS_PROTOCOL:-wireguard}" == "amneziawg" ]]; then
             awg_preflight
@@ -160,11 +180,12 @@ reconcile_init_p2p_only() {
         fi
     fi
 
-    fw_teardown
     rules_install_p2p_only "${has_ws_p2p}" "${has_wg_p2p}"
     if ((has_ws_p2p == 1)); then
+        local p2p_ns=""
+        gcm_p2p_netns p2p_ns
         wg_wait_handshake_or_die "${GCM_IF_WSP2P}" "${HANDSHAKE_WAIT_SEC}" \
-            "${GCM_P2P_NS}" "${p2p_dev[peer_key]}" \
+            "${p2p_ns}" "${p2p_dev[peer_key]}" \
             "${WS_PROTOCOL:-wireguard}" "${GCM_IF_WSP2P} handshake"
         ws_p2p_json="$(build_ws_p2p_json p2p_dev \
             "${WS_PROTOCOL:-wireguard}" "${awg_s4}")"
@@ -177,6 +198,8 @@ reconcile_init_p2p_only() {
             "${state_dir}/p2p_endpoint.refresh"
         reconcile_queue_p2p_sync "${p2p_sync_var}" "${cfg_dir}" \
             "${state_dir}" "${peers_f}" 1
+    elif [[ "${rt_mode}" != "direct_wan" ]]; then
+        dns_revert "${GCM_IF_INET}" || true
     fi
     gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
     gcm_disarm_trap "${cleanup_trap}"

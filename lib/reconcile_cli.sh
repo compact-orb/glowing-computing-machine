@@ -33,6 +33,7 @@ _reconcile_cli_load_submodule() {
 }
 
 _reconcile_cli_maybe_load_apps() {
+    gcm_is_android && return 0
     [[ -z "${_GCM_APPS_PF_LOADED:-}" ]] || return 0
     if declare -F app_reconcile_active >/dev/null 2>&1 ||
         declare -F app_sync_root_nft >/dev/null 2>&1 ||
@@ -53,7 +54,7 @@ gcm_cmd_reconcile() {
     cli_reset
     cli_set_help "Usage: gcm reconcile [options]"
     cli_define_flag "mode_boot_lock" "-b|--boot-lock" \
-        "Install fail-closed early-boot kill-switch nftables ruleset" 0
+        "Install fail-closed early-boot kill-switch firewall ruleset" 0
     cli_define_flag "mode_delta" "-d|--delta" \
         "Run incremental handshake/MTU/peer reconciliation (default)" 0
     cli_define_flag "mode_inet_only" "-I|--inet-only" \
@@ -71,13 +72,34 @@ gcm_cmd_reconcile() {
     ((mode_inet_only == 1)) && mode="inet_only"
     ((GCM_DRY_RUN == 1)) || require_root
     if [[ "${mode}" == "boot_lock" ]]; then
-        require_commands nft flock
+        if gcm_is_android; then
+            require_commands iptables ip6tables iptables-restore \
+                ip6tables-restore flock
+        else
+            require_commands nft flock
+        fi
         _reconcile_cli_load_submodule "reconcile_teardown"
         config_load "${GCM_CONFIG_DIR}"
         with_flock "${GCM_RECONCILE_LOCK}" fw_apply_boot_lock
         return 0
     fi
-    require_commands curl jq openssl base64 wg ip nft nsenter flock awk
+    if gcm_is_android; then
+        local -a android_cmds=(
+            curl jq openssl base64 ip iptables ip6tables
+            iptables-restore ip6tables-restore ss flock awk
+        )
+        if gcm_android_has_netns; then
+            android_cmds+=(nsenter)
+        fi
+        require_commands "${android_cmds[@]}"
+        if ((${GCM_DRY_RUN:-0} == 0)); then
+            gcm_find_wg_bin wg >/dev/null ||
+                die "Missing required command: wg (install wireguard-tools" \
+                    "in Termux or a WireGuard module)."
+        fi
+    else
+        require_commands curl jq openssl base64 wg ip nft nsenter flock awk
+    fi
     local -a _gcm_p2p_sync=()
     case "${mode}" in
     init)
@@ -122,9 +144,14 @@ gcm_cmd_connect() {
     cli_reset
     cli_set_help "Usage: gcm connect [options]"
     cli_define_flag "fg" "-f|--foreground" \
-        "Run tunnel reconciler in foreground instead of systemd" 0
+        "Run tunnel reconciler/supervisor in foreground" 0
     cli_parse "$@"
     ((GCM_DRY_RUN == 1)) || require_root
+    if gcm_is_android; then
+        _reconcile_cli_load_submodule "android_supervisor"
+        android_cmd_connect "${fg}"
+        return $?
+    fi
     if ((fg == 1)); then
         _reconcile_cli_load_submodule "reconcile_delta"
         gcm_push_trap "gcm_cmd_disconnect --system"
@@ -175,13 +202,21 @@ gcm_cmd_disconnect() {
     cli_reset
     cli_set_help "Usage: gcm disconnect [options]"
     cli_define_flag "sys_mode" "-s|--system" \
-        "Tear down interfaces, netns, policy rules, nftables, and DNS" 0
+        "Tear down interfaces, netns, policy rules, firewall, and DNS" 0
     cli_parse "$@"
     ((GCM_DRY_RUN == 1)) || require_root
     if ((sys_mode == 1)); then
-        require_commands ip nft wg
+        if gcm_is_android; then
+            require_commands ip iptables ip6tables iptables-restore \
+                ip6tables-restore
+        else
+            require_commands ip nft wg
+        fi
         _reconcile_cli_load_submodule "reconcile_teardown"
         with_flock "${GCM_RECONCILE_LOCK}" teardown_system_impl
+    elif gcm_is_android; then
+        _reconcile_cli_load_submodule "android_supervisor"
+        android_cmd_disconnect 0
     else
         ((GCM_DRY_RUN == 1)) && {
             log_info "Dry-run: would disable and stop gcm-tunnel.service"

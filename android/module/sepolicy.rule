@@ -1,0 +1,12 @@
+allow su dnsresolver_service service_manager find
+allow su netd_service service_manager find
+allow su netd binder call
+allow su netd binder transfer
+allow su netd unix_stream_socket connectto
+allow su dnsproxyd_socket sock_file write
+allow magisk dnsresolver_service service_manager find
+allow magisk netd_service service_manager find
+allow magisk netd binder call
+allow magisk netd binder transfer
+allow magisk netd unix_stream_socket connectto
+allow magisk dnsproxyd_socket sock_file write

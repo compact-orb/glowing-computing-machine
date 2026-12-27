@@ -157,11 +157,24 @@ _recover_cleanup() {
                 gcm_run_rollback_step "teardown failed init state" \
                     teardown_system_impl
             fi
-            if ((${GCM_DRY_RUN:-0} == 0)) && command -v systemctl >/dev/null \
-                2>&1 && systemctl is-active --quiet \
-                gcm-boot-killswitch.service 2>/dev/null; then
-                gcm_run_rollback_step "re-arm boot kill-switch" \
-                    fw_apply_boot_lock
+            if ((${GCM_DRY_RUN:-0} == 0)); then
+                if gcm_is_android; then
+                    local _rc_bk=""
+                    if [[ -r "${GCM_CONFIG_DIR}/boot_killswitch" ]]; then
+                        IFS= read -r _rc_bk \
+                            <"${GCM_CONFIG_DIR}/boot_killswitch" || true
+                        trim_ws "${_rc_bk}" _rc_bk
+                    fi
+                    if [[ "${_rc_bk}" == "1" ]]; then
+                        gcm_run_rollback_step "re-arm boot kill-switch" \
+                            fw_apply_boot_lock
+                    fi
+                elif command -v systemctl >/dev/null 2>&1 &&
+                    systemctl is-active --quiet \
+                        gcm-boot-killswitch.service 2>/dev/null; then
+                    gcm_run_rollback_step "re-arm boot kill-switch" \
+                        fw_apply_boot_lock
+                fi
             fi
         fi
     fi
@@ -219,11 +232,13 @@ recover_begin() {
                 "${_rb_awg_dir}/prev_awg.json"
             set_permissions 0600 "${_rb_awg_dir}/prev_awg.json"
             _GCM_RECOVER_CTX[prev_awg_json]="${_rb_awg_dir}/prev_awg.json"
-        elif command -v awg >/dev/null 2>&1; then
+        elif { gcm_is_android && gcm_find_wg_bin awg >/dev/null 2>&1; } ||
+            command -v awg >/dev/null 2>&1; then
             local _rb_awg_conf="${_rb_awg_dir}/prev_awg.conf"
             if (
                 umask 077
-                awg showconf "${GCM_IF_INET}" >"${_rb_awg_conf}" 2>/dev/null
+                run_wg_kind amneziawg showconf "${GCM_IF_INET}" \
+                    >"${_rb_awg_conf}" 2>/dev/null
             ); then
                 _GCM_RECOVER_CTX[prev_awg_conf]="${_rb_awg_conf}"
             fi
@@ -237,7 +252,16 @@ recover_begin() {
     _rb_api_ips=()
     mapfile -t _rb_api_ips < <(fw_cached_api_ips "${_rb_state_dir}")
     if ((${#_rb_api_ips[@]} == 0)); then
-        if ! is_valid_ipv4 "${_rb_host}" && run_nft list chain \
+        if gcm_is_android; then
+            if [[ -z "${_GCM_ANDROID_NET_LOADED:-}" ]]; then
+                # shellcheck source=../lib/android_net.sh
+                source "${GCM_LIB_DIR}/android_net.sh"
+            fi
+            android_net_destroy_vpn
+            if ! is_valid_ipv4 "${_rb_host}"; then
+                fw_temp_allow_boot_dns
+            fi
+        elif ! is_valid_ipv4 "${_rb_host}" && run_nft list chain \
             "${GCM_NFT_TABLE}" dns_guard >/dev/null 2>&1; then
             fw_temp_allow_boot_dns
         fi

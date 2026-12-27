@@ -63,15 +63,34 @@ _reconcile_delta_p2p_and_apps() {
     fi
     if [[ "${mode}" == "full_tunnel" ]]; then
         fw_sync_dns_guard "${has_v6}"
-        if [[ -n "${ws_inet_v4}" ]]; then
-            local wg_p2p_v4=""
-            if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
-                is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
-                wg_p2p_v4="${P2P_ASSIGNED_IP}/32"
+        local has_wg_p2p=0 wg_p2p_v4=""
+        if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
+            is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
+            has_wg_p2p=1
+            wg_p2p_v4="${P2P_ASSIGNED_IP}/32"
+        fi
+        if gcm_is_android; then
+            if [[ -z "${_GCM_ANDROID_NET_LOADED:-}" ]]; then
+                # shellcheck source=../lib/android_net.sh
+                source "${GCM_LIB_DIR}/android_net.sh"
             fi
-            fw_sync_wg_raw_pre "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}"
+            android_rules_sync "${has_wg_p2p}" "${has_v6}"
+        fi
+        if [[ -n "${ws_inet_v4}" ]]; then
+            fw_sync_wg_raw_pre "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}" 1
         fi
         dns_apply "${GCM_IF_INET}" "${cur_dns}" "${has_v6}" "${peers_f}"
+    elif gcm_is_android && [[ "${mode}" == "ws_p2p_only" ]]; then
+        local has_wg_p2p=0
+        if [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
+            is_valid_ipv4 "${P2P_ASSIGNED_IP}"; then
+            has_wg_p2p=1
+        fi
+        if [[ -z "${_GCM_ANDROID_NET_LOADED:-}" ]]; then
+            # shellcheck source=../lib/android_net.sh
+            source "${GCM_LIB_DIR}/android_net.sh"
+        fi
+        android_rules_sync_p2p_only "${WS_P2P_ENABLED:-1}" "${has_wg_p2p}"
     fi
     if declare -F app_reconcile_active >/dev/null 2>&1 ||
         { [[ "${mode}" == "full_tunnel" ]] &&
@@ -96,25 +115,30 @@ _reconcile_host_mode_drifted() {
     local want_mode="${1:?missing want_mode}"
     local prev_mode="${2:-}"
     if [[ -n "${prev_mode}" && "${prev_mode}" != "${want_mode}" ]]; then
-        return 0
+        if ! [[ "${prev_mode}" == "full_tunnel" &&
+            "${want_mode}" == full_tunnel:* ]]; then
+            return 0
+        fi
     fi
+    local p2p_ns=""
+    gcm_p2p_netns p2p_ns
     case "${want_mode}" in
     direct_wan)
         [[ "${prev_mode}" == "direct_wan" ]] || return 0
         wg_link_exists "${GCM_IF_INET}" && return 0
-        wg_link_exists "${GCM_IF_WSP2P}" "${GCM_P2P_NS}" && return 0
+        wg_link_exists "${GCM_IF_WSP2P}" "${p2p_ns}" && return 0
         ;;
     ws_p2p_only)
         wg_link_exists "${GCM_IF_INET}" && return 0
-        wg_link_exists "${GCM_IF_WSP2P}" "${GCM_P2P_NS}" || return 0
+        wg_link_exists "${GCM_IF_WSP2P}" "${p2p_ns}" || return 0
         ;;
     full_tunnel:ws_inet)
         wg_link_exists "${GCM_IF_INET}" || return 0
-        wg_link_exists "${GCM_IF_WSP2P}" "${GCM_P2P_NS}" && return 0
+        wg_link_exists "${GCM_IF_WSP2P}" "${p2p_ns}" && return 0
         ;;
     full_tunnel:ws_p2p)
         wg_link_exists "${GCM_IF_INET}" || return 0
-        wg_link_exists "${GCM_IF_WSP2P}" "${GCM_P2P_NS}" || return 0
+        wg_link_exists "${GCM_IF_WSP2P}" "${p2p_ns}" || return 0
         ;;
     *)
         return 0
@@ -129,7 +153,7 @@ _reconcile_delta_direct_wan() {
     local -A prev_state=()
     reconcile_state_load prev_state "${state_dir}" || true
     if _reconcile_host_mode_drifted "direct_wan" \
-        "${prev_state[host_mode]:-}"; then
+        "${prev_state[host_mode]:-${prev_state[p2p_mode]:-}}"; then
         reconcile_init_p2p_only "${cfg_dir}" "${state_dir}" "${sync_var}"
         return 0
     fi
@@ -143,16 +167,17 @@ _reconcile_delta_ws_p2p_only() {
     local -A prev_state=()
     reconcile_state_load prev_state "${state_dir}" || true
     if _reconcile_host_mode_drifted "ws_p2p_only" \
-        "${prev_state[host_mode]:-}"; then
+        "${prev_state[host_mode]:-${prev_state[p2p_mode]:-}}"; then
         reconcile_init_p2p_only "${cfg_dir}" "${state_dir}" "${sync_var}"
         return 0
     fi
-    local wsp2p_kind=""
-    wsp2p_kind="$(wg_link_kind "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
+    local wsp2p_kind="" p2p_ns=""
+    gcm_p2p_netns p2p_ns
+    wsp2p_kind="$(wg_link_kind "${GCM_IF_WSP2P}" "${p2p_ns}")"
     if _reconcile_protocol_drifted "${wsp2p_kind}" "${want_proto}" \
         "${prev_state[config_hash]:-}" "${want_hash}" ||
         wg_has_stale_handshake "${HANDSHAKE_STALE_SEC}" \
-            "${GCM_IF_WSP2P}" "${GCM_P2P_NS}" "" "${wsp2p_kind}"; then
+            "${GCM_IF_WSP2P}" "${p2p_ns}" "" "${wsp2p_kind}"; then
         reconcile_init_p2p_only "${cfg_dir}" "${state_dir}" "${sync_var}"
         return 0
     fi
@@ -171,7 +196,7 @@ _reconcile_delta_full_tunnel() {
     reconcile_state_load prev_state "${state_dir}" && has_prev=1 || true
     want_mode="$(reconcile_host_mode "full_tunnel")"
     if _reconcile_host_mode_drifted "${want_mode}" \
-        "${prev_state[host_mode]:-}"; then
+        "${prev_state[host_mode]:-${prev_state[p2p_mode]:-}}"; then
         reconcile_init_impl "${sync_var}"
         return 0
     fi
@@ -183,18 +208,21 @@ _reconcile_delta_full_tunnel() {
         return 0
     fi
 
-    local stale_inet=0 stale_p2p=0
+    local stale_inet=0 stale_p2p=0 p2p_ns=""
     if wg_has_stale_handshake "${HANDSHAKE_STALE_SEC}" "${GCM_IF_INET}" \
         "" "" "${inet_kind}"; then
         stale_inet=1
     fi
+    gcm_p2p_netns p2p_ns
     if ((WS_P2P_ENABLED == 1)); then
-        wsp2p_kind="$(wg_link_kind "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
+        wsp2p_kind="$(wg_link_kind "${GCM_IF_WSP2P}" "${p2p_ns}")"
         if [[ -z "${wsp2p_kind}" || "${wsp2p_kind}" != "${want_proto}" ]] ||
             wg_has_stale_handshake "${HANDSHAKE_STALE_SEC}" \
-                "${GCM_IF_WSP2P}" "${GCM_P2P_NS}" "" "${wsp2p_kind}"; then
+                "${GCM_IF_WSP2P}" "${p2p_ns}" "" "${wsp2p_kind}"; then
             stale_p2p=1
         fi
+    elif wg_link_exists "${GCM_IF_WSP2P}" "${p2p_ns}"; then
+        stale_p2p=1
     fi
 
     if ((stale_p2p == 1)); then
@@ -251,7 +279,7 @@ reconcile_delta_impl() {
         return 0
     fi
 
-    if [[ -n "${INVOCATION_ID:-}" ]] &&
+    if ! gcm_is_android && [[ -n "${INVOCATION_ID:-}" ]] &&
         command -v systemctl >/dev/null 2>&1; then
         local tunnel_state=""
         tunnel_state="$(

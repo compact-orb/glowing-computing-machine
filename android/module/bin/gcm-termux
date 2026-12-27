@@ -1,0 +1,84 @@
+#!/system/bin/sh
+# shellcheck shell=sh
+unset LD_PRELOAD LD_LIBRARY_PATH ANDROID_DNS_MODE CURL_CA_BUNDLE \
+    SSL_CERT_FILE BASH_ENV ENV CDPATH GLOBIGNORE IFS PS4
+unset SHELLOPTS BASHOPTS 2>/dev/null || true
+IFS="$(printf ' \t\n_')"
+IFS="${IFS%_}"
+MOD_DIR="${GCM_MOD_DIR:-/data/adb/modules/gcm}"
+
+if [ "$(id -u)" = "0" ]; then
+    exec "${MOD_DIR}/bin/bash" "${MOD_DIR}/bin/gcm" "$@"
+fi
+
+_gcm_termux_help() {
+    printf '%s\n' \
+        "Usage: gcm [global options] <subcommand> [options]" \
+        "" \
+        "Options:" \
+        "  -c, --config-dir <val>  Config dir (default: /data/adb/gcm/etc)" \
+        "  -h, --help              Show this help message" \
+        "  -n, --dry-run           Trace actions without changing state" \
+        "  -s, --state-dir <val>   State dir (default: /data/adb/gcm/var)" \
+        "  -v, --verbose           Enable debug logging" \
+        "" \
+        "Subcommands:" \
+        "  config      View or update gcm configuration and excludes" \
+        "  connect     Enable and start supervisor and managed tunnels" \
+        "  disconnect  Disable and stop tunnels and restore routing/DNS" \
+        "  doctor      Verify routes, firewall rules, DNS, and sync health" \
+        "  locations   List available Windscribe WireGuard servers and IPs" \
+        "  login       Authenticate ws-inet account and save auth.env" \
+        "  logout      Revoke ws-inet session and remove auth.env" \
+        "  p2p         Manage P2P Windscribe login, enrollment, and sync" \
+        "  presets     List Windscribe AmneziaWG obfuscation presets" \
+        "  reconcile   Reconcile tunnels, routes, and firewall rules" \
+        "  status      Print redacted tunnel and P2P telemetry" \
+        "  switch      Switch ws-inet exit location in place"
+}
+
+if [ "$#" -eq 0 ]; then
+    if [ -x "${MOD_DIR}/bin/bash" ] && [ -r "${MOD_DIR}/bin/gcm" ]; then
+        exec "${MOD_DIR}/bin/bash" "${MOD_DIR}/bin/gcm"
+    fi
+    printf '%s\n' "Usage: gcm [global options] <subcommand> [options]" >&2
+    printf '%s\n' "Run 'gcm --help' for subcommands." >&2
+    exit 2
+fi
+
+if [ "$#" -eq 1 ]; then
+    case "$1" in
+    help | -h | --help)
+        if [ -x "${MOD_DIR}/bin/bash" ] && [ -r "${MOD_DIR}/bin/gcm" ]; then
+            exec "${MOD_DIR}/bin/bash" "${MOD_DIR}/bin/gcm" --help
+        fi
+        _gcm_termux_help
+        exit 0
+        ;;
+    esac
+fi
+
+quoted=""
+for arg in "${MOD_DIR}/bin/bash" "${MOD_DIR}/bin/gcm" "$@"; do
+    rest="${arg}"
+    esc=""
+    while :; do
+        case "${rest}" in
+        *"'"*)
+            esc="${esc}${rest%%"'"*}'\\''"
+            rest="${rest#*"'"}"
+            ;;
+        *)
+            esc="${esc}${rest}"
+            break
+            ;;
+        esac
+    done
+    quoted="${quoted} '${esc}'"
+done
+
+_su_unset="unset LD_PRELOAD LD_LIBRARY_PATH ANDROID_DNS_MODE"
+_su_unset="${_su_unset} CURL_CA_BUNDLE SSL_CERT_FILE"
+_su_unset="${_su_unset} BASH_ENV ENV CDPATH GLOBIGNORE IFS PS4;"
+_su_unset="${_su_unset} unset SHELLOPTS BASHOPTS 2>/dev/null || true"
+exec su -c "${_su_unset}; exec${quoted}"

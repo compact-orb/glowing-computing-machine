@@ -315,9 +315,7 @@ configure_ws_inet_dev() {
     local _cwi_psk_file="${_cwi_cfg}/wg_inet.psk"
     write_file_atomic "${_cwi_psk_file}" "0600" "${_cwi_out[psk]}"$'\n'
 
-    if command -v sysctl >/dev/null 2>&1; then
-        sysctl -w net.ipv4.conf.all.src_valid_mark=1 >/dev/null 2>&1 || true
-    fi
+    wg_sysctl_set net.ipv4.conf.all.src_valid_mark 1
 
     if wg_link_exists "${GCM_IF_INET}"; then
         local _cwi_cur_kind
@@ -372,24 +370,44 @@ _configure_ws_p2p_dev() {
     local _cwp_psk_file="${_cwp_cfg}/wg_inet.psk"
     write_file_atomic "${_cwp_psk_file}" "0600" "${_cwp_out[psk]}"$'\n'
 
-    create_directory /run/netns
-    if ! nsenter --net="/run/netns/${GCM_P2P_NS}" -- true 2>/dev/null; then
-        force_remove "/run/netns/${GCM_P2P_NS}"
-        run_ip netns add "${GCM_P2P_NS}"
-    fi
-    ns_ip "${GCM_P2P_NS}" link set lo up
+    local _cwp_p2p_ns="" _cwp_netns_dir=""
+    gcm_p2p_netns _cwp_p2p_ns
+    _cwp_netns_dir="$(gcm_netns_run_dir)"
 
-    ns_ip "${GCM_P2P_NS}" link del "${GCM_IF_WSP2P}" 2>/dev/null || true
-    run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
-    run_ip link add "${GCM_IF_WSP2P}" type "${_cwp_proto}"
-    apply_outer_wg_link "${GCM_IF_WSP2P}" "${_cwp_proto}" "${MARK_P2P}" \
-        "${_cwp_cfg}/wg_inet.key" "${_cwp_psk_file}" "${_cwp_out[peer_key]}" \
-        "${_cwp_out[ep_ip]}" "${_cwp_out[ep_port]}" "0.0.0.0/0" "${_cwp_awg}"
-    run_ip link set "${GCM_IF_WSP2P}" netns "${GCM_P2P_NS}"
-    ns_ip "${GCM_P2P_NS}" addr add "${_cwp_out[ip_v4]}" dev "${GCM_IF_WSP2P}"
-    ns_ip "${GCM_P2P_NS}" link set "${GCM_IF_WSP2P}" \
-        mtu "${_cwp_out[outer_mtu]}" up
-    ns_ip "${GCM_P2P_NS}" route replace default dev "${GCM_IF_WSP2P}"
+    if [[ -n "${_cwp_p2p_ns}" ]]; then
+        create_directory "${_cwp_netns_dir}"
+        if ! nsenter --net="${_cwp_netns_dir}/${_cwp_p2p_ns}" -- true \
+            2>/dev/null; then
+            force_remove "${_cwp_netns_dir}/${_cwp_p2p_ns}"
+            run_ip netns add "${_cwp_p2p_ns}"
+        fi
+        ns_ip "${_cwp_p2p_ns}" link set lo up
+
+        ns_ip "${_cwp_p2p_ns}" link del "${GCM_IF_WSP2P}" 2>/dev/null || true
+        run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
+        run_ip link add "${GCM_IF_WSP2P}" type "${_cwp_proto}"
+        apply_outer_wg_link "${GCM_IF_WSP2P}" "${_cwp_proto}" "${MARK_P2P}" \
+            "${_cwp_cfg}/wg_inet.key" "${_cwp_psk_file}" \
+            "${_cwp_out[peer_key]}" "${_cwp_out[ep_ip]}" \
+            "${_cwp_out[ep_port]}" "0.0.0.0/0" "${_cwp_awg}"
+        run_ip link set "${GCM_IF_WSP2P}" netns "${_cwp_p2p_ns}"
+        ns_ip "${_cwp_p2p_ns}" addr add "${_cwp_out[ip_v4]}" \
+            dev "${GCM_IF_WSP2P}"
+        ns_ip "${_cwp_p2p_ns}" link set "${GCM_IF_WSP2P}" \
+            mtu "${_cwp_out[outer_mtu]}" up
+        ns_ip "${_cwp_p2p_ns}" route replace default dev "${GCM_IF_WSP2P}"
+    else
+        run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
+        run_ip link add "${GCM_IF_WSP2P}" type "${_cwp_proto}"
+        apply_outer_wg_link "${GCM_IF_WSP2P}" "${_cwp_proto}" "${MARK_P2P}" \
+            "${_cwp_cfg}/wg_inet.key" "${_cwp_psk_file}" \
+            "${_cwp_out[peer_key]}" "${_cwp_out[ep_ip]}" \
+            "${_cwp_out[ep_port]}" "0.0.0.0/0" "${_cwp_awg}"
+        run_ip -4 addr add "${_cwp_out[ip_v4]}" dev "${GCM_IF_WSP2P}"
+        run_ip link set "${GCM_IF_WSP2P}" mtu "${_cwp_out[outer_mtu]}" up
+        run_ip -4 route replace default dev "${GCM_IF_WSP2P}" \
+            table "${GCM_TABLE_WSP2P}"
+    fi
 }
 
 init_ws_p2p_transport() {

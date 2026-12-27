@@ -73,9 +73,12 @@ _p2p_detect_exit_ip() {
     [[ "${per_conn}" =~ ^[1-9][0-9]*$ ]] || per_conn=5
     [[ "${per_max}" =~ ^[1-9][0-9]*$ ]] || per_max=8
 
+    local p2p_ns=""
+    gcm_p2p_netns p2p_ns
     if ((WS_P2P_ENABLED == 1)); then
-        local host port resolved="" ip=""
+        local host port resolved="" ip="" p2p_api_trap=""
         IFS='|' read -r host port < <(api_host_and_port)
+        local trap_cmd="android_fw_sync_api_ips_p2p || true"
         if [[ -z "${WS_CURL_RESOLVE:-}" ]] && ! is_valid_ipv4 "${host}"; then
             resolved="$(fw_resolve_api_ips "${state_dir}")" || resolved=""
             local deadline=$((SECONDS + budget))
@@ -91,30 +94,93 @@ _p2p_detect_exit_ip() {
                 call_max=$((per_max < rem ? per_max : rem))
                 call_conn=$((per_conn < call_max ? per_conn : call_max))
                 attempts=$((attempts + 1))
-                if (
-                    WS_NETNS="${GCM_P2P_NS}" \
-                        WS_CURL_RESOLVE="${host}:${port}:${ip}" \
-                        WS_CURL_CONNECT_TIMEOUT="${call_conn}" \
-                        WS_CURL_MAX_TIME="${call_max}" \
-                        ws_myip
-                ); then
-                    return 0
+                if [[ -n "${p2p_ns}" ]]; then
+                    if (
+                        WS_NETNS="${p2p_ns}" \
+                            WS_CURL_RESOLVE="${host}:${port}:${ip}" \
+                            WS_CURL_CONNECT_TIMEOUT="${call_conn}" \
+                            WS_CURL_MAX_TIME="${call_max}" \
+                            ws_myip
+                    ); then
+                        return 0
+                    fi
+                else
+                    if gcm_is_android && ((WS_INET_ENABLED == 1)); then
+                        if [[ -z "${_GCM_ANDROID_FW_LOADED:-}" ]]; then
+                            # shellcheck source=../lib/android_fw.sh
+                            source "${GCM_LIB_DIR}/android_fw.sh"
+                        fi
+                        if [[ -z "${p2p_api_trap}" ]]; then
+                            gcm_push_trap "${trap_cmd}" p2p_api_trap
+                        fi
+                        android_fw_sync_api_ips_p2p "${ip}"
+                    fi
+                    if (
+                        WS_CURL_INTERFACE="${GCM_IF_WSP2P}" \
+                            WS_CURL_RESOLVE="${host}:${port}:${ip}" \
+                            WS_CURL_CONNECT_TIMEOUT="${call_conn}" \
+                            WS_CURL_MAX_TIME="${call_max}" \
+                            ws_myip
+                    ); then
+                        if [[ -n "${p2p_api_trap}" ]]; then
+                            android_fw_sync_api_ips_p2p || true
+                            gcm_disarm_trap "${p2p_api_trap}"
+                        fi
+                        return 0
+                    fi
                 fi
             done <<<"${resolved}"
+            if [[ -n "${p2p_api_trap}" ]]; then
+                android_fw_sync_api_ips_p2p || true
+                gcm_disarm_trap "${p2p_api_trap}"
+            fi
             log_warn "ws_myip failed across resolved API IPs" \
-                "in ${GCM_P2P_NS}."
+                "in ${p2p_ns:-${GCM_IF_WSP2P}}."
             return 1
         fi
         local single_max=$((per_max < budget ? per_max : budget))
         local single_conn=$((per_conn < single_max ? per_conn : single_max))
-        if ! (
-            WS_NETNS="${GCM_P2P_NS}" \
-                WS_CURL_CONNECT_TIMEOUT="${single_conn}" \
-                WS_CURL_MAX_TIME="${single_max}" \
-                ws_myip
-        ); then
-            log_warn "ws_myip failed in ${GCM_P2P_NS}."
-            return 1
+        if [[ -n "${p2p_ns}" ]]; then
+            if ! (
+                WS_NETNS="${p2p_ns}" \
+                    WS_CURL_CONNECT_TIMEOUT="${single_conn}" \
+                    WS_CURL_MAX_TIME="${single_max}" \
+                    ws_myip
+            ); then
+                log_warn "ws_myip failed in ${p2p_ns}."
+                return 1
+            fi
+        else
+            local -a probe_ips=()
+            if [[ -n "${WS_CURL_RESOLVE:-}" ]]; then
+                local _res_tail="${WS_CURL_RESOLVE##*:}"
+                IFS=',' read -r -a probe_ips <<<"${_res_tail}"
+            elif is_valid_ipv4 "${host}"; then
+                probe_ips=("${host}")
+            fi
+            if gcm_is_android && ((WS_INET_ENABLED == 1)); then
+                if [[ -z "${_GCM_ANDROID_FW_LOADED:-}" ]]; then
+                    # shellcheck source=../lib/android_fw.sh
+                    source "${GCM_LIB_DIR}/android_fw.sh"
+                fi
+                gcm_push_trap "${trap_cmd}" p2p_api_trap
+                android_fw_sync_api_ips_p2p "${probe_ips[@]}"
+            fi
+            local probe_rc=0
+            (
+                WS_CURL_INTERFACE="${GCM_IF_WSP2P}" \
+                    WS_CURL_CONNECT_TIMEOUT="${single_conn}" \
+                    WS_CURL_MAX_TIME="${single_max}" \
+                    ws_myip
+            ) || probe_rc=$?
+            if [[ -n "${p2p_api_trap}" ]]; then
+                android_fw_sync_api_ips_p2p || true
+                gcm_disarm_trap "${p2p_api_trap}"
+            fi
+            if ((probe_rc != 0)); then
+                log_warn "ws_myip failed on ${GCM_IF_WSP2P}."
+                return 1
+            fi
         fi
     elif ((WS_INET_ENABLED == 1)); then
         local single_max=$((per_max < budget ? per_max : budget))
@@ -350,7 +416,8 @@ reconcile_delta_sync_wg_p2p() {
         fi
     fi
 
-    local _rdp_port _rdp_inner_mtu _rdp_cur_mtu=""
+    local _rdp_port _rdp_inner_mtu _rdp_cur_mtu="" _rdp_p2p_ns=""
+    gcm_p2p_netns _rdp_p2p_ns
     if [[ "${_rdp_mode}" == "direct_wan" ]]; then
         _rdp_port="$(p2p_ensure_direct_port "${_rdp_state}")"
         _rdp_inner_mtu="$(wg_compute_direct_wan_mtu)"
@@ -359,14 +426,20 @@ reconcile_delta_sync_wg_p2p() {
         if [[ "${_rdp_mode}" == "ws_p2p_only" ]] ||
             ((${WS_P2P_ENABLED:-0} == 1)); then
             _rdp_inner_mtu="$(wg_compute_inner_mtu "${GCM_IF_WSP2P}" \
-                "${GCM_P2P_NS}")"
+                "${_rdp_p2p_ns}")"
         else
             _rdp_inner_mtu="$(wg_compute_inner_mtu "${GCM_IF_INET}")"
         fi
     fi
 
+    local _rdp_fwmark="0"
+    if [[ -z "${_rdp_p2p_ns}" ]] &&
+        [[ "${_rdp_mode}" == "ws_p2p_only" ||
+            "${WS_P2P_ENABLED:-0}" == "1" ]]; then
+        _rdp_fwmark="${GCM_ANDROID_MARK_WGP2P_UL}"
+    fi
     wg_apply_peers "${GCM_IF_P2P}" "${_rdp_cfg}/wg_p2p.key" \
-        "${_rdp_port}" "${_rdp_peers}"
+        "${_rdp_port}" "${_rdp_peers}" "${_rdp_fwmark}"
     wg_get_iface_mtu "${GCM_IF_P2P}" "" _rdp_cur_mtu
     if [[ -n "${_rdp_cur_mtu}" &&
         "${_rdp_cur_mtu}" != "${_rdp_inner_mtu}" ]]; then
@@ -389,22 +462,29 @@ setup_wg_p2p_overlay() {
     [[ -r "${cfg_dir}/wg_p2p.key" ]] &&
         is_valid_ipv4 "${P2P_ASSIGNED_IP}" || return 1
 
-    local rt_mode inner_mtu listen_port
+    local rt_mode inner_mtu listen_port p2p_ns=""
     rt_mode="$(gcm_runtime_mode)"
+    gcm_p2p_netns p2p_ns
     if [[ "${rt_mode}" == "direct_wan" ]]; then
         inner_mtu="$(wg_compute_direct_wan_mtu)"
         listen_port="$(p2p_ensure_direct_port "${state_dir}")"
         run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
         run_ip link add "${GCM_IF_P2P}" type wireguard
     elif [[ "${rt_mode}" == "ws_p2p_only" || "${WS_P2P_ENABLED}" == "1" ]]; then
-        inner_mtu="$(wg_compute_inner_mtu "${GCM_IF_WSP2P}" "${GCM_P2P_NS}")"
+        inner_mtu="$(wg_compute_inner_mtu "${GCM_IF_WSP2P}" "${p2p_ns}")"
         listen_port="$(_p2p_port_from_peers "${p2p_json}")"
-        # Create wg-p2p inside GCM_P2P_NS and move it to $$ (root netns) so its
-        # outer encrypted UDP socket stays anchored in GCM_P2P_NS.
-        run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
-        ns_ip "${GCM_P2P_NS}" link del "${GCM_IF_P2P}" 2>/dev/null || true
-        ns_ip "${GCM_P2P_NS}" link add "${GCM_IF_P2P}" type wireguard
-        ns_ip "${GCM_P2P_NS}" link set "${GCM_IF_P2P}" netns "$$"
+        if [[ -n "${p2p_ns}" ]]; then
+            # Create wg-p2p inside p2p_ns and move it to $$ (root netns) so
+            # its outer encrypted UDP socket stays anchored in p2p_ns.
+            run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
+            ns_ip "${p2p_ns}" link del "${GCM_IF_P2P}" 2>/dev/null || true
+            ns_ip "${p2p_ns}" link add "${GCM_IF_P2P}" type wireguard
+            ns_ip "${p2p_ns}" link set "${GCM_IF_P2P}" netns "$$"
+        else
+            if ! wg_link_exists "${GCM_IF_P2P}"; then
+                run_ip link add "${GCM_IF_P2P}" type wireguard
+            fi
+        fi
     else
         inner_mtu="$(wg_compute_inner_mtu "${GCM_IF_INET}")"
         listen_port="$(_p2p_port_from_peers "${p2p_json}")"
@@ -416,13 +496,16 @@ setup_wg_p2p_overlay() {
     run_ip -4 addr add "${P2P_ASSIGNED_IP}/32" dev "${GCM_IF_P2P}"
     run_ip link set "${GCM_IF_P2P}" mtu "${inner_mtu}" up
 
+    local wg_p2p_fwmark="0"
+    if [[ -z "${p2p_ns}" ]] &&
+        [[ "${rt_mode}" == "ws_p2p_only" || "${WS_P2P_ENABLED}" == "1" ]]; then
+        wg_p2p_fwmark="${GCM_ANDROID_MARK_WGP2P_UL}"
+    fi
     wg_apply_peers "${GCM_IF_P2P}" "${cfg_dir}/wg_p2p.key" \
-        "${listen_port}" "${p2p_json}"
+        "${listen_port}" "${p2p_json}" "${wg_p2p_fwmark}"
     local apps_run_dir=""
     gcm_apps_run_dir_path apps_run_dir
-    if compgen -G "${apps_run_dir}/*.json" >/dev/null &&
-        command -v sysctl >/dev/null 2>&1; then
-        sysctl -w "net.ipv4.conf.${GCM_IF_P2P}.forwarding=1" >/dev/null \
-            2>&1 || true
+    if compgen -G "${apps_run_dir}/*.json" >/dev/null; then
+        wg_sysctl_set "net.ipv4.conf.${GCM_IF_P2P}.forwarding" 1
     fi
 }

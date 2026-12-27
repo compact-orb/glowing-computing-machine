@@ -72,10 +72,28 @@ declare -ga GCM_EXCLUDES_V4=()
 declare -ga GCM_EXCLUDES_V6=()
 
 config_set_defaults() {
-    local _csd_k
+    local _csd_k _csd_v _csd_android=0
+    gcm_is_android && _csd_android=1
     for _csd_k in "${!_GCM_CONFIG_DEFAULTS[@]}"; do
         if [[ -z "${!_csd_k:-}" ]]; then
-            printf -v "${_csd_k}" '%s' "${_GCM_CONFIG_DEFAULTS[${_csd_k}]}"
+            case "${_csd_k}" in
+            MARK_INET)
+                if ((_csd_android == 1)); then
+                    _csd_v="${GCM_ANDROID_MARK_INET}"
+                else
+                    _csd_v="${GCM_FWMARK_INET_DEFAULT}"
+                fi
+                ;;
+            MARK_P2P)
+                if ((_csd_android == 1)); then
+                    _csd_v="${GCM_ANDROID_MARK_P2P}"
+                else
+                    _csd_v="${GCM_FWMARK_P2P_DEFAULT}"
+                fi
+                ;;
+            *) _csd_v="${_GCM_CONFIG_DEFAULTS[${_csd_k}]}" ;;
+            esac
+            printf -v "${_csd_k}" '%s' "${_csd_v}"
         fi
     done
 }
@@ -330,15 +348,40 @@ config_validate() {
     _parse_mark_u32 "${MARK_P2P}" m_p2p ||
         die "Invalid MARK_P2P '${MARK_P2P}'; must be a valid uint32."
 
-    # All GCM fwmarks share the domain/mask matched in nftables.
-    (((m_inet & GCM_FWMARK_MASK) == GCM_FWMARK_DOMAIN)) ||
-        die "MARK_INET '${MARK_INET}' must sit under ${GCM_FWMARK_SPEC}."
-    (((m_p2p & GCM_FWMARK_MASK) == GCM_FWMARK_DOMAIN)) ||
-        die "MARK_P2P '${MARK_P2P}' must sit under ${GCM_FWMARK_SPEC}."
-    if ((m_inet >= GCM_APP_FWMARK_MIN && m_inet <= GCM_APP_FWMARK_MAX)) ||
-        ((m_p2p >= GCM_APP_FWMARK_MIN && m_p2p <= GCM_APP_FWMARK_MAX)); then
-        die "MARK_INET and MARK_P2P cannot overlap app slots" \
-            "${GCM_APP_FWMARK_MIN}..${GCM_APP_FWMARK_MAX}."
+    local fw_domain fw_mask fw_spec
+    if gcm_is_android; then
+        fw_domain="${GCM_ANDROID_FWMARK_DOMAIN}"
+        fw_mask="${GCM_ANDROID_FWMARK_MASK}"
+        fw_spec="${GCM_ANDROID_FWMARK_SPEC}"
+    else
+        fw_domain="${GCM_FWMARK_DOMAIN}"
+        fw_mask="${GCM_FWMARK_MASK}"
+        fw_spec="${GCM_FWMARK_SPEC}"
+    fi
+
+    # All GCM fwmarks share the domain/mask matched in firewall rules.
+    (((m_inet & fw_mask) == fw_domain)) ||
+        die "MARK_INET '${MARK_INET}' must sit under ${fw_spec}."
+    (((m_p2p & fw_mask) == fw_domain)) ||
+        die "MARK_P2P '${MARK_P2P}' must sit under ${fw_spec}."
+    if gcm_is_android; then
+        (((m_inet & 0xffff) == 0 && (m_p2p & 0xffff) == 0)) ||
+            die "MARK_INET and MARK_P2P must keep low 16 bits (netId) zero" \
+                "on Android."
+        local ul_mark="${GCM_ANDROID_MARK_WGP2P_UL}"
+        local ul_mask="${GCM_ANDROID_FWMARK_WGP2P_UL_MASK}"
+        if (((m_inet & ul_mask) == ul_mark)) ||
+            (((m_p2p & ul_mask) == ul_mark)); then
+            die "MARK_INET and MARK_P2P cannot overlap Android P2P" \
+                "underlay mark ${GCM_ANDROID_WGP2P_UL_SPEC}."
+        fi
+    else
+        local app_min="${GCM_APP_FWMARK_MIN}" app_max="${GCM_APP_FWMARK_MAX}"
+        if ((m_inet >= app_min && m_inet <= app_max)) ||
+            ((m_p2p >= app_min && m_p2p <= app_max)); then
+            die "MARK_INET and MARK_P2P cannot overlap app slots" \
+                "${GCM_APP_FWMARK_MIN}..${GCM_APP_FWMARK_MAX}."
+        fi
     fi
     if ((m_inet == m_p2p)); then
         die "MARK_INET and MARK_P2P must be distinct."
@@ -553,7 +596,7 @@ config_load_p2p() {
     P2P_ASSIGNED_IP=""
     parse_env_allowlist "${config_dir}/p2p.env" "${_GCM_P2P_KEYS_RE}"
     if [[ -n "${CONTROL_URL}" ]] &&
-        [[ ! "${CONTROL_URL}" =~ ^https?://[^[:space:]\"]+$ ]]; then
+        [[ ! "${CONTROL_URL}" =~ ^https?://[^[:space:]\"\\]+$ ]]; then
         die "Invalid CONTROL_URL in ${config_dir}/p2p.env"
     fi
     if [[ -n "${P2P_DEVICE_ID}" ]] &&
@@ -568,7 +611,7 @@ sanitize_host_label() {
     if [[ -z "${_sh_raw}" && -r /proc/sys/kernel/hostname ]]; then
         IFS= read -r _sh_raw </proc/sys/kernel/hostname || true
     fi
-    _sh_raw="${_sh_raw:-linux}"
+    _sh_raw="${_sh_raw:-$(gcm_platform)}"
     _sh_raw="${_sh_raw%%.*}"
     _sh_raw="${_sh_raw,,}"
     _sh_raw="${_sh_raw//[^a-z0-9-]/-}"
@@ -624,11 +667,357 @@ tunnels_state_read() {
 }
 
 find_peers_json() {
-    local run_dir="${GCM_SYNC_RUN_DIR:-/run/gcm-sync}"
-    local state_dir="${GCM_SYNC_STATE_DIR:-/var/lib/gcm-sync}"
+    local run_dir="${GCM_SYNC_RUN_DIR:-$(gcm_default_sync_run_dir)}"
+    local state_dir="${GCM_SYNC_STATE_DIR:-$(gcm_default_sync_state_dir)}"
     if [[ -r "${run_dir}/peers.json" ]]; then
         printf '%s/peers.json\n' "${run_dir}"
     elif [[ -r "${state_dir}/peers.json" ]]; then
         printf '%s/peers.json\n' "${state_dir}"
     fi
+}
+
+_config_usage() {
+    cat <<'EOF'
+Usage: gcm config <command> [args]
+
+Commands:
+  show                       Print effective configuration and excludes
+  get <KEY>                  Print effective value of a config.env key
+  set <KEY> <VALUE> [<KEY> <VALUE>...]  Validate and update config.env key(s)
+  boot-lock <on|off>         Enable or disable Android boot kill-switch
+                             (Android only)
+  excludes list              List configured bypass CIDRs
+  excludes add <CIDR>        Validate and add a bypass CIDR
+  excludes del <CIDR>        Remove a bypass CIDR
+EOF
+}
+
+_config_format_env_val() {
+    local val="${1-}" outvar="${2:?missing outvar}"
+    if [[ -z "${val}" ]]; then
+        printf -v "${outvar}" '%s' ""
+    elif [[ "${val}" != *[[:space:]#\"\'\\]* ]]; then
+        printf -v "${outvar}" '%s' "${val}"
+    elif [[ "${val}" != *\"* ]]; then
+        printf -v "${outvar}" '"%s"' "${val}"
+    elif [[ "${val}" != *\'* ]]; then
+        printf -v "${outvar}" "'%s'" "${val}"
+    else
+        return 1
+    fi
+}
+
+_config_cmd_set() {
+    local cfg_dir="${1:?missing config dir}"
+    shift
+    (($# >= 2 && $# % 2 == 0)) ||
+        die "Usage: gcm config set <KEY> <VALUE> [<KEY> <VALUE>...]"
+
+    local -a order=()
+    local -A vals=() lines=() seen=()
+    local key="" val="" formatted=""
+    while (($# > 0)); do
+        key="$1"
+        val="${2-}"
+        shift 2
+        [[ "${key}" =~ ${_GCM_CONFIG_KEYS_RE} ]] ||
+            die "Disallowed config key '${key}'."
+        if [[ "${val}" == *$'\n'* || "${val}" == *$'\r'* ]]; then
+            die "Control characters are not allowed in value for '${key}'."
+        fi
+        formatted=""
+        _config_format_env_val "${val}" formatted ||
+            die "Value for '${key}' cannot contain both single and" \
+                "double quotes."
+        if [[ -z "${vals[${key}]+x}" ]]; then
+            order+=("${key}")
+        fi
+        vals["${key}"]="${val}"
+        lines["${key}"]="${key}=${formatted}"
+    done
+
+    local tmp_dir tmp_trap=""
+    gcm_mktemp_dir tmp_dir tmp_trap
+    local staged="${tmp_dir}/config.env"
+    local src="${cfg_dir}/config.env"
+    local line="" trimmed="" lkey=""
+    if [[ -f "${src}" ]]; then
+        [[ -r "${src}" ]] || die "Cannot read config file '${src}'."
+        while IFS= read -r line || [[ -n "${line}" ]]; do
+            line="${line%$'\r'}"
+            trim_ws "${line}" trimmed
+            if [[ -n "${trimmed}" && "${trimmed}" != \#* &&
+                "${trimmed}" == *=* ]]; then
+                lkey="${trimmed%%=*}"
+                trim_ws "${lkey}" lkey
+                if [[ -n "${lines[${lkey}]+x}" ]]; then
+                    if [[ -z "${seen[${lkey}]:-}" ]]; then
+                        printf '%s\n' "${lines[${lkey}]}" >>"${staged}"
+                        seen["${lkey}"]=1
+                    fi
+                    continue
+                fi
+            fi
+            printf '%s\n' "${line}" >>"${staged}"
+        done <"${src}"
+    fi
+    for key in "${order[@]}"; do
+        if [[ -z "${seen[${key}]:-}" ]]; then
+            printf '%s\n' "${lines[${key}]}" >>"${staged}"
+        fi
+    done
+
+    local rc=0
+    (
+        gcm_init_traps
+        local _k
+        for _k in "${!_GCM_CONFIG_DEFAULTS[@]}"; do
+            printf -v "${_k}" '%s' ""
+        done
+        config_set_defaults
+        parse_env_allowlist "${staged}" "${_GCM_CONFIG_KEYS_RE}"
+        for _k in "${order[@]}"; do
+            [[ "${!_k:-}" == "${vals[${_k}]}" ]] ||
+                die "Failed to round-trip '${_k}' in config.env."
+        done
+        config_validate
+    ) &
+    wait "$!" || rc=$?
+    if ((rc != 0)); then
+        gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
+        return "${rc}"
+    fi
+
+    if ((${GCM_DRY_RUN:-0} == 1)); then
+        local IFS=' '
+        log_info "Dry-run: would set ${order[*]} in ${src}"
+        gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
+        return 0
+    fi
+    write_file_atomic "${src}" "0640" <"${staged}"
+    gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
+}
+
+_config_cmd_excludes() {
+    local cfg_dir="${1:?missing config dir}"
+    local action="${2:-}"
+    shift 2 2>/dev/null || shift $#
+    local excl_f="${cfg_dir}/excludes.cidr"
+
+    case "${action}" in
+    list)
+        (($# == 0)) || die "Usage: gcm config excludes list"
+        config_load_excludes "${excl_f}"
+        local cidr
+        for cidr in "${GCM_EXCLUDES_V4[@]}" "${GCM_EXCLUDES_V6[@]}"; do
+            [[ -n "${cidr}" ]] && printf '%s\n' "${cidr}"
+        done
+        ;;
+    add)
+        (($# == 1)) || die "Usage: gcm config excludes add <CIDR>"
+        local cidr="$1"
+        if [[ "${cidr}" == *[$'\r\n\t #']* ]] ||
+            ! is_valid_cidr "${cidr}"; then
+            die "Invalid CIDR '${cidr}'."
+        fi
+        local tmp_dir tmp_trap=""
+        gcm_mktemp_dir tmp_dir tmp_trap
+        local staged="${tmp_dir}/excludes.cidr"
+        local found=0 line="" entry=""
+        if [[ -f "${excl_f}" ]]; then
+            [[ -r "${excl_f}" ]] || die "Cannot read excludes '${excl_f}'."
+            while IFS= read -r line || [[ -n "${line}" ]]; do
+                line="${line%$'\r'}"
+                entry="${line%%#*}"
+                trim_ws "${entry}" entry
+                [[ "${entry}" == "${cidr}" ]] && found=1
+                printf '%s\n' "${line}" >>"${staged}"
+            done <"${excl_f}"
+        fi
+        if ((found == 0)); then
+            printf '%s\n' "${cidr}" >>"${staged}"
+        fi
+        local rc=0
+        (
+            gcm_init_traps
+            config_load_excludes "${staged}"
+        ) &
+        wait "$!" || rc=$?
+        if ((rc != 0)); then
+            gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
+            return "${rc}"
+        fi
+        if ((found == 1)); then
+            gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
+            return 0
+        fi
+        if ((${GCM_DRY_RUN:-0} == 1)); then
+            log_info "Dry-run: would add ${cidr} to ${excl_f}"
+            gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
+            return 0
+        fi
+        write_file_atomic "${excl_f}" "0640" <"${staged}"
+        gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
+        ;;
+    del)
+        (($# == 1)) || die "Usage: gcm config excludes del <CIDR>"
+        local cidr="$1"
+        if [[ "${cidr}" == *[$'\r\n\t #']* ]] ||
+            ! is_valid_cidr "${cidr}"; then
+            die "Invalid CIDR '${cidr}'."
+        fi
+        [[ -f "${excl_f}" ]] || return 0
+        [[ -r "${excl_f}" ]] || die "Cannot read excludes '${excl_f}'."
+        local tmp_dir tmp_trap=""
+        gcm_mktemp_dir tmp_dir tmp_trap
+        local staged="${tmp_dir}/excludes.cidr"
+        : >"${staged}"
+        local removed=0 line="" entry=""
+        while IFS= read -r line || [[ -n "${line}" ]]; do
+            line="${line%$'\r'}"
+            entry="${line%%#*}"
+            trim_ws "${entry}" entry
+            if [[ "${entry}" == "${cidr}" ]]; then
+                removed=1
+                continue
+            fi
+            printf '%s\n' "${line}" >>"${staged}"
+        done <"${excl_f}"
+        if ((removed == 0)); then
+            gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
+            return 0
+        fi
+        local rc=0
+        (
+            gcm_init_traps
+            config_load_excludes "${staged}"
+        ) &
+        wait "$!" || rc=$?
+        if ((rc != 0)); then
+            gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
+            return "${rc}"
+        fi
+        if ((${GCM_DRY_RUN:-0} == 1)); then
+            log_info "Dry-run: would remove ${cidr} from ${excl_f}"
+            gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
+            return 0
+        fi
+        write_file_atomic "${excl_f}" "0640" <"${staged}"
+        gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
+        ;;
+    *)
+        die "Usage: gcm config excludes <list|add <CIDR>|del <CIDR>>"
+        ;;
+    esac
+}
+
+_config_cmd_boot_lock() {
+    local cfg_dir="${1:?missing config dir}"
+    local mode="${2:?missing boot-lock mode}"
+    case "${mode}" in
+    on)
+        if ((${GCM_DRY_RUN:-0} == 1)); then
+            log_info "Dry-run: would enable ${cfg_dir}/boot_killswitch"
+        else
+            write_file_atomic "${cfg_dir}/boot_killswitch" "0644" $'1\n'
+        fi
+        ;;
+    off)
+        if ((${GCM_DRY_RUN:-0} == 1)); then
+            log_info "Dry-run: would disable ${cfg_dir}/boot_killswitch"
+        else
+            force_remove "${cfg_dir}/boot_killswitch"
+        fi
+        ;;
+    *)
+        die "Usage: gcm config boot-lock <on|off>"
+        ;;
+    esac
+}
+
+config_cmd_android() {
+    case "${1:-}" in
+    -h | --help | help)
+        _config_usage
+        return 0
+        ;;
+    "")
+        _config_usage >&2
+        return 2
+        ;;
+    esac
+    ((${GCM_DRY_RUN:-0} == 1)) || require_root
+    local cfg_dir="${GCM_CONFIG_DIR:-$(gcm_default_config_dir)}"
+    local _cca_run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+    local subcmd="$1"
+    shift
+
+    case "${subcmd}" in
+    show)
+        (($# == 0)) || die "Usage: gcm config show"
+        config_load "${cfg_dir}"
+        local -a keys=()
+        mapfile -t keys < <(
+            printf '%s\n' "${!_GCM_CONFIG_DEFAULTS[@]}" | LC_ALL=C sort
+        )
+        local k
+        for k in "${keys[@]}"; do
+            printf '%s=%s\n' "${k}" "${!k:-}"
+        done
+        local -a all_ex=("${GCM_EXCLUDES_V4[@]}" "${GCM_EXCLUDES_V6[@]}")
+        local ex_csv=""
+        if ((${#all_ex[@]} > 0)); then
+            local IFS=','
+            ex_csv="${all_ex[*]}"
+        fi
+        if gcm_is_android; then
+            local bk=0 en=0 bk_raw=""
+            if [[ -r "${cfg_dir}/boot_killswitch" ]]; then
+                IFS= read -r bk_raw <"${cfg_dir}/boot_killswitch" || true
+                trim_ws "${bk_raw}" bk_raw
+                [[ "${bk_raw}" == "1" ]] && bk=1
+            fi
+            [[ -e "${cfg_dir}/enabled" ]] && en=1
+            printf '# boot_killswitch=%d\n' "${bk}"
+            printf '# enabled=%d\n' "${en}"
+        fi
+        printf '# excludes=%s\n' "${ex_csv}"
+        ;;
+    get)
+        (($# == 1)) || die "Usage: gcm config get <KEY>"
+        local key="$1"
+        [[ "${key}" =~ ${_GCM_CONFIG_KEYS_RE} ]] ||
+            die "Unknown config key '${key}'."
+        config_load "${cfg_dir}"
+        printf '%s\n' "${!key:-}"
+        ;;
+    set)
+        (($# >= 2 && $# % 2 == 0)) ||
+            die "Usage: gcm config set <KEY> <VALUE> [<KEY> <VALUE>...]"
+        with_flock "${_cca_run_dir}/config.lock" \
+            _config_cmd_set "${cfg_dir}" "$@"
+        ;;
+    boot-lock)
+        gcm_is_android ||
+            die "gcm config boot-lock is Android-only; on Linux" \
+                "manage gcm-boot-killswitch.service."
+        (($# == 1)) || die "Usage: gcm config boot-lock <on|off>"
+        with_flock "${_cca_run_dir}/config.lock" \
+            _config_cmd_boot_lock "${cfg_dir}" "$1"
+        ;;
+    excludes)
+        case "${1:-}" in
+        add | del)
+            with_flock "${_cca_run_dir}/config.lock" \
+                _config_cmd_excludes "${cfg_dir}" "$@"
+            ;;
+        *)
+            _config_cmd_excludes "${cfg_dir}" "$@"
+            ;;
+        esac
+        ;;
+    *)
+        die "Unknown config command '${subcmd}'; run 'gcm config --help'."
+        ;;
+    esac
 }

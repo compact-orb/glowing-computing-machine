@@ -7,3 +7,4 @@ __pycache__/
 control-server/gcm-control
 control-server/gcm-control-asan
 control-server/test_*
+dist/

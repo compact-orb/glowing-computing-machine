@@ -168,6 +168,48 @@ sqlite3 /var/lib/gcm-control/control.db ".backup '/var/backups/gcm-control.db'"
 - `/etc/gcm-control/bootstrap.secret`, `/etc/gcm-control/control.secret`, and `/etc/gcm-control/config.env` (`0600`): server secrets and optional env config (`DNS_DOMAIN`, `DNS_UPSTREAMS`, `P2P_PORT`, `SUBNET`).
 - `gcm-control` CLI flags: `--db`, `--dns-domain`, `--dns-upstream`, `-h`/`--help`, `--max-sse-clients`, `--max-sse-queue-bytes`, `--p2p-port`, `--ping-interval-sec`, `--rate-limit-burst`, `--rate-limit-rps`, `--remove`, `--socket`, `--sse-max-age-sec`, `--subnet`.
 
+## Rooted Android (11+) Module
+
+`gcm` ships as a systemless Magisk / KernelSU / APatch module (`dist/gcm-android-<version>.zip`) targeting Android 11+ (`SDK >= 30`), including LineageOS / GKI kernels (`CONFIG_NET_NS=y`) and Samsung OneUI stock kernels (`CONFIG_NET_NS=n` fwmark fallback).
+
+### Prerequisites & Limits
+
+- **Kernel WireGuard / AmneziaWG:** Userspace `wireguard-go` / `amneziawg-go` and `.ko` modules are **not** bundled. Your ROM kernel (or another loaded kernel module) must provide `wireguard` (and `amneziawg` if `WS_PROTOCOL=amneziawg`).
+- **`wg` / `awg` CLI:** Not bundled in the ZIP. Termux `wireguard-tools` (`pkg install wireguard-tools`) provides `wg` only; `WS_PROTOCOL=amneziawg` also requires `awg` from `amneziawg-tools` or another module before connecting. `gcm` automatically discovers `wg`/`awg` across `/system/bin`, `/vendor/bin`, `/data/adb/modules/*`, and Termux.
+- **Scope on Android:** Supports `ws-inet`, P2P mesh (`wg-p2p` via `ws-p2p`, `ws-inet`, or Direct-WAN), local `unbound` DNS (`127.0.53.1:53`, mirroring Linux DoT/Robert in Full-Tunnel and forwarding to DoT or the active physical network's DNS in P2P-Only/Direct-WAN), and `gcm p2p sync` via `ndc` + Binder `IDnsResolver` + `iptables`/`ip6tables`. `gcm app` port-forwarding namespaces, per-app split tunneling, and `gcm-control` server hosting are Linux-only.
+
+### Build & Package
+
+```bash
+make android-tools   # builds arm64-v8a & x86_64 tools + gcm-android-helper in Docker
+make android-zip     # outputs dist/gcm-android-<version>.zip
+```
+
+### Install & Usage (Termux + Manager Action)
+
+1. Flash `dist/gcm-android-<version>.zip` in Magisk, KernelSU, or APatch Manager and reboot. Persistent config and keys live in `/data/adb/gcm/etc` and `/data/adb/gcm/var` (preserved across upgrades and uninstalls).
+2. In Termux, run `gcm` directly (installed at `/data/data/com.termux/files/usr/bin/gcm`; strips Termux `LD_PRELOAD`/`LD_LIBRARY_PATH` and elevates via `su` automatically):
+
+```bash
+gcm login --username <user>
+gcm config show
+gcm config get WS_PROTOCOL
+gcm config set WS_LOCATION US WS_PROTOCOL wireguard
+gcm config excludes list
+gcm config excludes add 192.168.10.0/24
+gcm config excludes del 192.168.10.0/24
+gcm config boot-lock on   # optional: arm iptables kill-switch in post-fs-data.sh
+gcm config boot-lock off
+gcm connect
+gcm status
+gcm doctor
+```
+
+(Note `gcm config set` accepts one or more `<KEY> <VALUE>` pairs atomically and rejects inconsistent mode transitions.)
+
+3. For P2P mesh, place `bootstrap.secret` and `control.secret` (`0600`) in `/data/adb/gcm/etc/` and run `gcm p2p register --control-url https://p2p-ctl.example.com`.
+4. **Action button & recovery:** Tapping the module's Action button in Magisk / KernelSU / APatch runs `gcm disconnect` when the supervisor is running, or `gcm connect` when it is stopped, then prints `gcm status`. If `boot-lock` blocks connectivity while the supervisor is stopped (for instance before Termux storage unlocks on boot, or if `connect` cannot reach Windscribe), tapping Action attempts `gcm connect` rather than `gcm disconnect`; run `gcm disconnect` (or `su -c '/data/adb/modules/gcm/bin/bash /data/adb/modules/gcm/bin/gcm disconnect'` when `/system/bin/gcm` is absent on KernelSU/APatch without overlayfs) to unlock, or tap Action while the supervisor is running, and run `gcm config boot-lock off` to disable early-boot lock. Runtime logs live at `/data/adb/gcm/run/{boot,gcm,gcm-sync}.log`.
+
 ## Building & Testing
 
 ```bash

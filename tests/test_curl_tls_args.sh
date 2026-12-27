@@ -4,6 +4,9 @@ IFS=$'\n\t'
 
 # shellcheck source=./test_helpers.sh
 source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
+
+test_init_sandbox
+
 # shellcheck source=../lib/common.sh
 source "${REPO_ROOT}/lib/common.sh"
 
@@ -139,6 +142,33 @@ done
     if (curl_append_config_entry cfg_lines header $'bad\nline') \
         2>/dev/null; then
         printf 'FAIL [curl_append_config_entry]: allowed newline\n' >&2
+        exit 1
+    fi
+
+    # Explicit GCM_CURL_CA_FILE / WS_CURL_CA_FILE emits --cacert fail-closed
+    # even on Android when the path does not exist (no silent fallback).
+    export GCM_PLATFORM="android"
+    unset GCM_CURL_FORCE_IPV4 WS_CURL_FORCE_IPV4 GCM_CURL_INTERFACE \
+        WS_CURL_INTERFACE GCM_CURL_RESOLVE WS_CURL_RESOLVE
+    unset GCM_CURL_CA_FILE
+    export WS_CURL_CA_FILE="/nonexistent/ws-explicit.crt"
+    args=()
+    curl_common_args args "https://api.test/Session"
+    exp=$'--proto\n=https\n--tlsv1.3\n--cacert\n/nonexistent/ws-explicit.crt'
+    if [[ "${args[*]}" != "${exp}" ]]; then
+        printf 'FAIL [explicit WS_CURL_CA_FILE fail-closed]: args=(%s)\n' \
+            "${args[*]}" >&2
+        exit 1
+    fi
+
+    export GCM_CURL_CA_FILE="/nonexistent/gcm-explicit.crt"
+    args=()
+    curl_common_args args "https://api.test/Session"
+    exp=$'--proto\n=https\n--tlsv1.3\n--cacert'
+    exp+=$'\n/nonexistent/gcm-explicit.crt'
+    if [[ "${args[*]}" != "${exp}" ]]; then
+        printf 'FAIL [explicit GCM_CURL_CA_FILE fail-closed]: args=(%s)\n' \
+            "${args[*]}" >&2
         exit 1
     fi
 )

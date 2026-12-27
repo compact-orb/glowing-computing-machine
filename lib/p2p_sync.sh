@@ -190,6 +190,7 @@ _p2p_sync_apply_snapshot() {
                 p2p_seed_sync_dirs "${_as_clean}" "${_as_new_rev}"
             _p2p_write_sync_state "${_as_run_dir}" "${_as_new_rev}" \
                 "ok" 200 "${_as_req_id}"
+            p2p_notify_android_supervisor
             _as_delay_sec=2
             _as_prev_delay=2
             log_debug "Applied snapshot rev=${_as_new_rev}"
@@ -544,6 +545,14 @@ _p2p_sse_run_pipeline() {
     printf -v "${_sp_out_pid}" '%s' "${_sp_pid}"
 }
 
+_p2p_sync_stop_pipe() {
+    local pid="${1:-}"
+    [[ -n "${pid}" ]] || return 0
+    local -a desc=()
+    gcm_collect_descendants desc "${pid}"
+    gcm_terminate_pids "${pid}" "${desc[@]}"
+}
+
 p2p_sync_loop() {
     local LC_ALL=C
     local cfg_dir="${1:?missing config dir}"
@@ -551,9 +560,12 @@ p2p_sync_loop() {
         log_info "Dry-run: would run SSE sync loop for ${cfg_dir}"
         return 0
     fi
-    local def_state="${STATE_DIRECTORY:-/var/lib/gcm-sync}"
+    local def_state_d def_run_d
+    def_state_d="$(gcm_default_sync_state_dir)"
+    def_run_d="$(gcm_default_sync_run_dir)"
+    local def_state="${STATE_DIRECTORY:-${def_state_d}}"
     local state_dir="${GCM_SYNC_STATE_DIR:-${def_state}}"
-    local run_dir="${GCM_SYNC_RUN_DIR:-${RUNTIME_DIRECTORY:-/run/gcm-sync}}"
+    local run_dir="${GCM_SYNC_RUN_DIR:-${RUNTIME_DIRECTORY:-${def_run_d}}}"
 
     local control_secret="" bearer_tok="" own_pub="" events_url=""
     _p2p_sync_load_config "${cfg_dir}" control_secret bearer_tok own_pub \
@@ -607,7 +619,7 @@ p2p_sync_loop() {
         _p2p_sse_run_pipeline "${tmp_dir}" "${hdr_file}" "${max_sse_bytes}" \
             "${awk_bin}" "${awk_opts}" "${awk_chunked}" fifo pipe_pid \
             -- _p2p_sync_curl
-        gcm_push_trap "gcm_terminate_pids ${pipe_pid}" pipe_trap
+        gcm_push_trap "_p2p_sync_stop_pipe ${pipe_pid}" pipe_trap
 
         local sse_fd err_body=""
         exec {sse_fd}<"${fifo}"
@@ -616,7 +628,7 @@ p2p_sync_loop() {
             "${run_dir}" "${max_sse_bytes}" "${tmp_dir}" \
             last_rev delay_sec err_body
         exec {sse_fd}<&-
-        gcm_terminate_pids "${pipe_pid}"
+        _p2p_sync_stop_pipe "${pipe_pid}"
         gcm_disarm_trap "${pipe_trap}"
 
         local disc_rc=0
