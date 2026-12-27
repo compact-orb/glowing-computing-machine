@@ -4,6 +4,34 @@
 [[ -n "${_GCM_RECONCILE_LOCK_TEST_HELPERS_LOADED:-}" ]] && return 0
 readonly _GCM_RECONCILE_LOCK_TEST_HELPERS_LOADED=1
 
+# Shared wait and FIFO barrier helpers for lock contention test suites.
+_wait_for_nonempty() {
+    local target="$1"
+    local err_msg="$2"
+    local _i=0
+    for ((_i = 0; _i < 200; _i++)); do
+        [[ -s "${target}" ]] && return 0
+        sleep 0.05
+    done
+    die "${err_msg}"
+}
+
+_wait_for_unlock() {
+    local lock_f="$1"
+    local err_msg="$2"
+    local _i=0
+    for ((_i = 0; _i < 100; _i++)); do
+        flock --nonblock "${lock_f}" true && return 0
+        sleep 0.05
+    done
+    die "${err_msg}"
+}
+
+_wait_for_fifo_release() {
+    local fifo="$1"
+    read -r -t 30 <>"${fifo}" || true
+}
+
 # Helper to write minimal active app state JSON for delta reconcile tests.
 _write_active_app_json() {
     local run_d="$1" app_n="$2" slot="$3" ports="$4"
@@ -172,7 +200,7 @@ _run_mocked_p2p_delta_body() {
             printf 'myip:%s\n' "${GCM_FORCE_REFRESH}" >>"${log_f}"
         fi
         if [[ -n "${release_fifo}" ]]; then
-            read -r -t 30 <>"${release_fifo}" || true
+            _wait_for_fifo_release "${release_fifo}"
         else
             sleep "${io_sleep}" &
             wait "$!"
