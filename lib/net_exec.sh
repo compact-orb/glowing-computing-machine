@@ -165,29 +165,29 @@ wg_exec() {
     local tool="${1:?missing wg tool}"
     shift
     local bin="${tool}"
-    if gcm_is_android; then
+    if gcm_is_android || ((EUID == 0)); then
         if declare -F "${tool}" >/dev/null 2>&1; then
             bin="${tool}"
         else
             bin=""
             if ! gcm_resolve_wg_bin "${tool}" bin || [[ -z "${bin}" ]]; then
-                printf 'wg_exec: no trusted %s binary found\n' "${tool}" >&2
+                if gcm_is_android; then
+                    printf 'wg_exec: no trusted %s binary found\n' \
+                        "${tool}" >&2
+                else
+                    local resolved=""
+                    resolved="$(command -v "${tool}" 2>/dev/null || true)"
+                    if [[ -z "${resolved}" ]]; then
+                        printf 'wg_exec: %s not found in PATH\n' \
+                            "${tool}" >&2
+                    else
+                        printf 'wg_exec: untrusted %s binary: %s\n' \
+                            "${tool}" "${resolved}" >&2
+                    fi
+                fi
                 return 127
             fi
         fi
-    elif ((EUID == 0)) && ! declare -F "${tool}" >/dev/null 2>&1; then
-        local resolved=""
-        resolved="$(command -v "${tool}" 2>/dev/null || true)"
-        if [[ -z "${resolved}" ]]; then
-            printf 'wg_exec: %s not found in PATH\n' "${tool}" >&2
-            return 127
-        fi
-        if ! gcm_is_trusted_wg_bin "${resolved}"; then
-            printf 'wg_exec: untrusted %s binary: %s\n' \
-                "${tool}" "${resolved}" >&2
-            return 127
-        fi
-        bin="${resolved}"
     fi
     if [[ -n "${netns_path}" ]]; then
         nsenter --net="${netns_path}" -- "${bin}" "$@"
