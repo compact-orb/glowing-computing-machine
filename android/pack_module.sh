@@ -216,12 +216,31 @@ if [[ -n "${forbidden}" ]]; then
     exit 1
 fi
 
+_derive_epoch() {
+    local ep="${SOURCE_DATE_EPOCH:-}"
+    if [[ -z "${ep}" ]] && command -v git >/dev/null 2>&1 &&
+        git -C "${REPO_ROOT}" rev-parse --git-dir >/dev/null 2>&1; then
+        ep="$(
+            git -C "${REPO_ROOT}" log -1 --format=%ct 2>/dev/null || true
+        )"
+    fi
+    ep="${ep:-1700000000}"
+    if [[ ! "${ep}" =~ ^[0-9]+$ ]]; then
+        printf 'ERROR: invalid SOURCE_DATE_EPOCH "%s"\n' "${ep}" >&2
+        exit 1
+    fi
+    printf '%s\n' "${ep}"
+}
+
 out_abs="$(realpath -m "${OUTPUT}")"
 mkdir -p "${out_abs%/*}"
 tmp_zip="${WORK_DIR}/gcm-android.zip"
+epoch="$(_derive_epoch)"
+find "${MOD_DIR}" -exec touch -h -d "@${epoch}" {} +
 (
     cd "${MOD_DIR}"
-    zip -9 -q -r -y "${tmp_zip}" .
+    find . -mindepth 1 | sed 's|^\./||' | LC_ALL=C sort |
+        TZ=UTC zip -9 -q -X -y -@ "${tmp_zip}"
 )
 mv -f "${tmp_zip}" "${out_abs}"
 printf 'Packaged %s (version=%s, versionCode=%s)\n' \

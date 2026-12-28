@@ -456,6 +456,7 @@ PY
 printf 'Checking systemd alphabetical sections and single newlines...\n'
 python3 - "${REPO_ROOT}" <<'PY'
 import pathlib
+import re
 import sys
 
 root = pathlib.Path(sys.argv[1])
@@ -476,10 +477,13 @@ check_files = sorted(
         root / "lib" / "EGM.md",
         root / "android" / "Makefile",
         root / "android" / "Dockerfile.ndk",
+        root / "android" / "deps.manifest",
         root / "android" / "src" / "gcm_android_helper.c",
         root / "android" / "module" / "module.prop",
         root / "android" / "module" / "sepolicy.rule",
     ]
+    + list((root / "android" / "tests").glob("*.c"))
+    + list((root / "android" / "tests").glob("*.h"))
     + list((root / "control-server").glob("Makefile"))
     + list((root / "control-server" / "src").glob("*.hpp"))
     + list((root / "control-server" / "src").glob("*.cpp"))
@@ -536,6 +540,7 @@ for p in check_files:
     check_len = (
         p.parent
         in {
+            root / "android" / "tests",
             root / "control-server" / "src",
             root / "control-server" / "tests",
             root / "examples",
@@ -621,6 +626,93 @@ for p in check_files:
                 errors.append(
                     f"{p}: Requisite={target} requires After={target} in [Unit]"
                 )
+
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+MANIFEST_REQ_KEYS = {
+    "NDK_VER",
+    "NDK_SHA256",
+    "ANDROID_API",
+    "CA_BUNDLE_FILE",
+    "CA_BUNDLE_URL",
+    "CA_BUNDLE_SHA256",
+}
+manifest_path = root / "android" / "deps.manifest"
+if manifest_path.is_file():
+    seen_meta = set()
+    seen_pkgs = set()
+    for idx, line in enumerate(manifest_path.read_text().splitlines(), 1):
+        if "\t" in line:
+            errors.append(f"{manifest_path}:{idx}: tab character found")
+        st = line.strip()
+        if not st or st.startswith("#"):
+            continue
+        if st.startswith("PKG "):
+            parts = st.split()
+            if len(parts) != 5:
+                errors.append(
+                    f"{manifest_path}:{idx}: PKG entry must have 5 fields"
+                )
+                continue
+            _, pkg_key, archive, url, sha = parts
+            if pkg_key in seen_pkgs:
+                errors.append(
+                    f"{manifest_path}:{idx}: duplicate PKG key '{pkg_key}'"
+                )
+            seen_pkgs.add(pkg_key)
+            if not SHA256_RE.match(sha):
+                errors.append(
+                    f"{manifest_path}:{idx}: invalid SHA-256 for '{pkg_key}'"
+                )
+            if not url.startswith("https://"):
+                errors.append(
+                    f"{manifest_path}:{idx}: non-HTTPS URL for '{pkg_key}'"
+                )
+        elif "=" in st:
+            k, v = st.split("=", 1)
+            if k in seen_meta:
+                errors.append(
+                    f"{manifest_path}:{idx}: duplicate metadata key '{k}'"
+                )
+            seen_meta.add(k)
+            if not v:
+                errors.append(
+                    f"{manifest_path}:{idx}: empty value for '{k}'"
+                )
+            if k in {"NDK_SHA256", "CA_BUNDLE_SHA256"} and not SHA256_RE.match(
+                v
+            ):
+                errors.append(
+                    f"{manifest_path}:{idx}: invalid SHA-256 for '{k}'"
+                )
+        else:
+            errors.append(f"{manifest_path}:{idx}: unrecognized manifest line")
+    missing_meta = sorted(MANIFEST_REQ_KEYS - seen_meta)
+    if missing_meta:
+        errors.append(
+            f"{manifest_path}: missing required keys: {', '.join(missing_meta)}"
+        )
+    if not seen_pkgs:
+        errors.append(f"{manifest_path}: no PKG entries found")
+
+HARDCODED_ANDROID_RE = re.compile(
+    r"gcm-android-ndk:r[0-9]|android-ndk-r[0-9]|"
+    r"[A-Za-z0-9._-]+\.tar\.(?:gz|xz|bz2)\b"
+)
+for rel_p in (
+    root / "android" / "Dockerfile.ndk",
+    root / "android" / "build_tools.sh",
+    root / "android" / "Makefile",
+):
+    if not rel_p.is_file():
+        continue
+    for idx, line in enumerate(rel_p.read_text().splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        if HARDCODED_ANDROID_RE.search(line):
+            errors.append(
+                f"{rel_p}:{idx}: hardcoded NDK tag or tarball literal; "
+                "read from android/deps.manifest"
+            )
 
 if errors:
     for err in errors:
