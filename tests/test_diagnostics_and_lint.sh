@@ -409,6 +409,59 @@ SH
         "${lint_repo}/tests/test_bash_c_ok.sh" \
         "${lint_repo}/tests/test_bash_c_bad.sh"
 
+    # 5e6) Regression coverage for all 12 first-pass lint checks & edge cases.
+    # Valid edge cases: long-line exemption, -- flag stopper, quoted flags,
+    # heredoc containing unsorted flags, uppercase 0X in comments.
+    cat >"${lint_repo}/lib/edge_ok.sh" <<'SH'
+# shellcheck shell=bash
+# Uppercase 0X51800 and 0X0AFFFF00 in comments are ignored.
+long_ok="123456789012345678901234567890123456789012345678901234567890" # gcm-lint: long-line
+curl --alpha --beta -- --zeta --gamma
+printf '%s\n' "--zeta --alpha" '--zeta --alpha'
+cat <<'EOF'
+curl --zeta --alpha
+EOF
+SH
+    out_edge="$(PATH="${mini_bin}" "${lint_repo}/tests/lint.sh" 2>&1)"
+    if [[ "${out_edge}" != *"lint.sh finished cleanly."* ]]; then
+        printf 'FAIL [lint valid edge cases]: %s\n' "${out_edge}" >&2
+        exit 1
+    fi
+    rm -f "${lint_repo}/lib/edge_ok.sh"
+
+    # Trailing newline (missing and extra) in shell files.
+    printf '# shellcheck shell=bash\nx=1' >"${lint_repo}/lib/bad_lit.sh"
+    rc=0
+    out_nl="$(PATH="${mini_bin}" "${lint_repo}/tests/lint.sh" 2>&1)" || rc=$?
+    _assert_eq "1" "${rc}" "lint rejects missing trailing newline in lib/*.sh"
+    _assert_contains "${out_nl}" "must end with a single trailing newline" \
+        "lint reports missing trailing newline in lib/*.sh"
+
+    printf '# shellcheck shell=bash\nx=1\n\n' >"${lint_repo}/lib/bad_lit.sh"
+    rc=0
+    out_nl="$(PATH="${mini_bin}" "${lint_repo}/tests/lint.sh" 2>&1)" || rc=$?
+    _assert_eq "1" "${rc}" "lint rejects extra trailing newline in lib/*.sh"
+    _assert_contains "${out_nl}" "must end with a single trailing newline" \
+        "lint reports extra trailing newline in lib/*.sh"
+    rm -f "${lint_repo}/lib/bad_lit.sh"
+
+    # Tab character, /run/gcm/*.lock fallback, uppercase 0X fwmark/DNS,
+    # unsorted GNU long flags (including path-prefixed command), and
+    # unquoted variable-stored bash -c script.
+    _assert_lint_rejects lib/bad_lit.sh $'\tx=1' "tab character found"
+    _assert_lint_rejects lib/bad_lit.sh 'lk="/run/gcm/state.lock"' \
+        "hardcoded /run/gcm/*.lock fallback"
+    _assert_lint_rejects lib/bad_lit.sh 'mark="0X51801"' \
+        "hardcoded fwmark literal"
+    _assert_lint_rejects lib/bad_lit.sh '((x == 0X0AFFFF00))' \
+        "hardcoded Robert DNS literal"
+    _assert_lint_rejects lib/bad_lit.sh '/usr/bin/curl --zeta --alpha' \
+        "unsorted GNU flags for 'curl'"
+    _assert_lint_rejects tests/test_bash_c_var.sh \
+        'script="echo hi"'$'\n''bash -c $script' \
+        "variable-stored bash -c script"
+    rm -f "${lint_repo}/lib/bad_lit.sh" "${lint_repo}/tests/test_bash_c_var.sh"
+
     # 5f) Makefile SHELL_TESTS auto-discovery covers executable tests/*.sh.
     _check_shell_test_discovery() {
         local check_root="$1"

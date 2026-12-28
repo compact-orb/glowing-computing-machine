@@ -139,7 +139,10 @@ _reexec_in_docker() {
     ((HELPER_ONLY == 1)) && extra_args+=(--helper-only)
     if ((NO_BUILD_IMAGE == 0)) ||
         ! "${docker_bin}" image inspect "${IMAGE_NAME}" >/dev/null 2>&1; then
-        "${docker_bin}" build -t "${IMAGE_NAME}" \
+        "${docker_bin}" build \
+            --build-arg "NDK_VER=${NDK_VER}" \
+            --build-arg "NDK_SHA256=${NDK_SHA256}" \
+            -t "${IMAGE_NAME}" \
             -f "${SCRIPT_DIR}/Dockerfile.ndk" "${SCRIPT_DIR}"
     fi
     exec "${docker_bin}" run --rm \
