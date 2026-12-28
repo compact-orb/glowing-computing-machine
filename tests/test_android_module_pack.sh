@@ -540,16 +540,32 @@ if "${helper_bin}" termux-uninstall "/usr/local" 2>/dev/null; then
     die "gcm-android-helper termux-uninstall accepted root-owned /usr/local"
 fi
 
-# Missing gcm-android-helper fails closed in gcm-termux-install.
+# Missing or non-executable gcm-android-helper fails closed with stderr.
 no_helper_mod="${tmp_dir}/no_helper_mod"
 create_directory "${no_helper_mod}/bin"
 cp -f "${rt_mod}/bin/gcm-termux" "${no_helper_mod}/bin/gcm-termux"
 cp -f "${rt_mod}/bin/gcm-termux-install" \
     "${no_helper_mod}/bin/gcm-termux-install"
-if GCM_TERMUX_USR="${rt_tmx}" sh "${no_helper_mod}/bin/gcm-termux-install" \
-    "${no_helper_mod}/bin/gcm-termux" 2>/dev/null; then
-    die "gcm-termux-install succeeded when gcm-android-helper is missing"
-fi
+no_helper_err="${tmp_dir}/no_helper.err"
+rc=0
+GCM_TERMUX_USR="${rt_tmx}" sh "${no_helper_mod}/bin/gcm-termux-install" \
+    "${no_helper_mod}/bin/gcm-termux" >/dev/null 2>"${no_helper_err}" || rc=$?
+_assert_eq "1" "${rc}" \
+    "gcm-termux-install exits 1 when gcm-android-helper is missing"
+_assert_contains "$(<"${no_helper_err}")" \
+    "${no_helper_mod}/bin/gcm-android-helper" \
+    "gcm-termux-install reports missing gcm-android-helper path on stderr"
+
+printf '#!/bin/sh\nexit 0\n' >"${no_helper_mod}/bin/gcm-android-helper"
+chmod 0644 "${no_helper_mod}/bin/gcm-android-helper"
+rc=0
+GCM_TERMUX_USR="${rt_tmx}" sh "${no_helper_mod}/bin/gcm-termux-install" \
+    "${no_helper_mod}/bin/gcm-termux" >/dev/null 2>"${no_helper_err}" || rc=$?
+_assert_eq "1" "${rc}" \
+    "gcm-termux-install exits 1 when gcm-android-helper is non-executable"
+_assert_contains "$(<"${no_helper_err}")" \
+    "${no_helper_mod}/bin/gcm-android-helper" \
+    "gcm-termux-install reports non-executable helper path on stderr"
 
 # gcm-termux-install fails cleanly if TERMUX_BIN/gcm is an existing directory.
 dir_tmx="${tmp_dir}/dir_tmx"

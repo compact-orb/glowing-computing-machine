@@ -131,8 +131,6 @@ _parse_args() {
     done
 }
 
-_load_manifest "${MANIFEST_FILE}"
-
 _reexec_in_docker() {
     local docker_bin="${DOCKER:-docker}"
     local -a extra_args=()
@@ -869,6 +867,7 @@ _verify_abi() {
 
 main() {
     _parse_args "$@"
+    _load_manifest "${MANIFEST_FILE}"
     local -a abi_list=()
     IFS=' ' read -r -a abi_list <<<"${ANDROID_ABIS}"
     if ((VERIFY_ONLY == 1)); then
@@ -924,4 +923,6 @@ main() {
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     main "$@"
+else
+    _load_manifest "${MANIFEST_FILE}"
 fi

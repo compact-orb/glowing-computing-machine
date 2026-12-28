@@ -171,6 +171,20 @@ wg_exec() {
         else
             bin=""
             if ! gcm_resolve_wg_bin "${tool}" bin || [[ -z "${bin}" ]]; then
+                if gcm_is_android; then
+                    printf 'wg_exec: no trusted %s binary found\n' \
+                        "${tool}" >&2
+                else
+                    local resolved=""
+                    resolved="$(command -v "${tool}" 2>/dev/null || true)"
+                    if [[ -z "${resolved}" ]]; then
+                        printf 'wg_exec: %s not found in PATH\n' \
+                            "${tool}" >&2
+                    else
+                        printf 'wg_exec: untrusted %s binary: %s\n' \
+                            "${tool}" "${resolved}" >&2
+                    fi
+                fi
                 return 127
             fi
         fi

@@ -31,10 +31,49 @@ _assert_contains "${docker_calls}" "image inspect gcm-android-ndk:" \
 _assert_contains "${docker_calls}" "--in-container --helper-only" \
     "build_tools re-execs in Docker with --in-container"
 
-# --help documents --in-container.
+# --help documents --in-container and succeeds with missing/invalid manifest.
 help_out="$("${REPO_ROOT}/android/build_tools.sh" --help)"
 _assert_contains "${help_out}" "--in-container" \
     "build_tools --help documents --in-container"
+
+missing_manifest="${tmp_dir}/no_such_deps.manifest"
+help_missing="$(
+    GCM_ANDROID_MANIFEST="${missing_manifest}" \
+        "${REPO_ROOT}/android/build_tools.sh" --help
+)"
+_assert_contains "${help_missing}" "--in-container" \
+    "build_tools --help succeeds when GCM_ANDROID_MANIFEST is missing"
+help_short="$(
+    GCM_ANDROID_MANIFEST="${missing_manifest}" \
+        "${REPO_ROOT}/android/build_tools.sh" -h
+)"
+_assert_contains "${help_short}" "--in-container" \
+    "build_tools -h succeeds when GCM_ANDROID_MANIFEST is missing"
+
+bad_manifest="${tmp_dir}/bad_deps.manifest"
+printf 'PKG broken_line\n' >"${bad_manifest}"
+help_bad="$(
+    GCM_ANDROID_MANIFEST="${bad_manifest}" \
+        "${REPO_ROOT}/android/build_tools.sh" --help
+)"
+_assert_contains "${help_bad}" "--in-container" \
+    "build_tools --help succeeds when GCM_ANDROID_MANIFEST is invalid"
+help_bad_short="$(
+    GCM_ANDROID_MANIFEST="${bad_manifest}" \
+        "${REPO_ROOT}/android/build_tools.sh" -h
+)"
+_assert_contains "${help_bad_short}" "--in-container" \
+    "build_tools -h succeeds when GCM_ANDROID_MANIFEST is invalid"
+
+bad_manifest_err="${tmp_dir}/bad_manifest.err"
+rc=0
+GCM_ANDROID_MANIFEST="${missing_manifest}" \
+    "${REPO_ROOT}/android/build_tools.sh" --verify-only \
+    >/dev/null 2>"${bad_manifest_err}" || rc=$?
+_assert_eq "1" "${rc}" \
+    "build_tools --verify-only fails when GCM_ANDROID_MANIFEST is missing"
+_assert_contains "$(<"${bad_manifest_err}")" "missing manifest" \
+    "build_tools --verify-only reports missing manifest error"
 
 # Direct --in-container fails cleanly when ANDROID_NDK_HOME is absent.
 missing_ndk_err="${tmp_dir}/missing_ndk.err"

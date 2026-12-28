@@ -243,9 +243,15 @@ EOF
         if gcm_find_wg_bin wg >/dev/null 2>&1; then
             die "gcm_find_wg_bin accepted Termux wg binary"
         fi
+        wg_out="${tmp_dir}/wg_tmx.out"
+        wg_err="${tmp_dir}/wg_tmx.err"
         rc=0
-        wg_exec wg show ws-inet >/dev/null 2>&1 || rc=$?
+        wg_exec wg show ws-inet >"${wg_out}" 2>"${wg_err}" || rc=$?
         _assert_eq "127" "${rc}" "wg_exec rejects Termux-only wg with 127"
+        _assert_eq "" "$(<"${wg_out}")" \
+            "wg_exec keeps stdout empty when rejecting Termux wg"
+        _assert_contains "$(<"${wg_err}")" "no trusted wg binary" \
+            "wg_exec writes stderr diagnostic for Termux-only wg"
         [[ ! -e "${tmx_canary}" ]] ||
             die "wg_exec executed untrusted Termux wg canary"
 
@@ -295,6 +301,40 @@ EOF
             2>/dev/null; then
             die "gcm_is_trusted_wg_bin accepted binary under /tmp"
         fi
+        # Root non-Android wg_exec reports distinct stderr reasons for missing
+        # PATH lookup vs untrusted binary while keeping stdout clean.
+        wg_root_script="${tmp_dir}/check_root_wg_exec.sh"
+        cat >"${wg_root_script}" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+source "${REPO_ROOT}/lib/net_exec.sh"
+export GCM_PLATFORM=linux
+PATH="\${1}"
+wg_exec wg show ws-inet
+EOF
+        chmod 0755 "${wg_root_script}"
+        create_directory "${tmp_dir}/empty_path"
+        root_out="${tmp_dir}/wg_root.out"
+        root_err="${tmp_dir}/wg_root.err"
+        rc=0
+        _run_as_root bash "${wg_root_script}" "${tmp_dir}/empty_path" \
+            >"${root_out}" 2>"${root_err}" || rc=$?
+        _assert_eq "127" "${rc}" \
+            "root wg_exec returns 127 when wg is missing from PATH"
+        _assert_eq "" "$(<"${root_out}")" \
+            "root wg_exec keeps stdout empty when wg is missing"
+        _assert_contains "$(<"${root_err}")" "wg not found in PATH" \
+            "root wg_exec reports missing wg in PATH on stderr"
+        rc=0
+        _run_as_root bash "${wg_root_script}" "${stub_bin}:/usr/bin:/bin" \
+            >"${root_out}" 2>"${root_err}" || rc=$?
+        _assert_eq "127" "${rc}" \
+            "root wg_exec returns 127 when wg binary is untrusted"
+        _assert_eq "" "$(<"${root_out}")" \
+            "root wg_exec keeps stdout empty when wg is untrusted"
+        _assert_contains "$(<"${root_err}")" \
+            "untrusted wg binary: ${stub_bin}/wg" \
+            "root wg_exec reports untrusted wg path on stderr"
         # Real root accepts /usr/bin/true; userns sees host root as 65534
         # (non-root) and must reject it.
         if [[ -x /usr/bin/true && ! -L /usr/bin/true ]]; then

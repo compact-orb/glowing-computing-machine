@@ -316,10 +316,21 @@ set -euo pipefail
 if [[ -f "\${MOCK_STATE_DIR}/log_ipt_save" ]]; then
     printf '${sbin} %s\n' "\$*" >>"\${MOCK_STATE_DIR}/ipt_save.log"
 fi
+if [[ -f "\${MOCK_STATE_DIR}/ipt_save_fail_all" ]]; then
+    if [[ -f "\${MOCK_STATE_DIR}/ipt_save_fail_output" ]]; then
+        cat "\${MOCK_STATE_DIR}/ipt_save_fail_output"
+    fi
+    rc="\$(<"\${MOCK_STATE_DIR}/ipt_save_fail_all")"
+    exit "\${rc:-1}"
+fi
 src="\${MOCK_STATE_DIR}/ipt_save_${fam}"
 [[ -f "\${src}" ]] || exit 0
 if [[ "\${1:-}" == "-t" && -n "\${2:-}" ]]; then
-    if [[ -f "\${MOCK_STATE_DIR}/ipt_save_t_fail" ]]; then
+    if [[ -f "\${MOCK_STATE_DIR}/ipt_save_partial_\${2}" ]]; then
+        cat "\${MOCK_STATE_DIR}/ipt_save_partial_\${2}"
+    fi
+    if [[ -f "\${MOCK_STATE_DIR}/ipt_save_t_fail" ]] ||
+        [[ -f "\${MOCK_STATE_DIR}/ipt_save_fail_tbl_\${2}" ]]; then
         exit 1
     fi
     if [[ -f "\${MOCK_STATE_DIR}/ipt_save_ignore_t" ]]; then
@@ -332,6 +343,9 @@ if [[ "\${1:-}" == "-t" && -n "\${2:-}" ]]; then
         \$0 == "COMMIT" && on { on = 0 }
     ' "\${src}"
     exit 0
+fi
+if [[ -f "\${MOCK_STATE_DIR}/ipt_save_unfiltered_fail" ]]; then
+    exit 1
 fi
 cat "\${src}"
 EOF
