@@ -506,8 +506,8 @@ _adns_prepare_context() {
             dns_upstream_ips _apc_dv4 _apc_dv6 "${_apc_peers_f}" "${_apc_ups}"
         fi
         if [[ "${_apc_mode}" != "dot" ]] ||
-            ((${#_apc_dv4[@]} == 0 &&
-                (_apc_ev6 == 0 || ${#_apc_dv6[@]} == 0))); then
+            ((${#_apc_dv4[@]} == 0 && _apc_ev6 == 0)) ||
+            ((${#_apc_dv4[@]} == 0 && ${#_apc_dv6[@]} == 0)); then
             _adns_discover_phys_dns "${_apc_nid}" "${_apc_ev6}" _apc_pdns
             local _apc_ip=""
             for _apc_ip in "${_apc_pdns[@]}"; do
@@ -646,8 +646,8 @@ android_dns_apply() {
     if ((is_live == 1)); then
         render_fp="$(_adns_compute_render_fp "${target_if}" "${vpn_mode}" \
             "${has_v6}" "${cur_nid}" "${domain}" "${conf_body}")" || return 1
-        if ((was_running == 1 && changed == 0 && need_restart == 0 &&
-            ${GCM_FORCE_REFRESH:-0} == 0)) &&
+        if ((was_running == 1 && changed == 0 && need_restart == 0)) &&
+            ((${GCM_FORCE_REFRESH:-0} == 0)) &&
             [[ -n "${stored_out_fp}" &&
                 "${stored_out_fp}" == "${render_fp}" ]]; then
             gcm_fp_write "dns_apply" "${input_fp}:${render_fp}" || return 1

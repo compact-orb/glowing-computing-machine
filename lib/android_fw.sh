@@ -808,6 +808,7 @@ android_fw_temp_allow_boot_dns() {
     gcm_fp_clear dns_guard
     local ipt="" has_dg=0 has_out=0 batch="" out_rules=""
     local k_dg="filter:gcm_dns_guard" k_out="filter:gcm_output"
+    local k_t853="tcp:853" k_t53="tcp:53" k_u53="udp:53"
     local need_t853=0 need_t53=0 need_u53=0
     local -A has_ch=() boot_dns=()
     for ipt in iptables ip6tables; do
@@ -820,9 +821,9 @@ android_fw_temp_allow_boot_dns() {
             [[ -n "${has_ch[${k_dg}]:-}" ]] && has_dg=1
             [[ -n "${has_ch[${k_out}]:-}" ]] && has_out=1
             if ((has_out == 1)); then
-                [[ -z "${boot_dns[tcp:853]:-}" ]] && need_t853=1
-                [[ -z "${boot_dns[tcp:53]:-}" ]] && need_t53=1
-                [[ -z "${boot_dns[udp:53]:-}" ]] && need_u53=1
+                [[ -z "${boot_dns[${k_t853}]:-}" ]] && need_t853=1
+                [[ -z "${boot_dns[${k_t53}]:-}" ]] && need_t53=1
+                [[ -z "${boot_dns[${k_u53}]:-}" ]] && need_u53=1
             fi
         else
             if _afw_ipt "${ipt}" -t filter -L gcm_dns_guard -n \
