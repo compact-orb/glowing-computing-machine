@@ -786,6 +786,8 @@ if [[ "${show_linux}" == *"# boot_killswitch="* ||
 fi
 
 (
+    # shellcheck source=../lib/config_cli.sh
+    source "${REPO_ROOT}/lib/config_cli.sh"
     export GCM_PLATFORM="linux"
     export GCM_CONFIG_DIR="${cfg_linux}"
     export GCM_RUN_DIR="${run_linux}"
@@ -793,8 +795,8 @@ fi
     require_root() { return 0; }
 
     # excludes add is idempotent without duplicating existing CIDRs.
-    config_cmd_android excludes add "198.51.100.0/24"
-    config_cmd_android excludes add "198.51.100.0/24"
+    gcm_cmd_config excludes add "198.51.100.0/24"
+    gcm_cmd_config excludes add "198.51.100.0/24"
     _assert_eq "1" "$(grep -c '^198\.51\.100\.0/24$' \
         "${cfg_linux}/excludes.cidr")" \
         "Linux config excludes add is idempotent"
@@ -818,7 +820,7 @@ fi
     done
     [[ -e "${lock_hold_ready}" ]] || die "config.lock holder did not acquire"
 
-    config_cmd_android set WS_LOCATION CA &
+    gcm_cmd_config set WS_LOCATION CA &
     p_waiter="$!"
     sleep 0.1
     if grep -q '^WS_LOCATION=CA$' "${cfg_linux}/config.env"; then
@@ -827,36 +829,36 @@ fi
     : >"${lock_release}"
     wait "${p_hold}"
     wait "${p_waiter}"
-    _assert_eq "CA" "$(config_cmd_android get WS_LOCATION)" \
+    _assert_eq "CA" "$(gcm_cmd_config get WS_LOCATION)" \
         "config set completed after config.lock release"
 
     # Concurrent config set calls serialize cleanly without clobbering.
-    config_cmd_android set WS_LOCATION US &
+    gcm_cmd_config set WS_LOCATION US &
     p_c1="$!"
-    config_cmd_android set WS_PORT 443 &
+    gcm_cmd_config set WS_PORT 443 &
     p_c2="$!"
     wait "${p_c1}"
     wait "${p_c2}"
-    _assert_eq "US" "$(config_cmd_android get WS_LOCATION)" \
+    _assert_eq "US" "$(gcm_cmd_config get WS_LOCATION)" \
         "concurrent config set preserved WS_LOCATION"
-    _assert_eq "443" "$(config_cmd_android get WS_PORT)" \
+    _assert_eq "443" "$(gcm_cmd_config get WS_PORT)" \
         "concurrent config set preserved WS_PORT"
 
     # Linux config set creates missing GCM_RUN_DIR with mode 0755;
     # Android creates it with mode 0700.
     run_missing="${tmp_dir}/missing_cfg_run"
-    GCM_RUN_DIR="${run_missing}" config_cmd_android set WS_LOCATION DE
+    GCM_RUN_DIR="${run_missing}" gcm_cmd_config set WS_LOCATION DE
     _assert_eq "755" "$(_mode_of "${run_missing}")" \
         "Linux config set creates missing GCM_RUN_DIR with mode 0755"
-    _assert_eq "DE" "$(config_cmd_android get WS_LOCATION)" \
+    _assert_eq "DE" "$(gcm_cmd_config get WS_LOCATION)" \
         "Linux config set with new GCM_RUN_DIR persists key"
 
     run_missing_and="${tmp_dir}/missing_cfg_run_android"
     GCM_PLATFORM=android GCM_RUN_DIR="${run_missing_and}" \
-        config_cmd_android set WS_LOCATION FR
+        gcm_cmd_config set WS_LOCATION FR
     _assert_eq "700" "$(_mode_of "${run_missing_and}")" \
         "Android config set creates missing GCM_RUN_DIR with mode 0700"
-    _assert_eq "FR" "$(config_cmd_android get WS_LOCATION)" \
+    _assert_eq "FR" "$(gcm_cmd_config get WS_LOCATION)" \
         "Android config set with new GCM_RUN_DIR persists key"
 )
 

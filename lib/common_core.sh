@@ -224,16 +224,18 @@ gcm_collect_descendants() {
         _gcd_use_children=1
     else
         for _gcd_f in /proc/[0-9]*/stat; do
-            [[ -r "${_gcd_f}" ]] || continue
-            _gcd_p="${_gcd_f#/proc/}"
-            _gcd_p="${_gcd_p%/stat}"
             _gcd_line=""
             { IFS= read -r _gcd_line <"${_gcd_f}"; } 2>/dev/null || true
             [[ -n "${_gcd_line}" ]] || continue
             _gcd_line="${_gcd_line##*) }"
-            _gcd_ppid=""
-            read -r _ _gcd_ppid _ <<<"${_gcd_line}" || continue
-            [[ "${_gcd_ppid}" =~ ^[1-9][0-9]*$ ]] || continue
+            [[ "${_gcd_line}" == *" "* ]] || continue
+            _gcd_line="${_gcd_line#* }"
+            _gcd_ppid="${_gcd_line%% *}"
+            case "${_gcd_ppid}" in
+            "" | 0* | *[!0123456789]*) continue ;;
+            esac
+            _gcd_p="${_gcd_f#/proc/}"
+            _gcd_p="${_gcd_p%/stat}"
             if [[ -n "${_gcd_kids_by_ppid[${_gcd_ppid}]:-}" ]]; then
                 _gcd_kids_by_ppid["${_gcd_ppid}"]+=" ${_gcd_p}"
             else

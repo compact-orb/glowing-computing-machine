@@ -166,7 +166,10 @@ main() {
         _load_module "apps_pf"
         gcm_cmd_app "$@"
         ;;
-    config) config_cmd_android "$@" ;;
+    config)
+        _load_module "config_cli"
+        gcm_cmd_config "$@"
+        ;;
     connect | disconnect | reconcile | switch)
         _load_module "reconcile_cli"
         "gcm_cmd_${subcmd}" "$@"
