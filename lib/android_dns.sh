@@ -462,6 +462,9 @@ _adns_compute_fp() {
         "${conf_exists}" "${phys_dns_str}"
 }
 
+# Stored dns_apply fingerprint uses two-tier "input_fp:render_fp" format:
+# input_fp short-circuits unchanged inputs; render_fp skips Unbound reload
+# and dns-set when rendered config, netId, and domain are unchanged.
 _adns_read_stored_fp() {
     local _arsf_in_out="${1:?missing in outvar}"
     local _arsf_out_out="${2:?missing out outvar}"
@@ -599,6 +602,8 @@ _adns_apply_netd_vpn() {
         return 0
     fi
 
+    # On cold-start VPN setup failure, stop Unbound only if we started it
+    # (was_running == 0); preserve a pre-existing running instance.
     if ! android_net_create_vpn "${_anv_tif}" _anv_nid; then
         ((_anv_was_run == 0)) && android_unbound_stop
         return 1
@@ -661,6 +666,9 @@ android_dns_apply() {
     if ((is_live == 1)); then
         render_fp="$(_adns_compute_render_fp "${target_if}" "${vpn_mode}" \
             "${has_v6}" "${cur_nid}" "${domain}" "${conf_body}")" || return 1
+        # Second-tier render_fp match: inputs changed (e.g. roaming) but
+        # rendered config, netId, and domain did not, so refresh the stored
+        # input_fp:render_fp pair without reloading Unbound or calling dns-set.
         if ((was_running == 1 && changed == 0 && need_restart == 0)) &&
             ((${GCM_FORCE_REFRESH:-0} == 0)) &&
             [[ -n "${stored_out_fp}" &&

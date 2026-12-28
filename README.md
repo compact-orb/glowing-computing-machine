@@ -213,7 +213,7 @@ gcm doctor
 ## Building & Testing
 
 ```bash
-make check    # runs ./tests/lint.sh --require-tools, ASan/UBSan C++ tests, unit/mock suites, and unittest
+make check    # runs ./tests/lint.sh --require-tools, ASan/UBSan C++ tests, test-android-helper host C11 ASan/UBSan tests, unit/mock suites, and unittest
 ```
 
 For end-to-end Linux netns verification on a root host with kernel WireGuard support:

@@ -270,6 +270,8 @@ gcm_is_trusted_wg_bin() {
     [[ -n "${path}" && -f "${path}" && -x "${path}" && ! -d "${path}" ]] ||
         return 1
 
+    # Reject Termux paths (and symlinks into Termux) before the EUID != 0
+    # early return so non-root dry-run and test callers still enforce this.
     if gcm_is_android; then
         if _gcm_is_termux_path "${path}"; then
             return 1
@@ -298,6 +300,9 @@ gcm_is_trusted_wg_bin() {
     [[ -f "${resolved}" && -x "${resolved}" && ! -d "${resolved}" &&
         -O "${resolved}" ]] || return 1
 
+    # Walk canonical ancestors first, then original/symlink ancestors if
+    # path != resolved, so every parent dir and symlink is root-owned and
+    # non-writable.
     local -a check_paths=()
     local cur="${resolved}"
     while true; do

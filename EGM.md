@@ -9,7 +9,7 @@ In **Full-Tunnel mode** (`WS_INET_ENABLED=1`), host egress and DNS are fail-clos
 flowchart TD
     CLI["bin/gcm (CLI & systemd entrypoint)"]
     Sysd["systemd/ (11 units + NM dispatcher + sysctl + sysusers + resolved drop-in)"]
-    Libs["lib/ (45 shell modules)"]
+    Libs["lib/ (46 shell modules)"]
     NetHost["Host Netns (ws-inet, wg-p2p, inet gcm, rules 50..600)"]
     NetP2P["ns_p2p Netns (ws-p2p + wg-p2p UDP socket)"]
     NetApp["ns_app_<name> Netns (ws-pf + vp-host + inet gcm_app)"]
@@ -31,12 +31,12 @@ flowchart TD
 ```
 
 ## Local Interface & Build Boundary
-- Root [Makefile](./Makefile) builds `control-server` (`all`), enforces `shellcheck`/`shfmt`/unit/python checks (`check`, `lint`, `test`), builds and packages the rooted Android systemless module (`android-tools`, `android-zip`), and installs Linux binaries, libraries, systemd units (`@BINDIR@`, `@LIBDIR@`, `@CONTROL_GROUP@` default `gcm-control`), `sysusers.d` (`/usr/lib/sysusers.d`), `sysctl`, NetworkManager config/dispatcher (`/usr/lib/NetworkManager/dispatcher.d/90-gcm`), `systemd-resolved` drop-in, and initial non-clobbering `/etc/gcm/{config.env,excludes.cidr}` (`install`, `install-reload`, `uninstall`).
+- Root [Makefile](./Makefile) builds `control-server` (`all`), enforces `shellcheck`/`shfmt`/unit/python checks (`check`, `lint`, `test`, `test-android-helper`), builds and packages the rooted Android systemless module (`android-tools`, `android-zip`), and installs Linux binaries, libraries, systemd units (`@BINDIR@`, `@LIBDIR@`, `@CONTROL_GROUP@` default `gcm-control`), `sysusers.d` (`/usr/lib/sysusers.d`), `sysctl`, NetworkManager config/dispatcher (`/usr/lib/NetworkManager/dispatcher.d/90-gcm`), `systemd-resolved` drop-in, and initial non-clobbering `/etc/gcm/{config.env,excludes.cidr}` (`install`, `install-reload`, `uninstall`).
 
 ## Subdirectories & System Boundaries
 - [bin](./bin/EGM.md) - Sole user/systemd/Android CLI entrypoint (`bin/gcm`), global flags, inline `locations`/`presets`/`login`/`logout`, `config` subcommand, and lazy module loading.
-- [lib](./lib/EGM.md) - All 45 client runtime modules (platform detection, config allowlist, Windscribe REST/HashedCIDR, policy routing/`inet gcm` kill switch, Android `ndc`/`iptables`/Binder `IDnsResolver`/supervisor, `ns_p2p`, `ns_app_<name>` NAT/FW, Unbound/`resolvectl`, P2P SSE client, `status`/`doctor`).
-- [android](./android/Makefile) - Android NDK Docker toolchain (`Dockerfile.ndk`, `build_tools.sh`), Bionic `IDnsResolver`/`getaddrinfo` C helper (`src/gcm_android_helper.c`), Magisk/KernelSU/APatch module assets (`module/`), and module ZIP packager (`pack_module.sh` -> `dist/gcm-android-<ver>.zip`).
+- [lib](./lib/EGM.md) - All 46 client runtime modules (platform detection, config allowlist, Windscribe REST/HashedCIDR, policy routing/`inet gcm` kill switch, Android `ndc`/`iptables`/Binder `IDnsResolver`/supervisor, `ns_p2p`, `ns_app_<name>` NAT/FW, Unbound/`resolvectl`, P2P SSE client, `status`/`doctor`).
+- [android](./android/Makefile) - Android NDK Docker toolchain (`Dockerfile.ndk`, `android/deps.manifest`, `build_tools.sh`), Bionic `IDnsResolver`/`getaddrinfo`/`termux-install`/`termux-uninstall` C helper (`src/gcm_android_helper.c`, host targets `host-helper` and `test-helper`), Magisk/KernelSU/APatch module assets (`module/`), and module ZIP packager (`pack_module.sh` -> `dist/gcm-android-<ver>.zip`).
 - [systemd](./systemd/EGM.md) - Systemd service/path/timer graph, credential snapshots (`LoadCredential=`), host mount-namespace constraint for netns oneshots, sysctl, and NetworkManager integration.
 - [control-server](./control-server/EGM.md) - Standalone C++17 `gcm-control` daemon and ASan/UBSan build matrix, rolling up [src](./control-server/src/EGM.md).
 

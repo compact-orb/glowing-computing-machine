@@ -138,6 +138,8 @@ _afw_stream_save_tables() {
     fi
 }
 
+# Deduplicate *table sections via seen_tbl[t] so a partial per-table -t dump
+# followed by a full iptables-save fallback never parses a table twice.
 _afw_awk_parse_save() {
     local tables="${1:?missing tables}"
     awk -v tables="${tables}" '
@@ -686,6 +688,8 @@ _afw_apply_mangle_with_fallback() {
             err="${err//$'\n'/ }"
             trim_ws "${err}" err
             err_lc="${err,,}"
+            # Abort on xtables lock contention rather than misreading it as
+            # missing TCPMSS support and silently retrying without TCPMSS.
             if [[ "${err_lc}" == *"xtables lock"* ||
                 "${err_lc}" == *"another app is currently holding"* ||
                 "${err_lc}" == *"holding the xtables"* ||

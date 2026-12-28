@@ -499,6 +499,7 @@ android_supervisor_run() {
     _asup_start_netmon "${sup_pid}" "${run_dir}" "${cfg_dir}" "${sup_lock_fd}"
 
     if _asup_init_loop "${cfg_dir}" "${sup_lock_fd}"; then
+        # Pre-warm parent-shell wg/awg cache before delta-loop subshells run.
         local _asup_wg=""
         gcm_resolve_wg_bin wg _asup_wg || true
         gcm_resolve_wg_bin awg _asup_wg || true
@@ -519,6 +520,9 @@ android_cmd_connect() {
     fi
 
     create_directory "${cfg_dir}" "${run_dir}" || return 1
+    # Detached child re-enters connect --foreground with this guard set so it
+    # bypasses supervisor.start.lock (still held by parent) and skips
+    # rewriting enabled.
     if ((${_GCM_ANDROID_CONNECT_SPAWNED:-0} == 1)); then
         [[ -e "${cfg_dir}/enabled" ]] || return 0
         if ((fg == 1)); then
@@ -579,6 +583,8 @@ android_cmd_connect() {
     local gcm_bin="" state_dir="${GCM_STATE_DIR:-$(gcm_default_state_dir)}"
     gcm_bin="$(_asup_gcm_bin)"
     local log_f="${run_dir}/gcm.log"
+    # Close start_fd in the detached child so the long-lived supervisor does
+    # not inherit and hold supervisor.start.lock after parent exits.
     if command -v setsid >/dev/null 2>&1; then
         (
             { exec {start_fd}>&-; } 2>/dev/null || true
@@ -679,6 +685,8 @@ android_cmd_disconnect() {
         # shellcheck source=../lib/reconcile_teardown.sh
         source "${GCM_LIB_DIR}/reconcile_teardown.sh"
     fi
+    # Hold supervisor.start.lock (stop_fd) across GCM_RECONCILE_LOCK teardown
+    # and release it last so a concurrent connect cannot race teardown.
     local td_rc=0
     with_flock "${GCM_RECONCILE_LOCK}" teardown_system_impl || td_rc=$?
     _asup_release_fd "${stop_fd}"
