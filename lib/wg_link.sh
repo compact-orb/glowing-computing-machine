@@ -656,7 +656,7 @@ wg_has_stale_handshake() {
     local link_kind="${5:-}"
     local now
     printf -v now '%(%s)T' -1
-    if gcm_is_android; then
+    if gcm_is_android || ((EUID == 0)); then
         # Pre-warm parent-shell wg binary cache before the subshell below.
         local _wg_warm=""
         gcm_resolve_wg_bin "${link_kind:-wireguard}" _wg_warm || true
@@ -693,7 +693,7 @@ wg_wait_handshake() {
         if [[ -z "${link_kind}" ]]; then
             link_kind="$(wg_link_kind "${iface}" "${netns_name}")"
         fi
-        if gcm_is_android; then
+        if gcm_is_android || ((EUID == 0)); then
             # Pre-warm parent-shell wg binary cache before the subshell below.
             local _wg_warm=""
             gcm_resolve_wg_bin "${link_kind:-wireguard}" _wg_warm || true

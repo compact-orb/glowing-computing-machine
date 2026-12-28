@@ -167,7 +167,7 @@ wg_exec() {
     local tool="${1:?missing wg tool}"
     shift
     local bin="${tool}"
-    if gcm_is_android; then
+    if gcm_is_android || ((EUID == 0)); then
         if declare -F "${tool}" >/dev/null 2>&1; then
             bin="${tool}"
         else
@@ -176,14 +176,6 @@ wg_exec() {
                 return 127
             fi
         fi
-    elif ((EUID == 0)) && ! declare -F "${tool}" >/dev/null 2>&1; then
-        local resolved=""
-        resolved="$(command -v "${tool}" 2>/dev/null || true)"
-        if [[ -z "${resolved}" ]] ||
-            ! gcm_is_trusted_wg_bin "${resolved}"; then
-            return 127
-        fi
-        bin="${resolved}"
     fi
     if [[ -n "${netns_path}" ]]; then
         nsenter --net="${netns_path}" -- "${bin}" "$@"

@@ -289,6 +289,7 @@ gcm_is_trusted_wg_bin() {
     if ((EUID != 0)); then
         return 0
     fi
+    [[ "${path}" == /* ]] || return 1
 
     local resolved=""
     resolved="$(realpath -e -- "${path}" 2>/dev/null || true)"
@@ -324,6 +325,7 @@ gcm_is_trusted_wg_bin() {
                 orig_paths+=("${cur}")
             fi
             [[ "${cur}" == "/" ]] && break
+            [[ "${cur}" == */* ]] || return 1
             cur="${cur%/*}"
             [[ -n "${cur}" ]] || cur="/"
         done
@@ -351,23 +353,25 @@ gcm_find_wg_bin() {
         return 0
     fi
 
-    local cand dir
-    for cand in "/system/bin/${bin}" "/vendor/bin/${bin}"; do
-        if gcm_is_trusted_wg_bin "${cand}"; then
-            printf '%s\n' "${cand}"
-            return 0
-        fi
-    done
-    for dir in /data/adb/modules/*; do
-        [[ -d "${dir}" ]] || continue
-        [[ ! -e "${dir}/disable" && ! -e "${dir}/remove" ]] || continue
-        for cand in "${dir}/system/bin/${bin}" "${dir}/bin/${bin}"; do
+    if gcm_is_android; then
+        local cand dir
+        for cand in "/system/bin/${bin}" "/vendor/bin/${bin}"; do
             if gcm_is_trusted_wg_bin "${cand}"; then
                 printf '%s\n' "${cand}"
                 return 0
             fi
         done
-    done
+        for dir in /data/adb/modules/*; do
+            [[ -d "${dir}" ]] || continue
+            [[ ! -e "${dir}/disable" && ! -e "${dir}/remove" ]] || continue
+            for cand in "${dir}/system/bin/${bin}" "${dir}/bin/${bin}"; do
+                if gcm_is_trusted_wg_bin "${cand}"; then
+                    printf '%s\n' "${cand}"
+                    return 0
+                fi
+            done
+        done
+    fi
     return 1
 }
 
@@ -434,9 +438,6 @@ gcm_resolve_wg_bin() {
         return 1
     fi
     if [[ "${_grw_found}" != "${_grw_bin}" ]]; then
-        if ! gcm_is_trusted_wg_bin "${_grw_found}"; then
-            return 1
-        fi
         if [[ "${_grw_bin}" == "wg" ]]; then
             _GCM_WG_BIN_CACHE_WG="${_grw_found}"
             _GCM_WG_BIN_CACHE_WG_KEY="${_grw_key}"

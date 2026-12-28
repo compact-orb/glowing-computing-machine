@@ -321,12 +321,15 @@ EOF
 #!/usr/bin/env bash
 set -euo pipefail
 source "${REPO_ROOT}/lib/platform.sh"
+source "${REPO_ROOT}/lib/net_exec.sh"
 export GCM_PLATFORM=android
 mount -t tmpfs tmpfs /mnt
 chmod 0755 /mnt
-mkdir -p /mnt/ok /mnt/wdir
-chmod 0755 /mnt/ok
+mkdir -p /mnt/ok /mnt/wdir /mnt/tools
+chmod 0755 /mnt/ok /mnt/tools
 chmod 0775 /mnt/wdir
+ln -s "\$(command -v realpath)" /mnt/tools/realpath
+ln -s "\$(command -v stat)" /mnt/tools/stat
 printf '#!/bin/sh\nexit 0\n' >/mnt/ok/wg
 printf '#!/bin/sh\nexit 0\n' >/mnt/wdir/wg
 chmod 0755 /mnt/ok/wg /mnt/wdir/wg
@@ -337,7 +340,6 @@ ln -s /mnt/ok/wg /mnt/ok/sym_ok
 # while using real kernel stat for all /mnt tmpfs files and directories.
 stat() {
     local fmt="" a=""
-    local -a out=()
     while ((\$# > 0)); do
         case "\$1" in
         -c) fmt="\$2"; shift 2 ;;
@@ -366,6 +368,29 @@ chmod 0775 /mnt/ok/wg
 ! gcm_is_trusted_wg_bin /mnt/ok/wg
 chmod 0777 /mnt/ok/wg
 ! gcm_is_trusted_wg_bin /mnt/ok/wg
+chmod 0755 /mnt/ok/wg
+
+# Relative paths must fail closed without hanging when EUID == 0.
+(
+    cd /mnt/ok
+    ! gcm_is_trusted_wg_bin ./wg
+    ! gcm_is_trusted_wg_bin wg
+    PATH=".:/mnt/tools"
+    found="\$(gcm_find_wg_bin wg || true)"
+    [[ "\${found}" != "./wg" && "\${found}" != "wg" ]]
+    GCM_PLATFORM=linux PATH=".:/mnt/ok:/mnt/tools"
+    ! gcm_find_wg_bin wg >/dev/null 2>&1
+    gcm_clear_wg_bin_cache
+    rc=0
+    wg_exec wg show >/dev/null 2>&1 || rc=\$?
+    [[ "\${rc}" -eq 127 ]]
+)
+(
+    cd /mnt
+    ! gcm_is_trusted_wg_bin ok/wg
+    GCM_PLATFORM=linux PATH=".:/mnt/ok:/mnt/tools"
+    [[ "\$(gcm_find_wg_bin wg)" == "/mnt/ok/wg" ]]
+)
 EOF
             chmod 0755 "${root_perm_script}"
             unshare -rm bash "${root_perm_script}" ||
@@ -485,6 +510,165 @@ EOF
             "wg_exec invokes shell function override over cached binary"
         unset -f wg
     )
+
+    # 5e) Linux EUID == 0 cached gcm_resolve_wg_bin / wg_exec behavior.
+    if command -v unshare >/dev/null 2>&1 &&
+        unshare -rm sh -c 'mount -t tmpfs tmpfs /mnt' >/dev/null 2>&1; then
+        linux_cache_script="${tmp_dir}/check_linux_root_cache.sh"
+        cat >"${linux_cache_script}" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+source "${REPO_ROOT}/lib/platform.sh"
+source "${REPO_ROOT}/lib/net_exec.sh"
+export GCM_PLATFORM=linux
+orig_path="\${PATH}"
+mount -t tmpfs tmpfs /mnt
+chmod 0755 /mnt
+mkdir -p /mnt/bin_a /mnt/bin_b /mnt/wdir /mnt/empty /mnt/tools
+chmod 0755 /mnt/bin_a /mnt/bin_b /mnt/empty /mnt/tools
+chmod 0775 /mnt/wdir
+ln -s "\$(command -v realpath)" /mnt/tools/realpath
+ln -s "\$(command -v stat)" /mnt/tools/stat
+printf '#!/bin/sh\nprintf "A:%%s\\n" "\$*"\n' >/mnt/bin_a/wg
+printf '#!/bin/sh\nprintf "B:%%s\\n" "\$*"\n' >/mnt/bin_b/wg
+printf '#!/bin/sh\nexit 0\n' >/mnt/wdir/wg
+chmod 0755 /mnt/bin_a/wg /mnt/bin_b/wg /mnt/wdir/wg
+
+stat() {
+    local fmt="" a=""
+    while ((\$# > 0)); do
+        case "\$1" in
+        -c) fmt="\$2"; shift 2 ;;
+        --) shift; break ;;
+        *) break ;;
+        esac
+    done
+    for a in "\$@"; do
+        if [[ "\${a}" == "/" ]]; then
+            if [[ "\${fmt}" == "%u" ]]; then
+                printf '0\n'
+            else
+                printf '0 755\n'
+            fi
+        else
+            command stat -c "\${fmt}" -- "\${a}"
+        fi
+    done
+}
+
+find_cnt=/mnt/find_cnt
+trust_cnt=/mnt/trust_cnt
+trust_paths=/mnt/trust_paths
+printf '0\n' >"\${find_cnt}"
+printf '0\n' >"\${trust_cnt}"
+: >"\${trust_paths}"
+
+_orig_find="\$(declare -f gcm_find_wg_bin)"
+eval "_real_\${_orig_find}"
+gcm_find_wg_bin() {
+    local c
+    c="\$(<"\${find_cnt}")"
+    printf '%s\n' "\$((c + 1))" >"\${find_cnt}"
+    _real_gcm_find_wg_bin "\$@"
+}
+
+_orig_trust="\$(declare -f gcm_is_trusted_wg_bin)"
+eval "_real_\${_orig_trust}"
+gcm_is_trusted_wg_bin() {
+    local c
+    c="\$(<"\${trust_cnt}")"
+    printf '%s\n' "\$((c + 1))" >"\${trust_cnt}"
+    printf '%s\n' "\${1:-}" >>"\${trust_paths}"
+    _real_gcm_is_trusted_wg_bin "\$@"
+}
+
+# Cold miss runs a single lookup and a single trust check (no duplicate).
+PATH="/mnt/bin_a:/mnt/tools"
+gcm_clear_wg_bin_cache
+out="\$(wg_exec wg cold)"
+[[ "\${out}" == "A:cold" ]]
+[[ "\$(<"\${find_cnt}")" == "1" ]]
+[[ "\$(<"\${trust_cnt}")" == "1" ]]
+
+# Warm cache in parent shell, then verify 0 checks on hits and in < <(...).
+res=""
+gcm_resolve_wg_bin wg res
+[[ "\${res}" == "/mnt/bin_a/wg" ]]
+printf '0\n' >"\${find_cnt}"
+printf '0\n' >"\${trust_cnt}"
+
+res=""
+gcm_resolve_wg_bin wg res
+[[ "\${res}" == "/mnt/bin_a/wg" ]]
+[[ "\$(wg_exec wg hit)" == "A:hit" ]]
+sub_line="" sub_out=""
+while IFS= read -r sub_line; do
+    sub_out="\${sub_line}"
+done < <(wg_exec wg procsub)
+[[ "\${sub_out}" == "A:procsub" ]]
+[[ "\$(<"\${find_cnt}")" == "0" ]]
+[[ "\$(<"\${trust_cnt}")" == "0" ]]
+
+# PATH change invalidates cache.
+PATH="/mnt/bin_b:/mnt/tools"
+gcm_resolve_wg_bin wg res
+[[ "\${res}" == "/mnt/bin_b/wg" ]]
+[[ "\$(wg_exec wg from_b)" == "B:from_b" ]]
+[[ "\$(<"\${find_cnt}")" == "1" ]]
+[[ "\$(<"\${trust_cnt}")" == "1" ]]
+
+# chmod losing +x invalidates cache; restoring +x succeeds.
+PATH="\${orig_path}" chmod 0644 /mnt/bin_b/wg
+rc=0
+wg_exec wg fail_chmod >/dev/null 2>&1 || rc=\$?
+[[ "\${rc}" -eq 127 ]]
+PATH="\${orig_path}" chmod 0755 /mnt/bin_b/wg
+[[ "\$(wg_exec wg ok_chmod)" == "B:ok_chmod" ]]
+
+# Deletion invalidates cache.
+PATH="\${orig_path}" rm -f /mnt/bin_b/wg
+rc=0
+wg_exec wg fail_del >/dev/null 2>&1 || rc=\$?
+[[ "\${rc}" -eq 127 ]]
+
+# Ownership change invalidates cache when cached file is no longer EUID-owned.
+PATH="/mnt/bin_a:/mnt/tools"
+gcm_resolve_wg_bin wg res
+[[ "\${res}" == "/mnt/bin_a/wg" ]]
+if [[ -x /usr/bin/true && ! -O /usr/bin/true ]]; then
+    PATH="\${orig_path}" mount --bind /usr/bin/true /mnt/bin_a/wg
+    rc=0
+    wg_exec wg fail_owner >/dev/null 2>&1 || rc=\$?
+    PATH="\${orig_path}" umount /mnt/bin_a/wg
+    [[ "\${rc}" -eq 127 ]]
+    [[ "\$(wg_exec wg back_owner)" == "A:back_owner" ]]
+fi
+
+# Untrusted paths (writable parent or writable file) are rejected with 127.
+PATH="/mnt/wdir:/mnt/tools"
+rc=0
+wg_exec wg fail_wdir >/dev/null 2>&1 || rc=\$?
+[[ "\${rc}" -eq 127 ]]
+PATH="/mnt/bin_a:/mnt/tools"
+PATH="\${orig_path}" chmod 0775 /mnt/bin_a/wg
+gcm_clear_wg_bin_cache
+rc=0
+wg_exec wg fail_wfile >/dev/null 2>&1 || rc=\$?
+PATH="\${orig_path}" chmod 0755 /mnt/bin_a/wg
+[[ "\${rc}" -eq 127 ]]
+
+# Strict PATH-only on Linux: no fallback to /system/bin or /vendor/bin.
+PATH="/mnt/empty:/mnt/tools"
+: >"\${trust_paths}"
+! gcm_find_wg_bin wg >/dev/null 2>&1
+[[ ! -s "\${trust_paths}" ]]
+GCM_PLATFORM=android gcm_find_wg_bin wg >/dev/null 2>&1 || true
+PATH="\${orig_path}" grep -qx '/system/bin/wg' "\${trust_paths}"
+EOF
+        chmod 0755 "${linux_cache_script}"
+        unshare -rm bash "${linux_cache_script}" ||
+            die "Linux EUID==0 wg cache/trust tests failed"
+    fi
 )
 
 # === 6. bin/gcm rejects gcm app on Android ===
