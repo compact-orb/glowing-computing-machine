@@ -58,7 +58,7 @@ jobs:
             "${{ matrix.abi }}"
 
       - name: Upload Staged ABI Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: android-staging-${{ matrix.abi }}
           path: staging-${{ matrix.abi }}.tar
@@ -80,13 +80,13 @@ jobs:
           persist-credentials: false
 
       - name: Download arm64-v8a Staged Artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: android-staging-arm64-v8a
           path: staging-artifacts
 
       - name: Download x86_64 Staged Artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: android-staging-x86_64
           path: staging-artifacts
