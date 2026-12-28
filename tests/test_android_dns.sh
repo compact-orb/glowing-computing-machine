@@ -7,6 +7,7 @@ source "$(
     dirname "$(realpath "${BASH_SOURCE[0]}")"
 )/android_net_test_helpers.sh"
 
+tmp_dir="" mock_state="" cfg_dir="" run_dir="" call_log=""
 android_test_init_sandbox
 
 # === 1. 3-mode Android DNS matrix + Unbound SIGHUP -> TERM fallback ===

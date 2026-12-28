@@ -619,6 +619,7 @@ android_dns_apply() {
 
     local vpn_mode="" target_if="" eff_v6=0 cur_nid="" is_live=0
     local mode="" domain="" upstreams="" phys_dns_str=""
+    # shellcheck disable=SC2034
     local -a phys_dns=()
     _adns_prepare_context "${iface}" "${has_v6}" "${peers_f}" \
         vpn_mode target_if eff_v6 cur_nid is_live \
