@@ -86,6 +86,7 @@ else
     ui_print "  kernel module is required (userspace -go is not bundled)."
 fi
 
+set_perm "${MODPATH}" 0 0 0755 u:object_r:system_file:s0
 set_perm_recursive "${MODPATH}/bin" 0 0 0755 0755 u:object_r:system_file:s0
 set_perm_recursive "${MODPATH}/libexec" 0 0 0755 0755 u:object_r:system_file:s0
 set_perm_recursive "${MODPATH}/system" 0 0 0755 0755 u:object_r:system_file:s0

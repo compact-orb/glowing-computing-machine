@@ -256,12 +256,27 @@ _gcm_is_termux_path() {
 
 _gcm_stat_root_safe_paths() {
     (($# > 0)) || return 0
-    local uid mode seen=0
-    while IFS=' ' read -r uid mode; do
-        [[ "${uid}" == "0" && "${mode}" =~ ^[0-7]+$ ]] || return 1
-        (((8#${mode} & 8#0022) == 0)) || return 1
+    local -a paths=("$@")
+    local is_android=0
+    gcm_is_android && is_android=1
+    local uid gid mode cur seen=0
+    while IFS=' ' read -r uid gid mode; do
+        [[ "${uid}" =~ ^[0-9]+$ && "${gid}" =~ ^[0-9]+$ &&
+            "${mode}" =~ ^[0-7]+$ ]] || return 1
+        cur="${paths[seen]:-}"
+        if ((is_android == 1)) && [[ "${cur}" == "/data" ]]; then
+            # AOSP init.rc creates /data as 0771 system:system (1000:1000).
+            [[ "${uid}" == "0" || "${uid}" == "1000" ]] || return 1
+            (((8#${mode} & 8#0002) == 0)) || return 1
+            if (((8#${mode} & 8#0020) != 0)); then
+                [[ "${gid}" == "0" || "${gid}" == "1000" ]] || return 1
+            fi
+        else
+            [[ "${uid}" == "0" ]] || return 1
+            (((8#${mode} & 8#0022) == 0)) || return 1
+        fi
         seen=$((seen + 1))
-    done < <(stat -c '%u %a' -- "$@" 2>/dev/null || printf 'ERR\n')
+    done < <(stat -c '%u %g %a' -- "$@" 2>/dev/null || printf 'ERR\n')
     ((seen == $#))
 }
 

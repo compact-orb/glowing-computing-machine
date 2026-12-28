@@ -391,6 +391,8 @@ stat() {
         if [[ "\${a}" == "/" ]]; then
             if [[ "\${fmt}" == "%u" ]]; then
                 printf '0\n'
+            elif [[ "\${fmt}" == "%u %g %a" ]]; then
+                printf '0 0 755\n'
             else
                 printf '0 755\n'
             fi
@@ -437,6 +439,53 @@ EOF
                 die "EUID==0 root permission/symlink trust checks failed"
         fi
     fi
+
+    # 5b2) Android /data (0771 system:system 1000:1000) ancestor handling.
+    (
+        export GCM_PLATFORM="android"
+        MOCK_DATA_STAT="1000 1000 771"
+        MOCK_ADB_STAT="0 0 700"
+        stat() {
+            local a=""
+            while (($# > 0)); do
+                case "$1" in
+                -c) shift 2 ;;
+                --)
+                    shift
+                    break
+                    ;;
+                *) break ;;
+                esac
+            done
+            for a in "$@"; do
+                case "${a}" in
+                /) printf '0 0 755\n' ;;
+                /data) printf '%s\n' "${MOCK_DATA_STAT}" ;;
+                /data/adb) printf '%s\n' "${MOCK_ADB_STAT}" ;;
+                *) printf '0 0 755\n' ;;
+                esac
+            done
+        }
+        _gcm_stat_root_safe_paths \
+            / /data /data/adb /data/adb/modules/gcm/bin/wg ||
+            die "Android rejected stock /data (1000:1000 0771) ancestor"
+        GCM_PLATFORM="linux" _gcm_stat_root_safe_paths / /data &&
+            die "Linux accepted non-root /data (1000:1000 0771)"
+        MOCK_DATA_STAT="1000 1000 777"
+        _gcm_stat_root_safe_paths / /data &&
+            die "Android accepted world-writable /data"
+        MOCK_DATA_STAT="1000 2000 771"
+        _gcm_stat_root_safe_paths / /data &&
+            die "Android accepted non-system group-writable /data"
+        MOCK_DATA_STAT="2000 2000 755"
+        _gcm_stat_root_safe_paths / /data &&
+            die "Android accepted non-system owner /data"
+        MOCK_DATA_STAT="1000 1000 771"
+        MOCK_ADB_STAT="1000 1000 771"
+        _gcm_stat_root_safe_paths / /data /data/adb &&
+            die "Android accepted non-root /data/adb child"
+        true
+    )
 
     # 5c) Proof check: bin/gcm --dry-run status never executes Termux wg canary.
     rm -f "${tmx_canary}"
@@ -587,6 +636,8 @@ stat() {
         if [[ "\${a}" == "/" ]]; then
             if [[ "\${fmt}" == "%u" ]]; then
                 printf '0\n'
+            elif [[ "\${fmt}" == "%u %g %a" ]]; then
+                printf '0 0 755\n'
             else
                 printf '0 755\n'
             fi
