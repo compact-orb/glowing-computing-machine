@@ -7,7 +7,7 @@ source "$(
     dirname "$(realpath "${BASH_SOURCE[0]}")"
 )/android_net_test_helpers.sh"
 
-tmp_dir="" mock_state="" run_dir="" call_log=""
+tmp_dir="" state_dir="" mock_state="" run_dir="" call_log=""
 android_test_init_sandbox
 
 # === 1. ndc SDK <31 vs >=31, 400 retry, netid cleanup, 0-99999 fallback ===
