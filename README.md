@@ -176,7 +176,7 @@ sqlite3 /var/lib/gcm-control/control.db ".backup '/var/backups/gcm-control.db'"
 
 - **Kernel WireGuard / AmneziaWG:** Userspace `wireguard-go` / `amneziawg-go` and `.ko` modules are **not** bundled. Your ROM kernel (or another loaded kernel module) must provide `wireguard` (and `amneziawg` if `WS_PROTOCOL=amneziawg`).
 - **`wg` / `awg` CLI:** Bundled in the ZIP (`arm64-v8a` and `x86_64`, compiled against Bionic). When running as `root`, `gcm` still enforces root-owned, non-writable permissions on `wg`/`awg` and rejects Termux paths.
-- **Scope on Android:** Supports `ws-inet`, P2P mesh (`wg-p2p` via `ws-p2p`, `ws-inet`, or Direct-WAN), local `unbound` DNS (`127.0.53.1:53`, mirroring Linux DoT/Robert in Full-Tunnel and forwarding to DoT or the active physical network's DNS in P2P-Only/Direct-WAN), and `gcm p2p sync` via `ndc` + Binder `IDnsResolver` + `iptables`/`ip6tables`. `gcm app` port-forwarding namespaces, per-app split tunneling, and `gcm-control` server hosting are Linux-only.
+- **Scope on Android:** Supports `ws-inet`, P2P mesh (`wg-p2p` via `ws-p2p`, `ws-inet`, or Direct-WAN), local `unbound` DNS (`127.0.53.1:53`, mirroring Linux DoT/Robert in Full-Tunnel and forwarding to DoT or the active physical network's DNS in P2P-Only/Direct-WAN), and `gcm p2p sync` via `ndc` + Binder `IDnsResolver` + `iptables`/`ip6tables`. Full-Tunnel temporarily sets `global captive_portal_mode` to `0` (saving the prior value in `/data/adb/gcm/var/android_captive_portal_mode`) so Android does not show a false offline indicator while probes are blocked, and restores it on `disconnect` or switch to P2P-Only/Direct-WAN. `gcm app` port-forwarding namespaces, per-app split tunneling, and `gcm-control` server hosting are Linux-only.
 
 ### Build & Package
 

@@ -79,6 +79,86 @@ _anet_netid_file() {
     printf '%s/android_netid\n' "${run_dir}"
 }
 
+_anet_captive_state_file() {
+    local state_dir="${GCM_STATE_DIR:-$(gcm_default_state_dir)}"
+    printf '%s/android_captive_portal_mode\n' "${state_dir}"
+}
+
+_anet_captive_run_mark() {
+    local run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+    printf '%s/captive_portal_applied\n' "${run_dir}"
+}
+
+android_net_captive_portal_apply() {
+    ((${GCM_DRY_RUN:-0} == 1)) && return 0
+    command -v settings >/dev/null 2>&1 || return 0
+
+    local state_file="" run_mark="" state_dir="" run_dir="" cur=""
+    state_file="$(_anet_captive_state_file)"
+    run_mark="$(_anet_captive_run_mark)"
+    [[ -f "${run_mark}" && -f "${state_file}" ]] && return 0
+
+    if [[ ! -f "${state_file}" ]]; then
+        cur="$(settings get global captive_portal_mode 2>/dev/null || true)"
+        cur="${cur//$'\r'/}"
+        cur="${cur//$'\n'/}"
+        cur="${cur//$'\t'/}"
+        cur="${cur// /}"
+        [[ "${cur}" == "0" ]] && return 0
+        if [[ "${cur}" != "null" && ! "${cur}" =~ ^[0-9]+$ ]]; then
+            log_warn "Unexpected captive_portal_mode; leaving unchanged"
+            return 0
+        fi
+        state_dir="${state_file%/*}"
+        create_directory "${state_dir}" || return 0
+        write_file_atomic "${state_file}" "0600" "${cur}"$'\n' || return 0
+    fi
+
+    if settings put global captive_portal_mode 0 >/dev/null 2>&1; then
+        run_dir="${run_mark%/*}"
+        create_directory "${run_dir}" || return 0
+        write_file_atomic "${run_mark}" "0600" $'1\n' || true
+    else
+        log_warn "Failed to set captive_portal_mode=0"
+    fi
+}
+
+android_net_captive_portal_restore() {
+    ((${GCM_DRY_RUN:-0} == 1)) && return 0
+
+    local state_file="" run_mark="" saved=""
+    run_mark="$(_anet_captive_run_mark)"
+    force_remove "${run_mark}"
+
+    state_file="$(_anet_captive_state_file)"
+    [[ -r "${state_file}" ]] || return 0
+    command -v settings >/dev/null 2>&1 || return 0
+
+    saved="$(<"${state_file}")"
+    saved="${saved//$'\r'/}"
+    saved="${saved//$'\n'/}"
+    saved="${saved//$'\t'/}"
+    saved="${saved// /}"
+
+    if [[ "${saved}" == "null" ]]; then
+        if settings delete global captive_portal_mode >/dev/null 2>&1; then
+            force_remove "${state_file}"
+        else
+            log_warn "Failed to delete captive_portal_mode during restore"
+        fi
+    elif [[ "${saved}" =~ ^[0-9]+$ ]]; then
+        if settings put global captive_portal_mode "${saved}" \
+            >/dev/null 2>&1; then
+            force_remove "${state_file}"
+        else
+            log_warn "Failed to restore captive_portal_mode=${saved}"
+        fi
+    else
+        log_warn "Invalid saved captive_portal_mode; discarding"
+        force_remove "${state_file}"
+    fi
+}
+
 android_ndc() {
     local out="" summary="" rc=0 code=""
     _GCM_ANDROID_LAST_NDC_CODE=""
@@ -812,7 +892,8 @@ _anet_apply_full_rules() {
 }
 
 android_rules_install() {
-    _anet_apply_full_rules "${1:-0}" "${2:-0}" 0
+    _anet_apply_full_rules "${1:-0}" "${2:-0}" 0 || return 1
+    android_net_captive_portal_apply
 }
 
 android_rules_sync() {
@@ -875,7 +956,8 @@ _anet_apply_p2p_only_rules() {
 }
 
 android_rules_install_p2p_only() {
-    _anet_apply_p2p_only_rules "${1:-0}" "${2:-0}" 0
+    _anet_apply_p2p_only_rules "${1:-0}" "${2:-0}" 0 || return 1
+    android_net_captive_portal_restore
 }
 
 android_rules_sync_p2p_only() {

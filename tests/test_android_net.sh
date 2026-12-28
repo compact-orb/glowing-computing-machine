@@ -386,4 +386,182 @@ EOF
         "android_rules_teardown skip_vpn=1 preserves VPN netId"
 )
 
+# === 4. captive_portal_mode save, apply, and restore ===
+(
+    export GCM_DRY_RUN=0
+    export P2P_SUBNET="198.19.240.0/24"
+    export GCM_ANDROID_HAS_NETNS=1
+    export WS_P2P_ENABLED=0
+    cat >"${mock_state}/ip_rules_4" <<'EOF'
+31000: from all fwmark 0x0/0xffff lookup wlan0
+EOF
+    cat >"${mock_state}/ip_rules_6" <<'EOF'
+31000: from all fwmark 0x0/0xffff lookup wlan0
+EOF
+
+    cp_bin="${tmp_dir}/captive_bin"
+    cp_state="${state_dir}/android_captive_portal_mode"
+    cp_mark="${run_dir}/captive_portal_applied"
+    create_directory "${cp_bin}"
+    cat >"${cp_bin}/settings" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'settings %s\n' "$*" >>"${MOCK_CALL_LOG}"
+case "${1:-}" in
+    get)
+        if [[ -f "${MOCK_STATE_DIR}/settings_get_fail" ]]; then
+            exit 1
+        fi
+        cat "${MOCK_STATE_DIR}/settings_val"
+        ;;
+    put)
+        if [[ -f "${MOCK_STATE_DIR}/settings_put_fail" ]]; then
+            exit 1
+        fi
+        printf '%s\n' "${4:-}" >"${MOCK_STATE_DIR}/settings_val"
+        ;;
+    delete)
+        if [[ -f "${MOCK_STATE_DIR}/settings_del_fail" ]]; then
+            exit 1
+        fi
+        printf 'null\n' >"${MOCK_STATE_DIR}/settings_val"
+        ;;
+esac
+EOF
+    chmod 0755 "${cp_bin}/settings"
+    export PATH="${cp_bin}:${PATH}"
+
+    # Initial value "1": saves 1 (0600), sets 0, writes run marker
+    printf '1\n' >"${mock_state}/settings_val"
+    _reset_log
+    android_rules_install 0 0
+    _assert_eq "1" "$(<"${cp_state}")" "captive state saved initial 1"
+    _assert_eq "600" "$(_mode_of "${cp_state}")" "captive state mode 0600"
+    _assert_eq "0" "$(<"${mock_state}/settings_val")" "captive mode set to 0"
+    [[ -f "${cp_mark}" ]] || die "captive run marker missing after apply"
+    _assert_contains "$(<"${call_log}")" \
+        "settings put global captive_portal_mode 0" \
+        "apply puts captive_portal_mode 0"
+
+    # Second apply skips redundant settings calls and preserves saved 1
+    _reset_log
+    android_rules_install 0 0
+    _assert_not_contains "$(<"${call_log}")" "settings " \
+        "repeat apply skips settings calls when marker and state exist"
+    _assert_eq "1" "$(<"${cp_state}")" "repeat apply preserves saved 1"
+
+    # android_rules_sync never invokes settings
+    _reset_log
+    android_rules_sync 0 0
+    _assert_not_contains "$(<"${call_log}")" "settings " \
+        "android_rules_sync does not invoke settings"
+
+    # Restore unit checks: restores 1 and cleans up files
+    _reset_log
+    android_net_captive_portal_restore
+    _assert_eq "1" "$(<"${mock_state}/settings_val")" "restore restored 1"
+    [[ ! -e "${cp_state}" ]] || die "restore left captive state file"
+    [[ ! -e "${cp_mark}" ]] || die "restore left captive run marker"
+    _assert_contains "$(<"${call_log}")" \
+        "settings put global captive_portal_mode 1" \
+        "restore puts saved captive_portal_mode"
+
+    # Initial value "null": saves null, sets 0, restore deletes setting
+    printf 'null\n' >"${mock_state}/settings_val"
+    _reset_log
+    android_rules_install 0 0
+    _assert_eq "null" "$(<"${cp_state}")" "captive state saved null"
+    _assert_eq "0" "$(<"${mock_state}/settings_val")" "null set to 0"
+    _reset_log
+    android_net_captive_portal_restore
+    _assert_contains "$(<"${call_log}")" \
+        "settings delete global captive_portal_mode" \
+        "restore deletes captive_portal_mode for saved null"
+    [[ ! -e "${cp_state}" ]] || die "null restore left captive state file"
+
+    # Initial value "0": no state file, no put, restore is a no-op
+    printf '0\n' >"${mock_state}/settings_val"
+    _reset_log
+    android_rules_install 0 0
+    [[ ! -e "${cp_state}" ]] || die "initial 0 should not create state file"
+    [[ ! -e "${cp_mark}" ]] || die "initial 0 should not create run marker"
+    _assert_not_contains "$(<"${call_log}")" "settings put" \
+        "initial 0 skips settings put"
+    _reset_log
+    android_net_captive_portal_restore
+    _assert_not_contains "$(<"${call_log}")" "settings " \
+        "restore is no-op when no state file exists"
+
+    # Full-Tunnel -> P2P-only restores saved setting
+    printf '2\n' >"${mock_state}/settings_val"
+    android_rules_install 0 0
+    _assert_eq "2" "$(<"${cp_state}")" "captive state saved 2"
+    _reset_log
+    android_rules_install_p2p_only 0 0
+    _assert_eq "2" "$(<"${mock_state}/settings_val")" \
+        "p2p_only restored captive_portal_mode=2"
+    [[ ! -e "${cp_state}" ]] || die "p2p_only left captive state file"
+    [[ ! -e "${cp_mark}" ]] || die "p2p_only left captive run marker"
+
+    # Invalid/failing settings get warns, writes no state, install succeeds
+    printf 'bogus\n' >"${mock_state}/settings_val"
+    _reset_log
+    android_rules_install 0 0
+    [[ ! -e "${cp_state}" ]] || die "invalid get wrote state file"
+    _assert_not_contains "$(<"${call_log}")" "settings put" \
+        "invalid get skips settings put"
+
+    : >"${mock_state}/settings_get_fail"
+    _reset_log
+    android_rules_install 0 0
+    [[ ! -e "${cp_state}" ]] || die "failing get wrote state file"
+    rm -f "${mock_state}/settings_get_fail"
+
+    # Failing settings put on restore keeps state file for retry
+    printf '1\n' >"${mock_state}/settings_val"
+    android_rules_install 0 0
+    : >"${mock_state}/settings_put_fail"
+    android_net_captive_portal_restore
+    [[ -f "${cp_state}" ]] || die "failed restore deleted state file"
+    [[ ! -e "${cp_mark}" ]] || die "failed restore left run marker"
+    rm -f "${mock_state}/settings_put_fail"
+    android_net_captive_portal_restore
+    [[ ! -e "${cp_state}" ]] || die "retry restore left state file"
+    _assert_eq "1" "$(<"${mock_state}/settings_val")" "retry restored 1"
+
+    # teardown_system_impl restores captive_portal_mode after fw_teardown
+    # shellcheck source=../lib/reconcile_teardown.sh
+    source "${REPO_ROOT}/lib/reconcile_teardown.sh"
+    config_load() { return 0; }
+    android_dns_revert() {
+        printf 'android_dns_revert\n' >>"${MOCK_CALL_LOG}"
+    }
+    fw_teardown() {
+        printf 'fw_teardown\n' >>"${MOCK_CALL_LOG}"
+    }
+    printf '1\n' >"${mock_state}/settings_val"
+    android_rules_install 0 0
+    _reset_log
+    teardown_system_impl
+    [[ ! -e "${cp_state}" ]] || die "teardown_system_impl left state file"
+    [[ ! -e "${cp_mark}" ]] || die "teardown_system_impl left run marker"
+    _assert_eq "1" "$(<"${mock_state}/settings_val")" \
+        "teardown_system_impl restored 1"
+    fw_line="$(grep -n '^fw_teardown$' "${call_log}" | cut -d: -f1)"
+    cp_line="$(
+        grep -n '^settings put global captive_portal_mode 1$' \
+            "${call_log}" | cut -d: -f1
+    )"
+    [[ -n "${fw_line}" && -n "${cp_line}" && "${fw_line}" -lt "${cp_line}" ]] ||
+        die "fw_teardown must run before captive_portal_mode restore"
+
+    # GCM_DRY_RUN=1 never calls settings
+    printf '1\n' >"${mock_state}/settings_val"
+    _reset_log
+    GCM_DRY_RUN=1 android_net_captive_portal_apply
+    GCM_DRY_RUN=1 android_net_captive_portal_restore
+    _assert_not_contains "$(<"${call_log}")" "settings " \
+        "dry-run never calls settings"
+)
+
 printf 'All test_android_net.sh tests passed.\n'

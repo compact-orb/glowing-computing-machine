@@ -98,6 +98,13 @@ teardown_system_impl() {
     fw_teardown || failed=1
     run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
     reconcile_teardown_ws_links 0
+    if gcm_is_android; then
+        if [[ -z "${_GCM_ANDROID_NET_LOADED:-}" ]]; then
+            # shellcheck source=../lib/android_net.sh
+            source "${GCM_LIB_DIR}/android_net.sh"
+        fi
+        android_net_captive_portal_restore || failed=1
+    fi
     ((failed == 0)) || return 1
     log_info "Tunnel, namespace, policy rules, firewall, and DNS removed."
 }
