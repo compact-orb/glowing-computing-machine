@@ -163,7 +163,11 @@ _run_customize() {
             ui_print() { printf "%s\n" "$*"; }
             abort() { printf "ABORT: %s\n" "$*" >&2; exit 1; }
             set_perm() { chmod "$4" "$1" 2>/dev/null || true; }
-            set_perm_recursive() { :; }
+            set_perm_recursive() {
+                [ -e "$1" ] || return 0
+                find "$1" -type d -exec chmod "$4" {} + 2>/dev/null || true
+                find "$1" -type f -exec chmod "$5" {} + 2>/dev/null || true
+            }
             . "${MODPATH}/customize.sh"
         ' >"${out_f}" 2>&1
 }
@@ -193,8 +197,9 @@ data_arm64="${tmp_dir}/data_arm64"
 tmx_arm64="${tmp_dir}/termux_arm64"
 cust_arm64_out="${tmp_dir}/cust_arm64.out"
 _extract_zip "${out_zip}" "${mod_arm64}"
-# Simulate BusyBox unzip dropping symlinks prior to customize.sh.
+# Simulate BusyBox unzip dropping symlinks and stripping execute bits.
 rm -f "${mod_arm64}/bin/arm64-v8a/tool_alias"
+find "${mod_arm64}" -type f -exec chmod a-x {} +
 create_directory "${data_arm64}/etc" "${tmx_arm64}/bin"
 printf 'CUSTOM_CFG=1\n' >"${data_arm64}/etc/config.env"
 
@@ -220,8 +225,13 @@ _assert_eq "CUSTOM_CFG=1" "$(<"${data_arm64}/etc/config.env")" \
     "customize does not clobber existing config.env"
 [[ -s "${data_arm64}/etc/excludes.cidr" ]] ||
     die "customize did not install default excludes.cidr"
+[[ -x "${mod_arm64}/bin/gcm-android-helper" ]] ||
+    die "customize did not set +x on gcm-android-helper"
 [[ -x "${tmx_arm64}/bin/gcm" ]] ||
     die "customize did not install Termux wrapper"
+_assert_not_contains "$(<"${cust_arm64_out}")" \
+    "Warning: failed to install Termux wrapper" \
+    "customize installs Termux wrapper without warning"
 _assert_contains "$(<"${cust_arm64_out}")" \
     "root-owned WireGuard binary" \
     "customize prints root-owned wg prerequisite notice"

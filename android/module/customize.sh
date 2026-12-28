@@ -126,15 +126,6 @@ if [ -n "${_awg_path}" ]; then
     ui_print "- Found awg CLI: ${_awg_path}"
 fi
 
-if [ -d "${GCM_TERMUX_USR}/bin" ]; then
-    if sh "${MODPATH}/bin/gcm-termux-install" \
-        "${MODPATH}/bin/gcm-termux"; then
-        ui_print "- Installed Termux wrapper: ${GCM_TERMUX_USR}/bin/gcm"
-    else
-        ui_print "! Warning: failed to install Termux wrapper."
-    fi
-fi
-
 set_perm_recursive "${MODPATH}/bin" 0 0 0755 0755 u:object_r:system_file:s0
 set_perm_recursive "${MODPATH}/libexec" 0 0 0755 0755 u:object_r:system_file:s0
 set_perm_recursive "${MODPATH}/system" 0 0 0755 0755 u:object_r:system_file:s0
@@ -152,4 +143,13 @@ if command -v chcon >/dev/null 2>&1; then
     chcon -R u:object_r:system_file:s0 \
         "${MODPATH}/bin" "${MODPATH}/libexec" "${MODPATH}/system" \
         2>/dev/null || true
+fi
+
+if [ -d "${GCM_TERMUX_USR}/bin" ]; then
+    if sh "${MODPATH}/bin/gcm-termux-install" \
+        "${MODPATH}/bin/gcm-termux"; then
+        ui_print "- Installed Termux wrapper: ${GCM_TERMUX_USR}/bin/gcm"
+    else
+        ui_print "! Warning: failed to install Termux wrapper."
+    fi
 fi
