@@ -654,4 +654,19 @@ _assert_eq "KEEP_CFG=1" "$(<"${rt_data}/etc/config.env")" \
 _assert_eq '{"keep":1}' "$(<"${rt_data}/var/tunnels.json")" \
     "uninstall.sh preserves tunnels.json"
 
+# === 5. release-android.yml artifact action versions ===
+rel_wf="${REPO_ROOT}/.github/workflows/release-android.yml"
+rel_wf_txt="$(<"${rel_wf}")"
+_assert_contains "${rel_wf_txt}" "actions/upload-artifact@v7" \
+    "release-android.yml uses actions/upload-artifact@v7"
+_assert_contains "${rel_wf_txt}" "actions/download-artifact@v8" \
+    "release-android.yml uses actions/download-artifact@v8"
+_assert_eq "2" \
+    "$(grep -Fc "uses: actions/download-artifact@v8" "${rel_wf}" || true)" \
+    "release-android.yml uses actions/download-artifact@v8 for both ABIs"
+_assert_not_contains "${rel_wf_txt}" "actions/upload-artifact@v4" \
+    "release-android.yml has no actions/upload-artifact@v4 references"
+_assert_not_contains "${rel_wf_txt}" "actions/download-artifact@v4" \
+    "release-android.yml has no actions/download-artifact@v4 references"
+
 printf 'All test_android_module_pack.sh tests passed.\n'
