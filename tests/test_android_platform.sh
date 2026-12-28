@@ -1002,6 +1002,22 @@ EOF
             die "gcm_find_wg_bin returned 0 for missing tool"
         fi
     )
+
+    # 8e) gcm_find_wg_bin resolves $(gcm_mod_dir)/bin/{wg,awg} outside PATH.
+    mod_wg="${tmp_dir}/mod_wg_bundled"
+    empty_path="${tmp_dir}/empty_wg_path"
+    create_directory "${mod_wg}/bin" "${empty_path}"
+    printf '#!/bin/sh\nexit 0\n' >"${mod_wg}/bin/wg"
+    printf '#!/bin/sh\nexit 0\n' >"${mod_wg}/bin/awg"
+    chmod 0755 "${mod_wg}/bin/wg" "${mod_wg}/bin/awg"
+    (
+        export GCM_MOD_DIR="${mod_wg}"
+        PATH="${empty_path}"
+        _assert_eq "${mod_wg}/bin/wg" "$(gcm_find_wg_bin wg)" \
+            "gcm_find_wg_bin finds bundled mod_dir/bin/wg outside PATH"
+        _assert_eq "${mod_wg}/bin/awg" "$(gcm_find_wg_bin awg)" \
+            "gcm_find_wg_bin finds bundled mod_dir/bin/awg outside PATH"
+    )
 )
 
 # === 9. GCM_SYS_MODULE_DIR override & gcm_pidfile_matches fail-closed ===

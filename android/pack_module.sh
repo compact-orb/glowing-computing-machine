@@ -17,7 +17,7 @@ Usage: android/pack_module.sh [options]
 Options:
   --abis <list>          Space-separated ABIs (default: "arm64-v8a x86_64")
   --output <path>        Output ZIP path (default: dist/gcm-android-<ver>.zip)
-  --version <ver>        Override module version (default: git tag/describe)
+  --version <ver>        Override module version (default: git tag/hash)
   --version-code <num>   Override numeric versionCode
   -h, --help             Show this help message
 EOF
@@ -42,7 +42,7 @@ while (($# > 0)); do
         shift 2
         ;;
     --version)
-        (($# >= 2)) || {
+        (($# >= 2)) && [[ -n "$2" ]] || {
             printf 'Missing argument for %s\n' "$1" >&2
             exit 1
         }
@@ -50,7 +50,7 @@ while (($# > 0)); do
         shift 2
         ;;
     --version-code)
-        (($# >= 2)) || {
+        (($# >= 2)) && [[ -n "$2" ]] || {
             printf 'Missing argument for %s\n' "$1" >&2
             exit 1
         }
@@ -71,13 +71,22 @@ done
 
 _derive_version() {
     local v=""
-    if command -v git >/dev/null 2>&1 &&
+    if [[ -e "${REPO_ROOT}/.git" ]] && command -v git >/dev/null 2>&1 &&
         git -C "${REPO_ROOT}" rev-parse --git-dir >/dev/null 2>&1; then
-        v="$(
-            git -C "${REPO_ROOT}" describe --always --tags 2>/dev/null || true
-        )"
+        v="$(git -C "${REPO_ROOT}" describe --tags 2>/dev/null || true)"
+        if [[ -z "${v}" ]]; then
+            v="$(
+                git -C "${REPO_ROOT}" rev-parse --short HEAD \
+                    2>/dev/null || true
+            )"
+        fi
     fi
-    printf '%s\n' "${v:-v0.4.0}"
+    if [[ -z "${v}" ]]; then
+        printf 'ERROR: unable to determine version from git; ' >&2
+        printf 'pass --version.\n' >&2
+        return 1
+    fi
+    printf '%s\n' "${v}"
 }
 
 _derive_version_code() {
@@ -86,10 +95,12 @@ _derive_version_code() {
         local maj="${BASH_REMATCH[1]}"
         local min="${BASH_REMATCH[2]}"
         local pat="${BASH_REMATCH[3]}"
-        printf '%d\n' $((10#${maj} * 10000 + 10#${min} * 100 + 10#${pat}))
+        local code=$((10#${maj} * 10000 + 10#${min} * 100 + 10#${pat}))
+        ((code < 1)) && code=1
+        printf '%d\n' "${code}"
         return 0
     fi
-    printf '400\n'
+    printf '1\n'
 }
 
 command -v zip >/dev/null 2>&1 || {
@@ -100,7 +111,7 @@ command -v zip >/dev/null 2>&1 || {
 if [[ -z "${VERSION}" ]]; then
     VERSION="$(_derive_version)"
 fi
-if [[ "${VERSION}" == *[$'|\n\r&\\']* ]]; then
+if [[ "${VERSION}" == *[$'/|\n\r&\\']* ]]; then
     printf 'ERROR: invalid characters in version "%s"\n' "${VERSION}" >&2
     exit 1
 fi
@@ -126,6 +137,8 @@ for abi in "${local_abis[@]}"; do
     abi_dir="${STAGE_ROOT}/${abi}"
     for req in \
         "${abi_dir}/bin/bash" \
+        "${abi_dir}/bin/wg" \
+        "${abi_dir}/bin/awg" \
         "${abi_dir}/bin/gcm-android-helper" \
         "${abi_dir}/libexec/coreutils/libstdbuf.so" \
         "${abi_dir}/etc/ssl/certs/ca-certificates.crt"; do
@@ -200,15 +213,13 @@ done
 
 chmod 0755 "${MOD_DIR}/post-fs-data.sh" "${MOD_DIR}/service.sh" \
     "${MOD_DIR}/action.sh" "${MOD_DIR}/uninstall.sh" \
-    "${MOD_DIR}/system/bin/gcm" "${MOD_DIR}/bin/gcm-termux" \
-    "${MOD_DIR}/bin/gcm-termux-install"
+    "${MOD_DIR}/system/bin/gcm"
 chmod 0644 "${MOD_DIR}/customize.sh" "${MOD_DIR}/sepolicy.rule"
 
 forbidden="$(
     find "${MOD_DIR}" \
-        \( -name 'wg' -o -name 'awg' -o -name 'wireguard-go' \
-        -o -name 'amneziawg-go' -o -name '*.ko' -o -name 'gcm-control' \
-        -o -name 'apps_*.sh' \)
+        \( -name 'wireguard-go' -o -name 'amneziawg-go' -o -name '*.ko' \
+        -o -name 'gcm-control' -o -name 'apps_*.sh' \)
 )"
 if [[ -n "${forbidden}" ]]; then
     printf 'ERROR: forbidden artifacts in module staging:\n%s\n' \
@@ -218,7 +229,8 @@ fi
 
 _derive_epoch() {
     local ep="${SOURCE_DATE_EPOCH:-}"
-    if [[ -z "${ep}" ]] && command -v git >/dev/null 2>&1 &&
+    if [[ -z "${ep}" && -e "${REPO_ROOT}/.git" ]] &&
+        command -v git >/dev/null 2>&1 &&
         git -C "${REPO_ROOT}" rev-parse --git-dir >/dev/null 2>&1; then
         ep="$(
             git -C "${REPO_ROOT}" log -1 --format=%ct 2>/dev/null || true

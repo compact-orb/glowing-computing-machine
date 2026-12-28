@@ -26,7 +26,7 @@ POSIX_FILES=()
 if [[ -d "${REPO_ROOT}/android/module" ]]; then
     mapfile -t POSIX_FILES < <(
         find "${REPO_ROOT}/android/module" -maxdepth 3 -type f \
-            \( -name '*.sh' -o -name 'gcm' -o -name 'gcm-termux*' \) | sort
+            \( -name '*.sh' -o -name 'gcm' \) | sort
     )
 fi
 

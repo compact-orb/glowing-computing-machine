@@ -94,8 +94,8 @@ gcm_cmd_reconcile() {
         require_commands "${android_cmds[@]}"
         if ((${GCM_DRY_RUN:-0} == 0)); then
             gcm_find_wg_bin wg >/dev/null ||
-                die "Missing required command: wg (install a root-owned" \
-                    "wg binary in /system/bin or a WireGuard module)."
+                die "Missing required command: wg (reinstall the gcm module" \
+                    "or provide a root-owned wg binary)."
         fi
     else
         require_commands curl jq openssl base64 wg ip nft nsenter flock awk

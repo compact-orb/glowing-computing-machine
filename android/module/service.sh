@@ -30,11 +30,6 @@ done
 mkdir -p "${GCM_RUN_DIR}" 2>/dev/null || true
 chmod 0700 "${GCM_RUN_DIR}" 2>/dev/null || true
 
-if [ -x "${MODDIR}/bin/gcm-termux-install" ]; then
-    "${MODDIR}/bin/gcm-termux-install" "${MODDIR}/bin/gcm-termux" \
-        >>"${GCM_RUN_DIR}/boot.log" 2>&1 || true
-fi
-
 if [ -e "${GCM_CFG_DIR}/enabled" ] &&
     [ -x "${MODDIR}/bin/bash" ] && [ -r "${MODDIR}/bin/gcm" ]; then
     "${MODDIR}/bin/bash" "${MODDIR}/bin/gcm" \

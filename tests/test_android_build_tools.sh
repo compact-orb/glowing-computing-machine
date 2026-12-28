@@ -94,7 +94,11 @@ _assert_contains "$(<"${missing_ndk_err}")" "ANDROID_NDK_HOME does not exist" \
     _assert_eq "30" "${ANDROID_API}" "manifest loads default ANDROID_API"
     _assert_eq "gcm-android-ndk:r27d" "${IMAGE_NAME}" \
         "IMAGE_NAME derives from manifest NDK_VER"
-    _assert_eq "17" "${#PKG_ARCHIVES[@]}" "manifest loads all 17 packages"
+    _assert_eq "19" "${#PKG_ARCHIVES[@]}" "manifest loads all 19 packages"
+    _assert_contains "${PKG_ARCHIVES[wireguard_tools]:-}" "wireguard-tools-" \
+        "manifest loads wireguard_tools archive"
+    _assert_contains "${PKG_ARCHIVES[amneziawg_tools]:-}" "amneziawg-tools-" \
+        "manifest loads amneziawg_tools archive"
     _assert_eq "cacert-2026-12-03.pem" "${CA_BUNDLE_FILE}" \
         "manifest loads pinned CA_BUNDLE_FILE"
 
@@ -185,9 +189,12 @@ PY
     # === 3. _sed_must_change verified patch helper ===
     sed_f="${tmp_dir}/patch_target.txt"
     printf 'hello world\n' >"${sed_f}"
+    chmod 0755 "${sed_f}"
     _sed_must_change "${sed_f}" 's/world/android/'
     _assert_eq "hello android" "$(<"${sed_f}")" \
         "_sed_must_change applies matching edit"
+    [[ -x "${sed_f}" ]] ||
+        die "_sed_must_change did not preserve executable permissions"
 
     sed_err="${tmp_dir}/sed_noop.err"
     sed_rc=0

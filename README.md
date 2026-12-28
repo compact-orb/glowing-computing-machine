@@ -175,40 +175,42 @@ sqlite3 /var/lib/gcm-control/control.db ".backup '/var/backups/gcm-control.db'"
 ### Prerequisites & Limits
 
 - **Kernel WireGuard / AmneziaWG:** Userspace `wireguard-go` / `amneziawg-go` and `.ko` modules are **not** bundled. Your ROM kernel (or another loaded kernel module) must provide `wireguard` (and `amneziawg` if `WS_PROTOCOL=amneziawg`).
-- **`wg` / `awg` CLI:** Not bundled in the ZIP. Install a root-owned `wg` binary (and `awg` if `WS_PROTOCOL=amneziawg`) in `/system/bin`, `/vendor/bin`, or a Magisk / KernelSU / APatch module under `/data/adb/modules/*` before connecting. When running as `root`, `gcm` rejects Termux and non-root or group/world-writable `wg`/`awg` paths.
+- **`wg` / `awg` CLI:** Bundled in the ZIP (`arm64-v8a` and `x86_64`, compiled against Bionic). When running as `root`, `gcm` still enforces root-owned, non-writable permissions on `wg`/`awg` and rejects Termux paths.
 - **Scope on Android:** Supports `ws-inet`, P2P mesh (`wg-p2p` via `ws-p2p`, `ws-inet`, or Direct-WAN), local `unbound` DNS (`127.0.53.1:53`, mirroring Linux DoT/Robert in Full-Tunnel and forwarding to DoT or the active physical network's DNS in P2P-Only/Direct-WAN), and `gcm p2p sync` via `ndc` + Binder `IDnsResolver` + `iptables`/`ip6tables`. `gcm app` port-forwarding namespaces, per-app split tunneling, and `gcm-control` server hosting are Linux-only.
 
 ### Build & Package
 
+Prebuilt `gcm-android-<tag>.zip` releases and `SHA256SUMS` are published on GitHub Releases for `v*` tags. To build locally:
+
 ```bash
-make android-tools   # builds arm64-v8a & x86_64 tools + gcm-android-helper in Docker
+make android-tools   # builds arm64-v8a & x86_64 tools (including wg/awg) + gcm-android-helper in Docker
 make android-zip     # outputs dist/gcm-android-<version>.zip
 ```
 
-### Install & Usage (Termux + Manager Action)
+### Install & Usage (Root Shell + Manager Action)
 
-1. Flash `dist/gcm-android-<version>.zip` in Magisk, KernelSU, or APatch Manager and reboot. Persistent config and keys live in `/data/adb/gcm/etc` and `/data/adb/gcm/var` (preserved across upgrades and uninstalls).
-2. In Termux, run `gcm` directly (installed at `/data/data/com.termux/files/usr/bin/gcm`; strips Termux `LD_PRELOAD`/`LD_LIBRARY_PATH` and elevates via `su` automatically):
+1. Flash `gcm-android-<version>.zip` in Magisk, KernelSU, or APatch Manager and reboot. Persistent config and keys live in `/data/adb/gcm/etc` and `/data/adb/gcm/var` (preserved across upgrades and uninstalls).
+2. Escalate to root (`su`, `su -c 'gcm ...'`, or `tsudo gcm ...` from Termux or ADB) and run `gcm` via the systemless `/system/bin/gcm` wrapper (which strips `LD_PRELOAD`/`LD_LIBRARY_PATH` and unsafe shell env vars; nothing is written into Termux app data):
 
 ```bash
-gcm login --username <user>
-gcm config show
-gcm config get WS_PROTOCOL
-gcm config set WS_LOCATION US WS_PROTOCOL wireguard
-gcm config excludes list
-gcm config excludes add 192.168.10.0/24
-gcm config excludes del 192.168.10.0/24
-gcm config boot-lock on   # optional: arm iptables kill-switch in post-fs-data.sh
-gcm config boot-lock off
-gcm connect
-gcm status
-gcm doctor
+su -c 'gcm login --username <user>'
+su -c 'gcm config show'
+su -c 'gcm config get WS_PROTOCOL'
+su -c 'gcm config set WS_LOCATION US WS_PROTOCOL wireguard'
+su -c 'gcm config excludes list'
+su -c 'gcm config excludes add 192.168.10.0/24'
+su -c 'gcm config excludes del 192.168.10.0/24'
+su -c 'gcm config boot-lock on'   # optional: arm iptables kill-switch in post-fs-data.sh
+su -c 'gcm config boot-lock off'
+su -c 'gcm connect'
+su -c 'gcm status'
+su -c 'gcm doctor'
 ```
 
 (Note `gcm config set` accepts one or more `<KEY> <VALUE>` pairs atomically and rejects inconsistent mode transitions.)
 
-3. For P2P mesh, place `bootstrap.secret` and `control.secret` (`0600`) in `/data/adb/gcm/etc/` and run `gcm p2p register --control-url https://p2p-ctl.example.com`.
-4. **Action button & recovery:** Tapping the module's Action button in Magisk / KernelSU / APatch runs `gcm disconnect` when the supervisor is running, or `gcm connect` when it is stopped, then prints `gcm status`. If `boot-lock` blocks connectivity while the supervisor is stopped (for instance before Termux storage unlocks on boot, or if `connect` cannot reach Windscribe), tapping Action attempts `gcm connect` rather than `gcm disconnect`; run `gcm disconnect` (or `su -c '/data/adb/modules/gcm/bin/bash /data/adb/modules/gcm/bin/gcm disconnect'` when `/system/bin/gcm` is absent on KernelSU/APatch without overlayfs) to unlock, or tap Action while the supervisor is running, and run `gcm config boot-lock off` to disable early-boot lock. Runtime logs live at `/data/adb/gcm/run/{boot,gcm,gcm-sync}.log`.
+3. For P2P mesh, place `bootstrap.secret` and `control.secret` (`0600`) in `/data/adb/gcm/etc/` and run `su -c 'gcm p2p register --control-url https://p2p-ctl.example.com'`.
+4. **Action button & recovery:** Tapping the module's Action button in Magisk / KernelSU / APatch runs `gcm disconnect` when the supervisor is running, or `gcm connect` when it is stopped, then prints `gcm status`. If `boot-lock` blocks connectivity while the supervisor is stopped (for instance if `connect` cannot reach Windscribe), tapping Action attempts `gcm connect` rather than `gcm disconnect`; run `su -c 'gcm disconnect'` (or `su -c '/data/adb/modules/gcm/bin/bash /data/adb/modules/gcm/bin/gcm disconnect'` when `/system/bin/gcm` is absent on KernelSU/APatch without overlayfs) to unlock, or tap Action while the supervisor is running, and run `su -c 'gcm config boot-lock off'` to disable early-boot lock. Runtime logs live at `/data/adb/gcm/run/{boot,gcm,gcm-sync}.log`.
 
 ## Building & Testing
 

@@ -283,7 +283,8 @@ _p2p_cmd_register() {
         require_commands curl jq openssl ip flock
         if ((${GCM_DRY_RUN:-0} == 0)); then
             gcm_find_wg_bin wg >/dev/null ||
-                die "Missing required command: wg (install wireguard-tools)."
+                die "Missing required command: wg (reinstall the gcm module" \
+                    "or provide a root-owned wg binary)."
         fi
     else
         require_commands curl jq openssl wg ip flock
@@ -541,7 +542,8 @@ _p2p_cmd_rotate_port() {
     if gcm_is_android; then
         require_commands curl jq openssl ip flock
         gcm_find_wg_bin wg >/dev/null ||
-            die "Missing required command: wg (install wireguard-tools)."
+            die "Missing required command: wg (reinstall the gcm module" \
+                "or provide a root-owned wg binary)."
     else
         require_commands curl jq openssl wg ip flock
     fi

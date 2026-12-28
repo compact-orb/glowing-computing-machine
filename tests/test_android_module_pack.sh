@@ -7,18 +7,13 @@ source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 # shellcheck source=./test_stubs.sh
 source "${REPO_ROOT}/tests/test_stubs.sh"
 
-test_require_tools cc python3 sh zip
+test_require_tools python3 sh zip
 
 # shellcheck disable=SC2034
 tmp_dir="" stub_bin="" cfg_dir="" state_dir="" run_dir=""
 # shellcheck disable=SC2034
 mock_state="" call_log=""
 test_init_sandbox
-
-helper_bin="${tmp_dir}/gcm-android-helper"
-cc -std=c11 -O2 -Wall -Wextra -Werror \
-    "${REPO_ROOT}/android/src/gcm_android_helper.c" \
-    -ldl -o "${helper_bin}"
 
 # === 1. android/pack_module.sh multi-ABI packaging and forbidden checks ===
 stage_root="${tmp_dir}/staging"
@@ -29,10 +24,13 @@ for abi in arm64-v8a x86_64; do
     create_directory "${abi_d}/bin" "${abi_d}/libexec/coreutils" \
         "${abi_d}/etc/ssl/certs"
     printf '#!/bin/sh\necho bash-%s\n' "${abi}" >"${abi_d}/bin/bash"
-    cp -f "${helper_bin}" "${abi_d}/bin/gcm-android-helper"
+    printf '#!/bin/sh\necho wg-%s\n' "${abi}" >"${abi_d}/bin/wg"
+    printf '#!/bin/sh\necho awg-%s\n' "${abi}" >"${abi_d}/bin/awg"
+    printf '#!/bin/sh\necho helper-%s\n' "${abi}" \
+        >"${abi_d}/bin/gcm-android-helper"
     printf 'abi=%s\n' "${abi}" >"${abi_d}/bin/tool_${abi}"
-    chmod 0755 "${abi_d}/bin/bash" "${abi_d}/bin/gcm-android-helper" \
-        "${abi_d}/bin/tool_${abi}"
+    chmod 0755 "${abi_d}/bin/bash" "${abi_d}/bin/wg" "${abi_d}/bin/awg" \
+        "${abi_d}/bin/gcm-android-helper" "${abi_d}/bin/tool_${abi}"
     ln -sf "tool_${abi}" "${abi_d}/bin/tool_alias"
     printf 'stdbuf-%s\n' "${abi}" >"${abi_d}/libexec/coreutils/libstdbuf.so"
     printf 'CERT-%s\n' "${abi}" >"${abi_d}/etc/ssl/certs/ca-certificates.crt"
@@ -72,7 +70,11 @@ with zipfile.ZipFile(zip_path, "r") as zf:
         "lib/gcm/android_dns.sh",
         "lib/gcm/android_supervisor.sh",
         "bin/arm64-v8a/bash",
+        "bin/arm64-v8a/wg",
+        "bin/arm64-v8a/awg",
         "bin/x86_64/bash",
+        "bin/x86_64/wg",
+        "bin/x86_64/awg",
         "libexec/arm64-v8a/coreutils/libstdbuf.so",
         "libexec/x86_64/coreutils/libstdbuf.so",
         "etc/ssl/certs/ca-certificates.crt",
@@ -83,12 +85,13 @@ with zipfile.ZipFile(zip_path, "r") as zf:
         "action.sh",
         "uninstall.sh",
         "system/bin/gcm",
-        "bin/gcm-termux",
-        "bin/gcm-termux-install",
         "share/gcm/symlinks.arm64-v8a",
         "share/gcm/symlinks.x86_64",
     ):
         assert req in names, f"missing packaged entry: {req}"
+
+    for absent in ("bin/gcm-termux", "bin/gcm-termux-install"):
+        assert absent not in names, f"unexpected Termux entry: {absent}"
 
     sepolicy = zf.read("sepolicy.rule").decode("utf-8")
     for ctx in ("su", "magisk"):
@@ -104,7 +107,25 @@ with zipfile.ZipFile(zip_path, "r") as zf:
     assert not apps_files, f"forbidden apps_*.sh packaged: {apps_files}"
 PY
 
-for bad_name in wg awg wireguard-go amneziawg-go wireguard.ko \
+# Missing required staged wg/awg fails packaging.
+for req_bin in wg awg; do
+    mv -f "${stage_root}/arm64-v8a/bin/${req_bin}" \
+        "${tmp_dir}/saved_${req_bin}"
+    miss_err="${tmp_dir}/pack_miss_${req_bin}.err"
+    rc=0
+    GCM_ANDROID_STAGING_ROOT="${stage_root}" \
+        "${REPO_ROOT}/android/pack_module.sh" \
+        --output "${tmp_dir}/miss.zip" --version v1.2.3 \
+        >/dev/null 2>"${miss_err}" || rc=$?
+    mv -f "${tmp_dir}/saved_${req_bin}" \
+        "${stage_root}/arm64-v8a/bin/${req_bin}"
+    rm -f "${tmp_dir}/miss.zip"
+    _assert_eq "1" "${rc}" "pack_module requires staged ${req_bin}"
+    _assert_contains "$(<"${miss_err}")" "missing staged artifact" \
+        "pack_module missing ${req_bin} diagnostic"
+done
+
+for bad_name in wireguard-go amneziawg-go wireguard.ko \
     gcm-control apps_pf.sh; do
     bad_path="${stage_root}/arm64-v8a/bin/${bad_name}"
     printf 'forbidden\n' >"${bad_path}"
@@ -112,13 +133,141 @@ for bad_name in wg awg wireguard-go amneziawg-go wireguard.ko \
     rc=0
     GCM_ANDROID_STAGING_ROOT="${stage_root}" \
         "${REPO_ROOT}/android/pack_module.sh" \
-        --version v1.2.3 --output "${tmp_dir}/bad.zip" \
+        --output "${tmp_dir}/bad.zip" --version v1.2.3 \
         >/dev/null 2>"${bad_err}" || rc=$?
     rm -f "${bad_path}" "${tmp_dir}/bad.zip"
     _assert_eq "1" "${rc}" "pack_module rejects forbidden ${bad_name}"
     _assert_contains "$(<"${bad_err}")" "forbidden artifacts" \
         "pack_module error message for ${bad_name}"
 done
+
+# Version derivation: tag, post-tag describe, untagged short hash, non-git fail.
+_setup_fake_repo() {
+    local dst="$1"
+    create_directory "${dst}/android" "${dst}/bin" "${dst}/lib" \
+        "${dst}/examples"
+    cp -a "${REPO_ROOT}/android/pack_module.sh" "${dst}/android/pack_module.sh"
+    cp -a "${REPO_ROOT}/android/module" "${dst}/android/module"
+    cp -a "${REPO_ROOT}/bin/gcm" "${dst}/bin/gcm"
+    cp -a "${REPO_ROOT}/lib/platform.sh" "${dst}/lib/platform.sh"
+    cp -a "${REPO_ROOT}/examples/config.env.example" \
+        "${dst}/examples/config.env.example"
+    cp -a "${REPO_ROOT}/examples/excludes.cidr.example" \
+        "${dst}/examples/excludes.cidr.example"
+}
+
+nongit_repo="${tmp_dir}/nongit_repo"
+_setup_fake_repo "${nongit_repo}"
+nongit_err="${tmp_dir}/nongit.err"
+rc=0
+GCM_ANDROID_STAGING_ROOT="${stage_root}" \
+    "${nongit_repo}/android/pack_module.sh" \
+    --output "${tmp_dir}/nongit.zip" >/dev/null 2>"${nongit_err}" || rc=$?
+_assert_eq "1" "${rc}" "pack_module fails outside git repo without --version"
+_assert_contains "$(<"${nongit_err}")" "unable to determine version from git" \
+    "pack_module non-git version error message"
+
+# Non-semver --version defaults versionCode to 1; explicit --version-code wins.
+hash_zip="${tmp_dir}/dist/hash.zip"
+GCM_ANDROID_STAGING_ROOT="${stage_root}" \
+    "${REPO_ROOT}/android/pack_module.sh" \
+    --output "${hash_zip}" --version deadbeef >/dev/null
+hash_prop="$(python3 -c 'import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    print(z.read("module.prop").decode())' "${hash_zip}")"
+_assert_contains "${hash_prop}" "version=deadbeef" \
+    "non-semver version written to module.prop"
+_assert_contains "${hash_prop}" "versionCode=1" \
+    "non-semver version defaults versionCode to 1"
+
+ov_zip="${tmp_dir}/dist/override.zip"
+GCM_ANDROID_STAGING_ROOT="${stage_root}" \
+    "${REPO_ROOT}/android/pack_module.sh" \
+    --output "${ov_zip}" --version deadbeef --version-code 42 >/dev/null
+ov_prop="$(python3 -c 'import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    print(z.read("module.prop").decode())' "${ov_zip}")"
+_assert_contains "${ov_prop}" "versionCode=42" \
+    "explicit --version-code overrides derived versionCode"
+
+# v0.0.0 clamps derived versionCode to 1 instead of failing with 0.
+v0_zip="${tmp_dir}/dist/v0.zip"
+GCM_ANDROID_STAGING_ROOT="${stage_root}" \
+    "${REPO_ROOT}/android/pack_module.sh" \
+    --output "${v0_zip}" --version v0.0.0 >/dev/null
+v0_prop="$(python3 -c 'import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    print(z.read("module.prop").decode())' "${v0_zip}")"
+_assert_contains "${v0_prop}" "version=v0.0.0" \
+    "v0.0.0 version written to module.prop"
+_assert_contains "${v0_prop}" "versionCode=1" \
+    "v0.0.0 clamps derived versionCode to 1"
+
+# Reject '/' in --version and empty --version / --version-code arguments.
+slash_err="${tmp_dir}/slash_ver.err"
+rc=0
+GCM_ANDROID_STAGING_ROOT="${stage_root}" \
+    "${REPO_ROOT}/android/pack_module.sh" \
+    --output "${tmp_dir}/slash.zip" --version "v1/sub" \
+    >/dev/null 2>"${slash_err}" || rc=$?
+_assert_eq "1" "${rc}" "pack_module rejects '/' in --version"
+_assert_contains "$(<"${slash_err}")" "invalid characters in version" \
+    "pack_module reports invalid version characters for '/'"
+
+for empty_opt in --version --version-code; do
+    empty_err="${tmp_dir}/empty_${empty_opt#--}.err"
+    rc=0
+    GCM_ANDROID_STAGING_ROOT="${stage_root}" \
+        "${REPO_ROOT}/android/pack_module.sh" \
+        --output "${tmp_dir}/empty.zip" "${empty_opt}" "" \
+        >/dev/null 2>"${empty_err}" || rc=$?
+    _assert_eq "1" "${rc}" "pack_module rejects empty ${empty_opt}"
+    _assert_contains "$(<"${empty_err}")" "Missing argument for ${empty_opt}" \
+        "pack_module reports missing argument for empty ${empty_opt}"
+done
+
+if command -v git >/dev/null 2>&1; then
+    (
+        export GIT_CONFIG_GLOBAL=/dev/null
+        export GIT_CONFIG_SYSTEM=/dev/null
+        git_repo="${tmp_dir}/git_ver_repo"
+        _setup_fake_repo "${git_repo}"
+        git -C "${git_repo}" init -q
+        git -C "${git_repo}" config user.email "test@example.com"
+        git -C "${git_repo}" config user.name "Test"
+        git -C "${git_repo}" add -A
+        git -C "${git_repo}" commit -q -m "initial"
+        short_sha="$(git -C "${git_repo}" rev-parse --short HEAD)"
+
+        untag_out="$(
+            GCM_ANDROID_STAGING_ROOT="${stage_root}" \
+                "${git_repo}/android/pack_module.sh"
+        )"
+        _assert_contains "${untag_out}" \
+            "version=${short_sha}, versionCode=1" \
+            "untagged git repo derives short commit hash and versionCode=1"
+        [[ -s "${git_repo}/dist/gcm-android-${short_sha}.zip" ]] ||
+            die "untagged git repo did not write short-hash zip"
+
+        git -C "${git_repo}" tag v0.5.0
+        tag_out="$(
+            GCM_ANDROID_STAGING_ROOT="${stage_root}" \
+                "${git_repo}/android/pack_module.sh"
+        )"
+        _assert_contains "${tag_out}" "version=v0.5.0, versionCode=500" \
+            "tagged git repo derives tag version and semver versionCode"
+
+        printf '# extra\n' >>"${git_repo}/examples/excludes.cidr.example"
+        git -C "${git_repo}" commit -q -am "post-tag"
+        post_desc="$(git -C "${git_repo}" describe --tags)"
+        post_out="$(
+            GCM_ANDROID_STAGING_ROOT="${stage_root}" \
+                "${git_repo}/android/pack_module.sh"
+        )"
+        _assert_contains "${post_out}" "version=${post_desc}, versionCode=500" \
+            "post-tag commit derives git describe --tags and versionCode"
+    )
+fi
 
 # Deterministic ZIP: identical SHA-256 across different input file mtimes.
 repro_zip_a="${tmp_dir}/dist/repro-a.zip"
@@ -155,10 +304,10 @@ PY
 }
 
 _run_customize() {
-    local mod_p="$1" arch="$2" api="$3" data_d="$4" tmx_u="$5" out_f="$6"
+    local mod_p="$1" arch="$2" api="$3" data_d="$4" out_f="$5"
     # gcm-lint: allow-bash-c
     MODPATH="${mod_p}" ARCH="${arch}" API="${api}" \
-        GCM_DATA_DIR="${data_d}" GCM_TERMUX_USR="${tmx_u}" \
+        GCM_DATA_DIR="${data_d}" \
         sh -eu -c '
             ui_print() { printf "%s\n" "$*"; }
             abort() { printf "ABORT: %s\n" "$*" >&2; exit 1; }
@@ -177,7 +326,7 @@ mod_bad="${tmp_dir}/mod_bad"
 _extract_zip "${out_zip}" "${mod_bad}"
 rc=0
 _run_customize "${mod_bad}" "arm64" "29" "${tmp_dir}/d_bad" \
-    "${tmp_dir}/t_bad" "${tmp_dir}/cust_api29.out" || rc=$?
+    "${tmp_dir}/cust_api29.out" || rc=$?
 _assert_eq "1" "${rc}" "customize.sh rejects API < 30"
 _assert_contains "$(<"${tmp_dir}/cust_api29.out")" \
     "Android 11+ (API >= 30) is required" \
@@ -185,28 +334,29 @@ _assert_contains "$(<"${tmp_dir}/cust_api29.out")" \
 
 rc=0
 _run_customize "${mod_bad}" "armeabi-v7a" "34" "${tmp_dir}/d_bad" \
-    "${tmp_dir}/t_bad" "${tmp_dir}/cust_arch.out" || rc=$?
+    "${tmp_dir}/cust_arch.out" || rc=$?
 _assert_eq "1" "${rc}" "customize.sh rejects unsupported arch"
 _assert_contains "$(<"${tmp_dir}/cust_arch.out")" "Unsupported arch" \
     "customize.sh unsupported arch message"
 
-# arm64 install: flattens arm64-v8a, preserves config.env, installs excludes
-# and Termux wrapper, prints wg prerequisite notice when absent.
+# arm64 install: flattens arm64-v8a (including wg/awg), preserves config.env,
+# installs excludes, does not emit obsolete wg CLI notice.
 mod_arm64="${tmp_dir}/mod_arm64"
 data_arm64="${tmp_dir}/data_arm64"
-tmx_arm64="${tmp_dir}/termux_arm64"
 cust_arm64_out="${tmp_dir}/cust_arm64.out"
 _extract_zip "${out_zip}" "${mod_arm64}"
 # Simulate BusyBox unzip dropping symlinks and stripping execute bits.
 rm -f "${mod_arm64}/bin/arm64-v8a/tool_alias"
 find "${mod_arm64}" -type f -exec chmod a-x {} +
-create_directory "${data_arm64}/etc" "${tmx_arm64}/bin"
+create_directory "${data_arm64}/etc"
 printf 'CUSTOM_CFG=1\n' >"${data_arm64}/etc/config.env"
 
-_run_customize "${mod_arm64}" "arm64" "30" "${data_arm64}" "${tmx_arm64}" \
+_run_customize "${mod_arm64}" "arm64" "30" "${data_arm64}" \
     "${cust_arm64_out}"
 _assert_contains "$(<"${mod_arm64}/bin/tool_arm64-v8a")" "abi=arm64-v8a" \
     "arm64 customize stages arm64-v8a bin"
+[[ -x "${mod_arm64}/bin/wg" && -x "${mod_arm64}/bin/awg" ]] ||
+    die "arm64 customize did not stage executable wg and awg"
 [[ -L "${mod_arm64}/bin/tool_alias" ]] ||
     die "arm64 customize did not restore tool_alias symlink"
 _assert_eq "tool_arm64-v8a" "$(readlink "${mod_arm64}/bin/tool_alias")" \
@@ -227,136 +377,69 @@ _assert_eq "CUSTOM_CFG=1" "$(<"${data_arm64}/etc/config.env")" \
     die "customize did not install default excludes.cidr"
 [[ -x "${mod_arm64}/bin/gcm-android-helper" ]] ||
     die "customize did not set +x on gcm-android-helper"
-[[ -x "${tmx_arm64}/bin/gcm" ]] ||
-    die "customize did not install Termux wrapper"
 _assert_not_contains "$(<"${cust_arm64_out}")" \
-    "Warning: failed to install Termux wrapper" \
-    "customize installs Termux wrapper without warning"
-_assert_contains "$(<"${cust_arm64_out}")" \
     "root-owned WireGuard binary" \
-    "customize prints root-owned wg prerequisite notice"
+    "customize omits obsolete wg CLI notice"
 _assert_not_contains "$(<"${cust_arm64_out}")" \
-    "pkg install wireguard-tools" \
-    "customize does not recommend Termux wireguard-tools"
+    "Termux wrapper" \
+    "customize does not install Termux wrapper"
 
 # x64 install: flattens x86_64 and removes arm64-v8a.
 mod_x64="${tmp_dir}/mod_x64"
 _extract_zip "${out_zip}" "${mod_x64}"
 _run_customize "${mod_x64}" "x64" "34" "${tmp_dir}/data_x64" \
-    "${tmp_dir}/tmx_x64" "${tmp_dir}/cust_x64.out"
+    "${tmp_dir}/cust_x64.out"
 _assert_contains "$(<"${mod_x64}/bin/tool_x86_64")" "abi=x86_64" \
     "x64 customize stages x86_64 bin"
+[[ -x "${mod_x64}/bin/wg" && -x "${mod_x64}/bin/awg" ]] ||
+    die "x64 customize did not stage executable wg and awg"
 [[ ! -e "${mod_x64}/bin/tool_arm64-v8a" &&
     ! -e "${mod_x64}/bin/x86_64" ]] ||
     die "x64 customize left wrong ABI files"
 
-# === 3. android/module/bin/gcm-termux wrapper ===
-tmx_mod="${tmp_dir}/tmx_mod"
-tmx_log="${tmp_dir}/tmx_exec.log"
-su_log="${tmp_dir}/su_calls.log"
-create_directory "${tmx_mod}/bin"
-printf '# placeholder gcm\n' >"${tmx_mod}/bin/gcm"
-cat >"${tmx_mod}/bin/bash" <<EOF
+# === 3. android/module/system/bin/gcm wrapper ===
+sys_mod="${tmp_dir}/sys_mod"
+sys_log="${tmp_dir}/sys_exec.log"
+create_directory "${sys_mod}/bin"
+printf '# placeholder gcm\n' >"${sys_mod}/bin/gcm"
+cat >"${sys_mod}/bin/bash" <<EOF
 #!/bin/sh
-printf 'ENV:%s:%s\n' "\${LD_PRELOAD:-UNSET}" "\${LD_LIBRARY_PATH:-UNSET}" \
-    >>'${tmx_log}'
+printf 'ENV:%s:%s:%s:%s:%s:%s:%s\n' "\${LD_PRELOAD:-UNSET}" \
+    "\${LD_LIBRARY_PATH:-UNSET}" "\${BASH_ENV:-UNSET}" \
+    "\${ANDROID_DNS_MODE:-UNSET}" "\${CURL_CA_BUNDLE:-UNSET}" \
+    "\${SSL_CERT_FILE:-UNSET}" "\${SSL_CERT_DIR:-UNSET}" >>'${sys_log}'
 for a in "\$@"; do
-    printf 'ARG:%s\n' "\${a}" >>'${tmx_log}'
+    printf 'ARG:%s\n' "\${a}" >>'${sys_log}'
 done
 EOF
-chmod 0755 "${tmx_mod}/bin/bash"
+chmod 0755 "${sys_mod}/bin/bash"
 
-stub_write su <<EOF
-#!/bin/sh
-set -eu
-if [ "\${1:-}" = "-c" ]; then
-    printf '%s\n' "\$2" >>'${su_log}'
-    exec sh -c "\$2"
-fi
-exit 1
-EOF
-
-# Unprivileged --help and -h bypass su and unset LD_PRELOAD/LD_LIBRARY_PATH.
-for hflag in --help -h; do
-    : >"${tmx_log}"
-    : >"${su_log}"
-    LD_PRELOAD="/bad/preload.so" LD_LIBRARY_PATH="/bad/lib" \
-        GCM_MOD_DIR="${tmx_mod}" \
-        sh "${REPO_ROOT}/android/module/bin/gcm-termux" "${hflag}"
-    _assert_eq "" "$(<"${su_log}")" "gcm-termux ${hflag} runs without su"
-    _assert_contains "$(<"${tmx_log}")" "ENV:UNSET:UNSET" \
-        "gcm-termux ${hflag} unsets LD_PRELOAD and LD_LIBRARY_PATH"
-    _assert_contains "$(<"${tmx_log}")" "ARG:--help" \
-        "gcm-termux ${hflag} forwards --help"
-done
-
-# Arguments with spaces, single quotes, and $ are safely POSIX-quoted for su.
-: >"${tmx_log}"
-: >"${su_log}"
+: >"${sys_log}"
 LD_PRELOAD="/bad/preload.so" LD_LIBRARY_PATH="/bad/lib" \
-    GCM_MOD_DIR="${tmx_mod}" \
-    sh "${REPO_ROOT}/android/module/bin/gcm-termux" \
-    config set WS_LOCATION "O'Reilly \$HOME space"
-_assert_not_contains "$(<"${su_log}")" "\$'" \
-    "gcm-termux uses POSIX quoting without Bash \$''"
-_assert_contains "$(<"${tmx_log}")" "ENV:UNSET:UNSET" \
-    "gcm-termux su invocation unsets LD_PRELOAD and LD_LIBRARY_PATH"
-_assert_contains "$(<"${tmx_log}")" "ARG:O'Reilly \$HOME space" \
-    "gcm-termux preserves special chars across su -c"
-
-# Empty string and newline arguments survive POSIX quoting across su -c.
-: >"${tmx_log}"
-: >"${su_log}"
-GCM_MOD_DIR="${tmx_mod}" \
-    sh "${REPO_ROOT}/android/module/bin/gcm-termux" \
-    config set WS_LOCATION "" $'line1\nline2'
-exp_tmx_args="ENV:UNSET:UNSET"$'\n'"ARG:${tmx_mod}/bin/gcm"$'\n'
-exp_tmx_args+=$'ARG:config\nARG:set\nARG:WS_LOCATION\nARG:\nARG:line1\nline2'
-_assert_eq "${exp_tmx_args}" "$(<"${tmx_log}")" \
-    "gcm-termux preserves empty and newline args across su -c"
-
-# Unprivileged help and 0-arg fallback when MOD_DIR is unreadable.
-missing_mod="${tmp_dir}/missing_tmx_mod"
-: >"${su_log}"
-zero_err="${tmp_dir}/tmx_zero.err"
-zero_rc=0
-GCM_MOD_DIR="${missing_mod}" \
-    sh "${REPO_ROOT}/android/module/bin/gcm-termux" \
-    >/dev/null 2>"${zero_err}" || zero_rc=$?
-_assert_eq "2" "${zero_rc}" "gcm-termux 0-arg fallback exits 2"
-_assert_contains "$(<"${zero_err}")" "Run 'gcm --help' for subcommands." \
-    "gcm-termux 0-arg fallback prints usage hint"
-for hcmd in help -h --help; do
-    hout="$(
-        GCM_MOD_DIR="${missing_mod}" \
-            sh "${REPO_ROOT}/android/module/bin/gcm-termux" "${hcmd}"
-    )"
-    _assert_contains "${hout}" "Subcommands:" \
-        "gcm-termux ${hcmd} fallback prints subcommands"
-done
-_assert_eq "" "$(<"${su_log}")" \
-    "gcm-termux fallback paths do not invoke su"
+    BASH_ENV="/bad/env.sh" ANDROID_DNS_MODE="local" \
+    CURL_CA_BUNDLE="/bad/ca.pem" SSL_CERT_FILE="/bad/cert.pem" \
+    SSL_CERT_DIR="/bad/certs" GCM_MOD_DIR="${sys_mod}" \
+    sh "${REPO_ROOT}/android/module/system/bin/gcm" \
+    config set WS_LOCATION "" $'O\'Reilly\nline2'
+exp_sys_args="ENV:UNSET:UNSET:UNSET:UNSET:UNSET:UNSET:UNSET"$'\n'
+exp_sys_args+="ARG:${sys_mod}/bin/gcm"$'\n'
+exp_sys_args+=$'ARG:config\nARG:set\nARG:WS_LOCATION\nARG:\n'
+exp_sys_args+=$'ARG:O\'Reilly\nline2'
+_assert_eq "${exp_sys_args}" "$(<"${sys_log}")" \
+    "system/bin/gcm strips unsafe env and preserves args verbatim"
 
 # === 4. post-fs-data.sh, service.sh, action.sh, uninstall.sh ===
 rt_mod="${tmp_dir}/rt_mod"
 rt_data="${tmp_dir}/rt_data"
-rt_tmx="${tmp_dir}/rt_tmx"
 rt_log="${tmp_dir}/rt_gcm.log"
 create_directory "${rt_mod}/bin" "${rt_data}/etc" "${rt_data}/var" \
-    "${rt_data}/run" "${rt_tmx}/bin"
+    "${rt_data}/run"
 cp -f "${REPO_ROOT}/android/module/post-fs-data.sh" "${rt_mod}/post-fs-data.sh"
 cp -f "${REPO_ROOT}/android/module/service.sh" "${rt_mod}/service.sh"
 cp -f "${REPO_ROOT}/android/module/action.sh" "${rt_mod}/action.sh"
 cp -f "${REPO_ROOT}/android/module/uninstall.sh" "${rt_mod}/uninstall.sh"
-cp -f "${REPO_ROOT}/android/module/bin/gcm-termux" "${rt_mod}/bin/gcm-termux"
-cp -f "${helper_bin}" "${rt_mod}/bin/gcm-android-helper"
-sed '1s|^#!/system/bin/sh$|#!/bin/sh|' \
-    "${REPO_ROOT}/android/module/bin/gcm-termux-install" \
-    >"${rt_mod}/bin/gcm-termux-install"
 chmod 0755 "${rt_mod}/post-fs-data.sh" "${rt_mod}/service.sh" \
-    "${rt_mod}/action.sh" "${rt_mod}/uninstall.sh" \
-    "${rt_mod}/bin/gcm-termux" "${rt_mod}/bin/gcm-termux-install" \
-    "${rt_mod}/bin/gcm-android-helper"
+    "${rt_mod}/action.sh" "${rt_mod}/uninstall.sh"
 
 printf '#!/bin/sh\n' >"${rt_mod}/bin/gcm"
 cat >"${rt_mod}/bin/bash" <<EOF
@@ -427,21 +510,17 @@ GCM_DATA_DIR="${rt_data}" _run_rt sh "${rt_mod}/post-fs-data.sh"
 _assert_contains "$(<"${rt_log}")" "reconcile --boot-lock" \
     "post-fs-data.sh runs reconcile --boot-lock when boot_killswitch=1"
 
-# 4b) service.sh: waits for boot+netd, refreshes Termux, honors enabled.
+# 4b) service.sh: waits for boot+netd and honors enabled.
 : >"${rt_log}"
-rm -f "${mock_state}/gp_cnt" "${rt_data}/etc/enabled" "${rt_tmx}/bin/gcm"
-GCM_DATA_DIR="${rt_data}" GCM_TERMUX_USR="${rt_tmx}" \
-    _run_rt sh "${rt_mod}/service.sh"
-[[ -x "${rt_tmx}/bin/gcm" ]] ||
-    die "service.sh did not refresh Termux wrapper"
+rm -f "${mock_state}/gp_cnt" "${rt_data}/etc/enabled"
+GCM_DATA_DIR="${rt_data}" _run_rt sh "${rt_mod}/service.sh"
 _assert_eq "" "$(<"${rt_log}")" \
     "service.sh skips connect when enabled absent"
 
 : >"${rt_log}"
 rm -f "${mock_state}/gp_cnt"
 printf '1\n' >"${rt_data}/etc/enabled"
-GCM_DATA_DIR="${rt_data}" GCM_TERMUX_USR="${rt_tmx}" \
-    _run_rt sh "${rt_mod}/service.sh"
+GCM_DATA_DIR="${rt_data}" _run_rt sh "${rt_mod}/service.sh"
 _assert_contains "$(<"${rt_log}")" \
     "-c ${rt_data}/etc -s ${rt_data}/var connect" \
     "service.sh runs connect when enabled exists"
@@ -475,111 +554,6 @@ _assert_contains "$(<"${rt_log}")" "connect" \
 _assert_not_contains "$(<"${rt_log}")" "disconnect" \
     "action.sh must not disconnect on pid=0"
 
-# 4e) gcm-termux-install replaces pre-existing symlink safely via renameat.
-sym_tgt="${rt_tmx}/target_marker"
-printf 'DO_NOT_OVERWRITE\n' >"${sym_tgt}"
-ln -sf "${sym_tgt}" "${rt_tmx}/bin/gcm"
-GCM_TERMUX_USR="${rt_tmx}" sh "${rt_mod}/bin/gcm-termux-install" \
-    "${rt_mod}/bin/gcm-termux"
-_assert_eq "DO_NOT_OVERWRITE" "$(<"${sym_tgt}")" \
-    "gcm-termux-install does not clobber pre-existing symlink target"
-[[ ! -L "${rt_tmx}/bin/gcm" && -f "${rt_tmx}/bin/gcm" ]] ||
-    die "gcm-termux-install did not replace symlink with regular file"
-_assert_eq "755" "$(_mode_of "${rt_tmx}/bin/gcm")" \
-    "gcm-termux-install installs TERMUX_BIN/gcm with mode 0755"
-cmp -s "${rt_mod}/bin/gcm-termux" "${rt_tmx}/bin/gcm" ||
-    die "gcm-termux-install content mismatch"
-
-# gcm-termux-install rejects symlinked parent (files), TERMUX_USR, or BIN.
-real_files="${tmp_dir}/real_tmx_files"
-sym_files="${tmp_dir}/sym_tmx_files"
-create_directory "${real_files}/usr/bin"
-printf 'KEEP_PARENT_SYM\n' >"${real_files}/usr/bin/gcm"
-ln -s "${real_files}" "${sym_files}"
-if GCM_TERMUX_USR="${sym_files}/usr" sh "${rt_mod}/bin/gcm-termux-install" \
-    "${rt_mod}/bin/gcm-termux" 2>/dev/null; then
-    die "gcm-termux-install accepted symlinked parent files dir"
-fi
-_assert_eq "KEEP_PARENT_SYM" "$(<"${real_files}/usr/bin/gcm")" \
-    "gcm-termux-install leaves target untouched on symlinked parent dir"
-
-sym_tmx_usr="${tmp_dir}/sym_tmx_usr"
-ln -s "${rt_tmx}" "${sym_tmx_usr}"
-if GCM_TERMUX_USR="${sym_tmx_usr}" sh "${rt_mod}/bin/gcm-termux-install" \
-    "${rt_mod}/bin/gcm-termux" 2>/dev/null; then
-    die "gcm-termux-install accepted symlinked TERMUX_USR"
-fi
-if GCM_TERMUX_USR="${sym_tmx_usr}//" sh "${rt_mod}/bin/gcm-termux-install" \
-    "${rt_mod}/bin/gcm-termux" 2>/dev/null; then
-    die "gcm-termux-install accepted symlinked TERMUX_USR with trailing slashes"
-fi
-real_tmx_bin="${tmp_dir}/real_tmx_bin"
-sym_bin_usr="${tmp_dir}/sym_bin_usr"
-create_directory "${real_tmx_bin}" "${sym_bin_usr}"
-printf 'KEEP_WRAPPER\n' >"${real_tmx_bin}/gcm"
-ln -s "${real_tmx_bin}" "${sym_bin_usr}/bin"
-if GCM_TERMUX_USR="${sym_bin_usr}" sh "${rt_mod}/bin/gcm-termux-install" \
-    "${rt_mod}/bin/gcm-termux" 2>/dev/null; then
-    die "gcm-termux-install accepted symlinked TERMUX_BIN"
-fi
-_assert_eq "KEEP_WRAPPER" "$(<"${real_tmx_bin}/gcm")" \
-    "gcm-termux-install leaves target untouched on symlinked TERMUX_BIN"
-
-# Missing Termux directory returns exit 0 for both install and uninstall.
-missing_tmx="${tmp_dir}/no_such_termux/files/usr"
-GCM_TERMUX_USR="${missing_tmx}" sh "${rt_mod}/bin/gcm-termux-install" \
-    "${rt_mod}/bin/gcm-termux"
-"${helper_bin}" termux-uninstall "${missing_tmx}"
-
-# Root-owned directory (/usr/local or /usr) is rejected by helper.
-if "${helper_bin}" termux-install "${rt_mod}/bin/gcm-termux" \
-    "/usr/local" 2>/dev/null; then
-    die "gcm-android-helper termux-install accepted root-owned /usr/local"
-fi
-if "${helper_bin}" termux-uninstall "/usr/local" 2>/dev/null; then
-    die "gcm-android-helper termux-uninstall accepted root-owned /usr/local"
-fi
-
-# Missing or non-executable gcm-android-helper fails closed with stderr.
-no_helper_mod="${tmp_dir}/no_helper_mod"
-create_directory "${no_helper_mod}/bin"
-cp -f "${rt_mod}/bin/gcm-termux" "${no_helper_mod}/bin/gcm-termux"
-cp -f "${rt_mod}/bin/gcm-termux-install" \
-    "${no_helper_mod}/bin/gcm-termux-install"
-no_helper_err="${tmp_dir}/no_helper.err"
-rc=0
-GCM_TERMUX_USR="${rt_tmx}" sh "${no_helper_mod}/bin/gcm-termux-install" \
-    "${no_helper_mod}/bin/gcm-termux" >/dev/null 2>"${no_helper_err}" || rc=$?
-_assert_eq "1" "${rc}" \
-    "gcm-termux-install exits 1 when gcm-android-helper is missing"
-_assert_contains "$(<"${no_helper_err}")" \
-    "${no_helper_mod}/bin/gcm-android-helper" \
-    "gcm-termux-install reports missing gcm-android-helper path on stderr"
-
-printf '#!/bin/sh\nexit 0\n' >"${no_helper_mod}/bin/gcm-android-helper"
-chmod 0644 "${no_helper_mod}/bin/gcm-android-helper"
-rc=0
-GCM_TERMUX_USR="${rt_tmx}" sh "${no_helper_mod}/bin/gcm-termux-install" \
-    "${no_helper_mod}/bin/gcm-termux" >/dev/null 2>"${no_helper_err}" || rc=$?
-_assert_eq "1" "${rc}" \
-    "gcm-termux-install exits 1 when gcm-android-helper is non-executable"
-_assert_contains "$(<"${no_helper_err}")" \
-    "${no_helper_mod}/bin/gcm-android-helper" \
-    "gcm-termux-install reports non-executable helper path on stderr"
-
-# gcm-termux-install fails cleanly if TERMUX_BIN/gcm is an existing directory.
-dir_tmx="${tmp_dir}/dir_tmx"
-create_directory "${dir_tmx}/bin/gcm"
-if GCM_TERMUX_USR="${dir_tmx}" sh "${rt_mod}/bin/gcm-termux-install" \
-    "${rt_mod}/bin/gcm-termux" 2>/dev/null; then
-    die "gcm-termux-install succeeded when TERMUX_BIN/gcm is a directory"
-fi
-[[ -d "${dir_tmx}/bin/gcm" ]] ||
-    die "gcm-termux-install removed existing directory TERMUX_BIN/gcm"
-if compgen -G "${dir_tmx}/bin/.gcm.tmp.*" >/dev/null; then
-    die "gcm-termux-install left temp file after directory failure"
-fi
-
 sup_mock="${tmp_dir}/gcm_action_sup.sh"
 cat >"${sup_mock}" <<'EOF'
 #!/bin/sh
@@ -612,45 +586,21 @@ _assert_contains "$(<"${rt_log}")" "disconnect" \
 _assert_contains "$(<"${rt_log}")" "status" \
     "action.sh still prints status when gcm disconnect fails"
 
-# 4d) uninstall.sh: falls back to disconnect --system, removes wrapper+run,
+# 4d) uninstall.sh: falls back to disconnect --system, removes run dir,
 # preserves config and state.
 printf 'KEEP_CFG=1\n' >"${rt_data}/etc/config.env"
 printf '{"keep":1}\n' >"${rt_data}/var/tunnels.json"
 : >"${rt_data}/run/runtime_marker"
 : >"${rt_log}"
 : >"${mock_state}/fail_disconnect"
-GCM_DATA_DIR="${rt_data}" GCM_TERMUX_USR="${rt_tmx}" \
-    _run_rt sh "${rt_mod}/uninstall.sh"
+GCM_DATA_DIR="${rt_data}" _run_rt sh "${rt_mod}/uninstall.sh"
 _assert_contains "$(<"${rt_log}")" "disconnect --system" \
     "uninstall.sh falls back to disconnect --system"
-[[ ! -e "${rt_tmx}/bin/gcm" && ! -e "${rt_data}/run" ]] ||
-    die "uninstall.sh did not remove Termux wrapper or run dir"
+[[ ! -e "${rt_data}/run" ]] ||
+    die "uninstall.sh did not remove run dir"
 _assert_eq "KEEP_CFG=1" "$(<"${rt_data}/etc/config.env")" \
     "uninstall.sh preserves config.env"
 _assert_eq '{"keep":1}' "$(<"${rt_data}/var/tunnels.json")" \
     "uninstall.sh preserves tunnels.json"
-
-# uninstall.sh refuses to unlink gcm through symlinked parent, BIN, or USR//.
-GCM_DATA_DIR="${rt_data}" GCM_TERMUX_USR="${sym_files}/usr" \
-    _run_rt sh "${rt_mod}/uninstall.sh"
-_assert_eq "KEEP_PARENT_SYM" "$(<"${real_files}/usr/bin/gcm")" \
-    "uninstall.sh does not unlink through symlinked parent files dir"
-GCM_DATA_DIR="${rt_data}" GCM_TERMUX_USR="${sym_bin_usr}" \
-    _run_rt sh "${rt_mod}/uninstall.sh"
-_assert_eq "KEEP_WRAPPER" "$(<"${real_tmx_bin}/gcm")" \
-    "uninstall.sh does not unlink through symlinked TERMUX_BIN"
-printf 'KEEP_SYM_USR\n' >"${rt_tmx}/bin/gcm"
-GCM_DATA_DIR="${rt_data}" GCM_TERMUX_USR="${sym_tmx_usr}//" \
-    _run_rt sh "${rt_mod}/uninstall.sh"
-_assert_eq "KEEP_SYM_USR" "$(<"${rt_tmx}/bin/gcm")" \
-    "uninstall.sh does not unlink through symlinked TERMUX_USR with slashes"
-
-# uninstall.sh does not fall back to shell rm if gcm-android-helper is missing.
-cp -f "${rt_mod}/uninstall.sh" "${no_helper_mod}/uninstall.sh"
-printf 'KEEP_NO_HELPER\n' >"${rt_tmx}/bin/gcm"
-GCM_DATA_DIR="${rt_data}" GCM_TERMUX_USR="${rt_tmx}" \
-    _run_rt sh "${no_helper_mod}/uninstall.sh"
-_assert_eq "KEEP_NO_HELPER" "$(<"${rt_tmx}/bin/gcm")" \
-    "uninstall.sh leaves Termux wrapper untouched when helper is missing"
 
 printf 'All test_android_module_pack.sh tests passed.\n'

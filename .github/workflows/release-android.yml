@@ -1,0 +1,85 @@
+name: Release Android Module
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-android:
+    name: Build and Release Android Module
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Packaging and Verification Tools
+        run: |
+          apt_opts=(
+            --option=Acquire::Retries=5
+            --option=Acquire::http::Timeout=30
+            --option=Acquire::https::Timeout=30
+            --option=DPkg::Lock::Timeout=60
+          )
+          sudo apt-get "${apt_opts[@]}" update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install \
+            --no-install-recommends \
+            "${apt_opts[@]}" \
+            --yes \
+            binutils \
+            file \
+            make \
+            zip
+
+      - name: Build Android NDK Image
+        run: make -C android image
+
+      - name: Build and Verify Android Tools
+        env:
+          ANDROID_ABIS: arm64-v8a x86_64
+        run: |
+          ./android/build_tools.sh --no-build-image
+          ./android/build_tools.sh --verify-only
+
+      - name: Package Android Module and Generate SHA256SUMS
+        run: |
+          ./android/pack_module.sh --version "${GITHUB_REF_NAME}"
+          (
+            cd dist
+            sha256sum "gcm-android-${GITHUB_REF_NAME}.zip" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          cat dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          zip_path="dist/gcm-android-${tag}.zip"
+          sums_path="dist/SHA256SUMS"
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release upload "${tag}" "${zip_path}" "${sums_path}" --clobber
+          else
+            extra_args=()
+            if [[ "${tag}" == *-* ]]; then
+              extra_args+=(--prerelease)
+            fi
+            gh release create "${tag}" "${zip_path}" "${sums_path}" \
+              --title "${tag}" \
+              --generate-notes \
+              --verify-tag \
+              "${extra_args[@]}"
+          fi

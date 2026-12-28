@@ -242,6 +242,7 @@ _sed_must_change() {
         printf 'ERROR: sed patch made no change to %s\n' "${file}" >&2
         return 1
     fi
+    chmod --reference="${file}" "${tmp}"
     mv -f "${tmp}" "${file}"
 }
 
@@ -345,6 +346,7 @@ _build_curl() {
             --disable-ares \
             --disable-ldap \
             --disable-ldaps \
+            --disable-ntlm \
             --disable-shared \
             --enable-static \
             --enable-threaded-resolver \
@@ -727,6 +729,44 @@ _build_unbound() {
     _mark_done unbound
 }
 
+_build_wireguard_tools() {
+    _stamp_done wireguard_tools && return 0
+    printf '[%s] Building wireguard-tools (wg)...\n' "${ABI}"
+    local src
+    src="$(_unpack wireguard_tools "$(_pkg_archive wireguard_tools)")"
+    (
+        cd "${src}/src"
+        CFLAGS="${CFLAGS} -fPIE" \
+            LDFLAGS="${LDFLAGS} -pie" \
+            make -j"${JOBS}" \
+            CC="${CC}" \
+            PLATFORM=linux \
+            RUNSTATEDIR=/data/adb/gcm/run \
+            wg
+    )
+    cp -f "${src}/src/wg" "${STAGE_DIR}/bin/wg"
+    _mark_done wireguard_tools
+}
+
+_build_amneziawg_tools() {
+    _stamp_done amneziawg_tools && return 0
+    printf '[%s] Building amneziawg-tools (awg)...\n' "${ABI}"
+    local src
+    src="$(_unpack amneziawg_tools "$(_pkg_archive amneziawg_tools)")"
+    (
+        cd "${src}/src"
+        CFLAGS="${CFLAGS} -fPIE" \
+            LDFLAGS="${LDFLAGS} -pie" \
+            make -j"${JOBS}" \
+            CC="${CC}" \
+            PLATFORM=linux \
+            RUNSTATEDIR=/data/adb/gcm/run \
+            wg
+    )
+    cp -f "${src}/src/wg" "${STAGE_DIR}/bin/awg"
+    _mark_done amneziawg_tools
+}
+
 _install_ca_bundle() {
     local ca_src="${SRC_CACHE}/${CA_BUNDLE_FILE}"
     if [[ ! -r "${ca_src}" ]]; then
@@ -827,10 +867,10 @@ _verify_abi() {
     fi
 
     local -a req_bins=(
-        '[' awk base64 basename bash cat chmod cmp cp curl cut dirname env
+        '[' awg awk base64 basename bash cat chmod cmp cp curl cut dirname env
         flock fold gawk grep gcm-android-helper head id install ip jq mkdir
         mkfifo mktemp mv nsenter openssl printf realpath rm sleep sort ss
-        stat stdbuf sync test tr unbound unbound-checkconf wc
+        stat stdbuf sync test tr unbound unbound-checkconf wc wg
     )
     local b
     for b in "${req_bins[@]}"; do
@@ -854,7 +894,7 @@ _verify_abi() {
 
     local -a check_bins=(
         bash cmp coreutils grep gawk jq curl openssl ip ss flock nsenter
-        unbound unbound-checkconf gcm-android-helper
+        unbound unbound-checkconf wg awg gcm-android-helper
     )
     for b in "${check_bins[@]}"; do
         _verify_elf "${stage}/bin/${b}" "${expect_arch}" 0 "${readelf_bin}"
@@ -910,6 +950,8 @@ main() {
             _build_expat
             _build_libevent
             _build_unbound
+            _build_wireguard_tools
+            _build_amneziawg_tools
             _install_ca_bundle
             _strip_abi
             _verify_abi "${abi}"

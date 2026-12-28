@@ -744,6 +744,12 @@ static void test_cli_and_mock_binder(const char *bin)
     char *a_h[] = { "gcm-android-helper", "-h", NULL };
     char *a_none[] = { "gcm-android-helper", NULL };
     char *a_bad[] = { "gcm-android-helper", "bogus", NULL };
+    char *a_ti[] = {
+        "gcm-android-helper", "termux-install", "/tmp/a", "/tmp/b", NULL
+    };
+    char *a_tu[] = {
+        "gcm-android-helper", "termux-uninstall", "/tmp/b", NULL
+    };
     char *a_res_bad[] = { "gcm-android-helper", "resolve", "bad..host", NULL };
     char *a_dns_bad_id[] = {
         "gcm-android-helper", "dns-set", "99", "1.1.1.1", NULL
@@ -763,6 +769,8 @@ static void test_cli_and_mock_binder(const char *bin)
     assert(run_helper_cli(bin, a_h, NULL, NULL) == 0);
     assert(run_helper_cli(bin, a_none, NULL, NULL) == 1);
     assert(run_helper_cli(bin, a_bad, NULL, NULL) == 1);
+    assert(run_helper_cli(bin, a_ti, NULL, NULL) == 1);
+    assert(run_helper_cli(bin, a_tu, NULL, NULL) == 1);
     assert(run_helper_cli(bin, a_res_bad, NULL, NULL) == 1);
     assert(run_helper_cli(bin, a_dns_bad_id, NULL, NULL) == 1);
     assert(run_helper_cli(bin, a_dns_bad_ip, NULL, NULL) == 1);
@@ -798,13 +806,6 @@ static void test_print_usage_and_dns_set_validation(void)
     char *bad_netid[] = { "h", "dns-set", "99", "1.1.1.1" };
     char *bad_srv[] = { "h", "dns-set", "100", "bad" };
     char *bad_dom[] = { "h", "dns-set", "100", "1.1.1.1", "bad domain" };
-    char *bad_ti_argc[] = { "h", "termux-install", "/tmp/src" };
-    char *bad_ti_src[] = {
-        "h", "termux-install", "/nonexistent/gcm-src", "/nonexistent/termux/usr"
-    };
-    char *bad_tu_argc[] = { "h", "termux-uninstall" };
-    char *bad_tu_rel[] = { "h", "termux-uninstall", "relative/usr" };
-    char *missing_tu[] = { "h", "termux-uninstall", "/nonexistent/termux/usr" };
 
     assert(fp != NULL);
     print_usage(fp, "gcm-android-helper");
@@ -814,19 +815,13 @@ static void test_print_usage_and_dns_set_validation(void)
     buf[n] = '\0';
     assert(strstr(buf, "dns-set") != NULL);
     assert(strstr(buf, "resolve") != NULL);
-    assert(strstr(buf, "termux-install") != NULL);
-    assert(strstr(buf, "termux-uninstall") != NULL);
+    assert(strstr(buf, "termux-install") == NULL);
+    assert(strstr(buf, "termux-uninstall") == NULL);
 
     assert(cmd_dns_set(3, bad_argc) == 1);
     assert(cmd_dns_set(4, bad_netid) == 1);
     assert(cmd_dns_set(4, bad_srv) == 1);
     assert(cmd_dns_set(5, bad_dom) == 1);
-
-    assert(cmd_termux_install(3, bad_ti_argc) == 1);
-    assert(cmd_termux_install(4, bad_ti_src) == 1);
-    assert(cmd_termux_uninstall(2, bad_tu_argc) == 1);
-    assert(cmd_termux_uninstall(3, bad_tu_rel) == 1);
-    assert(cmd_termux_uninstall(3, missing_tu) == 0);
 }
 
 int main(int argc, char **argv)

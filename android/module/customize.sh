@@ -49,8 +49,6 @@ fi
 rm -f "${MODPATH}"/share/gcm/symlinks.*
 
 GCM_DATA_DIR="${GCM_DATA_DIR:-/data/adb/gcm}"
-GCM_TERMUX_USR="${GCM_TERMUX_USR:-/data/data/com.termux/files/usr}"
-export GCM_TERMUX_USR
 
 for _d in "" "/etc" "/var" "/var/sync" "/run" "/run/sync" "/run/netns"; do
     mkdir -p "${GCM_DATA_DIR}${_d}" ||
@@ -77,30 +75,6 @@ if [ ! -e "${GCM_DATA_DIR}/etc/excludes.cidr" ] &&
     chown 0:0 "${GCM_DATA_DIR}/etc/excludes.cidr" 2>/dev/null || true
 fi
 
-_gcm_find_wg_tool() {
-    _tool="$1"
-    for _dir in /system/bin /vendor/bin; do
-        if [ -x "${_dir}/${_tool}" ] && [ ! -d "${_dir}/${_tool}" ]; then
-            printf '%s\n' "${_dir}/${_tool}"
-            return 0
-        fi
-    done
-    for _mdir in /data/adb/modules/*; do
-        [ -d "${_mdir}" ] || continue
-        if [ -e "${_mdir}/disable" ] || [ -e "${_mdir}/remove" ]; then
-            continue
-        fi
-        for _sub in system/bin bin; do
-            if [ -x "${_mdir}/${_sub}/${_tool}" ] &&
-                [ ! -d "${_mdir}/${_sub}/${_tool}" ]; then
-                printf '%s\n' "${_mdir}/${_sub}/${_tool}"
-                return 0
-            fi
-        done
-    done
-    return 1
-}
-
 if [ -d /sys/module/wireguard ]; then
     ui_print "- Kernel WireGuard module detected (/sys/module/wireguard)."
 elif [ -d /sys/module/amneziawg ]; then
@@ -110,20 +84,6 @@ else
     ui_print "  /sys/module/amneziawg is currently loaded."
     ui_print "  Kernel WireGuard/AmneziaWG support from the ROM or a"
     ui_print "  kernel module is required (userspace -go is not bundled)."
-fi
-
-_wg_path="$(_gcm_find_wg_tool wg || true)"
-_awg_path="$(_gcm_find_wg_tool awg || true)"
-if [ -n "${_wg_path}" ]; then
-    ui_print "- Found wg CLI: ${_wg_path}"
-else
-    ui_print "! Notice: 'wg' CLI not found."
-    ui_print "  Install a root-owned WireGuard binary (/system/bin/wg or"
-    ui_print "  a Magisk/KernelSU/APatch WireGuard module) before running"
-    ui_print "  'gcm connect'."
-fi
-if [ -n "${_awg_path}" ]; then
-    ui_print "- Found awg CLI: ${_awg_path}"
 fi
 
 set_perm_recursive "${MODPATH}/bin" 0 0 0755 0755 u:object_r:system_file:s0
@@ -143,13 +103,4 @@ if command -v chcon >/dev/null 2>&1; then
     chcon -R u:object_r:system_file:s0 \
         "${MODPATH}/bin" "${MODPATH}/libexec" "${MODPATH}/system" \
         2>/dev/null || true
-fi
-
-if [ -d "${GCM_TERMUX_USR}/bin" ]; then
-    if sh "${MODPATH}/bin/gcm-termux-install" \
-        "${MODPATH}/bin/gcm-termux"; then
-        ui_print "- Installed Termux wrapper: ${GCM_TERMUX_USR}/bin/gcm"
-    else
-        ui_print "! Warning: failed to install Termux wrapper."
-    fi
 fi

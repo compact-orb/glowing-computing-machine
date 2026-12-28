@@ -336,11 +336,11 @@ _asup_init_loop() {
     while [[ -e "${cfg_dir}/enabled" ]]; do
         if ! gcm_find_wg_bin wg >/dev/null 2>&1 &&
             ((waited_sec >= 60 && warned_wg == 0)); then
-            log_warn "wg CLI unavailable after ${waited_sec}s; install a" \
-                "root-owned wg binary (/system/bin/wg or a WireGuard" \
-                "module). Run 'gcm disconnect' (or Magisk/KSU/APatch" \
-                "Action) to clear the active kill-switch firewall, or" \
-                "'gcm config boot-lock off' to disable it on boot."
+            log_warn "wg CLI unavailable after ${waited_sec}s; verify the" \
+                "gcm module installation or a root-owned wg binary. Run" \
+                "'gcm disconnect' (or Magisk/KSU/APatch Action) to clear" \
+                "the active kill-switch firewall, or 'gcm config" \
+                "boot-lock off' to disable it on boot."
             warned_wg=1
         fi
         local init_rc=0

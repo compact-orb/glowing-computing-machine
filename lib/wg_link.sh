@@ -231,8 +231,8 @@ ns_wg_kind() {
 awg_preflight() {
     if gcm_is_android; then
         gcm_find_wg_bin awg >/dev/null ||
-            die "WS_PROTOCOL=amneziawg requires 'awg' (install" \
-                "amneziawg-tools via Termux or an AmneziaWG module)."
+            die "WS_PROTOCOL=amneziawg requires a trusted 'awg' binary" \
+                "(reinstall the gcm module or provide a root-owned awg)."
         gcm_android_probe_wg_kernel amneziawg ||
             die "AmneziaWG kernel support is unavailable on this device;" \
                 "install an AmneziaWG kernel/module or set" \

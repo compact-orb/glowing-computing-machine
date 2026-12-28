@@ -28,3 +28,5 @@ PKG util_linux util-linux-2.40.4.tar.xz https://mirrors.edge.kernel.org/pub/linu
 PKG expat expat-2.7.1.tar.xz https://github.com/libexpat/libexpat/releases/download/R_2_7_1/expat-2.7.1.tar.xz 354552544b8f99012e5062f7d570ec77f14b412a3ff5c7d8d0dae62c0d217c30
 PKG libevent libevent-2.1.12-stable.tar.gz https://github.com/libevent/libevent/releases/download/release-2.1.12-stable/libevent-2.1.12-stable.tar.gz 92e6de1be9ec176428fd2367677e61ceffc2ee1cb119035037a27d346b0403bb
 PKG unbound unbound-1.22.0.tar.gz https://nlnetlabs.nl/downloads/unbound/unbound-1.22.0.tar.gz c5dd1bdef5d5685b2cedb749158dd152c52d44f65529a34ac15cd88d4b1b3d43
+PKG wireguard_tools wireguard-tools-1.0.20260223.tar.gz https://github.com/WireGuard/wireguard-tools/archive/refs/tags/v1.0.20260223.tar.gz 859f8af03702db5e5c43f8ece77f5ebef40a2f4627c3e03997a031d4940ea9bc
+PKG amneziawg_tools amneziawg-tools-3.1.20260812.tar.gz https://github.com/amnezia-vpn/amneziawg-tools/archive/refs/tags/v3.1.20260812.tar.gz dbd8ce0748d835d18f30bb76720246b7bfc80bd09cd17c379b1c59f683a18493

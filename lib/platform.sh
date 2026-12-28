@@ -354,8 +354,12 @@ gcm_find_wg_bin() {
     fi
 
     if gcm_is_android; then
-        local cand dir
-        for cand in "/system/bin/${bin}" "/vendor/bin/${bin}"; do
+        local cand dir mod_dir
+        mod_dir="$(gcm_mod_dir)"
+        for cand in \
+            "${mod_dir}/bin/${bin}" \
+            "/system/bin/${bin}" \
+            "/vendor/bin/${bin}"; do
             if gcm_is_trusted_wg_bin "${cand}"; then
                 printf '%s\n' "${cand}"
                 return 0
