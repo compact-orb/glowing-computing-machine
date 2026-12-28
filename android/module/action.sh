@@ -37,15 +37,17 @@ if [ ! -x "${MODDIR}/bin/bash" ] || [ ! -r "${MODDIR}/bin/gcm" ]; then
     exit 1
 fi
 
+rc=0
 if _sup_running; then
     echo "Stopping gcm..."
     "${MODDIR}/bin/bash" "${MODDIR}/bin/gcm" \
-        -c "${GCM_CFG_DIR}" -s "${GCM_STATE_DIR}" disconnect
+        -c "${GCM_CFG_DIR}" -s "${GCM_STATE_DIR}" disconnect || rc=$?
 else
     echo "Starting gcm..."
     "${MODDIR}/bin/bash" "${MODDIR}/bin/gcm" \
-        -c "${GCM_CFG_DIR}" -s "${GCM_STATE_DIR}" connect
+        -c "${GCM_CFG_DIR}" -s "${GCM_STATE_DIR}" connect || rc=$?
 fi
 
 "${MODDIR}/bin/bash" "${MODDIR}/bin/gcm" \
     -c "${GCM_CFG_DIR}" -s "${GCM_STATE_DIR}" status || true
+exit "${rc}"

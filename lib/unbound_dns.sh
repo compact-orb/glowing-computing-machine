@@ -20,7 +20,6 @@ if [[ -z "${_GCM_NET_EXEC_LOADED:-}" ]]; then
     source "${GCM_LIB_DIR}/net_exec.sh"
 fi
 
-readonly GCM_UNBOUND_ADDR="127.0.53.1"
 if [[ -z "${GCM_UNBOUND_CONF:-}" || -z "${GCM_UPLINK_LINKS_FILE:-}" ]]; then
     _gcm_ub_run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
     : "${GCM_UNBOUND_CONF:=${_gcm_ub_run_dir}/unbound.conf}"

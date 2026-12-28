@@ -127,6 +127,10 @@ if [[ "${1:-}" == "dns-set" && -f "${MOCK_STATE_DIR}/dns_set_fail" ]]; then
     exit 1
 fi
 if [[ "${1:-}" == "resolve" ]]; then
+    if [[ -f "${MOCK_STATE_DIR}/resolve_fail_err" ]]; then
+        cat "${MOCK_STATE_DIR}/resolve_fail_err" >&2
+        exit 1
+    fi
     if [[ -f "${MOCK_STATE_DIR}/resolved_ips" ]]; then
         cat "${MOCK_STATE_DIR}/resolved_ips"
     else
@@ -213,6 +217,12 @@ if [[ "\${args_str}" == *" -S gcm_api_ips "* ]]; then
     fi
     exit 0
 fi
+if [[ "\${args_str}" == *" -S gcm_api_ips_p2p "* ]]; then
+    if [[ -f "\${MOCK_STATE_DIR}/api_ips_p2p_rules" ]]; then
+        cat "\${MOCK_STATE_DIR}/api_ips_p2p_rules"
+    fi
+    exit 0
+fi
 if [[ "\${args_str}" == *" -C gcm_output "* ]]; then
     out_f="\${MOCK_STATE_DIR}/${name}_output_rules"
     if [[ -f "\${out_f}" ]]; then
@@ -287,7 +297,7 @@ if [[ -f "\${MOCK_STATE_DIR}/ipt_restore_${fam}_fail" ]]; then
     exit 1
 fi
 if [[ "\${body}" == *"TCPMSS"* && -f "\${MOCK_STATE_DIR}/tcpmss_fail" ]]; then
-    printf 'iptables-restore: No chain/target/match by that name\n' >&2
+    printf '${rbin}: No chain/target/match by that name (TCPMSS)\n' >&2
     exit 1
 fi
 EOF

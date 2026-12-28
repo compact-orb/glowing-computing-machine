@@ -30,15 +30,13 @@ fi
 
 _GCM_ANDROID_SDK_CACHE=""
 _GCM_ANDROID_LAST_NDC_CODE=""
+_GCM_ANDROID_LAST_NDC_OUT=""
 _ANET_SNAP_ACTIVE=0
 _ANET_SNAP_HAS_R4=0
 _ANET_SNAP_R4=""
 _ANET_SNAP_HAS_RT=0
 declare -gA _ANET_SNAP_RT=()
 declare -gA _ANET_SNAP_REV=()
-readonly -a _GCM_ANDROID_RULE_PREFS=(
-    50 100 101 200 300 301 490 491 500 501 600
-)
 
 _anet_snapshot_clear() {
     _ANET_SNAP_HAS_R4=0
@@ -79,10 +77,15 @@ _anet_netid_file() {
 }
 
 android_ndc() {
-    local out="" rc=0 code=""
+    local out="" summary="" rc=0 code=""
     _GCM_ANDROID_LAST_NDC_CODE=""
+    _GCM_ANDROID_LAST_NDC_OUT=""
     log_debug "ndc $*"
     out="$(ndc "$@" 2>&1)" || rc=$?
+    summary="${out//$'\r'/ }"
+    summary="${summary//$'\n'/ }"
+    trim_ws "${summary}" summary
+    _GCM_ANDROID_LAST_NDC_OUT="${summary}"
     local first_line="${out%%$'\n'*}"
     if [[ "${first_line}" =~ ^([0-9]{3})([[:space:]]|$) ]]; then
         code="${BASH_REMATCH[1]}"
@@ -276,13 +279,15 @@ android_net_create_vpn() {
             created=1
             break
         fi
+        local err_det="${_GCM_ANDROID_LAST_NDC_OUT}"
         if [[ "${_GCM_ANDROID_LAST_NDC_CODE}" == "400" ]]; then
             log_warn "ndc network create ${cand} returned 400 (EEXIST);" \
-                "retrying."
+                "retrying${err_det:+ (${err_det})}."
             continue
         fi
+        local err_code="${_GCM_ANDROID_LAST_NDC_CODE:-unknown}"
         log_error "ndc network create ${cand} failed" \
-            "(code=${_GCM_ANDROID_LAST_NDC_CODE:-unknown})."
+            "(code=${err_code}${err_det:+: ${err_det}})."
         return 1
     done
     if ((created == 0)); then
@@ -291,7 +296,9 @@ android_net_create_vpn() {
     fi
 
     if ! android_ndc network interface add "${cand}" "${iface}"; then
-        log_error "ndc network interface add ${cand} ${iface} failed."
+        local if_det="${_GCM_ANDROID_LAST_NDC_OUT}"
+        log_error "ndc network interface add ${cand} ${iface}" \
+            "failed${if_det:+: ${if_det}}."
         android_ndc network destroy "${cand}" >/dev/null 2>&1 || true
         return 1
     fi
@@ -314,23 +321,28 @@ android_net_add_routes_and_users() {
     local mode="${4:-full_tunnel}"
     ((${GCM_DRY_RUN:-0} == 1)) && return 0
 
+    local ndc_det=""
     if [[ "${mode}" == "full_tunnel" ]]; then
         android_ndc network route add "${netid}" "${iface}" 0.0.0.0/0 || {
+            ndc_det="${_GCM_ANDROID_LAST_NDC_OUT}"
             log_error "ndc network route add ${netid} ${iface}" \
-                "0.0.0.0/0 failed."
+                "0.0.0.0/0 failed${ndc_det:+: ${ndc_det}}."
             return 1
         }
         if ((has_v6 == 1)); then
             android_ndc network route add "${netid}" "${iface}" ::/0 || {
-                log_error "ndc network route add ${netid} ${iface} ::/0 failed."
+                ndc_det="${_GCM_ANDROID_LAST_NDC_OUT}"
+                log_error "ndc network route add ${netid} ${iface}" \
+                    "::/0 failed${ndc_det:+: ${ndc_det}}."
                 return 1
             }
         fi
     else
         android_ndc network route add "${netid}" "${iface}" \
             "${P2P_SUBNET}" || {
+            ndc_det="${_GCM_ANDROID_LAST_NDC_OUT}"
             log_error "ndc network route add ${netid} ${iface}" \
-                "${P2P_SUBNET} failed."
+                "${P2P_SUBNET} failed${ndc_det:+: ${ndc_det}}."
             return 1
         }
     fi
@@ -338,9 +350,13 @@ android_net_add_routes_and_users() {
     # 0-99999999 covers multi-user/work-profile UIDs; fall back to 0-99999
     # on older ROMs that cap the netd UID range.
     if ! android_ndc network users add "${netid}" 0-99999999; then
-        log_warn "ndc users add 0-99999999 rejected; falling back to 0-99999."
+        ndc_det="${_GCM_ANDROID_LAST_NDC_OUT}"
+        log_warn "ndc users add 0-99999999" \
+            "rejected${ndc_det:+ (${ndc_det})}; falling back to 0-99999."
         android_ndc network users add "${netid}" 0-99999 || {
-            log_error "ndc network users add ${netid} 0-99999 failed."
+            ndc_det="${_GCM_ANDROID_LAST_NDC_OUT}"
+            log_error "ndc network users add ${netid}" \
+                "0-99999 failed${ndc_det:+: ${ndc_det}}."
             return 1
         }
     fi
@@ -640,7 +656,7 @@ _anet_has_netd_default_rules() {
 android_rules_clear() {
     ((${GCM_DRY_RUN:-0} == 1)) && return 0
     gcm_fp_clear android_rules
-    del_rules_for_prefs "${_GCM_ANDROID_RULE_PREFS[@]}"
+    del_rules_for_prefs "${GCM_ANDROID_RULE_PREFS[@]}"
 }
 
 android_rules_suspend_catchall() {

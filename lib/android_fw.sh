@@ -638,6 +638,9 @@ _afw_apply_mangle_with_fallback() {
         if ! err="$(
             _afw_ipt_restore "${rest_bin}" <<<"${body}" 2>&1 >/dev/null
         )"; then
+            err="${err//$'\r'/ }"
+            err="${err//$'\n'/ }"
+            trim_ws "${err}" err
             err_lc="${err,,}"
             if [[ "${err_lc}" == *"xtables lock"* ||
                 "${err_lc}" == *"another app is currently holding"* ||
@@ -648,7 +651,7 @@ _afw_apply_mangle_with_fallback() {
                 return 1
             fi
             log_warn "${rest_bin} mangle restore with TCPMSS failed" \
-                "(${err:-no stderr}); retrying without TCPMSS."
+                "(${fam}${err:+: ${err}}); retrying without TCPMSS."
             body="$(_afw_emit_mangle "${fam}" "${ws_v4}" "${ws_v6}" \
                 "${wg_p2p_v4}" 0)"
             _afw_ipt_restore "${rest_bin}" <<<"${body}" || return 1
