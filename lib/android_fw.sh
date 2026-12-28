@@ -114,41 +114,76 @@ _afw_ensure_hook_head() {
 _afw_stream_save_tables() {
     local save_bin="${1:?missing save bin}"
     shift
-    local tbl="" failed=0
+    local tbl="" part="" buf="" failed=0
     for tbl in "$@"; do
-        if ! "${save_bin}" -t "${tbl}" 2>/dev/null; then
+        if ! part="$("${save_bin}" -t "${tbl}" 2>/dev/null)"; then
             failed=1
             break
         fi
+        if [[ -n "${part}" ]]; then
+            buf+="${part}"$'\n'
+        fi
     done
     if ((failed == 1)); then
-        "${save_bin}" 2>/dev/null || true
+        buf=""
+        if ! buf="$("${save_bin}" 2>/dev/null)"; then
+            return 1
+        fi
+        if [[ -n "${buf}" ]]; then
+            buf+=$'\n'
+        fi
+    fi
+    if [[ -n "${buf}" ]]; then
+        printf '%s' "${buf}"
     fi
 }
 
 _afw_awk_parse_save() {
-    awk '
+    local tables="${1:?missing tables}"
+    awk -v tables="${tables}" '
         BEGIN {
+            n = split(tables, req_arr, /[ \t]+/)
+            for (i = 1; i <= n; i++) {
+                if (req_arr[i] != "") {
+                    want_tbl[req_arr[i]] = 1
+                }
+            }
             lines = 0
             tbl = ""
+            in_tbl = 0
             skip = 0
+            committed = 0
+            bad = 0
         }
         {
             lines++
             sub(/\r$/, "")
             if (/^\*/) {
+                if (in_tbl) {
+                    bad = 1
+                    exit 1
+                }
                 t = substr($0, 2)
-                if ((t != "mangle" && t != "filter") || seen_tbl[t]) {
+                in_tbl = 1
+                if (!(t in want_tbl) || seen_tbl[t]) {
                     tbl = ""
                     skip = 1
                 } else {
-                    seen_tbl[t] = 1
                     tbl = t
                     skip = 0
                 }
                 next
             }
             if ($0 == "COMMIT") {
+                if (!in_tbl) {
+                    bad = 1
+                    exit 1
+                }
+                if (tbl != "") {
+                    seen_tbl[tbl] = 1
+                    committed++
+                }
+                in_tbl = 0
                 tbl = ""
                 skip = 0
                 next
@@ -192,9 +227,8 @@ _afw_awk_parse_save() {
             }
         }
         END {
-            if (lines == 0) {
-                print "EMPTY"
-                exit
+            if (bad || lines == 0 || in_tbl || committed == 0) {
+                exit 1
             }
             for (k in jcnt) {
                 printf "JC\t%s\t%d\n", k, jcnt[k]
@@ -204,7 +238,7 @@ _afw_awk_parse_save() {
             }
             print "OK"
         }
-    ' 2>/dev/null || true
+    ' 2>/dev/null
 }
 
 _afw_probe_family_state() {
@@ -234,6 +268,22 @@ _afw_probe_family_state() {
 
     local -a _apf_tbls=()
     IFS=' ' read -r -a _apf_tbls <<<"${_apf_tables}"
+    local _apf_dump="" _apf_parsed=""
+    if ! _apf_dump="$(
+        _afw_stream_save_tables "${_apf_save}" "${_apf_tbls[@]}"
+    )" || [[ -z "${_apf_dump}" ]]; then
+        return 1
+    fi
+    if ! _apf_parsed="$(
+        _afw_awk_parse_save "${_apf_tables}" <<<"${_apf_dump}"
+    )" || [[ -z "${_apf_parsed}" ]]; then
+        return 1
+    fi
+    if [[ "${_apf_parsed}" != "OK" &&
+        "${_apf_parsed}" != *$'\n'"OK" ]]; then
+        return 1
+    fi
+
     local _apf_tag="" _apf_k="" _apf_v="" _apf_ok=0
     while IFS=$'\t' read -r _apf_tag _apf_k _apf_v; do
         case "${_apf_tag}" in
@@ -252,14 +302,8 @@ _afw_probe_family_state() {
         OK)
             _apf_ok=1
             ;;
-        EMPTY)
-            return 1
-            ;;
         esac
-    done < <(
-        _afw_stream_save_tables "${_apf_save}" "${_apf_tbls[@]}" |
-            _afw_awk_parse_save || true
-    )
+    done <<<"${_apf_parsed}"
     ((_apf_ok == 1))
 }
 

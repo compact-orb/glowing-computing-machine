@@ -171,14 +171,20 @@ wg_exec() {
         else
             bin=""
             if ! gcm_resolve_wg_bin "${tool}" bin || [[ -z "${bin}" ]]; then
+                printf 'wg_exec: no trusted %s binary found\n' "${tool}" >&2
                 return 127
             fi
         fi
     elif ((EUID == 0)) && ! declare -F "${tool}" >/dev/null 2>&1; then
         local resolved=""
         resolved="$(command -v "${tool}" 2>/dev/null || true)"
-        if [[ -z "${resolved}" ]] ||
-            ! gcm_is_trusted_wg_bin "${resolved}"; then
+        if [[ -z "${resolved}" ]]; then
+            printf 'wg_exec: %s not found in PATH\n' "${tool}" >&2
+            return 127
+        fi
+        if ! gcm_is_trusted_wg_bin "${resolved}"; then
+            printf 'wg_exec: untrusted %s binary: %s\n' \
+                "${tool}" "${resolved}" >&2
             return 127
         fi
         bin="${resolved}"

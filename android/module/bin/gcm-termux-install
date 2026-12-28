@@ -8,5 +8,9 @@ SRC="${1:-${MODDIR}/gcm-termux}"
 HELPER="${MODDIR}/gcm-android-helper"
 TERMUX_USR="${GCM_TERMUX_USR:-/data/data/com.termux/files/usr}"
 
-[ -x "${HELPER}" ] || exit 1
+if [ ! -x "${HELPER}" ]; then
+    printf 'gcm-termux-install: missing or non-executable helper: %s\n' \
+        "${HELPER}" >&2
+    exit 1
+fi
 exec "${HELPER}" termux-install "${SRC}" "${TERMUX_USR}"
