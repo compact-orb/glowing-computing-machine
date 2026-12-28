@@ -6,23 +6,97 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release-android:
-    name: Build and Release Android Module
+  build-abi:
+    name: Build Android Tools (${{ matrix.abi }})
     runs-on: ubuntu-26.04
-    timeout-minutes: 90
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        abi:
+          - arm64-v8a
+          - x86_64
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Build Prerequisites
+        run: |
+          apt_opts=(
+            --option=Acquire::Retries=5
+            --option=Acquire::http::Timeout=30
+            --option=Acquire::https::Timeout=30
+            --option=DPkg::Lock::Timeout=60
+          )
+          sudo apt-get "${apt_opts[@]}" update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install \
+            --no-install-recommends \
+            "${apt_opts[@]}" \
+            --yes \
+            make
+
+      - name: Build Android NDK Image
+        run: make -C android image
+
+      - name: Build Android Tools
+        env:
+          ANDROID_ABIS: ${{ matrix.abi }}
+        run: ./android/build_tools.sh --no-build-image
+
+      - name: Archive Staged ABI
+        run: |
+          tar -C android/out/staging -cf "staging-${{ matrix.abi }}.tar" \
+            "${{ matrix.abi }}"
+
+      - name: Upload Staged ABI Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-staging-${{ matrix.abi }}
+          path: staging-${{ matrix.abi }}.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    name: Package and Release Android Module
+    needs: build-abi
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Download arm64-v8a Staged Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: android-staging-arm64-v8a
+          path: staging-artifacts
+
+      - name: Download x86_64 Staged Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: android-staging-x86_64
+          path: staging-artifacts
+
+      - name: Extract Staged ABI Artifacts
+        run: |
+          mkdir -p android/out/staging
+          for abi in arm64-v8a x86_64; do
+            tar -C android/out/staging -xf "staging-artifacts/staging-${abi}.tar"
+          done
 
       - name: Install Packaging and Verification Tools
         run: |
@@ -39,18 +113,12 @@ jobs:
             --yes \
             binutils \
             file \
-            make \
             zip
 
-      - name: Build Android NDK Image
-        run: make -C android image
-
-      - name: Build and Verify Android Tools
+      - name: Verify Staged Android Tools
         env:
           ANDROID_ABIS: arm64-v8a x86_64
-        run: |
-          ./android/build_tools.sh --no-build-image
-          ./android/build_tools.sh --verify-only
+        run: ./android/build_tools.sh --verify-only
 
       - name: Package Android Module and Generate SHA256SUMS
         run: |

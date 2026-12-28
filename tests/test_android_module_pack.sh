@@ -7,7 +7,7 @@ source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
 # shellcheck source=./test_stubs.sh
 source "${REPO_ROOT}/tests/test_stubs.sh"
 
-test_require_tools python3 sh zip
+test_require_tools python3 sh tar zip
 
 # shellcheck disable=SC2034
 tmp_dir="" stub_bin="" cfg_dir="" state_dir="" run_dir=""
@@ -284,6 +284,57 @@ sha_a="$(sha256sum "${repro_zip_a}" | awk '{print $1}')"
 sha_b="$(sha256sum "${repro_zip_b}" | awk '{print $1}')"
 _assert_eq "${sha_a}" "${sha_b}" \
     "pack_module produces byte-identical ZIP across different file mtimes"
+
+# Tar round-trip per ABI preserves symlinks and executable file modes.
+tar_dir="${tmp_dir}/abi_tars"
+tar_stage="${tmp_dir}/tar_staging"
+tar_zip="${tmp_dir}/dist/tar-roundtrip.zip"
+create_directory "${tar_dir}" "${tar_stage}"
+for abi in arm64-v8a x86_64; do
+    tar -C "${stage_root}" -cf "${tar_dir}/staging-${abi}.tar" "${abi}"
+    tar -C "${tar_stage}" -xf "${tar_dir}/staging-${abi}.tar"
+done
+
+GCM_ANDROID_STAGING_ROOT="${tar_stage}" \
+    "${REPO_ROOT}/android/pack_module.sh" \
+    --output "${tar_zip}" --version v1.2.3 >/dev/null
+[[ -s "${tar_zip}" ]] ||
+    die "pack_module.sh did not produce tar round-trip ZIP"
+
+python3 - "${tar_zip}" <<'PY'
+import stat
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1], "r") as zf:
+    for abi in ("arm64-v8a", "x86_64"):
+        sym_entry = f"share/gcm/symlinks.{abi}"
+        sym_data = zf.read(sym_entry).decode("utf-8")
+        assert f"tool_alias tool_{abi}\n" in sym_data, (
+            f"missing symlink in {sym_entry}: {sym_data!r}"
+        )
+        alias_info = zf.getinfo(f"bin/{abi}/tool_alias")
+        assert stat.S_ISLNK(alias_info.external_attr >> 16), (
+            f"bin/{abi}/tool_alias is not a symlink in ZIP"
+        )
+        for exe in (
+            f"bin/{abi}/bash",
+            f"bin/{abi}/wg",
+            f"bin/{abi}/awg",
+            f"bin/{abi}/gcm-android-helper",
+            f"bin/{abi}/tool_{abi}",
+            f"libexec/{abi}/coreutils/libstdbuf.so",
+        ):
+            mode = stat.S_IMODE(zf.getinfo(exe).external_attr >> 16)
+            assert mode == 0o755, f"expected 0755 on {exe}, got {oct(mode)}"
+
+    ca_mode = stat.S_IMODE(
+        zf.getinfo("etc/ssl/certs/ca-certificates.crt").external_attr >> 16
+    )
+    assert ca_mode == 0o644, (
+        f"expected 0644 on ca-certificates.crt, got {oct(ca_mode)}"
+    )
+PY
 
 # === 2. android/module/customize.sh under POSIX sh ===
 _extract_zip() {
