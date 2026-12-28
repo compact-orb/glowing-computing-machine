@@ -4,44 +4,121 @@ IFS=$'\n\t'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+MANIFEST_FILE="${GCM_ANDROID_MANIFEST:-${SCRIPT_DIR}/deps.manifest}"
 OUT_DIR="${SCRIPT_DIR}/out"
 SRC_CACHE="${ANDROID_SRC_CACHE:-/opt/src}"
-ANDROID_API="${ANDROID_API:-30}"
+ANDROID_API="${ANDROID_API:-}"
 ANDROID_ABIS="${ANDROID_ABIS:-arm64-v8a x86_64}"
-IMAGE_NAME="${GCM_NDK_IMAGE:-gcm-android-ndk:r27d}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
+
+NDK_VER=""
+NDK_SHA256=""
+MANIFEST_ANDROID_API=""
+CA_BUNDLE_FILE=""
+IMAGE_NAME=""
+declare -A PKG_ARCHIVES=()
 
 HELPER_ONLY=0
 NO_BUILD_IMAGE=0
 VERIFY_ONLY=0
 IN_CONTAINER=0
 
-while (($# > 0)); do
-    case "$1" in
-    --helper-only)
-        HELPER_ONLY=1
-        ;;
-    --no-build-image)
-        NO_BUILD_IMAGE=1
-        ;;
-    --verify-only)
-        VERIFY_ONLY=1
-        ;;
-    --in-container)
-        IN_CONTAINER=1
-        ;;
-    --help | -h)
-        printf 'Usage: %s [--helper-only] [--no-build-image]' "$0"
-        printf ' [--verify-only]\n'
-        exit 0
-        ;;
-    *)
-        printf 'Unknown option: %s\n' "$1" >&2
-        exit 1
-        ;;
-    esac
-    shift
-done
+_load_manifest() {
+    local manifest="${1:-${MANIFEST_FILE}}"
+    if [[ ! -r "${manifest}" ]]; then
+        printf 'ERROR: missing manifest %s\n' "${manifest}" >&2
+        return 1
+    fi
+    NDK_VER=""
+    NDK_SHA256=""
+    MANIFEST_ANDROID_API=""
+    CA_BUNDLE_FILE=""
+    PKG_ARCHIVES=()
+
+    local line key val pkg archive url sha extra
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        [[ -z "${line}" || "${line}" == \#* ]] && continue
+        if [[ "${line}" == PKG\ * ]]; then
+            extra=""
+            IFS=' ' read -r _ pkg archive url sha extra <<<"${line}"
+            if [[ -z "${pkg}" || -z "${archive}" || -z "${url}" ||
+                -z "${sha}" || -n "${extra}" ]]; then
+                printf 'ERROR: invalid PKG line in %s: %s\n' \
+                    "${manifest}" "${line}" >&2
+                return 1
+            fi
+            PKG_ARCHIVES["${pkg}"]="${archive}"
+            continue
+        fi
+        if [[ "${line}" == *=* ]]; then
+            key="${line%%=*}"
+            val="${line#*=}"
+            case "${key}" in
+            NDK_VER) NDK_VER="${val}" ;;
+            NDK_SHA256) NDK_SHA256="${val}" ;;
+            ANDROID_API) MANIFEST_ANDROID_API="${val}" ;;
+            CA_BUNDLE_FILE) CA_BUNDLE_FILE="${val}" ;;
+            esac
+        fi
+    done <"${manifest}"
+
+    if [[ -z "${NDK_VER}" || -z "${NDK_SHA256}" ||
+        -z "${MANIFEST_ANDROID_API}" || -z "${CA_BUNDLE_FILE}" ]]; then
+        printf 'ERROR: incomplete metadata in %s\n' "${manifest}" >&2
+        return 1
+    fi
+    if [[ -z "${ANDROID_API}" ]]; then
+        ANDROID_API="${MANIFEST_ANDROID_API}"
+    fi
+    IMAGE_NAME="${GCM_NDK_IMAGE:-gcm-android-ndk:${NDK_VER}}"
+}
+
+_pkg_archive() {
+    local pkg="$1"
+    local archive="${PKG_ARCHIVES[${pkg}]:-}"
+    if [[ -z "${archive}" ]]; then
+        printf 'ERROR: unknown package "%s" in %s\n' \
+            "${pkg}" "${MANIFEST_FILE}" >&2
+        return 1
+    fi
+    printf '%s\n' "${archive}"
+}
+
+_parse_args() {
+    HELPER_ONLY=0
+    NO_BUILD_IMAGE=0
+    VERIFY_ONLY=0
+    IN_CONTAINER=0
+
+    while (($# > 0)); do
+        case "$1" in
+        --helper-only)
+            HELPER_ONLY=1
+            ;;
+        --no-build-image)
+            NO_BUILD_IMAGE=1
+            ;;
+        --verify-only)
+            VERIFY_ONLY=1
+            ;;
+        --in-container)
+            IN_CONTAINER=1
+            ;;
+        --help | -h)
+            printf 'Usage: %s [--helper-only] [--in-container]' "$0"
+            printf ' [--no-build-image] [--verify-only]\n'
+            exit 0
+            ;;
+        *)
+            printf 'Unknown option: %s\n' "$1" >&2
+            exit 1
+            ;;
+        esac
+        shift
+    done
+}
+
+_load_manifest
 
 _reexec_in_docker() {
     local docker_bin="${DOCKER:-docker}"
@@ -112,12 +189,46 @@ _setup_abi_env() {
     export PKG_CONFIG_PATH=""
 }
 
+_stamp_path() {
+    local pkg="$1"
+    local archive
+    archive="$(_pkg_archive "${pkg}")"
+    printf '%s/.stamp_%s_%s_ndk%s_api%s\n' \
+        "${BUILD_DIR}" "${pkg}" "${archive}" "${NDK_VER}" "${ANDROID_API}"
+}
+
 _stamp_done() {
-    [[ -f "${BUILD_DIR}/.stamp_${1}_api${ANDROID_API}" ]]
+    local sp
+    sp="$(_stamp_path "$1")"
+    [[ -f "${sp}" ]]
 }
 
 _mark_done() {
-    touch "${BUILD_DIR}/.stamp_${1}_api${ANDROID_API}"
+    local sp
+    sp="$(_stamp_path "$1")"
+    touch "${sp}"
+}
+
+_sed_must_change() {
+    local file="$1"
+    shift
+    if [[ ! -f "${file}" ]]; then
+        printf 'ERROR: sed patch target missing: %s\n' "${file}" >&2
+        return 1
+    fi
+    local tmp
+    tmp="$(mktemp "${file}.sed.XXXXXX")"
+    if ! sed "$@" "${file}" >"${tmp}"; then
+        rm -f "${tmp}"
+        printf 'ERROR: sed patch failed on %s\n' "${file}" >&2
+        return 1
+    fi
+    if cmp -s "${file}" "${tmp}"; then
+        rm -f "${tmp}"
+        printf 'ERROR: sed patch made no change to %s\n' "${file}" >&2
+        return 1
+    fi
+    mv -f "${tmp}" "${file}"
 }
 
 _unpack() {
@@ -152,7 +263,7 @@ _build_zlib() {
     _stamp_done zlib && return 0
     printf '[%s] Building zlib...\n' "${ABI}"
     local src
-    src="$(_unpack zlib zlib-1.3.1.tar.gz)"
+    src="$(_unpack zlib "$(_pkg_archive zlib)")"
     (
         cd "${src}"
         CHOST="${TARGET_TRIPLET}" ./configure \
@@ -169,7 +280,7 @@ _build_openssl() {
     _stamp_done openssl && return 0
     printf '[%s] Building openssl...\n' "${ABI}"
     local src
-    src="$(_unpack openssl openssl-3.4.1.tar.gz)"
+    src="$(_unpack openssl "$(_pkg_archive openssl)")"
     (
         cd "${src}"
         export ANDROID_NDK_ROOT="${ANDROID_NDK_HOME}"
@@ -192,7 +303,7 @@ _build_nghttp2() {
     _stamp_done nghttp2 && return 0
     printf '[%s] Building nghttp2...\n' "${ABI}"
     local src
-    src="$(_unpack nghttp2 nghttp2-1.65.0.tar.xz)"
+    src="$(_unpack nghttp2 "$(_pkg_archive nghttp2)")"
     (
         cd "${src}"
         ./configure \
@@ -212,7 +323,7 @@ _build_curl() {
     _stamp_done curl && return 0
     printf '[%s] Building curl...\n' "${ABI}"
     local src
-    src="$(_unpack curl curl-8.12.1.tar.xz)"
+    src="$(_unpack curl "$(_pkg_archive curl)")"
     local ca_file="/data/adb/modules/gcm/etc/ssl/certs/ca-certificates.crt"
     (
         cd "${src}"
@@ -246,7 +357,7 @@ _build_oniguruma() {
     _stamp_done oniguruma && return 0
     printf '[%s] Building oniguruma...\n' "${ABI}"
     local src
-    src="$(_unpack oniguruma onig-6.9.10.tar.gz)"
+    src="$(_unpack oniguruma "$(_pkg_archive oniguruma)")"
     (
         cd "${src}"
         ./configure \
@@ -265,7 +376,7 @@ _build_jq() {
     _stamp_done jq && return 0
     printf '[%s] Building jq...\n' "${ABI}"
     local src
-    src="$(_unpack jq jq-1.7.1.tar.gz)"
+    src="$(_unpack jq "$(_pkg_archive jq)")"
     (
         cd "${src}"
         ./configure \
@@ -288,7 +399,7 @@ _build_bash() {
     _stamp_done bash && return 0
     printf '[%s] Building bash...\n' "${ABI}"
     local src
-    src="$(_unpack bash bash-5.2.37.tar.gz)"
+    src="$(_unpack bash "$(_pkg_archive bash)")"
     (
         cd "${src}"
         CFLAGS="${CFLAGS} -Wno-implicit-function-declaration" \
@@ -315,7 +426,7 @@ _build_coreutils() {
     _stamp_done coreutils && return 0
     printf '[%s] Building coreutils...\n' "${ABI}"
     local src dest
-    src="$(_unpack coreutils coreutils-9.6.tar.xz)"
+    src="$(_unpack coreutils "$(_pkg_archive coreutils)")"
     dest="${BUILD_DIR}/dest_coreutils"
     rm -rf "${dest}"
     (
@@ -334,7 +445,7 @@ _build_coreutils() {
             --without-gmp \
             --without-openssl \
             --without-selinux
-        sed -i '/src\/libsinglebin_hostid\.a/d' Makefile
+        _sed_must_change Makefile '/src\/libsinglebin_hostid\.a/d'
         make -j"${JOBS}"
         make DESTDIR="${dest}" install
     )
@@ -348,7 +459,7 @@ _build_grep() {
     _stamp_done grep && return 0
     printf '[%s] Building grep...\n' "${ABI}"
     local src
-    src="$(_unpack grep grep-3.11.tar.xz)"
+    src="$(_unpack grep "$(_pkg_archive grep)")"
     (
         cd "${src}"
         ./configure \
@@ -366,11 +477,14 @@ _build_diffutils() {
     _stamp_done diffutils && return 0
     printf '[%s] Building diffutils (cmp)...\n' "${ABI}"
     local src
-    src="$(_unpack diffutils diffutils-3.10.tar.xz)"
+    src="$(_unpack diffutils "$(_pkg_archive diffutils)")"
     (
         cd "${src}"
-        sed -i 's/\btimezone_t\b/gl_timezone_t/g' \
-            lib/time.in.h lib/time_rz.c lib/nstrftime.c lib/strftime.h
+        local df
+        for df in lib/time.in.h lib/time_rz.c lib/nstrftime.c \
+            lib/strftime.h; do
+            _sed_must_change "${df}" 's/\btimezone_t\b/gl_timezone_t/g'
+        done
         gl_cv_func_tzalloc=no ac_cv_type_timezone_t=no \
             ./configure \
             --disable-nls \
@@ -388,7 +502,7 @@ _build_gawk() {
     _stamp_done gawk && return 0
     printf '[%s] Building gawk...\n' "${ABI}"
     local src
-    src="$(_unpack gawk gawk-5.3.1.tar.xz)"
+    src="$(_unpack gawk "$(_pkg_archive gawk)")"
     (
         cd "${src}"
         ax_cv_check_cflags___no_pie=no \
@@ -410,7 +524,7 @@ _build_libmnl() {
     _stamp_done libmnl && return 0
     printf '[%s] Building libmnl...\n' "${ABI}"
     local src
-    src="$(_unpack libmnl libmnl-1.0.5.tar.bz2)"
+    src="$(_unpack libmnl "$(_pkg_archive libmnl)")"
     (
         cd "${src}"
         ./configure \
@@ -429,7 +543,7 @@ _build_iproute2() {
     _stamp_done iproute2 && return 0
     printf '[%s] Building iproute2 (ip, ss)...\n' "${ABI}"
     local src
-    src="$(_unpack iproute2 iproute2-6.13.0.tar.xz)"
+    src="$(_unpack iproute2 "$(_pkg_archive iproute2)")"
     (
         cd "${src}"
         cat >bionic_compat.h <<'EOF'
@@ -457,13 +571,11 @@ EOF
         local a_cast='(const struct in6_addr *)a->data'
         local s_unspec='IN6_IS_ADDR_UNSPECIFIED'
         local s_mcast='IN6_IS_ADDR_MULTICAST'
-        sed -i \
+        _sed_must_change lib/utils.c \
             -e "s/${s_unspec}(addr->data)/${s_unspec}(${u_cast})/g" \
-            -e "s/${s_mcast}(addr->data)/${s_mcast}(${u_cast})/g" \
-            lib/utils.c
-        sed -i \
-            -e "s/${s_mcast}(a->data)/${s_mcast}(${a_cast})/g" \
-            ip/ipaddress.c
+            -e "s/${s_mcast}(addr->data)/${s_mcast}(${u_cast})/g"
+        _sed_must_change ip/ipaddress.c \
+            -e "s/${s_mcast}(a->data)/${s_mcast}(${a_cast})/g"
         sed -i \
             -e '/^HAVE_ELF/d' \
             -e '/^HAVE_SELINUX/d' \
@@ -480,7 +592,7 @@ HAVE_BERKELEY_DB:=n
 HAVE_TIRPC:=n
 HAVE_XT:=n
 EOF
-        sed -i 's/^TARGETS=.*/TARGETS=ss/' misc/Makefile
+        _sed_must_change misc/Makefile 's/^TARGETS=.*/TARGETS=ss/'
         make -j"${JOBS}" \
             AR="${AR}" \
             CC="${CC}" \
@@ -500,13 +612,13 @@ _build_util_linux() {
     _stamp_done util_linux && return 0
     printf '[%s] Building util-linux (flock, nsenter)...\n' "${ABI}"
     local src
-    src="$(_unpack util_linux util-linux-2.40.4.tar.xz)"
+    src="$(_unpack util_linux "$(_pkg_archive util_linux)")"
     (
         cd "${src}"
         local sed_expr='/enable_flock=\$ul_default_estate/{'
         sed_expr+='s/\$ul_default_estate/yes/;N;N;N;'
         sed_expr+='s/if test "x\$ul_default_estate" = xno;/if false;/}'
-        sed -i "${sed_expr}" configure
+        _sed_must_change configure "${sed_expr}"
         ./configure \
             --disable-all-programs \
             --disable-nls \
@@ -537,7 +649,7 @@ _build_expat() {
     _stamp_done expat && return 0
     printf '[%s] Building expat...\n' "${ABI}"
     local src
-    src="$(_unpack expat expat-2.7.1.tar.xz)"
+    src="$(_unpack expat "$(_pkg_archive expat)")"
     (
         cd "${src}"
         ./configure \
@@ -559,7 +671,7 @@ _build_libevent() {
     _stamp_done libevent && return 0
     printf '[%s] Building libevent...\n' "${ABI}"
     local src
-    src="$(_unpack libevent libevent-2.1.12-stable.tar.gz)"
+    src="$(_unpack libevent "$(_pkg_archive libevent)")"
     (
         cd "${src}"
         ./configure \
@@ -581,7 +693,7 @@ _build_unbound() {
     _stamp_done unbound && return 0
     printf '[%s] Building unbound...\n' "${ABI}"
     local src
-    src="$(_unpack unbound unbound-1.22.0.tar.gz)"
+    src="$(_unpack unbound "$(_pkg_archive unbound)")"
     (
         cd "${src}"
         ./configure \
@@ -602,7 +714,7 @@ _build_unbound() {
 }
 
 _install_ca_bundle() {
-    local ca_src="/etc/ssl/certs/ca-certificates.crt"
+    local ca_src="${SRC_CACHE}/${CA_BUNDLE_FILE}"
     if [[ ! -r "${ca_src}" ]]; then
         printf 'ERROR: missing CA bundle %s\n' "${ca_src}" >&2
         exit 1
@@ -630,6 +742,11 @@ _verify_elf() {
     local readelf_bin="$4"
     local f_out d_out h_out needed
 
+    if [[ -z "${expect_arch}" ]]; then
+        printf 'FAIL (%s): expected architecture must not be empty\n' \
+            "${path}" >&2
+        return 1
+    fi
     f_out="$(file -b "${path}")"
     if [[ "${f_out}" != *"${expect_arch}"* ]]; then
         printf 'FAIL (%s): unexpected arch in file: %s\n' \
@@ -684,6 +801,10 @@ _verify_abi() {
     case "${abi}" in
     arm64-v8a) expect_arch="ARM aarch64" ;;
     x86_64) expect_arch="x86-64" ;;
+    *)
+        printf 'Unsupported ABI: %s\n' "${abi}" >&2
+        return 1
+        ;;
     esac
     local llvm_re="${ANDROID_NDK_HOME:-}/toolchains/llvm/prebuilt/linux-x86_64"
     llvm_re+="/bin/llvm-readelf"
@@ -731,6 +852,7 @@ _verify_abi() {
 }
 
 main() {
+    _parse_args "$@"
     local -a abi_list=()
     IFS=' ' read -r -a abi_list <<<"${ANDROID_ABIS}"
     if ((VERIFY_ONLY == 1)); then
@@ -741,12 +863,16 @@ main() {
         return 0
     fi
 
-    if ((IN_CONTAINER == 0)) &&
-        [[ ! -d "${ANDROID_NDK_HOME:-/opt/android-ndk}" ]]; then
+    if ((IN_CONTAINER == 0)); then
         _reexec_in_docker
     fi
 
     : "${ANDROID_NDK_HOME:=/opt/android-ndk}"
+    if [[ ! -d "${ANDROID_NDK_HOME}" ]]; then
+        printf 'ERROR: ANDROID_NDK_HOME does not exist: %s\n' \
+            "${ANDROID_NDK_HOME}" >&2
+        return 1
+    fi
     local abi
     for abi in "${abi_list[@]}"; do
         _setup_abi_env "${abi}"
@@ -780,4 +906,6 @@ main() {
     done
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

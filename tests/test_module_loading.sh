@@ -217,6 +217,21 @@ _assert_not_contains "${app_sources}" "reconciler.sh" \
     "gcm app does not source reconciler.sh"
 _assert_not_contains "${app_sources}" "routing_fw.sh" \
     "gcm app does not source routing_fw.sh"
+_assert_not_contains "${app_sources}" "config_cli.sh" \
+    "gcm app does not source config_cli.sh"
+
+config_cli_sources="$(
+    _trace_sources "bin/gcm config --help" 11 \
+        env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x \
+        "${REPO_ROOT}/bin/gcm" config --help
+)"
+_assert_contains "${config_cli_sources}" "config_cli.sh" \
+    "gcm config --help sources config_cli.sh"
+for forbidden in apps_pf.sh p2p_sync.sh reconcile_cli.sh status_doctor.sh \
+    windscribe_api.sh; do
+    _assert_not_contains "${config_cli_sources}" "${forbidden}" \
+        "gcm config --help does not source ${forbidden}"
+done
 
 for diag_cmd in status doctor; do
     diag_sources="$(
@@ -224,7 +239,7 @@ for diag_cmd in status doctor; do
             env -u GCM_LIB_DIR GCM_PLATFORM=linux bash -x \
             "${REPO_ROOT}/bin/gcm" "${diag_cmd}" --help
     )"
-    for forbidden in routing_fw.sh ws_http.sh; do
+    for forbidden in config_cli.sh routing_fw.sh ws_http.sh; do
         _assert_not_contains "${diag_sources}" "${forbidden}" \
             "gcm ${diag_cmd} --help does not source ${forbidden}"
     done

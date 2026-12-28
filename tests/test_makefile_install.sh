@@ -32,13 +32,14 @@ _assert_missing() {
 
 # Build an isolated staging repo so make install never mutates REPO_ROOT.
 stage_repo="${tmp_dir}/stage repo"
-create_directory "${stage_repo}/control-server"
+create_directory "${stage_repo}/control-server" "${stage_repo}/android"
 ln -s "${REPO_ROOT}/Makefile" "${stage_repo}/Makefile"
 ln -s "${REPO_ROOT}/bin" "${stage_repo}/bin"
 ln -s "${REPO_ROOT}/lib" "${stage_repo}/lib"
 ln -s "${REPO_ROOT}/systemd" "${stage_repo}/systemd"
 ln -s "${REPO_ROOT}/examples" "${stage_repo}/examples"
 printf 'all:\n\t@:\ntest:\n\t@:\n' >"${stage_repo}/control-server/Makefile"
+printf 'test-helper:\n\t@:\n' >"${stage_repo}/android/Makefile"
 cat >"${stage_repo}/control-server/gcm-control" <<'EOF'
 #!/bin/sh
 exit 0

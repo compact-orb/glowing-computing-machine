@@ -101,42 +101,52 @@ unset _gcm_ul_spec
 readonly GCM_TABLE_WSP2P="51803"
 
 gcm_mark_inet() {
-    if gcm_is_android; then
-        printf '%s\n' "${GCM_ANDROID_MARK_INET}"
+    local _gnx_val="${GCM_FWMARK_INET_DEFAULT}"
+    gcm_is_android && _gnx_val="${GCM_ANDROID_MARK_INET}"
+    if [[ -n "${1:-}" ]]; then
+        printf -v "$1" '%s' "${_gnx_val}"
     else
-        printf '%s\n' "${GCM_FWMARK_INET_DEFAULT}"
+        printf '%s\n' "${_gnx_val}"
     fi
 }
 
 gcm_mark_p2p() {
-    if gcm_is_android; then
-        printf '%s\n' "${GCM_ANDROID_MARK_P2P}"
+    local _gnx_val="${GCM_FWMARK_P2P_DEFAULT}"
+    gcm_is_android && _gnx_val="${GCM_ANDROID_MARK_P2P}"
+    if [[ -n "${1:-}" ]]; then
+        printf -v "$1" '%s' "${_gnx_val}"
     else
-        printf '%s\n' "${GCM_FWMARK_P2P_DEFAULT}"
+        printf '%s\n' "${_gnx_val}"
     fi
 }
 
 gcm_fwmark_domain() {
-    if gcm_is_android; then
-        printf '%s\n' "${GCM_ANDROID_FWMARK_DOMAIN}"
+    local _gnx_val="${GCM_FWMARK_DOMAIN}"
+    gcm_is_android && _gnx_val="${GCM_ANDROID_FWMARK_DOMAIN}"
+    if [[ -n "${1:-}" ]]; then
+        printf -v "$1" '%s' "${_gnx_val}"
     else
-        printf '%s\n' "${GCM_FWMARK_DOMAIN}"
+        printf '%s\n' "${_gnx_val}"
     fi
 }
 
 gcm_fwmark_mask() {
-    if gcm_is_android; then
-        printf '%s\n' "${GCM_ANDROID_FWMARK_MASK}"
+    local _gnx_val="${GCM_FWMARK_MASK}"
+    gcm_is_android && _gnx_val="${GCM_ANDROID_FWMARK_MASK}"
+    if [[ -n "${1:-}" ]]; then
+        printf -v "$1" '%s' "${_gnx_val}"
     else
-        printf '%s\n' "${GCM_FWMARK_MASK}"
+        printf '%s\n' "${_gnx_val}"
     fi
 }
 
 gcm_fwmark_spec() {
-    if gcm_is_android; then
-        printf '%s\n' "${GCM_ANDROID_FWMARK_SPEC}"
+    local _gnx_val="${GCM_FWMARK_SPEC}"
+    gcm_is_android && _gnx_val="${GCM_ANDROID_FWMARK_SPEC}"
+    if [[ -n "${1:-}" ]]; then
+        printf -v "$1" '%s' "${_gnx_val}"
     else
-        printf '%s\n' "${GCM_FWMARK_SPEC}"
+        printf '%s\n' "${_gnx_val}"
     fi
 }
 

@@ -247,6 +247,113 @@ EOF
     _assert_eq "teardown_called" "$(<"${disc_teardown_log}")" \
         "android_cmd_disconnect called teardown_system_impl"
 
+    # Batched teardown in _asup_stop_pid_tree, _asup_cleanup, disconnect.
+    (
+        _real_gcd_def="$(declare -f gcm_collect_descendants)"
+        eval "_real_${_real_gcd_def}"
+        gcd_calls=0
+        gcm_collect_descendants() {
+            gcd_calls=$((gcd_calls + 1))
+            _real_gcm_collect_descendants "$@"
+        }
+
+        # Invalid/empty PIDs return 0 with zero scans.
+        _asup_stop_pid_tree "" "0" "abc"
+        _assert_eq "0" "${gcd_calls}" \
+            "_asup_stop_pid_tree skips scan on invalid/empty PIDs"
+
+        # _asup_cleanup batches netmon + sync trees into a single scan.
+        nm_child_f="${tmp_dir}/asup_nm_child.pid"
+        sy_child_f="${tmp_dir}/asup_sy_child.pid"
+        (
+            sleep 30 &
+            printf '%s\n' "$!" >"${nm_child_f}"
+            wait
+        ) &
+        _ASUP_NETMON_PID="$!"
+        (
+            sleep 30 &
+            printf '%s\n' "$!" >"${sy_child_f}"
+            wait
+        ) &
+        _ASUP_SYNC_PID="$!"
+        gcm_push_trap \
+            "gcm_terminate_pids ${_ASUP_NETMON_PID} ${_ASUP_SYNC_PID}"
+        for ((i = 0; i < 40; i++)); do
+            [[ -s "${nm_child_f}" && -s "${sy_child_f}" ]] && break
+            sleep 0.02
+        done
+        nm_child="$(<"${nm_child_f}")"
+        sy_child="$(<"${sy_child_f}")"
+        nm_root="${_ASUP_NETMON_PID}"
+        sy_root="${_ASUP_SYNC_PID}"
+        gcd_calls=0
+        GCM_TEST_FORCE_PROC_STAT=1 _asup_cleanup "${run_dir}" ""
+        _assert_eq "1" "${gcd_calls}" \
+            "_asup_cleanup calls gcm_collect_descendants once for two children"
+        for p_chk in "${nm_root}" "${nm_child}" "${sy_root}" "${sy_child}"; do
+            for ((i = 0; i < 40; i++)); do
+                kill -0 "${p_chk}" 2>/dev/null || break
+                sleep 0.02
+            done
+            if kill -0 "${p_chk}" 2>/dev/null; then
+                kill -KILL "${p_chk}" 2>/dev/null || true
+                die "_asup_cleanup left PID ${p_chk} alive"
+            fi
+        done
+
+        # android_cmd_disconnect batches matched sync.pid + netmon.pid trees.
+        d_sync_child_f="${tmp_dir}/disc_sync_child.pid"
+        d_nm_child_f="${tmp_dir}/disc_nm_child.pid"
+        d_sync_script="${tmp_dir}/mock_sync.sh"
+        d_nm_script="${tmp_dir}/mock_netmon.sh"
+        cat >"${d_sync_script}" <<EOF
+#!/usr/bin/env bash
+sleep 30 &
+printf '%s\n' "\$!" >'${d_sync_child_f}'
+wait
+EOF
+        cat >"${d_nm_script}" <<EOF
+#!/usr/bin/env bash
+sleep 30 &
+printf '%s\n' "\$!" >'${d_nm_child_f}'
+wait
+EOF
+        chmod 0755 "${d_sync_script}" "${d_nm_script}"
+        bash "${d_sync_script}" "p2p sync" &
+        d_sync_pid="$!"
+        bash "${d_nm_script}" "gcm" &
+        d_nm_pid="$!"
+        gcm_push_trap \
+            "gcm_terminate_pids ${d_sync_pid} ${d_nm_pid}"
+        for ((i = 0; i < 40; i++)); do
+            [[ -s "${d_sync_child_f}" && -s "${d_nm_child_f}" ]] && break
+            sleep 0.02
+        done
+        d_sync_child="$(<"${d_sync_child_f}")"
+        d_nm_child="$(<"${d_nm_child_f}")"
+        printf '%s\n' "${d_sync_pid}" >"${run_dir}/sync.pid"
+        printf '%s\n' "${d_nm_pid}" >"${run_dir}/netmon.pid"
+        rm -f "${run_dir}/supervisor.pid"
+        gcd_calls=0
+        GCM_TEST_FORCE_PROC_STAT=1 android_cmd_disconnect 0
+        _assert_eq "1" "${gcd_calls}" \
+            "android_cmd_disconnect batches sync + netmon into 1x scan"
+        [[ ! -e "${run_dir}/sync.pid" && ! -e "${run_dir}/netmon.pid" ]] ||
+            die "android_cmd_disconnect left sync.pid or netmon.pid"
+        for p_chk in "${d_sync_pid}" "${d_sync_child}" \
+            "${d_nm_pid}" "${d_nm_child}"; do
+            for ((i = 0; i < 40; i++)); do
+                kill -0 "${p_chk}" 2>/dev/null || break
+                sleep 0.02
+            done
+            if kill -0 "${p_chk}" 2>/dev/null; then
+                kill -KILL "${p_chk}" 2>/dev/null || true
+                die "android_cmd_disconnect left PID ${p_chk} alive"
+            fi
+        done
+    )
+
     _assert_eq "/data/adb/gcm/var/sync" "$(gcm_default_sync_state_dir)" \
         "Android default sync state dir"
     _assert_eq "/data/adb/gcm/run/sync" "$(gcm_default_sync_run_dir)" \
