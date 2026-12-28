@@ -46,6 +46,9 @@ _anet_snapshot_clear() {
     _ANET_SNAP_REV=()
 }
 
+# Cycle-scoped ip -4 rule show snapshot: caches rule/table lookups for a
+# single reconcile/status cycle; mutating paths clear it via
+# _anet_snapshot_clear, and callers end it with android_net_snapshot_end.
 android_net_snapshot_begin() {
     _ANET_SNAP_ACTIVE=1
     _anet_snapshot_clear
@@ -208,6 +211,7 @@ android_net_destroy_vpn() {
     done < <(run_ip -4 rule show 2>/dev/null || true)
 
     force_remove "${nid_file}"
+    # Invalidate cached rules after destroying the VPN network.
     _anet_snapshot_clear
 }
 
@@ -307,9 +311,11 @@ android_net_create_vpn() {
     nid_file="$(_anet_netid_file)"
     write_file_atomic "${nid_file}" "0600" "${cand}"$'\n' || {
         android_ndc network destroy "${cand}" >/dev/null 2>&1 || true
+        # Invalidate cached rules after rolling back the created VPN network.
         _anet_snapshot_clear
         return 1
     }
+    # Invalidate cached rules now that netd added the new VPN network.
     _anet_snapshot_clear
     printf -v "${out_var}" '%d' "${cand}"
 }
@@ -535,8 +541,8 @@ _anet_analyze_rules() {
             _aar_s_all["${_aar_res}"]=1
             _aar_all+=("${_aar_res}")
         fi
-        # In default mode, gate only 31000/29000 on GCM's outer marks so
-        # restricted default rules fall back to a reachable tier (23000).
+        # For _aar_def, gate only tiers 31000 and 29000 on GCM's outer marks
+        # so restricted default rules fall back to a reachable tier (23000).
         case "${_aar_pref}" in
         31000)
             _anet_rule_matches_gcm_marks "${_aar_line}" || continue
@@ -881,6 +887,7 @@ android_rules_teardown() {
     ((GCM_DRY_RUN == 1)) && return 0
     ((skip_vpn == 1)) || android_net_destroy_vpn
     android_rules_clear
+    # Invalidate cached rules after clearing GCM policy rules.
     _anet_snapshot_clear
     run_ip -4 route flush table "${TABLE_INET}" 2>/dev/null || true
     run_ip -6 route flush table "${TABLE_INET}" 2>/dev/null || true

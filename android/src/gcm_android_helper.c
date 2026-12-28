@@ -1045,6 +1045,7 @@ static int copy_selinux_xattr(int src_fd, int dst_fd)
     if (fsetxattr(dst_fd, "security.selinux", xbuf, (size_t)xlen, 0) != 0) {
         if (errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENODATA)
             return 0;
+        /* Ignore EPERM only for unprivileged host tests; root fails closed. */
         if (errno == EPERM && geteuid() != 0)
             return 0;
         fprintf(stderr, "Error: fsetxattr(security.selinux): %s\n",
@@ -1157,6 +1158,7 @@ static int cmd_termux_install(int argc, char **argv)
     }
 
     if (fchown(tmp_fd, bin_st.st_uid, bin_st.st_gid) != 0) {
+        /* Ignore EPERM only for unprivileged host tests; root fails closed. */
         if (errno != EPERM || geteuid() == 0) {
             fprintf(stderr, "Error: fchown('%s'): %s\n",
                     tmp_name, strerror(errno));

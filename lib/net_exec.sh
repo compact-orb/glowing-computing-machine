@@ -78,7 +78,7 @@ readonly GCM_NFT_TABLE="inet gcm"
 readonly -a GCM_RULE_PREFS=(50 100 101 200 300 301 500 501 600)
 
 # Android AOSP RouteController / Fwmark.h compatible fwmarks:
-# bit 17 (protectedFromVpn) = 1, reserved bits 21..28, netId = 0.
+# bit 17 (protectedFromVpn) = 1, reserved bits 21..27, netId = 0.
 # shellcheck disable=SC2034
 readonly GCM_ANDROID_FWMARK_DOMAIN="0x05020000"
 # shellcheck disable=SC2034
@@ -101,6 +101,8 @@ readonly GCM_ANDROID_WGP2P_UL_SPEC="${_gcm_ul_spec}"
 unset _gcm_ul_spec
 # shellcheck disable=SC2034
 readonly GCM_TABLE_WSP2P="51803"
+# Priorities 490 and 491 route wg-p2p underlay fwmark and ws-p2p output
+# traffic via GCM_TABLE_WSP2P (CONFIG_NET_NS=n fallback).
 # shellcheck disable=SC2034
 readonly -a GCM_ANDROID_RULE_PREFS=(
     50 100 101 200 300 301 490 491 500 501 600
