@@ -87,6 +87,10 @@ stub_write gcm-android-helper <<'EOF'
 set -euo pipefail
 printf 'gcm-android-helper %s\n' "$*" >>"${MOCK_CALL_LOG}"
 if [[ "${1:-}" == "resolve" ]]; then
+    if [[ -f "${MOCK_STATE_DIR}/resolve_fail_err" ]]; then
+        cat "${MOCK_STATE_DIR}/resolve_fail_err" >&2
+        exit 1
+    fi
     if [[ -f "${MOCK_STATE_DIR}/resolved_ips" ]]; then
         cat "${MOCK_STATE_DIR}/resolved_ips"
     else
@@ -167,6 +171,12 @@ if [[ "\${args_str}" == *" -S gcm_api_ips "* ]]; then
     fi
     exit 0
 fi
+if [[ "\${args_str}" == *" -S gcm_api_ips_p2p "* ]]; then
+    if [[ -f "\${MOCK_STATE_DIR}/api_ips_p2p_rules" ]]; then
+        cat "\${MOCK_STATE_DIR}/api_ips_p2p_rules"
+    fi
+    exit 0
+fi
 if [[ "\${args_str}" == *" -L gcm_output -n -v -x "* ]]; then
     printf 'Chain gcm_output (1 references)\n'
     printf ' pkts bytes target\n'
@@ -207,6 +217,8 @@ if [[ "${body}" == *"-F INPUT"* || "${body}" == *"-F OUTPUT"* ||
     exit 1
 fi
 if [[ "${body}" == *"TCPMSS"* && -f "${MOCK_STATE_DIR}/tcpmss_fail" ]]; then
+    printf 'iptables-restore: No chain/target/match by that name (TCPMSS)\n' \
+        >&2
     exit 1
 fi
 EOF
@@ -222,6 +234,8 @@ if [[ "${body}" == *"-F INPUT"* || "${body}" == *"-F OUTPUT"* ||
     exit 1
 fi
 if [[ "${body}" == *"TCPMSS"* && -f "${MOCK_STATE_DIR}/tcpmss_fail" ]]; then
+    printf 'ip6tables-restore: No chain/target/match by that name (TCPMSS)\n' \
+        >&2
     exit 1
 fi
 EOF
@@ -1851,6 +1865,139 @@ EOF
             "Android reconcile_delta_impl skips systemctl"
         _assert_eq "full_tunnel" "$(<"${delta_hit}")" \
             "Android reconcile_delta_impl runs delta path"
+    )
+
+    # 7h) gcm_api_ips_p2p leak counting, dynamic GCM_ANDROID_RULE_PREFS,
+    #     and _doctor_check_full_tunnel pass/fail cases
+    (
+        # shellcheck source=../lib/status_doctor.sh
+        source "${REPO_ROOT}/lib/status_doctor.sh"
+
+        cat >"${mock_state}/api_ips_rules" <<'EOF'
+-N gcm_api_ips
+-A gcm_api_ips -d 198.51.100.10/32 -j ACCEPT
+EOF
+        cat >"${mock_state}/api_ips_p2p_rules" <<'EOF'
+-N gcm_api_ips_p2p
+-A gcm_api_ips_p2p -d 203.0.113.5/32 -j ACCEPT
+-A gcm_api_ips_p2p -d 203.0.113.6/32 -j ACCEPT
+EOF
+        cat >"${mock_state}/ip_rules_4" <<'EOF'
+50: from all to 10.255.255.0/24 lookup 51801
+600: from all lookup 51801
+13000: from all fwmark 0xc03e7/0xcffff lookup ws-inet
+EOF
+        fw_p2p_j="$(_status_collect_fw_json)"
+        _assert_eq "3" "$(jq -r '.api_ips_count' <<<"${fw_p2p_j}")" \
+            "_status_collect_fw_json sums gcm_api_ips and gcm_api_ips_p2p"
+        _assert_eq "2" "$(jq -r '.gcm_rule_count' <<<"${fw_p2p_j}")" \
+            "_status_collect_fw_json matches dynamic prefs 50 and 600"
+        rm -f "${mock_state}/api_ips_rules" "${mock_state}/api_ips_p2p_rules"
+
+        # _doctor_check_full_tunnel pass and fail cases
+        # shellcheck disable=SC2034
+        declare -A doc_ft_ok=(
+            [ws_inet_up]="true"
+            [ws_protocol]="wireguard"
+            [ws_inet_kind]="wireguard"
+            [ws_p2p_up]="false"
+            [ws_p2p_kind]=""
+            [fw_table_present]="true"
+            [fw_api_ips_count]="0"
+            [fw_rule_count]="2"
+            [fw_has_pref600]="true"
+        )
+        _doctor_check_full_tunnel doc_ft_ok ||
+            die "_doctor_check_full_tunnel rejected healthy Android state"
+
+        doc_ft_ok[fw_api_ips_count]="1"
+        ft_err="${tmp_dir}/doc_ft.err"
+        if _doctor_check_full_tunnel doc_ft_ok 2>"${ft_err}"; then
+            die "_doctor_check_full_tunnel accepted leaked api_ips_count=1"
+        fi
+        _assert_contains "$(<"${ft_err}")" "gcm_api_ips_p2p" \
+            "_doctor_check_full_tunnel flags non-empty gcm_api_ips_p2p"
+
+        # shellcheck disable=SC2034
+        doc_ft_ok[fw_api_ips_count]="0"
+        # shellcheck disable=SC2034
+        doc_ft_ok[fw_rule_count]="1"
+        if _doctor_check_full_tunnel doc_ft_ok 2>/dev/null; then
+            die "_doctor_check_full_tunnel accepted fw_rule_count=1 (<2)"
+        fi
+    )
+
+    # 7i) Default-logging diagnostics: netd, TCPMSS, DNS helper, build_tools
+    (
+        export GCM_DEBUG=0
+        export GCM_VERBOSE=0
+
+        # 1) netd failure text surfaced without GCM_DEBUG=1
+        ndc_err="${tmp_dir}/diag_ndc.err"
+        (
+            ndc() {
+                printf '500 0 Permission denied by netd\n'
+                return 1
+            }
+            if android_net_create_vpn ws-inet _out_nid 2>"${ndc_err}"; then
+                die "android_net_create_vpn succeeded on 500 netd error"
+            fi
+        )
+        _assert_contains "$(<"${ndc_err}")" "Permission denied by netd" \
+            "android_net_create_vpn surfaces netd error without debug"
+
+        (
+            ndc() {
+                printf '500 0 Route table busy\n'
+                return 1
+            }
+            if android_net_add_routes_and_users 12345 ws-inet 0 \
+                full_tunnel 2>"${ndc_err}"; then
+                die "android_net_add_routes_and_users succeeded on 500 error"
+            fi
+        )
+        _assert_contains "$(<"${ndc_err}")" "Route table busy" \
+            "android_net_add_routes_and_users surfaces netd error"
+
+        # 2) TCPMSS fallback logs restore stderr warning in both functions
+        mss_err="${tmp_dir}/diag_tcpmss.err"
+        : >"${mock_state}/tcpmss_fail"
+        android_fw_apply_ruleset "10.0.0.2/32" "" "198.19.240.1/32" 443 \
+            2>"${mss_err}"
+        _assert_contains "$(<"${mss_err}")" \
+            "No chain/target/match by that name (TCPMSS)" \
+            "android_fw_apply_ruleset warns with TCPMSS restore stderr"
+        gcm_fp_clear wg_raw_pre
+        : >"${mss_err}"
+        android_fw_sync_wg_raw_pre "10.0.0.2/32" "" "198.19.240.1/32" 1 \
+            2>"${mss_err}"
+        _assert_contains "$(<"${mss_err}")" \
+            "No chain/target/match by that name (TCPMSS)" \
+            "android_fw_sync_wg_raw_pre warns with TCPMSS restore stderr"
+        rm -f "${mock_state}/tcpmss_fail"
+
+        # 3) gcm-android-helper resolve stderr warning with clean stdout
+        dns_err="${tmp_dir}/diag_dns.err"
+        printf 'getaddrinfo(api.example): Name or service not known\n' \
+            >"${mock_state}/resolve_fail_err"
+        dns_out="$(android_resolve_api_ips "api.example" 2>"${dns_err}")"
+        rm -f "${mock_state}/resolve_fail_err"
+        _assert_eq "" "${dns_out}" \
+            "android_resolve_api_ips writes nothing to stdout on error"
+        _assert_contains "$(<"${dns_err}")" \
+            "Name or service not known" \
+            "android_resolve_api_ips warns with helper stderr"
+
+        # 4) android/build_tools.sh --unknown-flag prints error + usage
+        bt_err="${tmp_dir}/diag_bt.err"
+        if bash "${REPO_ROOT}/android/build_tools.sh" --unknown-flag \
+            >/dev/null 2>"${bt_err}"; then
+            die "build_tools.sh --unknown-flag exited 0"
+        fi
+        _assert_contains "$(<"${bt_err}")" "Unknown option: --unknown-flag" \
+            "build_tools.sh reports unknown option on stderr"
+        _assert_contains "$(<"${bt_err}")" "Usage: android/build_tools.sh" \
+            "build_tools.sh prints usage to stderr on unknown option"
     )
 )
 

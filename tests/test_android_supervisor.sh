@@ -1,0 +1,503 @@
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=$'\n\t'
+
+# shellcheck source=./test_helpers.sh
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/test_helpers.sh"
+
+# shellcheck disable=SC2034
+tmp_dir="" stub_bin="" cfg_dir="" state_dir="" run_dir=""
+# shellcheck disable=SC2034
+mock_state="" call_log=""
+test_init_sandbox
+
+export GCM_PLATFORM="android"
+export GCM_ANDROID_HAS_NETNS=1
+
+# shellcheck source=../lib/android_supervisor.sh
+source "${REPO_ROOT}/lib/android_supervisor.sh"
+config_set_defaults
+
+# === 1. _asup_init_loop: exponential backoff, wg warning, SIGUSR1 reset ===
+(
+    init_calls="${tmp_dir}/init_calls.log"
+    sleep_calls="${tmp_dir}/init_sleeps.log"
+    init_err="${tmp_dir}/init_err.log"
+    : >"${init_calls}"
+    : >"${sleep_calls}"
+    : >"${init_err}"
+    printf '1\n' >"${cfg_dir}/enabled"
+
+    init_attempt=0
+    gcm_find_wg_bin() { return 1; }
+    gcm_interruptible_sleep() {
+        printf '%s\n' "$1" >>"${sleep_calls}"
+        return 0
+    }
+    gcm_cmd_reconcile() {
+        printf '%s\n' "$*" >>"${init_calls}"
+        return 1
+    }
+    _asup_run_reconcile_child() {
+        init_attempt=$((init_attempt + 1))
+        printf 'attempt=%d args=%s\n' "${init_attempt}" "$*" >>"${init_calls}"
+        # Succeed on 7th attempt: sleeps 2,4,8,16,30 -> waited=60 -> wg warn,
+        # then SIGUSR1 resets backoff to 2 before final success.
+        if ((init_attempt == 6)); then
+            _GCM_SIGUSR1_DIRTY=1
+            return 1
+        fi
+        if ((init_attempt >= 7)); then
+            return 0
+        fi
+        return 1
+    }
+
+    _GCM_SIGUSR1_DIRTY=0
+    _asup_init_loop "${cfg_dir}" 9 2>"${init_err}" ||
+        die "_asup_init_loop failed unexpectedly"
+
+    expected_sleeps=$'2\n4\n8\n16\n30\n1'
+    _assert_eq "${expected_sleeps}" "$(<"${sleep_calls}")" \
+        "_asup_init_loop backoff sequence 2,4,8,16,30 then SIGUSR1 1s reset"
+    _assert_contains "$(<"${init_err}")" "wg CLI unavailable after 60s" \
+        "_asup_init_loop warns once wg CLI unavailable >=60s"
+    _assert_eq "1" "$(grep -c 'wg CLI unavailable' "${init_err}")" \
+        "_asup_init_loop emits wg warning only once"
+)
+printf 'PASS: _asup_init_loop backoff, wg warning, and SIGUSR1 reset.\n'
+
+# === 2. _asup_next_sleep_sec and _asup_delta_loop scheduling ===
+_assert_eq "45" "$(_asup_next_sleep_sec 100 145 0)" \
+    "next_sleep uses poll deadline when sync_next_ts=0"
+_assert_eq "4" "$(_asup_next_sleep_sec 100 145 104)" \
+    "next_sleep wakes early at sync_next_ts"
+_assert_eq "10" "$(_asup_next_sleep_sec 100 110 130)" \
+    "next_sleep uses poll deadline when earlier than sync_next_ts"
+_assert_eq "0" "$(_asup_next_sleep_sec 150 145 0)" \
+    "next_sleep clamps negative remaining to 0"
+
+(
+    delta_log="${tmp_dir}/delta_loop.log"
+    sync_log="${tmp_dir}/delta_sync.log"
+    sleep_log="${tmp_dir}/delta_sleep.log"
+    : >"${delta_log}"
+    : >"${sync_log}"
+    : >"${sleep_log}"
+    printf '1\n' >"${cfg_dir}/enabled"
+
+    export GCM_SUPERVISOR_POLL_SEC=45
+    _GCM_SIGUSR1_DIRTY=0
+    _ASUP_SYNC_PID=""
+    _ASUP_SYNC_AUTH_ERR=0
+    _ASUP_SYNC_NEXT_TS=0
+
+    sync_step=0
+    _asup_sync_reconcile() {
+        sync_step=$((sync_step + 1))
+        printf 'sync=%d ts=%d\n' "${sync_step}" "${SECONDS}" >>"${sync_log}"
+        if ((sync_step == 1)); then
+            # Schedule a 4s sync retry well before 45s poll deadline.
+            _ASUP_SYNC_PID=""
+            _ASUP_SYNC_NEXT_TS=$((SECONDS + 4))
+        elif ((sync_step == 2)); then
+            # Retry ran at +4s; now simulate running sync.
+            _ASUP_SYNC_PID="99999"
+            _ASUP_SYNC_NEXT_TS=0
+        elif ((sync_step == 3)); then
+            # Trigger SIGUSR1 force refresh on next iteration.
+            _GCM_SIGUSR1_DIRTY=1
+        fi
+    }
+    gcm_interruptible_sleep() {
+        printf '%s\n' "$1" >>"${sleep_log}"
+        SECONDS=$((SECONDS + $1))
+        return 0
+    }
+    delta_count=0
+    _asup_run_reconcile_child() {
+        delta_count=$((delta_count + 1))
+        printf 'force=%s args=%s\n' "$2" "$3" >>"${delta_log}"
+        if ((delta_count >= 2)); then
+            rm -f "${cfg_dir}/enabled"
+        fi
+        return 0
+    }
+
+    _asup_delta_loop "${cfg_dir}" "${run_dir}" 9
+
+    _assert_eq $'4\n41' "$(<"${sleep_log}")" \
+        "delta_loop sleeps 4s for sync retry then 41s to poll deadline"
+    _assert_eq $'force=0 args=--delta\nforce=1 args=--delta' \
+        "$(<"${delta_log}")" \
+        "delta_loop skips early delta on sync wake and honors SIGUSR1 force"
+    _assert_eq "3" "${sync_step}" \
+        "delta_loop called _asup_sync_reconcile on retry wake and polls"
+)
+printf 'PASS: _asup_delta_loop sync retry wakeup, polling, and SIGUSR1.\n'
+
+# === 3. _asup_sync_reconcile: exit-78 halt, non-78 backoff, token removal ===
+(
+    sync_err="${tmp_dir}/sync_err.log"
+    sync_stub="${tmp_dir}/gcm_sync_exit"
+    sync_rc_f="${mock_state}/sync_exit_rc"
+    : >"${sync_err}"
+
+    cat >"${sync_stub}" <<EOF
+#!/usr/bin/env bash
+rc="\$(<"${sync_rc_f}")"
+exit "\${rc}"
+EOF
+    chmod 0755 "${sync_stub}"
+    export GCM_BIN="${sync_stub}"
+
+    # Non-78 exit triggers exponential backoff (2s, 4s).
+    printf 'tok-a\n' >"${cfg_dir}/p2p.token"
+    printf '1\n' >"${sync_rc_f}"
+    _ASUP_SYNC_PID=""
+    _ASUP_SYNC_AUTH_ERR=0
+    _ASUP_SYNC_TOK_SUM=""
+    _ASUP_SYNC_FAILS=0
+    _ASUP_SYNC_NEXT_TS=0
+
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    [[ -n "${_ASUP_SYNC_PID}" ]] || die "sync did not start"
+    wait "${_ASUP_SYNC_PID}" || true
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${sync_err}"
+    _assert_eq "1" "${_ASUP_SYNC_FAILS}" "non-78 increments _ASUP_SYNC_FAILS"
+    _assert_eq "0" "${_ASUP_SYNC_AUTH_ERR}" "non-78 leaves auth_err=0"
+    _assert_contains "$(<"${sync_err}")" "retrying in 2s" \
+        "first non-78 backoff is 2s"
+    ((_ASUP_SYNC_NEXT_TS > SECONDS)) ||
+        die "expected _ASUP_SYNC_NEXT_TS > SECONDS after non-78"
+
+    # Advance past backoff, fail again -> 4s backoff.
+    SECONDS=$((_ASUP_SYNC_NEXT_TS + 1))
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    wait "${_ASUP_SYNC_PID}" || true
+    : >"${sync_err}"
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${sync_err}"
+    _assert_eq "2" "${_ASUP_SYNC_FAILS}" "second non-78 increments fails to 2"
+    _assert_contains "$(<"${sync_err}")" "retrying in 4s" \
+        "second non-78 backoff is 4s"
+
+    # Exit 78 sets _ASUP_SYNC_AUTH_ERR=1 and halts restarts.
+    SECONDS=$((_ASUP_SYNC_NEXT_TS + 1))
+    printf '78\n' >"${sync_rc_f}"
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    wait "${_ASUP_SYNC_PID}" || true
+    : >"${sync_err}"
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${sync_err}"
+    _assert_eq "1" "${_ASUP_SYNC_AUTH_ERR}" "exit 78 sets _ASUP_SYNC_AUTH_ERR=1"
+    _assert_contains "$(<"${sync_err}")" "exit 78 auth_error" \
+        "exit 78 logs auth_error"
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    _assert_eq "" "${_ASUP_SYNC_PID}" "auth_error halts further sync spawns"
+
+    # Removing p2p.token stops live sync child and resets state.
+    cat >"${sync_stub}" <<'EOF'
+#!/usr/bin/env bash
+while true; do
+    sleep 5 &
+    wait "$!" || true
+done
+EOF
+    chmod 0755 "${sync_stub}"
+    printf 'tok-live\n' >"${cfg_dir}/p2p.token"
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    live_spid="${_ASUP_SYNC_PID}"
+    [[ -n "${live_spid}" ]] || die "live sync did not start after token change"
+    gcm_push_trap "gcm_terminate_pids ${live_spid}"
+    rm -f "${cfg_dir}/p2p.token"
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    if kill -0 "${live_spid}" 2>/dev/null; then
+        die "p2p.token removal left sync child alive"
+    fi
+    _assert_eq "" "${_ASUP_SYNC_PID}" "p2p.token removal clears _ASUP_SYNC_PID"
+    _assert_eq "0" "${_ASUP_SYNC_AUTH_ERR}" "p2p.token removal resets auth_err"
+    _assert_eq "0" "${_ASUP_SYNC_FAILS}" "p2p.token removal resets fails"
+    [[ ! -e "${run_dir}/sync.pid" ]] || die "p2p.token removal left sync.pid"
+)
+printf 'PASS: _asup_sync_reconcile exit-78, backoff, and token removal.\n'
+
+# === 4. Netmon pref-600 and GCM_UNBOUND_ADDR filtering ===
+(
+    nm_usr1=0
+    trap 'nm_usr1=$((nm_usr1 + 1))' USR1
+    printf '1\n' >"${cfg_dir}/enabled"
+    nm_phase="${mock_state}/nm_sup_phase"
+    printf 'ignore\n' >"${nm_phase}"
+    ip() {
+        if [[ "${1:-}" == "monitor" ]]; then
+            if [[ "$(<"${nm_phase}")" == "ignore" ]]; then
+                printf '600: from all lookup 51801\n'
+                printf '[RULE]Deleted 600: from all lookup 51801\n'
+                printf 'local %s dev lo scope host\n' "${GCM_UNBOUND_ADDR}"
+                return 0
+            fi
+            printf '4: eth0: <UP>\n'
+            while true; do
+                sleep 5 &
+                wait "$!" || true
+            done
+        fi
+        return 0
+    }
+    _asup_start_netmon "${BASHPID}" "${run_dir}" "${cfg_dir}"
+    gcm_push_trap \
+        "rm -f ${cfg_dir}/enabled; gcm_terminate_pids ${_ASUP_NETMON_PID}"
+    sleep 0.3
+    _assert_eq "0" "${nm_usr1}" \
+        "netmon ignores pref 600 and GCM_UNBOUND_ADDR events"
+    printf 'ext\n' >"${nm_phase}"
+    for ((i = 0; i < 60; i++)); do
+        ((nm_usr1 > 0)) && break
+        sleep 0.1
+    done
+    ((nm_usr1 > 0)) || die "netmon did not send SIGUSR1 on external eth0 event"
+    rm -f "${cfg_dir}/enabled"
+    gcm_terminate_pids "${_ASUP_NETMON_PID}"
+    _ASUP_NETMON_PID=""
+)
+printf 'PASS: _asup_start_netmon pref-600 and GCM_UNBOUND_ADDR filtering.\n'
+
+# === 5. Detached setsid and nohup spawns + startup failure markers ===
+(
+    spawn_log="${tmp_dir}/spawn_mode.log"
+    fake_gcm="${tmp_dir}/gcm_fake_bin"
+    cat >"${fake_gcm}" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${spawn_log}"
+printf '%s\n' "\$\$" >"${run_dir}/supervisor.pid"
+while [[ -e "${cfg_dir}/enabled" ]]; do
+    sleep 0.1
+done
+EOF
+    chmod 0755 "${fake_gcm}"
+    export GCM_BIN="${fake_gcm}"
+
+    # 5a) setsid path
+    rm -f "${cfg_dir}/enabled" "${run_dir}/supervisor.pid" "${spawn_log}"
+    android_cmd_connect 0 >/dev/null
+    [[ -s "${run_dir}/supervisor.pid" ]] || die "setsid spawn missing pidfile"
+    spid="$(<"${run_dir}/supervisor.pid")"
+    _assert_contains "$(<"${spawn_log}")" "connect --foreground" \
+        "setsid spawn invoked connect --foreground"
+    rm -f "${cfg_dir}/enabled"
+    gcm_terminate_pids "${spid}"
+    rm -f "${run_dir}/supervisor.pid"
+
+    # 5b) nohup fallback path (mask setsid via command wrapper)
+    rm -f "${cfg_dir}/enabled" "${run_dir}/supervisor.pid" "${spawn_log}"
+    (
+        command() {
+            if [[ "${1:-}" == "-v" && "${2:-}" == "setsid" ]]; then
+                return 1
+            fi
+            builtin command "$@"
+        }
+        android_cmd_connect 0 >/dev/null
+    )
+    [[ -s "${run_dir}/supervisor.pid" ]] || die "nohup spawn missing pidfile"
+    spid="$(<"${run_dir}/supervisor.pid")"
+    _assert_contains "$(<"${spawn_log}")" "connect --foreground" \
+        "nohup spawn invoked connect --foreground"
+    rm -f "${cfg_dir}/enabled"
+    gcm_terminate_pids "${spid}"
+    rm -f "${run_dir}/supervisor.pid"
+
+    # 5c) startup failure removes newly created enabled and logs gcm.log
+    fail_gcm="${tmp_dir}/gcm_fail_bin"
+    cat >"${fail_gcm}" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+    chmod 0755 "${fail_gcm}"
+    export GCM_BIN="${fail_gcm}"
+
+    rm -f "${cfg_dir}/enabled" "${run_dir}/supervisor.pid"
+    fail_err="${tmp_dir}/start_fail.err"
+    if android_cmd_connect 0 >/dev/null 2>"${fail_err}"; then
+        die "android_cmd_connect returned 0 on failing GCM_BIN"
+    fi
+    [[ ! -e "${cfg_dir}/enabled" ]] ||
+        die "failed connect left newly created enabled marker"
+    _assert_contains "$(<"${fail_err}")" "${run_dir}/gcm.log" \
+        "failed connect logs error pointing to gcm.log"
+
+    # 5d) startup failure preserves pre-existing enabled marker
+    printf '1\n' >"${cfg_dir}/enabled"
+    if android_cmd_connect 0 >/dev/null 2>"${fail_err}"; then
+        die "android_cmd_connect returned 0 with pre-existing enabled"
+    fi
+    [[ -e "${cfg_dir}/enabled" ]] ||
+        die "failed connect removed pre-existing enabled marker"
+    rm -f "${cfg_dir}/enabled"
+)
+printf 'PASS: detached setsid/nohup spawns and startup failure markers.\n'
+
+# === 6. android_cmd_disconnect sys_mode=1 and live pidfile teardown ===
+(
+    # shellcheck source=../lib/reconcile_teardown.sh
+    source "${REPO_ROOT}/lib/reconcile_teardown.sh"
+    # shellcheck source=../lib/android_dns.sh
+    source "${REPO_ROOT}/lib/android_dns.sh"
+
+    td_log="${tmp_dir}/disc_modes.log"
+    : >"${td_log}"
+    teardown_system_impl() {
+        printf 'teardown_system\n' >>"${td_log}"
+    }
+    android_unbound_stop() {
+        printf 'unbound_stop\n' >>"${td_log}"
+    }
+
+    # 6a) sys_mode=1 runs teardown without removing enabled
+    printf '1\n' >"${cfg_dir}/enabled"
+    android_cmd_disconnect 1
+    [[ -e "${cfg_dir}/enabled" ]] ||
+        die "android_cmd_disconnect 1 removed enabled marker"
+    _assert_eq "teardown_system" "$(<"${td_log}")" \
+        "android_cmd_disconnect 1 calls teardown_system_impl"
+
+    # 6b) live pidfile teardown stops supervisor.pid, sync.pid, netmon.pid
+    : >"${td_log}"
+    live_mock="${tmp_dir}/gcm_live_mock.sh"
+    cat >"${live_mock}" <<'EOF'
+#!/usr/bin/env bash
+while true; do
+    sleep 5 &
+    wait "$!" || true
+done
+EOF
+    chmod 0755 "${live_mock}"
+    bash "${live_mock}" gcm &
+    p_sup="$!"
+    bash "${live_mock}" p2p sync &
+    p_sync="$!"
+    bash "${live_mock}" gcm netmon &
+    p_nm="$!"
+    gcm_push_trap "gcm_terminate_pids ${p_sup} ${p_sync} ${p_nm}"
+    printf '%s\n' "${p_sup}" >"${run_dir}/supervisor.pid"
+    printf '%s\n' "${p_sync}" >"${run_dir}/sync.pid"
+    printf '%s\n' "${p_nm}" >"${run_dir}/netmon.pid"
+    sleep 0.1
+
+    android_cmd_disconnect 0
+    for lp in "${p_sup}" "${p_sync}" "${p_nm}"; do
+        if kill -0 "${lp}" 2>/dev/null; then
+            die "android_cmd_disconnect left live PID ${lp} running"
+        fi
+    done
+    [[ ! -e "${cfg_dir}/enabled" ]] ||
+        die "android_cmd_disconnect 0 left enabled marker"
+    _assert_eq $'unbound_stop\nteardown_system' "$(<"${td_log}")" \
+        "android_cmd_disconnect 0 stops unbound and runs teardown_system_impl"
+)
+printf 'PASS: android_cmd_disconnect sys_mode=1 and live pidfile teardown.\n'
+
+# === 7. Concurrent connect/disconnect serialization under start.lock ===
+(
+    # shellcheck source=../lib/reconcile_teardown.sh
+    source "${REPO_ROOT}/lib/reconcile_teardown.sh"
+    # shellcheck source=../lib/android_dns.sh
+    source "${REPO_ROOT}/lib/android_dns.sh"
+
+    race_log="${tmp_dir}/race_order.log"
+    td_gate="${tmp_dir}/race_td_gate"
+    td_entered="${tmp_dir}/race_td_entered"
+    : >"${race_log}"
+    rm -f "${td_gate}" "${td_entered}"
+
+    # Start a foreground supervisor mock with fg_trap active.
+    sup_race_script="${tmp_dir}/gcm_race_sup.sh"
+    cat >"${sup_race_script}" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+source "${REPO_ROOT}/lib/android_supervisor.sh"
+config_set_defaults
+gcm_find_wg_bin() { return 0; }
+_GCM_RECONCILE_DELTA_LOADED=1
+gcm_cmd_reconcile() { return 0; }
+android_cmd_disconnect() {
+    printf 'fg_trap_disconnect %s\n' "\$*" >>"${race_log}"
+}
+android_supervisor_run 1
+EOF
+    chmod 0755 "${sup_race_script}"
+    printf '1\n' >"${cfg_dir}/enabled"
+    bash "${sup_race_script}" >/dev/null 2>&1 &
+    r_sup_pid="$!"
+    gcm_push_trap "rm -f ${cfg_dir}/enabled; gcm_terminate_pids ${r_sup_pid}"
+    for ((i = 0; i < 60; i++)); do
+        [[ -s "${run_dir}/supervisor.pid" ]] && break
+        sleep 0.05
+    done
+    [[ -s "${run_dir}/supervisor.pid" ]] ||
+        die "race supervisor did not write supervisor.pid"
+
+    # Mock GCM_BIN for the concurrent connect call.
+    conn_gcm="${tmp_dir}/gcm_race_connect"
+    cat >"${conn_gcm}" <<EOF
+#!/usr/bin/env bash
+printf 'connect_spawned\n' >>"${race_log}"
+printf '%s\n' "\$\$" >"${run_dir}/supervisor.pid"
+while [[ -e "${cfg_dir}/enabled" ]]; do
+    sleep 0.1
+done
+EOF
+    chmod 0755 "${conn_gcm}"
+    export GCM_BIN="${conn_gcm}"
+
+    # Run disconnect in background, holding lock across unbound + teardown.
+    (
+        android_unbound_stop() {
+            printf 'unbound_stop\n' >>"${race_log}"
+            : >"${td_entered}"
+            while [[ ! -e "${td_gate}" ]]; do
+                sleep 0.05
+            done
+        }
+        teardown_system_impl() {
+            printf 'teardown_done\n' >>"${race_log}"
+        }
+        android_cmd_disconnect 0
+    ) &
+    disc_pid="$!"
+    gcm_push_trap "gcm_terminate_pids ${disc_pid}"
+
+    for ((i = 0; i < 60; i++)); do
+        [[ -e "${td_entered}" ]] && break
+        sleep 0.05
+    done
+    [[ -e "${td_entered}" ]] || die "disconnect did not reach unbound_stop"
+
+    # Launch concurrent connect while disconnect is inside unbound_stop.
+    (
+        android_cmd_connect 0 >/dev/null
+    ) &
+    conn_pid="$!"
+    gcm_push_trap "gcm_terminate_pids ${conn_pid}"
+
+    sleep 0.2
+    [[ ! -e "${cfg_dir}/enabled" ]] ||
+        die "concurrent connect wrote enabled while disconnect held lock"
+    _assert_not_contains "$(<"${race_log}")" "connect_spawned" \
+        "concurrent connect waited for disconnect lock before spawning"
+
+    # Release disconnect teardown gate and wait for both to finish.
+    : >"${td_gate}"
+    wait "${disc_pid}"
+    wait "${conn_pid}"
+
+    new_sup_pid="$(<"${run_dir}/supervisor.pid")"
+    rm -f "${cfg_dir}/enabled"
+    gcm_terminate_pids "${new_sup_pid}"
+
+    race_out="$(<"${race_log}")"
+    _assert_eq $'unbound_stop\nteardown_done\nconnect_spawned' "${race_out}" \
+        "connect serialized after disconnect teardown without fg_trap race"
+)
+printf 'PASS: concurrent connect/disconnect lock serialization.\n'
+
+printf 'All test_android_supervisor.sh tests passed.\n'

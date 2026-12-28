@@ -23,6 +23,19 @@ NO_BUILD_IMAGE=0
 VERIFY_ONLY=0
 IN_CONTAINER=0
 
+_usage() {
+    cat <<'EOF'
+Usage: android/build_tools.sh [options]
+
+Options:
+  --helper-only      Build only gcm-android-helper
+  --in-container     Run build directly inside the NDK container
+  --no-build-image   Skip rebuilding the NDK Docker image
+  --verify-only      Verify staged tool binaries without rebuilding
+  -h, --help         Show this help message
+EOF
+}
+
 _load_manifest() {
     local manifest="${1:-${MANIFEST_FILE}}"
     if [[ ! -r "${manifest}" ]]; then
@@ -105,12 +118,12 @@ _parse_args() {
             IN_CONTAINER=1
             ;;
         --help | -h)
-            printf 'Usage: %s [--helper-only] [--in-container]' "$0"
-            printf ' [--no-build-image] [--verify-only]\n'
+            _usage
             exit 0
             ;;
         *)
             printf 'Unknown option: %s\n' "$1" >&2
+            _usage >&2
             exit 1
             ;;
         esac
@@ -118,7 +131,7 @@ _parse_args() {
     done
 }
 
-_load_manifest
+_load_manifest "${MANIFEST_FILE}"
 
 _reexec_in_docker() {
     local docker_bin="${DOCKER:-docker}"

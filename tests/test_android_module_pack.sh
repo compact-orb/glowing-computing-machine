@@ -359,6 +359,11 @@ if [ -f "${mock_state}/fail_disconnect" ]; then
         *" disconnect") exit 1 ;;
     esac
 fi
+if [ -f "${mock_state}/fail_connect" ]; then
+    case "\$*" in
+        *" connect") exit 1 ;;
+    esac
+fi
 exit 0
 EOF
 chmod 0755 "${rt_mod}/bin/bash"
@@ -439,6 +444,18 @@ _assert_contains "$(<"${rt_log}")" "connect" \
     "action.sh starts gcm when supervisor.pid absent"
 _assert_contains "$(<"${rt_log}")" "status" \
     "action.sh prints status after connect"
+
+: >"${rt_log}"
+rm -f "${rt_data}/run/supervisor.pid"
+: >"${mock_state}/fail_connect"
+if GCM_DATA_DIR="${rt_data}" _run_rt sh "${rt_mod}/action.sh" >/dev/null; then
+    die "action.sh exited 0 when gcm connect failed"
+fi
+rm -f "${mock_state}/fail_connect"
+_assert_contains "$(<"${rt_log}")" "connect" \
+    "action.sh invoked connect on failing connect test"
+_assert_contains "$(<"${rt_log}")" "status" \
+    "action.sh still prints status when gcm connect fails"
 
 : >"${rt_log}"
 printf '0\n' >"${rt_data}/run/supervisor.pid"
@@ -557,6 +574,17 @@ _assert_contains "$(<"${rt_log}")" "disconnect" \
     "action.sh stops gcm when supervisor.pid is live"
 _assert_contains "$(<"${rt_log}")" "status" \
     "action.sh prints status after disconnect"
+
+: >"${rt_log}"
+: >"${mock_state}/fail_disconnect"
+if GCM_DATA_DIR="${rt_data}" _run_rt sh "${rt_mod}/action.sh" >/dev/null; then
+    die "action.sh exited 0 when gcm disconnect failed"
+fi
+rm -f "${mock_state}/fail_disconnect"
+_assert_contains "$(<"${rt_log}")" "disconnect" \
+    "action.sh invoked disconnect on failing disconnect test"
+_assert_contains "$(<"${rt_log}")" "status" \
+    "action.sh still prints status when gcm disconnect fails"
 
 # 4d) uninstall.sh: falls back to disconnect --system, removes wrapper+run,
 # preserves config and state.
