@@ -194,8 +194,22 @@ EOF
 
     _assert_eq "0x05220000" "$(gcm_mark_inet)" "android gcm_mark_inet"
     _assert_eq "0x05420000" "$(gcm_mark_p2p)" "android gcm_mark_p2p"
+    _assert_eq "0x05020000" "$(gcm_fwmark_domain)" "android gcm_fwmark_domain"
+    _assert_eq "0x0f020000" "$(gcm_fwmark_mask)" "android gcm_fwmark_mask"
     _assert_eq "0x05020000/0x0f020000" "$(gcm_fwmark_spec)" \
         "android gcm_fwmark_spec"
+    fw_out=""
+    gcm_mark_inet fw_out
+    _assert_eq "0x05220000" "${fw_out}" "android gcm_mark_inet outvar"
+    gcm_mark_p2p fw_out
+    _assert_eq "0x05420000" "${fw_out}" "android gcm_mark_p2p outvar"
+    gcm_fwmark_domain fw_out
+    _assert_eq "0x05020000" "${fw_out}" "android gcm_fwmark_domain outvar"
+    gcm_fwmark_mask fw_out
+    _assert_eq "0x0f020000" "${fw_out}" "android gcm_fwmark_mask outvar"
+    gcm_fwmark_spec fw_out
+    _assert_eq "0x05020000/0x0f020000" "${fw_out}" \
+        "android gcm_fwmark_spec outvar"
 
     ld_log="${tmp_dir}/ld_exec.log"
     stub_write nsenter <<EOF
@@ -488,8 +502,8 @@ EOF
 
 # === 7. gcm config show/get/set/boot-lock/excludes ===
 (
-    # shellcheck source=../lib/config.sh
-    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/config_cli.sh
+    source "${REPO_ROOT}/lib/config_cli.sh"
 
     cfg_a="${tmp_dir}/cfg_android"
     create_directory "${cfg_a}"
@@ -535,17 +549,17 @@ EOF
     export GCM_DRY_RUN=0
     require_root() { return 0; }
 
-    config_cmd_android set WS_PROTOCOL amneziawg
-    config_cmd_android set WS_LOCATION "US East"
+    gcm_cmd_config set WS_PROTOCOL amneziawg
+    gcm_cmd_config set WS_LOCATION "US East"
     _assert_eq "640" "$(_mode_of "${cfg_a}/config.env")" \
         "config set preserves 0640 mode"
     _assert_eq "1" "$(grep -c '^WS_PROTOCOL=' "${cfg_a}/config.env")" \
         "config set replaces key in place without duplicate"
     _assert_contains "$(<"${cfg_a}/config.env")" "# User comment preserved" \
         "config set preserves comments"
-    _assert_eq "amneziawg" "$(config_cmd_android get WS_PROTOCOL)" \
+    _assert_eq "amneziawg" "$(gcm_cmd_config get WS_PROTOCOL)" \
         "config get after set"
-    _assert_eq "US East" "$(config_cmd_android get WS_LOCATION)" \
+    _assert_eq "US East" "$(gcm_cmd_config get WS_LOCATION)" \
         "config get quoted value after set"
 
     # Invalid keys, invalid values, and cross-key config_validate failures.
@@ -557,30 +571,30 @@ EOF
         bk="${bad_args%%:*}"
         bv="${bad_args#*:}"
         rc=0
-        (config_cmd_android set "${bk}" "${bv}") >/dev/null 2>&1 || rc=$?
+        (gcm_cmd_config set "${bk}" "${bv}") >/dev/null 2>&1 || rc=$?
         _assert_eq "1" "${rc}" "config set rejects ${bk}=${bv}"
     done
     rc=0
-    (config_cmd_android set WS_LOCATION $'CA\nBAD=1') >/dev/null 2>&1 || rc=$?
+    (gcm_cmd_config set WS_LOCATION $'CA\nBAD=1') >/dev/null 2>&1 || rc=$?
     _assert_eq "1" "${rc}" "config set rejects newline injection"
-    _assert_eq "amneziawg" "$(config_cmd_android get WS_PROTOCOL)" \
+    _assert_eq "amneziawg" "$(gcm_cmd_config get WS_PROTOCOL)" \
         "rejected config set leaves valid config.env intact"
 
     # Multi-pair atomic set and transition + odd arg count rejection.
-    config_cmd_android set WS_INET_ENABLED 0 WS_P2P_ENABLED 1
+    gcm_cmd_config set WS_INET_ENABLED 0 WS_P2P_ENABLED 1
     _assert_eq "640" "$(_mode_of "${cfg_a}/config.env")" \
         "multi-pair config set preserves 0640 mode"
-    _assert_eq "0" "$(config_cmd_android get WS_INET_ENABLED)" \
+    _assert_eq "0" "$(gcm_cmd_config get WS_INET_ENABLED)" \
         "multi-pair set persists WS_INET_ENABLED=0"
-    _assert_eq "1" "$(config_cmd_android get WS_P2P_ENABLED)" \
+    _assert_eq "1" "$(gcm_cmd_config get WS_P2P_ENABLED)" \
         "multi-pair set persists WS_P2P_ENABLED=1"
 
-    config_cmd_android set WS_P2P_ENABLED 0 P2P_DIRECT_WAN 1
+    gcm_cmd_config set WS_P2P_ENABLED 0 P2P_DIRECT_WAN 1
     _assert_eq "640" "$(_mode_of "${cfg_a}/config.env")" \
         "atomic transition config set preserves 0640 mode"
-    _assert_eq "0" "$(config_cmd_android get WS_P2P_ENABLED)" \
+    _assert_eq "0" "$(gcm_cmd_config get WS_P2P_ENABLED)" \
         "atomic transition persists WS_P2P_ENABLED=0"
-    _assert_eq "1" "$(config_cmd_android get P2P_DIRECT_WAN)" \
+    _assert_eq "1" "$(gcm_cmd_config get P2P_DIRECT_WAN)" \
         "atomic transition persists P2P_DIRECT_WAN=1"
     (
         config_load "${cfg_a}"
@@ -588,37 +602,37 @@ EOF
     )
 
     rc=0
-    (config_cmd_android set WS_LOCATION) >/dev/null 2>&1 || rc=$?
+    (gcm_cmd_config set WS_LOCATION) >/dev/null 2>&1 || rc=$?
     _assert_eq "1" "${rc}" "config set rejects odd argument count"
-    _assert_eq "1" "$(config_cmd_android get P2P_DIRECT_WAN)" \
+    _assert_eq "1" "$(gcm_cmd_config get P2P_DIRECT_WAN)" \
         "odd-arg config set leaves config.env intact"
 
     # boot-lock on | off + show
-    config_cmd_android boot-lock on
+    gcm_cmd_config boot-lock on
     _assert_eq "1" "$(<"${cfg_a}/boot_killswitch")" \
         "boot-lock on writes boot_killswitch=1"
     _assert_eq "644" "$(_mode_of "${cfg_a}/boot_killswitch")" \
         "boot_killswitch mode"
-    _assert_contains "$(config_cmd_android show)" "# boot_killswitch=1" \
+    _assert_contains "$(gcm_cmd_config show)" "# boot_killswitch=1" \
         "config show reflects boot_killswitch=1"
-    config_cmd_android boot-lock off
+    gcm_cmd_config boot-lock off
     [[ ! -e "${cfg_a}/boot_killswitch" ]] ||
         die "boot-lock off did not remove boot_killswitch"
 
     # excludes list | add | del
-    config_cmd_android excludes add "198.51.100.0/24"
-    config_cmd_android excludes add "198.51.100.0/24"
+    gcm_cmd_config excludes add "198.51.100.0/24"
+    gcm_cmd_config excludes add "198.51.100.0/24"
     _assert_eq "1" "$(grep -c '198.51.100.0/24' "${cfg_a}/excludes.cidr")" \
         "excludes add deduplicates existing CIDR"
-    ex_list="$(config_cmd_android excludes list)"
+    ex_list="$(gcm_cmd_config excludes list)"
     _assert_contains "${ex_list}" "192.0.2.0/24" "excludes list keeps old"
     _assert_contains "${ex_list}" "198.51.100.0/24" \
         "excludes list shows added"
     rc=0
-    (config_cmd_android excludes add "not-a-cidr") >/dev/null 2>&1 || rc=$?
+    (gcm_cmd_config excludes add "not-a-cidr") >/dev/null 2>&1 || rc=$?
     _assert_eq "1" "${rc}" "excludes add rejects invalid CIDR"
-    config_cmd_android excludes del "192.0.2.0/24"
-    ex_list="$(config_cmd_android excludes list)"
+    gcm_cmd_config excludes del "192.0.2.0/24"
+    ex_list="$(gcm_cmd_config excludes list)"
     _assert_not_contains "${ex_list}" "192.0.2.0/24" \
         "excludes del removes CIDR"
     _assert_contains "${ex_list}" "198.51.100.0/24" \

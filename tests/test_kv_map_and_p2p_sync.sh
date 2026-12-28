@@ -428,7 +428,17 @@ test_init_sandbox
         exit 1
     }
 
-    _p2p_sync_stop_pipe "${pipe_pid}"
+    _real_gcd_def="$(declare -f gcm_collect_descendants)"
+    eval "_real_${_real_gcd_def}"
+    gcd_calls=0
+    gcm_collect_descendants() {
+        gcd_calls=$((gcd_calls + 1))
+        _real_gcm_collect_descendants "$@"
+    }
+
+    GCM_TEST_FORCE_PROC_STAT=1 _p2p_sync_stop_pipe "${pipe_pid}"
+    _assert_eq "1" "${gcd_calls}" \
+        "_p2p_sync_stop_pipe calls gcm_collect_descendants once"
     for ((i = 0; i < 40; i++)); do
         kill -0 "${child_pid}" 2>/dev/null || break
         sleep 0.02
