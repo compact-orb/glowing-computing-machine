@@ -52,22 +52,27 @@ RUN rm -f /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources \
 ENV ANDROID_NDK_HOME=/opt/android-ndk
 ENV ANDROID_API=30
 
-COPY deps.manifest /opt/deps.manifest
+ARG NDK_VER
+ARG NDK_SHA256
 
 RUN set -eu; \
-    ndk_ver="$(awk -F= '$1=="NDK_VER"{print $2; exit}' /opt/deps.manifest)"; \
-    ndk_sha256="$(awk -F= '$1=="NDK_SHA256"{print $2; exit}' /opt/deps.manifest)"; \
-    test -n "${ndk_ver}" && test -n "${ndk_sha256}"; \
+    test -n "${NDK_VER:-}" && test -n "${NDK_SHA256:-}"; \
     mkdir -p /opt /opt/src; \
     curl -fsSL --retry 3 -o /tmp/ndk.zip \
-        "https://dl.google.com/android/repository/android-ndk-${ndk_ver}-linux.zip"; \
-    printf '%s  /tmp/ndk.zip\n' "${ndk_sha256}" | sha256sum -c -; \
+        "https://dl.google.com/android/repository/android-ndk-${NDK_VER}-linux.zip"; \
+    printf '%s  /tmp/ndk.zip\n' "${NDK_SHA256}" | sha256sum -c -; \
     unzip -q /tmp/ndk.zip -d /opt; \
-    mv "/opt/android-ndk-${ndk_ver}" "${ANDROID_NDK_HOME}"; \
+    mv "/opt/android-ndk-${NDK_VER}" "${ANDROID_NDK_HOME}"; \
     rm -f /tmp/ndk.zip
+
+COPY deps.manifest /opt/deps.manifest
 
 # Pre-fetch pinned CA bundle and upstream tarballs from /opt/deps.manifest.
 RUN set -eu; \
+    manifest_ndk_ver="$(awk -F= '$1=="NDK_VER"{print $2; exit}' /opt/deps.manifest)"; \
+    manifest_ndk_sha="$(awk -F= '$1=="NDK_SHA256"{print $2; exit}' /opt/deps.manifest)"; \
+    test "${NDK_VER}" = "${manifest_ndk_ver}"; \
+    test "${NDK_SHA256}" = "${manifest_ndk_sha}"; \
     dl() { \
         curl -fsSL --retry 3 -o "/opt/src/$1" "$2"; \
         printf '%s  /opt/src/%s\n' "$3" "$1" | sha256sum -c -; \

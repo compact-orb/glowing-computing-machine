@@ -24,10 +24,13 @@ android_test_init_sandbox
         die "SIGUSR1 was sent to non-gcm process"
 
     sig_f="${tmp_dir}/sup.usr1"
+    sup_ready="${tmp_dir}/sup.ready"
     sup_script="${tmp_dir}/gcm_sup_mock.sh"
+    rm -f "${sig_f}" "${sup_ready}"
     cat >"${sup_script}" <<EOF
 #!/usr/bin/env bash
 trap 'printf "usr1\n" >"${sig_f}"; exit 0' USR1
+: >"${sup_ready}"
 while true; do
     sleep 5 &
     wait "\$!" || true
@@ -38,7 +41,14 @@ EOF
     gcm_sup_pid="$!"
     gcm_push_trap "gcm_terminate_pids ${gcm_sup_pid}"
     printf '%s\n' "${gcm_sup_pid}" >"${run_dir}/supervisor.pid"
-    sleep 0.1
+    for ((i = 0; i < 60; i++)); do
+        [[ -e "${sup_ready}" ]] && break
+        kill -0 "${gcm_sup_pid}" 2>/dev/null ||
+            die "gcm_sup_mock exited before becoming ready"
+        sleep 0.05
+    done
+    [[ -e "${sup_ready}" ]] ||
+        die "Timed out waiting for gcm_sup_mock readiness"
     p2p_notify_android_supervisor
     for ((i = 0; i < 40; i++)); do
         [[ -s "${sig_f}" ]] && break
@@ -234,9 +244,22 @@ EOF
     bash "${stray_script}" -c "${cfg_dir}" connect --foreground &
     stray_pid="$!"
     gcm_push_trap "gcm_terminate_pids ${stray_pid}"
-    sleep 0.1
-    kill -0 "${stray_pid}" 2>/dev/null ||
-        die "Stray gcm mock failed to start"
+    stray_ready=0
+    for ((i = 0; i < 60; i++)); do
+        cmd_chk="$(tr '\0' ' ' <"/proc/${stray_pid}/cmdline" 2>/dev/null ||
+            true)"
+        if [[ "${cmd_chk}" == *gcm* &&
+            "${cmd_chk}" == *"connect --foreground"* &&
+            "${cmd_chk}" == *"${cfg_dir}"* ]]; then
+            stray_ready=1
+            break
+        fi
+        kill -0 "${stray_pid}" 2>/dev/null ||
+            die "Stray gcm mock exited before cmdline became ready"
+        sleep 0.05
+    done
+    ((stray_ready == 1)) ||
+        die "Timed out waiting for stray gcm mock cmdline"
 
     android_cmd_disconnect 0
     if kill -0 "${stray_pid}" 2>/dev/null; then

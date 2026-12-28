@@ -56,6 +56,35 @@ import sys
 
 root = pathlib.Path(sys.argv[1])
 
+SRC_DIRS = {root / "lib", root / "bin"}
+LIB_DIR = root / "lib"
+SKIP_KW = {
+    "if",
+    "elif",
+    "!",
+    "while",
+    "local",
+    "readonly",
+    "export",
+    "exec",
+}
+LOCK_RE = re.compile(r"/run/gcm/[^\s'\"{}]*\.lock\b")
+FWMARK_RE = re.compile(
+    r"\b(?:0x518[0-9a-f]{2}|0xfff00"
+    r"|0x0?(?:5[0-6]20000|f020000))\b",
+    re.IGNORECASE,
+)
+ROBERT_DNS_RE = re.compile(
+    r"(?<![0-9.])10\.255\.255\.[0-9]+(?:/[0-9]+)?"
+    r"|\b0x0?affff(?:00|ff)\b",
+    re.IGNORECASE,
+)
+HEREDOC_RE = re.compile(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?\s*$")
+SQ_RE = re.compile(r"'[^']*'")
+DQ_RE = re.compile(r'"[^"]*"')
+SEG_SPLIT_RE = re.compile(r"[|;&()]|\bthen\b|\bdo\b")
+LONG_FLAG_RE = re.compile(r"^--[a-z0-9][a-z0-9-]*(=.*)?$")
+
 EXCLUDED_CMDS = {
     "awg", "awk", "docker", "flock", "ip", "ip6tables", "iptables", "jq",
     "mawk", "ndc", "nft", "ns_ip", "ns_nft", "ns_wg_kind", "nsenter", "od",
@@ -110,12 +139,24 @@ TUNNEL_EXEC_RES = (
 )
 
 errors = []
+file_lines_cache = {}
+src_paths = []
+test_paths = []
 for raw_path in sys.argv[2:]:
     p = pathlib.Path(raw_path)
     raw = p.read_bytes()
     if raw.endswith(b"\n\n") or not raw.endswith(b"\n"):
         errors.append(f"{p}: must end with a single trailing newline")
-    lines = p.read_text().splitlines()
+    lines = raw.decode("utf-8").splitlines()
+    file_lines_cache[p] = lines
+    is_src_file = p.parent in SRC_DIRS
+    if is_src_file:
+        src_paths.append(p)
+    if p.parent.name == "tests" or (
+        p.parent.name == "helpers" and p.parent.parent.name == "tests"
+    ):
+        test_paths.append(p)
+    is_not_net_exec = p.name != "net_exec.sh"
     for idx, line in enumerate(lines, 1):
         if "\t" in line:
             errors.append(f"{p}:{idx}: tab character found")
@@ -123,45 +164,37 @@ for raw_path in sys.argv[2:]:
             "# gcm-lint: long-line"
         ):
             errors.append(f"{p}:{idx}: line length {len(line)} > 80")
-        if (
-            p.parent in {root / "lib", root / "bin"}
-            and not line.lstrip().startswith("#")
-        ):
-            if re.search(r"/run/gcm/[^\s'\"{}]*\.lock\b", line):
+        if is_src_file and not line.lstrip().startswith("#"):
+            if "/run/gcm/" in line and LOCK_RE.search(line):
                 errors.append(
                     f"{p}:{idx}: hardcoded /run/gcm/*.lock fallback; "
                     "use gcm_*_lock_path resolver"
                 )
-            if p.name != "net_exec.sh":
-                if re.search(
-                    r"\b(?:0x518[0-9a-f]{2}|0xfff00"
-                    r"|0x0?(?:5[0-6]20000|f020000))\b",
-                    line,
-                    re.IGNORECASE,
-                ):
+            if is_not_net_exec:
+                has_hex = "0x" in line or "0X" in line
+                if has_hex and FWMARK_RE.search(line):
                     errors.append(
                         f"{p}:{idx}: hardcoded fwmark literal; "
                         "use GCM_FWMARK_*/GCM_ANDROID_* constants in "
                         "lib/net_exec.sh"
                     )
-                if re.search(
-                    r"(?<![0-9.])10\.255\.255\.[0-9]+(?:/[0-9]+)?"
-                    r"|\b0x0?affff(?:00|ff)\b",
-                    line,
-                    re.IGNORECASE,
-                ):
+                if (
+                    "10.255.255." in line or has_hex
+                ) and ROBERT_DNS_RE.search(line):
                     errors.append(
                         f"{p}:{idx}: hardcoded Robert DNS literal; "
                         "use GCM_ROBERT_DNS_* constants in lib/net_exec.sh"
                     )
-                if TUNNEL_FALLBACK_RE.search(line):
+                if "GCM_" in line and TUNNEL_FALLBACK_RE.search(line):
                     errors.append(
                         f"{p}:{idx}: redundant tunnel constant fallback; "
                         "use GCM_IF_*/GCM_P2P_NS directly from "
                         "lib/net_exec.sh"
                     )
-                elif not LOG_OR_DIE_RE.search(line) and any(
-                    rx.search(line) for rx in TUNNEL_EXEC_RES
+                elif (
+                    ("ws-" in line or "wg-p2p" in line or "ns_p2p" in line)
+                    and not LOG_OR_DIE_RE.search(line)
+                    and any(rx.search(line) for rx in TUNNEL_EXEC_RES)
                 ):
                     errors.append(
                         f"{p}:{idx}: hardcoded tunnel interface/netns "
@@ -180,10 +213,11 @@ for raw_path in sys.argv[2:]:
             if stripped == in_heredoc:
                 in_heredoc = None
             continue
-        hd = re.search(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?\s*$", line)
-        if hd and not stripped.startswith("#"):
-            in_heredoc = hd.group(1)
-            continue
+        if "<<" in line and not stripped.startswith("#"):
+            hd = HEREDOC_RE.search(line)
+            if hd:
+                in_heredoc = hd.group(1)
+                continue
         if not cur:
             cur_start = idx
         if stripped.startswith("#") and not cur:
@@ -196,29 +230,20 @@ for raw_path in sys.argv[2:]:
             cur = []
 
     for lineno, stmt in logical:
+        if "--" not in stmt:
+            continue
         # Strip inline quoted strings superficially.
-        cleaned = re.sub(r"'[^']*'", " '' ", stmt)
-        cleaned = re.sub(r'"[^"]*"', ' "" ', cleaned)
-        for seg in re.split(r"[|;&()]|\bthen\b|\bdo\b", cleaned):
+        cleaned = SQ_RE.sub(" '' ", stmt)
+        cleaned = DQ_RE.sub(' "" ', cleaned)
+        for seg in SEG_SPLIT_RE.split(cleaned):
+            if "--" not in seg:
+                continue
             tokens = seg.split()
-            while tokens and (
-                tokens[0]
-                in {
-                    "if",
-                    "elif",
-                    "!",
-                    "while",
-                    "local",
-                    "readonly",
-                    "export",
-                    "exec",
-                }
-                or "=" in tokens[0]
-            ):
+            while tokens and (tokens[0] in SKIP_KW or "=" in tokens[0]):
                 tokens.pop(0)
             if not tokens:
                 continue
-            cmd = pathlib.Path(tokens[0]).name.strip("\"'")
+            cmd = tokens[0].rstrip("/").rsplit("/", 1)[-1].strip("\"'")
             if (
                 not cmd
                 or cmd.startswith("_")
@@ -230,7 +255,7 @@ for raw_path in sys.argv[2:]:
             for tok in tokens[1:]:
                 if tok == "--":
                     break
-                if re.match(r"^--[a-z0-9][a-z0-9-]*(=.*)?$", tok):
+                if tok.startswith("--") and LONG_FLAG_RE.match(tok):
                     long_flags.append(tok.split("=", 1)[0])
             if len(long_flags) >= 2 and long_flags != sorted(long_flags):
                 errors.append(
@@ -258,17 +283,20 @@ def _iter_code_lines(file_lines):
             if st == in_hd:
                 in_hd = None
             continue
-        hd = re.search(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?\s*$", line)
-        if hd and not st.startswith("#"):
-            in_hd = hd.group(1)
-            yield idx, line
-            continue
+        if "<<" in line and not st.startswith("#"):
+            hd = HEREDOC_RE.search(line)
+            if hd:
+                in_hd = hd.group(1)
+                yield idx, line
+                continue
         if st.startswith("#"):
             continue
         yield idx, line
 
 
 def _strip_inline_comment(line):
+    if "#" not in line:
+        return line
     in_sq = False
     in_dq = False
     escaped = False
@@ -290,22 +318,19 @@ def _strip_inline_comment(line):
 
 
 private_funcs = {}
-src_paths = [
-    pathlib.Path(raw_path)
-    for raw_path in sys.argv[2:]
-    if pathlib.Path(raw_path).parent in {root / "lib", root / "bin"}
-]
 for p in src_paths:
-    if p.parent != root / "lib":
+    if p.parent != LIB_DIR:
         continue
-    for _, line in _iter_code_lines(p.read_text().splitlines()):
+    for _, line in _iter_code_lines(file_lines_cache[p]):
         m = PRIV_FUNC_DEF_RE.match(line)
         if m:
             private_funcs.setdefault(m.group(1), set()).add(p)
 
 for p in src_paths:
-    for idx, line in _iter_code_lines(p.read_text().splitlines()):
+    for idx, line in _iter_code_lines(file_lines_cache[p]):
         code = _strip_inline_comment(line)
+        if "_" not in code:
+            continue
         if PRIV_FUNC_DEF_RE.match(code):
             continue
         for m in PRIV_IDENT_RE.finditer(code):
@@ -368,14 +393,8 @@ def _find_closing_dq(text, start):
     return -1
 
 
-for raw_path in sys.argv[2:]:
-    p = pathlib.Path(raw_path)
-    if not (
-        p.parent.name == "tests"
-        or (p.parent.name == "helpers" and p.parent.parent.name == "tests")
-    ):
-        continue
-    file_lines = p.read_text().splitlines()
+for p in test_paths:
+    file_lines = file_lines_cache[p]
     prev_allow = False
     cur_parts = []
     cur_start = 1
@@ -387,11 +406,12 @@ for raw_path in sys.argv[2:]:
             if st == in_hd:
                 in_hd = None
             continue
-        hd = re.search(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?\s*$", line)
-        if hd and not st.startswith("#"):
-            in_hd = hd.group(1)
-            prev_allow = False
-            continue
+        if "<<" in line and not st.startswith("#"):
+            hd = HEREDOC_RE.search(line)
+            if hd:
+                in_hd = hd.group(1)
+                prev_allow = False
+                continue
         if st.startswith("#") and not cur_parts:
             prev_allow = "gcm-lint: allow-bash-c" in line
             continue
@@ -410,7 +430,7 @@ for raw_path in sys.argv[2:]:
         lineno = cur_start
         cur_parts = []
         cur_allow = False
-        if allow:
+        if allow or "bash" not in stmt:
             continue
         code = _strip_inline_comment(stmt)
         for m in BASH_C_RE.finditer(code):

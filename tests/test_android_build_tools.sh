@@ -68,6 +68,59 @@ _assert_contains "$(<"${missing_ndk_err}")" "ANDROID_NDK_HOME does not exist" \
     _assert_eq "${IMAGE_NAME}" "${mk_image}" \
         "android/Makefile IMAGE matches build_tools.sh IMAGE_NAME"
 
+    # build_tools.sh and android/Makefile forward NDK_VER and NDK_SHA256.
+    : >"${docker_log}"
+    DOCKER="${fake_docker}" "${REPO_ROOT}/android/build_tools.sh" \
+        --helper-only
+    bt_build_calls="$(<"${docker_log}")"
+    _assert_contains "${bt_build_calls}" "--build-arg NDK_VER=${NDK_VER}" \
+        "build_tools.sh passes NDK_VER build-arg to docker build"
+    _assert_contains "${bt_build_calls}" \
+        "--build-arg NDK_SHA256=${NDK_SHA256}" \
+        "build_tools.sh passes NDK_SHA256 build-arg to docker build"
+
+    : >"${docker_log}"
+    env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL \
+        make --no-print-directory -C "${REPO_ROOT}/android" \
+        DOCKER="${fake_docker}" image
+    mk_build_calls="$(<"${docker_log}")"
+    _assert_contains "${mk_build_calls}" "--build-arg NDK_VER=${NDK_VER}" \
+        "android/Makefile passes NDK_VER build-arg to docker build"
+    _assert_contains "${mk_build_calls}" \
+        "--build-arg NDK_SHA256=${NDK_SHA256}" \
+        "android/Makefile passes NDK_SHA256 build-arg to docker build"
+
+    # Dockerfile.ndk declares ARG NDK_* before NDK RUN and copies
+    # deps.manifest after the NDK RUN layer.
+    python3 - "${REPO_ROOT}/android/Dockerfile.ndk" <<'PY'
+import pathlib
+import sys
+
+lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
+arg_ver = next(i for i, l in enumerate(lines, 1) if l.strip() == "ARG NDK_VER")
+arg_sha = next(
+    i for i, l in enumerate(lines, 1) if l.strip() == "ARG NDK_SHA256"
+)
+ndk_dl = next(
+    i for i, l in enumerate(lines, 1) if "android-ndk-${NDK_VER}-linux.zip" in l
+)
+copy_manifest = next(
+    i
+    for i, l in enumerate(lines, 1)
+    if l.strip() == "COPY deps.manifest /opt/deps.manifest"
+)
+pkg_loop = next(
+    i for i, l in enumerate(lines, 1) if '$1=="PKG"' in l
+)
+assert arg_ver < ndk_dl and arg_sha < ndk_dl, (
+    f"ARG NDK_* ({arg_ver}, {arg_sha}) must precede NDK RUN ({ndk_dl})"
+)
+assert ndk_dl < copy_manifest < pkg_loop, (
+    f"COPY deps.manifest ({copy_manifest}) must appear after NDK RUN "
+    f"({ndk_dl}) and before PKG download ({pkg_loop})"
+)
+PY
+
     # Versioned stamp invalidation on package bump and NDK_VER bump.
     BUILD_DIR="${tmp_dir}/stamps"
     create_directory "${BUILD_DIR}"
