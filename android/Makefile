@@ -2,6 +2,7 @@ CC ?= gcc
 DOCKER ?= docker
 MANIFEST := $(CURDIR)/deps.manifest
 NDK_VER := $(shell awk -F= '$$1=="NDK_VER"{print $$2; exit}' $(MANIFEST))
+NDK_SHA256 := $(shell awk -F= '$$1=="NDK_SHA256"{print $$2; exit}' $(MANIFEST))
 IMAGE ?= gcm-android-ndk:$(NDK_VER)
 ANDROID_API ?= $(shell awk -F= '$$1=="ANDROID_API"{print $$2; exit}' $(MANIFEST))
 ANDROID_ABIS ?= arm64-v8a x86_64
@@ -33,7 +34,10 @@ HOST_SAN_CFLAGS := -std=c11 -O1 -g -Wall -Wextra -Werror \
 all: tools verify
 
 image:
-	$(DOCKER) build -t $(IMAGE) -f $(CURDIR)/Dockerfile.ndk $(CURDIR)
+	$(DOCKER) build \
+		--build-arg NDK_VER="$(NDK_VER)" \
+		--build-arg NDK_SHA256="$(NDK_SHA256)" \
+		-t $(IMAGE) -f $(CURDIR)/Dockerfile.ndk $(CURDIR)
 
 tools: image
 	ANDROID_API="$(ANDROID_API)" ANDROID_ABIS="$(ANDROID_ABIS)" \
