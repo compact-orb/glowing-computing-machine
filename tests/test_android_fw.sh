@@ -1,0 +1,435 @@
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=$'\n\t'
+
+# shellcheck source=./android_net_test_helpers.sh
+source "$(
+    dirname "$(realpath "${BASH_SOURCE[0]}")"
+)/android_net_test_helpers.sh"
+
+tmp_dir="" mock_state="" cfg_dir="" state_dir="" call_log=""
+android_test_init_sandbox
+
+# === 1. Firewall apply, -w --noflush, hooks, boot-lock & wg_recover ===
+(
+    export GCM_DRY_RUN=0
+    export GCM_ANDROID_HAS_NETNS=0
+    export WS_P2P_ENABLED=1
+    export P2P_SUBNET="198.19.240.0/24"
+    export ALLOW_LAN_BYPASS=1
+    export GCM_EXCLUDES_V4=("203.0.113.0/24")
+    export GCM_EXCLUDES_V6=()
+
+    peers_dot="${tmp_dir}/peers_dot.json"
+    cat >"${peers_dot}" <<'EOF'
+{
+  "dns": {
+    "domain": "mesh.example",
+    "upstreams": [
+      "1.1.1.1@853#cloudflare-dns.com",
+      "[2606:4700:4700::1111]@853#cloudflare-dns.com"
+    ]
+  },
+  "peers": []
+}
+EOF
+    cp -- "${peers_dot}" "${GCM_SYNC_RUN_DIR}/peers.json"
+    printf 'P2P_DEVICE_ID=phone-a\nP2P_ASSIGNED_IP=198.19.240.2\n' \
+        >"${cfg_dir}/p2p.env"
+    printf 'key\n' >"${cfg_dir}/wg_p2p.key"
+
+    cat >"${mock_state}/iptables_input_rules" <<'EOF'
+-P INPUT ACCEPT
+-A INPUT -j oem_input
+-A INPUT -j gcm_input
+EOF
+    _reset_log
+    android_fw_apply_ruleset "100.64.0.2/32" "" "198.19.240.2/32" \
+        443 "198.51.100.10"
+    r4="$(<"${mock_state}/ipt_restore_v4")"
+    r6="$(<"${mock_state}/ipt_restore_v6")"
+    calls="$(<"${call_log}")"
+
+    _assert_contains "${calls}" "iptables-restore -w --noflush" \
+        "apply uses iptables-restore -w --noflush"
+    _assert_contains "${calls}" "ip6tables-restore -w --noflush" \
+        "apply uses ip6tables-restore -w --noflush"
+    _assert_contains "${calls}" \
+        "iptables -w -t filter -D INPUT -j gcm_input" \
+        "ensure_hooks removes displaced gcm_input jump"
+    _assert_contains "${calls}" \
+        "iptables -w -t filter -I INPUT 1 -j gcm_input" \
+        "ensure_hooks inserts gcm_input at head"
+    _assert_not_contains "${calls}" "iptables -w -t filter -F INPUT" \
+        "never flushes built-in INPUT"
+    _assert_not_contains "${calls}" "iptables -w -t filter -F OUTPUT" \
+        "never flushes built-in OUTPUT"
+    _assert_not_contains "${calls}" "iptables -w -t filter -F FORWARD" \
+        "never flushes built-in FORWARD"
+
+    _assert_contains "${r4}" "-A gcm_dns_guard -o ws-inet -d 1.1.1.1/32" \
+        "DoT v4 upstream permitted"
+    _assert_contains "${r4}" \
+        "-A gcm_api_ips_p2p -d 198.51.100.10/32 -j ACCEPT" \
+        "CONFIG_NET_NS=n populates gcm_api_ips_p2p"
+    _assert_contains "${r4}" "-o ws-p2p -m owner --uid-owner 0" \
+        "CONFIG_NET_NS=n permits ws-p2p API probe"
+    _assert_contains "${r4}" "-A gcm_input -i ws-p2p -s 10.0.0.0/8 -j DROP" \
+        "CONFIG_NET_NS=n drops spoofed RFC1918 ingress on ws-p2p"
+    _assert_contains "${r4}" "-A gcm_input -i ws-p2p -p udp -m udp -j ACCEPT" \
+        "CONFIG_NET_NS=n permits UDP ingress on ws-p2p"
+    _assert_not_contains "${r6}" "2606:4700:4700::1111" \
+        "has_v6=0 drops v6 DoT upstream"
+
+    # Second identical sync_dns_guard hits fingerprint and skips restore.
+    android_fw_sync_dns_guard 0
+    _reset_log
+    cat >"${mock_state}/iptables_input_rules" <<'EOF'
+-P INPUT ACCEPT
+-A INPUT -j gcm_input
+EOF
+    android_fw_sync_dns_guard 0
+    _assert_not_contains "$(<"${call_log}")" "iptables-restore" \
+        "cached dns_guard fingerprint skips iptables-restore"
+
+    # With p2p_active=0 and peers.json containing DoT, gcm_dns_guard permits
+    # loopback and DoT :853.
+    rob_rule="-A gcm_dns_guard -o ws-inet -d 10.255.255.0/24"
+    rob_rule+=" -p udp -m udp --dport 53 -j ACCEPT"
+    rm -f "${cfg_dir}/wg_p2p.key" "${cfg_dir}/p2p.env"
+    gcm_fp_clear dns_guard
+    android_fw_sync_dns_guard 0
+    _assert_contains "$(<"${mock_state}/ipt_restore_v4")" \
+        "-A gcm_dns_guard -o lo -j ACCEPT" \
+        "sync_dns_guard with p2p_active=0 permits loopback Unbound"
+    _assert_contains "$(<"${mock_state}/ipt_restore_v4")" "1.1.1.1/32" \
+        "sync_dns_guard with p2p_active=0 honors peers.json DoT"
+
+    # Empty peers with p2p_active=0 -> loopback + Robert :53 in gcm_dns_guard.
+    rm -f "${GCM_SYNC_RUN_DIR}/peers.json"
+    gcm_fp_clear dns_guard
+    android_fw_sync_dns_guard 0
+    _assert_contains "$(<"${mock_state}/ipt_restore_v4")" \
+        "-A gcm_dns_guard -o lo -j ACCEPT" \
+        "empty peers permits loopback Unbound"
+    _assert_contains "$(<"${mock_state}/ipt_restore_v4")" "${rob_rule}" \
+        "empty peers falls back to Robert :53"
+    android_fw_apply_ruleset "100.64.0.2/32" "" "" 443 "198.51.100.10"
+    _assert_contains "$(<"${mock_state}/ipt_restore_v4")" "${rob_rule}" \
+        "apply_ruleset with p2p_active=0 and no peers permits Robert :53"
+    _assert_not_contains "$(<"${mock_state}/ipt_restore_v4")" "1.1.1.1/32" \
+        "apply_ruleset with p2p_active=0 and no peers omits DoT upstream"
+
+    # Check mangle lo RETURN + anti-spoofing rule.
+    m_pre="$(_afw_emit_mangle v4 "100.64.0.2/32" "" "198.19.240.2/32" 1)"
+    _assert_contains "${m_pre}" "-A gcm_mangle_pre -i lo -j RETURN" \
+        "mangle pre exempts lo"
+    exp_m="-A gcm_mangle_pre ! -i ws-inet -d 100.64.0.2/32"
+    exp_m+=" ! -s 100.64.0.2/32 -j DROP"
+    _assert_contains "${m_pre}" "${exp_m}" "mangle pre drops spoofed ingress"
+
+    # temp_allow_boot_dns opens :53 and :853 for uid 0 via *-restore.
+    _reset_log
+    rm -f "${mock_state}/ipt_restore_v4" "${mock_state}/ipt_restore_v6"
+    android_fw_temp_allow_boot_dns
+    calls="$(<"${call_log}")"
+    rest4="$(<"${mock_state}/ipt_restore_v4")"
+    rest6="$(<"${mock_state}/ipt_restore_v6")"
+    _assert_not_contains "${calls}" "-F gcm_dns_guard" \
+        "temp_allow_boot_dns updates atomically without -F gcm_dns_guard"
+    for r_body in "${rest4}" "${rest6}"; do
+        _assert_contains "${r_body}" "--dport 53 -j ACCEPT" \
+            "temp_allow_boot_dns allows :53"
+        _assert_contains "${r_body}" "--dport 853 -j ACCEPT" \
+            "temp_allow_boot_dns allows :853"
+        _assert_contains "${r_body}" "-p tcp -m tcp --dport 53 -j DROP" \
+            "temp_allow_boot_dns drops non-root tcp :53"
+        _assert_contains "${r_body}" "-p udp -m udp --dport 53 -j DROP" \
+            "temp_allow_boot_dns drops non-root udp :53"
+        _assert_contains "${r_body}" "-p tcp -m tcp --dport 853 -j DROP" \
+            "temp_allow_boot_dns drops non-root tcp :853"
+        _assert_contains "${r_body}" "-p udp -m udp --dport 853 -j DROP" \
+            "temp_allow_boot_dns drops non-root udp :853"
+    done
+
+    # wg_recover re-arms boot killswitch via boot_killswitch=1 on Android.
+    # shellcheck source=../lib/wg_recover.sh
+    source "${REPO_ROOT}/lib/wg_recover.sh"
+    boot_arm_log="${tmp_dir}/boot_arm.log"
+    printf '1\n' >"${cfg_dir}/boot_killswitch"
+    (
+        gcm_init_traps
+        fw_apply_boot_lock() { printf 'armed\n' >>"${boot_arm_log}"; }
+        teardown_system_impl() { return 0; }
+        rules_install() { return 0; }
+        fw_apply_ruleset() { return 0; }
+        fw_flush_api_ips() { return 0; }
+        dns_apply() { return 0; }
+        dns_revert() { return 0; }
+        rules_suspend_catchall() { return 0; }
+        api_host_and_port() { printf 'api.windscribe.com|443\n'; }
+        # shellcheck disable=SC2034
+        declare -a rec_api=()
+        recover_begin rec_api "${state_dir}"
+        exit 1
+    ) 2>/dev/null || true
+    _assert_eq "armed" "$(<"${boot_arm_log}")" \
+        "wg_recover re-arms boot_killswitch=1 on Android"
+)
+
+# === 2. Table-scoped save/awk, TCPMSS & lock guard, teardown, partial fail ===
+(
+    export GCM_DRY_RUN=0
+    export GCM_ANDROID_HAS_NETNS=0
+    export WS_P2P_ENABLED=1
+    export P2P_SUBNET="198.19.240.0/24"
+    export ALLOW_LAN_BYPASS=1
+    export GCM_EXCLUDES_V4=()
+    export GCM_EXCLUDES_V6=()
+
+    # Table-scoped iptables-save -t mangle / -t filter and awk fast path
+    cat >"${mock_state}/ipt_save_v4" <<'EOF'
+*nat
+:POSTROUTING ACCEPT [0:0]
+COMMIT
+*mangle
+:gcm_mangle_pre - [0:0]
+:gcm_mangle_fwd - [0:0]
+-A PREROUTING -j gcm_mangle_pre
+-A FORWARD -j gcm_mangle_fwd
+COMMIT
+*filter
+:gcm_input - [0:0]
+:gcm_output - [0:0]
+:gcm_forward - [0:0]
+:gcm_dns_guard - [0:0]
+-A INPUT -j gcm_input
+-A OUTPUT -j gcm_output
+-A FORWARD -j gcm_forward
+COMMIT
+EOF
+    cp -- "${mock_state}/ipt_save_v4" "${mock_state}/ipt_save_v6"
+    : >"${mock_state}/log_ipt_save"
+    : >"${mock_state}/ipt_save.log"
+    _reset_log
+    android_fw_ensure_hooks
+    _assert_eq "" "$(<"${call_log}")" \
+        "ensure_hooks fast path avoids per-hook iptables calls"
+    save_log="$(<"${mock_state}/ipt_save.log")"
+    _assert_contains "${save_log}" "iptables-save -t mangle" \
+        "ensure_hooks scopes iptables-save to -t mangle"
+    _assert_contains "${save_log}" "iptables-save -t filter" \
+        "ensure_hooks scopes iptables-save to -t filter"
+    _assert_not_contains "${save_log}" "-t nat" \
+        "ensure_hooks does not request nat table"
+
+    # Wrapper ignoring -t (returning all tables on each call) must not
+    # double-count jumps thanks to duplicate-table skipping in awk.
+    : >"${mock_state}/ipt_save_ignore_t"
+    _reset_log
+    android_fw_ensure_hooks
+    _assert_eq "" "$(<"${call_log}")" \
+        "duplicate table blocks in save dump do not double-count jumps"
+    rm -f "${mock_state}/ipt_save_ignore_t"
+
+    # Wrapper rejecting -t falls back to unfiltered save.
+    : >"${mock_state}/ipt_save_t_fail"
+    _reset_log
+    android_fw_ensure_hooks
+    _assert_eq "" "$(<"${call_log}")" \
+        "-t failure falls back to unfiltered save cleanly"
+    rm -f "${mock_state}/ipt_save_t_fail" "${mock_state}/log_ipt_save" \
+        "${mock_state}/ipt_save.log"
+
+    # Displaced hook and duplicate jump are repaired via _afw_ensure_hook_head.
+    rm -f "${mock_state}/iptables_input_rules" \
+        "${mock_state}/ip6tables_input_rules"
+    cat >"${mock_state}/ipt_save_v4" <<'EOF'
+*filter
+:gcm_input - [0:0]
+:gcm_output - [0:0]
+-A INPUT -j oem_input
+-A INPUT -j gcm_input
+-A OUTPUT -j gcm_output
+-A OUTPUT -j gcm_output
+COMMIT
+EOF
+    cp -- "${mock_state}/ipt_save_v4" "${mock_state}/ipt_save_v6"
+    _reset_log
+    android_fw_ensure_hooks
+    calls="$(<"${call_log}")"
+    _assert_contains "${calls}" \
+        "iptables -w -t filter -I INPUT 1 -j gcm_input" \
+        "displaced hook repaired via awk fast path"
+    _assert_contains "${calls}" \
+        "iptables -w -t filter -I OUTPUT 1 -j gcm_output" \
+        "duplicate jump repaired via awk fast path"
+
+    # Idempotent android_fw_temp_allow_boot_dns (save path + -C fallback path)
+    cat >"${mock_state}/ipt_save_v4" <<'EOF'
+*filter
+:gcm_dns_guard - [0:0]
+:gcm_output - [0:0]
+-A gcm_output -m owner --uid-owner 0 -p udp -m udp --dport 53 -j ACCEPT
+-A gcm_output -m owner --uid-owner 0 -p tcp -m tcp --dport 53 -j ACCEPT
+-A gcm_output -m owner --uid-owner 0 -p tcp -m tcp --dport 853 -j ACCEPT
+-A gcm_output -j DROP
+COMMIT
+EOF
+    cp -- "${mock_state}/ipt_save_v4" "${mock_state}/ipt_save_v6"
+    _reset_log
+    android_fw_temp_allow_boot_dns
+    r4="$(<"${mock_state}/ipt_restore_v4")"
+    _assert_not_contains "${r4}" "-I gcm_output 1" \
+        "temp_allow_boot_dns skips already-present gcm_output rules (save)"
+    _assert_not_contains "${r4}" ":gcm_output" \
+        "temp_allow_boot_dns never flushes gcm_output"
+
+    # Fallback (-C) idempotency when *-save is empty
+    rm -f "${mock_state}/ipt_save_v4" "${mock_state}/ipt_save_v6"
+    cat >"${mock_state}/iptables_output_rules" <<'EOF'
+-A gcm_output -m owner --uid-owner 0 -p udp -m udp --dport 53 -j ACCEPT
+-A gcm_output -m owner --uid-owner 0 -p tcp -m tcp --dport 53 -j ACCEPT
+-A gcm_output -m owner --uid-owner 0 -p tcp -m tcp --dport 853 -j ACCEPT
+EOF
+    cp -- "${mock_state}/iptables_output_rules" \
+        "${mock_state}/ip6tables_output_rules"
+    android_fw_temp_allow_boot_dns
+    _assert_not_contains "$(<"${mock_state}/ipt_restore_v4")" \
+        "-I gcm_output 1" \
+        "temp_allow_boot_dns skips already-present gcm_output rules (-C)"
+    rm -f "${mock_state}/iptables_output_rules" \
+        "${mock_state}/ip6tables_output_rules"
+
+    # Teardown fast path, restore-failure fallback, and empty-save fallback
+    cat >"${mock_state}/ipt_save_v4" <<'EOF'
+*mangle
+:gcm_mangle_pre - [0:0]
+:gcm_mangle_fwd - [0:0]
+-A PREROUTING -j gcm_mangle_pre
+-A FORWARD -j gcm_mangle_fwd
+COMMIT
+*filter
+:gcm_input - [0:0]
+:gcm_output - [0:0]
+:gcm_forward - [0:0]
+:gcm_dns_guard - [0:0]
+-A INPUT -j gcm_input
+-A OUTPUT -j gcm_output
+-A FORWARD -j gcm_forward
+COMMIT
+EOF
+    cp -- "${mock_state}/ipt_save_v4" "${mock_state}/ipt_save_v6"
+    _reset_log
+    android_fw_teardown
+    calls="$(<"${call_log}")"
+    _assert_contains "${calls}" "iptables -w -t filter -D INPUT -j gcm_input" \
+        "teardown fast path removes hook jump"
+    _assert_contains "${calls}" "iptables-restore -w --noflush" \
+        "teardown fast path batch-deletes chains via -w --noflush"
+    _assert_contains "$(<"${mock_state}/ipt_restore_v4")" "-X gcm_dns_guard" \
+        "teardown fast path emits -X gcm_dns_guard"
+
+    # Batch restore failure in teardown triggers per-chain -F/-X fallback
+    : >"${mock_state}/teardown_restore_fail"
+    _reset_log
+    android_fw_teardown
+    calls="$(<"${call_log}")"
+    _assert_contains "${calls}" "iptables -w -t filter -F gcm_dns_guard" \
+        "teardown restore failure falls back to per-chain -F"
+    _assert_contains "${calls}" "iptables -w -t filter -X gcm_dns_guard" \
+        "teardown restore failure falls back to per-chain -X"
+    rm -f "${mock_state}/teardown_restore_fail"
+
+    # Empty *-save falls back to per-chain -F / -X
+    rm -f "${mock_state}/ipt_save_v4" "${mock_state}/ipt_save_v6"
+    _reset_log
+    android_fw_teardown
+    calls="$(<"${call_log}")"
+    _assert_contains "${calls}" "iptables -w -t filter -F gcm_dns_guard" \
+        "teardown empty-save fallback flushes gcm_dns_guard"
+    _assert_contains "${calls}" "iptables -w -t filter -X gcm_dns_guard" \
+        "teardown empty-save fallback deletes gcm_dns_guard"
+
+    # tcpmss_fail triggers warning + fallback without TCPMSS; xtables lock
+    # contention fails immediately without falling back to with_tcpmss=0.
+    : >"${mock_state}/tcpmss_fail"
+    _reset_log
+    android_fw_sync_wg_raw_pre "100.64.0.2/32" "" "198.19.240.2/32" 1 \
+        2>/dev/null
+    _assert_not_contains "$(<"${mock_state}/ipt_restore_v4")" "TCPMSS" \
+        "tcpmss_fail retries mangle restore without TCPMSS"
+    # Second identical sync_wg_raw_pre hits wg_raw_pre fingerprint cache.
+    _reset_log
+    android_fw_sync_wg_raw_pre "100.64.0.2/32" "" "198.19.240.2/32" 1
+    _assert_not_contains "$(<"${call_log}")" "iptables-restore" \
+        "cached wg_raw_pre fingerprint skips restore"
+    rm -f "${mock_state}/tcpmss_fail"
+
+    gcm_fp_clear wg_raw_pre
+    : >"${mock_state}/xtables_lock_fail"
+    _reset_log
+    if android_fw_sync_wg_raw_pre "100.64.0.2/32" "" "" 1 2>/dev/null; then
+        die "sync_wg_raw_pre should fail on xtables lock contention"
+    fi
+    _assert_eq "1" "$(grep -c '^iptables-restore ' "${call_log}")" \
+        "xtables lock error does not retry mangle restore without TCPMSS"
+    rm -f "${mock_state}/xtables_lock_fail"
+
+    # Partial IPv6 restore failures clear affected fingerprints in all 4 funcs
+    fp_dg="$(gcm_fp_path dns_guard)"
+    fp_wg="$(gcm_fp_path wg_raw_pre)"
+    gcm_fp_write dns_guard "stale-dg"
+    gcm_fp_write wg_raw_pre "stale-wg"
+    : >"${mock_state}/ipt_restore_v6_fail"
+    if android_fw_apply_ruleset "100.64.0.2/32" "" "" 443 \
+        "198.51.100.10" 2>/dev/null; then
+        die "apply_ruleset should fail on ip6tables-restore failure"
+    fi
+    [[ ! -e "${fp_dg}" && ! -e "${fp_wg}" ]] ||
+        die "apply_ruleset left stale dns_guard or wg_raw_pre on v6 failure"
+
+    gcm_fp_write dns_guard "stale-dg"
+    if android_fw_sync_dns_guard 0 1 2>/dev/null; then
+        die "sync_dns_guard should fail on ip6tables-restore failure"
+    fi
+    [[ ! -e "${fp_dg}" ]] ||
+        die "sync_dns_guard left stale dns_guard on v6 failure"
+
+    gcm_fp_write wg_raw_pre "stale-wg"
+    if android_fw_sync_wg_raw_pre "100.64.0.3/32" "" "" 1 2>/dev/null; then
+        die "sync_wg_raw_pre should fail on ip6tables-restore failure"
+    fi
+    [[ ! -e "${fp_wg}" ]] ||
+        die "sync_wg_raw_pre left stale wg_raw_pre on v6 failure"
+
+    gcm_fp_write dns_guard "stale-dg"
+    if android_fw_temp_allow_boot_dns 2>/dev/null; then
+        die "temp_allow_boot_dns should fail on ip6tables-restore failure"
+    fi
+    [[ ! -e "${fp_dg}" ]] ||
+        die "temp_allow_boot_dns left stale dns_guard on v6 failure"
+    rm -f "${mock_state}/ipt_restore_v6_fail"
+
+    # android_fw_flush_api_ips and android_fw_sync_api_ips_p2p
+    _reset_log
+    android_fw_flush_api_ips
+    calls="$(<"${call_log}")"
+    _assert_contains "${calls}" "iptables -w -t filter -F gcm_api_ips" \
+        "flush_api_ips flushes gcm_api_ips"
+    _assert_contains "${calls}" "iptables -w -t filter -F gcm_api_ips_p2p" \
+        "flush_api_ips flushes gcm_api_ips_p2p"
+
+    _reset_log
+    android_fw_sync_api_ips_p2p "198.51.100.20" "bad-ip" "203.0.113.5"
+    r4="$(<"${mock_state}/ipt_restore_v4")"
+    _assert_contains "${r4}" \
+        "-A gcm_api_ips_p2p -d 198.51.100.20/32 -j ACCEPT" \
+        "sync_api_ips_p2p emits valid IPv4 #1"
+    _assert_contains "${r4}" "-A gcm_api_ips_p2p -d 203.0.113.5/32 -j ACCEPT" \
+        "sync_api_ips_p2p emits valid IPv4 #2"
+    _assert_not_contains "${r4}" "bad-ip" \
+        "sync_api_ips_p2p skips invalid IPv4 tokens"
+)
+
+printf 'All test_android_fw.sh tests passed.\n'
