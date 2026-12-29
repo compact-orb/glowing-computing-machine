@@ -746,6 +746,30 @@ EOF
             "restore does not warn when private_dns_mode=opportunistic"
     )
 
+    # Rogue Wi-Fi Domains/SSID spoofing IMS must still have physical DNS
+    # overridden by _adns_override_phys_dns.
+    rm -f "${phys_f}"
+    {
+        printf 'Active default network: 249\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{249} '
+        printf 'ni{[extra: "InterfaceName: rmnet6"]} '
+        printf 'lp{{InterfaceName: wlan0 Domains: '
+        printf 'Capabilities:NOT_VPN&IMS Transports:CELLULAR}} '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN ]}}\n'
+    } >"${mock_state}/dumpsys_conn"
+    cat >"${mock_state}/dumpsys_dns" <<'EOF'
+NetId: 249
+  DNS servers: # IP
+    192.168.1.1 (1, 1)
+  search domains: spoof.lan
+EOF
+    _reset_log
+    _adns_override_phys_dns "99999" "gcm.internal"
+    _assert_contains "$(<"${call_log}")" \
+        "gcm-android-helper dns-set 249 127.0.53.1 gcm.internal" \
+        "spoofed Wi-Fi netId 249 still gets physical DNS override"
+
     android_dns_revert "wg-p2p"
     rm -f "${mock_state}/dumpsys_conn" "${mock_state}/dumpsys_dns"
 )

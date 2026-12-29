@@ -31,9 +31,9 @@ if [[ -z "${_GCM_UNBOUND_DNS_LOADED:-}" ]]; then
     # shellcheck source=../lib/unbound_dns.sh
     source "${GCM_LIB_DIR}/unbound_dns.sh"
 fi
-if [[ -z "${_GCM_ANDROID_NET_LOADED:-}" ]]; then
-    # shellcheck source=../lib/android_net.sh
-    source "${GCM_LIB_DIR}/android_net.sh"
+if [[ -z "${_GCM_ANDROID_NET_DISCOVER_LOADED:-}" ]]; then
+    # shellcheck source=../lib/android_net_discover.sh
+    source "${GCM_LIB_DIR}/android_net_discover.sh"
 fi
 
 readonly -a _AFW_RFC1918_V4=(
@@ -447,8 +447,9 @@ _afw_emit_ims_chains() {
         [[ -z "${_aic_seen[${_aic_if}]:-}" ]] || continue
         _aic_seen["${_aic_if}"]=1
         printf -- '-A gcm_ims_in -i %s -j ACCEPT\n' "${_aic_if}"
-        printf -- '-A gcm_ims_out -o %s -m mark --mark 0xc0000/0xc0000 ' \
-            "${_aic_if}"
+        # 0xc0000/0xc0000 = AOSP PERMISSION_SYSTEM + PERMISSION_NETWORK bits.
+        printf -- '-A gcm_ims_out -o %s -m mark --mark %s ' \
+            "${_aic_if}" "${GCM_ANDROID_PERM_SYS_SPEC}"
         printf -- '-j ACCEPT\n'
         printf -- '-A gcm_ims_out -o %s -m owner --uid-owner 0 -j ACCEPT\n' \
             "${_aic_if}"

@@ -553,10 +553,14 @@ EOF
 EOF
     cat >"${mock_state}/ip_rules_4" <<'EOF'
 16000: from all fwmark 0xd00f0/0xdffff iif lo lookup rmnet6
+16000: from all fwmark 0x100f9/0x1ffff iif lo lookup wlan0
+17000: from all fwmark 0xc0000/0xc0000 iif lo oif wlan0 lookup wlan0
 31000: from all fwmark 0x0/0xffff iif lo lookup wlan0
 EOF
     cat >"${mock_state}/ip_rules_6" <<'EOF'
 16000: from all fwmark 0xd00f0/0xdffff iif lo lookup 1009
+16000: from all fwmark 0x100f9/0x1ffff iif lo lookup 1018
+17000: from all fwmark 0xc0000/0xc0000 iif lo oif wlan0 lookup 1018
 31000: from all fwmark 0x0/0xffff iif lo lookup 1018
 EOF
     {
@@ -564,8 +568,11 @@ EOF
         printf '  NetworkAgentInfo{network{240} lp{{InterfaceName: rmnet6}}'
         printf ' nc{[ Transports: CELLULAR Capabilities:'
         printf ' IMS&NOT_METERED&TRUSTED&NOT_VPN&VALIDATED&MMTEL ]}}\n'
-        printf '  NetworkAgentInfo{network{249} lp{{InterfaceName: wlan0}}'
-        printf ' nc{[ Transports: WIFI Capabilities:'
+        printf '  NetworkAgentInfo{network{249} '
+        printf 'ni{[extra: "InterfaceName: rmnet6"]} '
+        printf 'lp{{InterfaceName: wlan0 Domains: '
+        printf 'Capabilities:NOT_VPN&IMS Transports:CELLULAR}} '
+        printf 'nc{[ Transports: WIFI Capabilities:'
         printf ' INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN ]}}\n'
     } >"${mock_state}/dumpsys_conn"
 
@@ -574,6 +581,10 @@ EOF
     r4="$(<"${mock_state}/ipt_restore_v4")"
     r6="$(<"${mock_state}/ipt_restore_v6")"
     for body in "${r4}" "${r6}"; do
+        _assert_not_contains "${body}" "-A gcm_ims_in -i wlan0 -j ACCEPT" \
+            "gcm_ims_in rejects spoofed Wi-Fi wlan0"
+        _assert_not_contains "${body}" "-A gcm_ims_out -o wlan0 " \
+            "gcm_ims_out rejects spoofed Wi-Fi wlan0"
         _assert_contains "${body}" "-A gcm_input -j gcm_ims_in" \
             "gcm_input jumps to gcm_ims_in"
         _assert_contains "${body}" "-A gcm_output -j gcm_ims_out" \

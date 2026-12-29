@@ -65,6 +65,7 @@ with zipfile.ZipFile(zip_path, "r") as zf:
 
     for req in (
         "lib/gcm/platform.sh",
+        "lib/gcm/android_net_discover.sh",
         "lib/gcm/android_net.sh",
         "lib/gcm/android_fw.sh",
         "lib/gcm/android_dns.sh",
