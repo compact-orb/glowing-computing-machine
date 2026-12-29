@@ -117,6 +117,19 @@ _reconcile_activate_ws_inet() {
 
 _reconcile_p2p_only_cleanup() { teardown_system_impl || true; }
 
+_reconcile_android_release_vpn() {
+    if [[ -z "${_GCM_ANDROID_NET_LOADED:-}" ]]; then
+        # shellcheck source=../lib/android_net.sh
+        source "${GCM_LIB_DIR}/android_net.sh"
+    fi
+    if [[ -z "${_GCM_ANDROID_DNS_LOADED:-}" ]]; then
+        # shellcheck source=../lib/android_dns.sh
+        source "${GCM_LIB_DIR}/android_dns.sh"
+    fi
+    android_dns_restore_phys || true
+    android_net_destroy_vpn
+}
+
 reconcile_init_p2p_only() {
     local cfg_dir="$1" state_dir="$2" p2p_sync_var="${3:-}"
     gcm_fp_clear "${_GCM_RECONCILE_FP_DOMAINS[@]}"
@@ -135,34 +148,13 @@ reconcile_init_p2p_only() {
 
     if [[ "${rt_mode}" == "direct_wan" ]]; then
         reconcile_teardown_ws_links 1
-        if gcm_is_android; then
-            if [[ -z "${_GCM_ANDROID_NET_LOADED:-}" ]]; then
-                # shellcheck source=../lib/android_net.sh
-                source "${GCM_LIB_DIR}/android_net.sh"
-            fi
-            if [[ -z "${_GCM_ANDROID_DNS_LOADED:-}" ]]; then
-                # shellcheck source=../lib/android_dns.sh
-                source "${GCM_LIB_DIR}/android_dns.sh"
-            fi
-            android_dns_restore_phys || true
-            android_net_destroy_vpn
-        fi
         fw_teardown
     else
         ((WS_P2P_ENABLED == 1)) ||
             die "WS_P2P_ENABLED=1 or P2P_DIRECT_WAN=1 required when" \
                 "WS_INET_ENABLED=0."
         if gcm_is_android; then
-            if [[ -z "${_GCM_ANDROID_NET_LOADED:-}" ]]; then
-                # shellcheck source=../lib/android_net.sh
-                source "${GCM_LIB_DIR}/android_net.sh"
-            fi
-            if [[ -z "${_GCM_ANDROID_DNS_LOADED:-}" ]]; then
-                # shellcheck source=../lib/android_dns.sh
-                source "${GCM_LIB_DIR}/android_dns.sh"
-            fi
-            android_dns_restore_phys || true
-            android_net_destroy_vpn
+            _reconcile_android_release_vpn
             reconcile_teardown_ws_inet 0
         else
             reconcile_teardown_ws_inet 1

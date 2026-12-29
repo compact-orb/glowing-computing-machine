@@ -245,20 +245,17 @@ _status_collect_dns_json() {
             nid="${nid//[$'\r\n\t ']/}"
         fi
         if [[ "${nid}" =~ ^[0-9]+$ ]]; then
-            local ds_raw="" ds_out="" ds_re=""
-            if command -v dumpsys >/dev/null 2>&1; then
-                ds_raw="$(dumpsys dnsresolver 2>/dev/null || true)"
+            if [[ -z "${_GCM_ANDROID_DNS_PHYS_LOADED:-}" ]]; then
+                # shellcheck source=../lib/android_dns_phys.sh
+                source "${GCM_LIB_DIR}/android_dns_phys.sh"
             fi
-            if [[ "${ds_raw}" == *[Nn]et[Ii]d* ]]; then
-                ds_re="^[[:space:]]*([Nn]et[Ii]d[:=][[:space:]]*)${nid}"
-                ds_re+="([^0-9]|$)"
-                ds_out="$(
-                    awk -v n="${ds_re}" '
-                        $0 ~ n { f=1; cnt=0 }
-                        f { print; cnt++; if (/^$/ || cnt > 60) exit }
-                    ' <<<"${ds_raw}" || true
-                )"
-                if [[ -n "${ds_out}" ]]; then
+            # shellcheck disable=SC2034
+            local -A _ds_live=() _ds_srvs=() _ds_doms=()
+            local _ds_have=0
+            android_dns_read_resolver_state \
+                _ds_live _ds_srvs _ds_doms _ds_have
+            if ((_ds_have == 1)); then
+                if [[ -n "${_ds_live[${nid}]:-}" ]]; then
                     stub_ok=1
                     res_status="netId=${nid} (dnsresolver)"
                 else

@@ -596,6 +596,19 @@ EOF
             "$(jq -r '.ws_inet_dns' <<<"${dns_stale_j}")" \
             "missing netId in dumpsys reports stale_netid=42424"
 
+        for log_hdr in "Log:" "Event log:" "PrivateDnsLog:"; do
+            printf 'NetId: 100\n  dnsServers=[8.8.8.8]\n\n%s\nNetId: 42424\n' \
+                "${log_hdr}" >"${mock_state}/dumpsys_dns"
+            printf '  dnsServers=[127.0.53.1]\n' >>"${mock_state}/dumpsys_dns"
+            dns_log_j="$(_status_collect_dns_json)"
+            _assert_eq "false" \
+                "$(jq -r '.resolv_conf_stub_127_0_0_53' <<<"${dns_log_j}")" \
+                "trailing ${log_hdr} netId sets stub_127_0_0_53=false"
+            _assert_eq "stale_netid=42424" \
+                "$(jq -r '.ws_inet_dns' <<<"${dns_log_j}")" \
+                "trailing ${log_hdr} netId reports stale_netid=42424"
+        done
+
         : >"${mock_state}/dumpsys_dns"
         : >"${mock_state}/ip_rules_4"
         dns_dead_j="$(_status_collect_dns_json)"
@@ -763,6 +776,14 @@ EOF
         export WS_PROTOCOL="wireguard"
         rm -f "${cfg_dir}/wg_p2p.key" "${cfg_dir}/p2p.env"
         printf '42424\n' >"${run_dir}/android_netid"
+        printf '249\t172.64.36.1,172.64.36.2\tbbrouter\n' \
+            >"${run_dir}/android_phys_dns"
+        cat >"${mock_state}/dumpsys_dns" <<'EOF'
+NetId: 249
+  DNS servers: # IP
+    127.0.53.1 (1, 1)
+  search domains: gcm.internal
+EOF
         : >"${mock_state}/ip_rules_4"
         _reset_log
         clear_gcm_rules() { return 0; }
@@ -781,6 +802,10 @@ EOF
             )
         }
         reconcile_init_p2p_only "${cfg_dir}" "${state_dir}"
+        p2p_dns_line="$(
+            grep -n '^gcm-android-helper dns-set 249 172\.64\.36\.1' \
+                "${call_log}" | head -n 1 | cut -d: -f1 || true
+        )"
         destroy_line="$(
             grep -n '^ndc network destroy 42424$' "${call_log}" |
                 head -n 1 | cut -d: -f1 || true
@@ -789,11 +814,24 @@ EOF
             grep -n "^ip link del ${GCM_IF_INET}\$" "${call_log}" |
                 head -n 1 | cut -d: -f1 || true
         )"
-        [[ -n "${destroy_line}" && -n "${del_line}" ]] ||
-            die "missing ndc destroy or ip link del in ${call_log}"
+        [[ -n "${p2p_dns_line}" && -n "${destroy_line}" &&
+            -n "${del_line}" ]] ||
+            die "missing dns-set, ndc destroy, or ip link del in ${call_log}"
+        ((p2p_dns_line < del_line)) ||
+            die "dns-set (${p2p_dns_line}) must precede" \
+                "ip link del (${del_line})"
         ((destroy_line < del_line)) ||
             die "ndc network destroy (${destroy_line}) must precede" \
                 "ip link del (${del_line})"
+        [[ ! -e "${run_dir}/android_phys_dns" ]] ||
+            die "ws_p2p_only left android_phys_dns behind"
+        _assert_eq "1" \
+            "$(grep -c '^ndc network destroy ' "${call_log}")" \
+            "ws_p2p_only calls ndc network destroy once"
+        _assert_eq "1" \
+            "$(grep -c '^gcm-android-helper dns-set ' "${call_log}")" \
+            "ws_p2p_only calls gcm-android-helper dns-set once"
+        rm -f "${mock_state}/dumpsys_dns"
     )
 
     (
@@ -999,6 +1037,45 @@ EOF
             die "recover_begin must restore physical DNS before resolve"
         [[ ! -e "${run_dir}/android_phys_dns" ]] ||
             die "recover_begin left android_phys_dns behind"
+        _assert_eq "1" \
+            "$(grep -c '^ndc network destroy ' "${call_log}")" \
+            "recover_begin cache miss calls ndc network destroy once"
+        _assert_eq "1" \
+            "$(grep -c '^gcm-android-helper dns-set ' "${call_log}")" \
+            "recover_begin cache miss calls gcm-android-helper dns-set once"
+        _assert_eq "1" \
+            "$(grep -c '^ip -4 -force -batch -$' "${call_log}")" \
+            "recover_begin cache miss suspends catch-all rules once"
+
+        # 5b) recover_begin with cached API IPs still suspends catch-all,
+        # destroys VPN, and restores physical DNS once each.
+        cat >"${state_dir}/tunnels.json" <<'EOF'
+{"api_ips":["198.51.100.20"]}
+EOF
+        printf '999\n' >"${run_dir}/android_netid"
+        printf '249\t172.64.36.1,172.64.36.2\tbbrouter\n' \
+            >"${run_dir}/android_phys_dns"
+        cat >"${mock_state}/ip_rules_4" <<'EOF'
+50: from all to 10.255.255.0/24 lookup 51801
+600: from all not fwmark 0x05020000/0x0f020000 lookup 51801
+13000: from all fwmark 0xc03e7/0xcffff lookup ws-inet
+EOF
+        _reset_log
+        rm -f "${mock_state}/ip_del_batch_v4"
+        # shellcheck disable=SC2034
+        declare -a rec_hit_ips=()
+        recover_begin rec_hit_ips "${state_dir}"
+        recover_end
+        rm -f "${state_dir}/tunnels.json"
+        _assert_eq "1" \
+            "$(grep -c '^ndc network destroy ' "${call_log}")" \
+            "recover_begin cache hit calls ndc network destroy once"
+        _assert_eq "1" \
+            "$(grep -c '^gcm-android-helper dns-set ' "${call_log}")" \
+            "recover_begin cache hit calls gcm-android-helper dns-set once"
+        _assert_eq "1" \
+            "$(grep -c '^ip -4 -force -batch -$' "${call_log}")" \
+            "recover_begin cache hit suspends catch-all rules once"
 
         # 6) reconcile_init_p2p_only in direct_wan mode restores physical DNS
         # even when has_wg_p2p=0 (no wg_p2p.key).
@@ -1013,7 +1090,6 @@ EOF
             printf '999\n' >"${run_dir}/android_netid"
             printf '249\t172.64.36.1,172.64.36.2\tbbrouter\n' \
                 >"${run_dir}/android_phys_dns"
-            reconcile_teardown_ws_links() { :; }
             fw_teardown() { :; }
             rules_install_p2p_only() { :; }
             reconcile_persist_state() { :; }
@@ -1028,6 +1104,28 @@ EOF
                 "direct_wan p2p_only destroys active VPN netId"
             [[ ! -e "${run_dir}/android_phys_dns" ]] ||
                 die "direct_wan p2p_only left android_phys_dns behind"
+            _assert_eq "1" \
+                "$(grep -c '^ndc network destroy ' "${call_log}")" \
+                "direct_wan p2p_only calls ndc network destroy once"
+            _assert_eq "1" \
+                "$(grep -c '^gcm-android-helper dns-set ' "${call_log}")" \
+                "direct_wan p2p_only calls gcm-android-helper dns-set once"
+            dw_dns_ln="$(
+                grep -n '^gcm-android-helper dns-set 249 172\.64\.36\.1' \
+                    "${call_log}" | head -n 1 | cut -d: -f1 || true
+            )"
+            dw_destroy_ln="$(
+                grep -n '^ndc network destroy 999$' "${call_log}" |
+                    head -n 1 | cut -d: -f1 || true
+            )"
+            dw_del_ln="$(
+                grep -n "^ip link del ${GCM_IF_INET}\$" "${call_log}" |
+                    head -n 1 | cut -d: -f1 || true
+            )"
+            [[ -n "${dw_dns_ln}" && -n "${dw_destroy_ln}" &&
+                -n "${dw_del_ln}" && "${dw_dns_ln}" -lt "${dw_del_ln}" &&
+                "${dw_destroy_ln}" -lt "${dw_del_ln}" ]] ||
+                die "direct_wan must restore DNS and destroy VPN before del"
         )
         rm -f "${mock_state}/dumpsys_dns"
     )
