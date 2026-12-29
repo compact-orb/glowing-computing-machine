@@ -198,18 +198,11 @@ readonly _ANET_AWK_PARSE_CONNECTIVITY='
         return 0
     }
     function anet_suf_closes_delim(suf, mode,
-        i, n, ti_depth, ch, c_end, pre, post, open_re) {
+        i, n, ti_depth, ch, pre, post, open_re) {
         if (mode == 1) {
-            if (match(suf, /Capabilities:[ \t]*[^ \t\]]+/)) {
-                c_end = RSTART + RLENGTH
-                if (match(substr(suf, c_end),
-                    /(^|[ \t])TransportInfo:[ \t]*</)) {
-                    suf = substr(suf, 1, c_end + RSTART - 2)
-                }
-            }
             n = length(suf)
             ti_depth = 1
-            open_re = "(Specifier|TransportInfo|SSID):[ \t]*$"
+            open_re = "(^|[ \t])(Specifier|TransportInfo):[ \t]*$"
             for (i = 1; i <= n; i++) {
                 ch = substr(suf, i, 1)
                 if ((ch == "<" || ch == ">") &&
@@ -218,7 +211,14 @@ readonly _ANET_AWK_PARSE_CONNECTIVITY='
                     continue
                 }
                 if (ch == "<") {
-                    if (substr(suf, 1, i - 1) ~ open_re) {
+                    if (substr(suf, i, 14) == "<unknown ssid>") {
+                        i += 13
+                        continue
+                    }
+                    pre = substr(suf, 1, i - 1)
+                    if (pre ~ open_re &&
+                        pre ~ /(^|[ \t])Transports:[ \t]*[^ \t\]]+/ &&
+                        pre ~ /(^|[ \t])Capabilities:[ \t]*[^ \t\]]+/) {
                         ti_depth++
                     }
                 } else if (ch == ">") {
@@ -231,13 +231,19 @@ readonly _ANET_AWK_PARSE_CONNECTIVITY='
             return 0
         }
         if (mode == 2) {
-            if (match(suf, /(^|[ \t])SSID:[ \t]*"/)) {
+            if (match(suf, /(^|[ \t<])SSID:[ \t]*"/)) {
                 pre = substr(suf, 1, RSTART - 1)
                 if (index(pre, "\"") > 0) {
                     return 1
                 }
-                post = substr(suf, RSTART + RLENGTH)
-                return (index(post, "\"") == 0)
+                if (pre ~ /(^|[ \t])Transports:[ \t]*[^ \t\]]+/ &&
+                    pre ~ /(^|[ \t])Capabilities:[ \t]*[^ \t\]]+/) {
+                    post = substr(suf, RSTART + RLENGTH)
+                    if (post ~ /^"[ \t]*$/) {
+                        return 1
+                    }
+                    return (index(post, "\"") == 0)
+                }
             }
             return (index(suf, "\"") > 0)
         }
@@ -298,12 +304,15 @@ readonly _ANET_AWK_PARSE_CONNECTIVITY='
                 scan_start = tok_pos + 7
                 nc_re = "[}][ \t]+nc[{][[]"
             } else {
-                scan_start = (cur > 1 ? cur - 1 : 1)
-                nc_re = "[}][ \t]+nc[{][[]"
+                if (tok_pos >= last_end) {
+                    return 0
+                }
+                out["lp_pos"] = 0
+                out["nc_pos"] = tok_pos
+                return 1
             }
         } else {
-            scan_start = (cur > 1 ? cur - 1 : 1)
-            nc_re = "[}][ \t]+nc[{][[]"
+            return 0
         }
         nc_pos = 0
         off = scan_start - 1
