@@ -67,6 +67,7 @@ with zipfile.ZipFile(zip_path, "r") as zf:
         "lib/gcm/platform.sh",
         "lib/gcm/android_net_discover.sh",
         "lib/gcm/android_net.sh",
+        "lib/gcm/android_fw_rules.sh",
         "lib/gcm/android_fw.sh",
         "lib/gcm/android_dns_phys.sh",
         "lib/gcm/android_dns.sh",

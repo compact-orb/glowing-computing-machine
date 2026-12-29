@@ -27,6 +27,10 @@ if [[ -z "${_GCM_NET_EXEC_LOADED:-}" ]]; then
     # shellcheck source=../lib/net_exec.sh
     source "${GCM_LIB_DIR}/net_exec.sh"
 fi
+if [[ -z "${_GCM_ANDROID_FW_RULES_LOADED:-}" ]]; then
+    # shellcheck source=../lib/android_fw_rules.sh
+    source "${GCM_LIB_DIR}/android_fw_rules.sh"
+fi
 if [[ -z "${_GCM_UNBOUND_DNS_LOADED:-}" ]]; then
     # shellcheck source=../lib/unbound_dns.sh
     source "${GCM_LIB_DIR}/unbound_dns.sh"
@@ -36,22 +40,6 @@ if [[ -z "${_GCM_ANDROID_NET_DISCOVER_LOADED:-}" ]]; then
     source "${GCM_LIB_DIR}/android_net_discover.sh"
 fi
 
-readonly -a _AFW_RFC1918_V4=(
-    "10.0.0.0/8"
-    "172.16.0.0/12"
-    "192.168.0.0/16"
-    "169.254.0.0/16"
-    "224.0.0.0/4"
-)
-readonly -a _AFW_ULA_MCAST_V6=(
-    "fc00::/7"
-    "ff00::/8"
-)
-readonly -a _AFW_LAN_V6=(
-    "fc00::/7"
-    "fe80::/10"
-    "ff00::/8"
-)
 readonly -a _AFW_FILTER_CHAINS=(
     gcm_input
     gcm_output
@@ -76,6 +64,24 @@ readonly -a _AFW_HOOK_SPECS=(
     "filter:FORWARD:gcm_forward"
 )
 
+readonly _AFW_AWK_MATCH_BOOT_DNS='
+    function match_boot_dns(line,    i, n, f, proto, dport, key) {
+        if (line !~ /-m owner --uid-owner 0([ \t]|$)/ ||
+            line !~ /-j ACCEPT([ \t]*$)/ ||
+            line ~ /[ \t]-[odis][ \t]/ || line ~ /[ \t]![ \t]/) {
+            return
+        }
+        n = split(line, f, /[ \t]+/)
+        proto = ""; dport = ""
+        for (i = 3; i < n; i++) {
+            if (f[i] == "-p") proto = f[i + 1]
+            else if (f[i] == "--dport") dport = f[i + 1]
+        }
+        key = proto ":" dport
+        if (proto != "" && dport != "" && (key in want_bd)) bd[key] = 1
+    }
+'
+
 _afw_ipt() {
     local bin="${1:?missing iptables bin}"
     shift
@@ -87,6 +93,19 @@ _afw_ipt_restore() {
     local bin="${1:?missing restore bin}"
     log_debug "${bin} -w --noflush"
     "${bin}" -w --noflush
+}
+
+_afw_delete_hook_jumps() {
+    local ipt="${1:?missing ipt}"
+    local table="${2:?missing table}"
+    local hook="${3:?missing hook}"
+    local chain="${4:?missing chain}"
+    local d_tries=0
+    while ((d_tries < 64)) &&
+        _afw_ipt "${ipt}" -t "${table}" -D "${hook}" -j "${chain}" \
+            >/dev/null 2>&1; do
+        d_tries=$((d_tries + 1))
+    done
 }
 
 _afw_ensure_hook_head() {
@@ -108,12 +127,7 @@ _afw_ensure_hook_head() {
     if ((count == 1)) && [[ "${first_rule}" == "-A ${hook} -j ${chain}" ]]; then
         return 0
     fi
-    local d_tries=0
-    while ((d_tries < 64)) &&
-        _afw_ipt "${ipt}" -t "${table}" -D "${hook}" -j "${chain}" \
-            >/dev/null 2>&1; do
-        d_tries=$((d_tries + 1))
-    done
+    _afw_delete_hook_jumps "${ipt}" "${table}" "${hook}" "${chain}"
     _afw_ipt "${ipt}" -t "${table}" -I "${hook}" 1 -j "${chain}"
 }
 
@@ -126,82 +140,65 @@ _afw_stream_save_tables() {
             failed=1
             break
         fi
-        if [[ -n "${part}" ]]; then
-            buf+="${part}"$'\n'
-        fi
+        [[ -n "${part}" ]] && buf+="${part}"$'\n'
     done
     if ((failed == 1)); then
         buf=""
         if ! buf="$("${save_bin}" 2>/dev/null)"; then
             return 1
         fi
-        if [[ -n "${buf}" ]]; then
-            buf+=$'\n'
-        fi
+        [[ -n "${buf}" ]] && buf+=$'\n'
     fi
-    if [[ -n "${buf}" ]]; then
-        printf '%s' "${buf}"
-    fi
+    [[ -n "${buf}" ]] && printf '%s' "${buf}"
 }
 
 # Deduplicate *table sections via seen_tbl[t] so a partial per-table -t dump
 # followed by a full iptables-save fallback never parses a table twice.
 _afw_awk_parse_save() {
     local tables="${1:?missing tables}"
-    awk -v tables="${tables}" '
+    local boot_tuples="${2:-}"
+    if [[ -z "${boot_tuples}" ]]; then
+        local t=""
+        for t in "${_AFW_BOOT_DNS_TUPLES[@]}"; do
+            boot_tuples+="${boot_tuples:+ }${t}"
+        done
+    fi
+    awk -v tables="${tables}" -v boot_tuples="${boot_tuples}" \
+        "${_AFW_AWK_MATCH_BOOT_DNS}"'
         BEGIN {
             n = split(tables, req_arr, /[ \t]+/)
             for (i = 1; i <= n; i++) {
-                if (req_arr[i] != "") {
-                    want_tbl[req_arr[i]] = 1
-                }
+                if (req_arr[i] != "") want_tbl[req_arr[i]] = 1
             }
-            lines = 0
-            tbl = ""
-            in_tbl = 0
-            skip = 0
-            committed = 0
-            bad = 0
+            nb = split(boot_tuples, bd_arr, /[ \t]+/)
+            for (i = 1; i <= nb; i++) {
+                if (bd_arr[i] != "") want_bd[bd_arr[i]] = 1
+            }
+            lines = 0; tbl = ""; in_tbl = 0; skip = 0; committed = 0; bad = 0
         }
         {
             lines++
             sub(/\r$/, "")
             if (/^\*/) {
-                if (in_tbl) {
-                    bad = 1
-                    exit 1
-                }
+                if (in_tbl) { bad = 1; exit 1 }
                 t = substr($0, 2)
                 in_tbl = 1
                 if (!(t in want_tbl) || seen_tbl[t]) {
-                    tbl = ""
-                    skip = 1
+                    tbl = ""; skip = 1
                 } else {
-                    tbl = t
-                    skip = 0
+                    tbl = t; skip = 0
                 }
                 next
             }
             if ($0 == "COMMIT") {
-                if (!in_tbl) {
-                    bad = 1
-                    exit 1
-                }
-                if (tbl != "") {
-                    seen_tbl[tbl] = 1
-                    committed++
-                }
-                in_tbl = 0
-                tbl = ""
-                skip = 0
+                if (!in_tbl) { bad = 1; exit 1 }
+                if (tbl != "") { seen_tbl[tbl] = 1; committed++ }
+                in_tbl = 0; tbl = ""; skip = 0
                 next
             }
-            if (skip || tbl == "") {
-                next
-            }
+            if (skip || tbl == "") next
             if (/^:gcm_/) {
-                c = $1
-                sub(/^:/, "", c)
+                c = $1; sub(/^:/, "", c)
                 printf "CH\t%s:%s\n", tbl, c
                 next
             }
@@ -212,38 +209,17 @@ _afw_awk_parse_save() {
                     first_seen[hk] = 1
                     printf "FR\t%s\t%s\n", hk, $0
                 }
-                if ($3 == "-j" && $4 != "") {
-                    jcnt[hk ":" $4]++
-                }
+                if ($3 == "-j" && $4 != "") jcnt[hk ":" $4]++
                 next
             }
             if (tbl == "filter" && $1 == "-A" && $2 == "gcm_output") {
-                if ($0 ~ /-m owner --uid-owner 0([ \t]|$)/ &&
-                    $0 ~ /-j ACCEPT([ \t]*$)/ &&
-                    $0 !~ /[ \t]-[odis][ \t]/ && $0 !~ /[ \t]![ \t]/) {
-                    if ($0 ~ /-p udp([ \t]|$)/ &&
-                        $0 ~ /--dport 53([ \t]|$)/) {
-                        bd["udp:53"] = 1
-                    } else if ($0 ~ /-p tcp([ \t]|$)/ &&
-                        $0 ~ /--dport 53([ \t]|$)/) {
-                        bd["tcp:53"] = 1
-                    } else if ($0 ~ /-p tcp([ \t]|$)/ &&
-                        $0 ~ /--dport 853([ \t]|$)/) {
-                        bd["tcp:853"] = 1
-                    }
-                }
+                match_boot_dns($0)
             }
         }
         END {
-            if (bad || lines == 0 || in_tbl || committed == 0) {
-                exit 1
-            }
-            for (k in jcnt) {
-                printf "JC\t%s\t%d\n", k, jcnt[k]
-            }
-            for (k in bd) {
-                printf "BD\t%s\n", k
-            }
+            if (bad || lines == 0 || in_tbl || committed == 0) exit 1
+            for (k in jcnt) printf "JC\t%s\t%d\n", k, jcnt[k]
+            for (k in bd) printf "BD\t%s\n", k
             print "OK"
         }
     ' 2>/dev/null
@@ -295,21 +271,13 @@ _afw_probe_family_state() {
     local _apf_tag="" _apf_k="" _apf_v="" _apf_ok=0
     while IFS=$'\t' read -r _apf_tag _apf_k _apf_v; do
         case "${_apf_tag}" in
-        CH)
-            _apf_has_ch["${_apf_k}"]=1
-            ;;
-        FR)
-            [[ -n "${_apf_first_var}" ]] && _apf_first["${_apf_k}"]="${_apf_v}"
-            ;;
-        JC)
-            [[ -n "${_apf_jcnt_var}" ]] && _apf_jcnt["${_apf_k}"]="${_apf_v}"
-            ;;
-        BD)
-            [[ -n "${_apf_bd_var}" ]] && _apf_bd["${_apf_k}"]=1
-            ;;
-        OK)
-            _apf_ok=1
-            ;;
+        CH) _apf_has_ch["${_apf_k}"]=1 ;;
+        FR) [[ -n "${_apf_first_var}" ]] &&
+            _apf_first["${_apf_k}"]="${_apf_v}" ;;
+        JC) [[ -n "${_apf_jcnt_var}" ]] &&
+            _apf_jcnt["${_apf_k}"]="${_apf_v}" ;;
+        BD) [[ -n "${_apf_bd_var}" ]] && _apf_bd["${_apf_k}"]=1 ;;
+        OK) _apf_ok=1 ;;
         esac
     done <<<"${_apf_parsed}"
     ((_apf_ok == 1))
@@ -326,9 +294,9 @@ android_fw_ensure_hooks() {
                 IFS=':' read -r tbl hook ch <<<"${spec}"
                 local ck="${tbl}:${ch}" hk="${tbl}:${hook}"
                 local jk="${hk}:${ch}"
-                [[ -n "${has_ch[${ck}]:-}" ]] || continue
-                if ((${jump_cnt[${jk}]:-0} != 1)) ||
-                    [[ "${first_r[${hk}]:-}" != "-A ${hook} -j ${ch}" ]]; then
+                [[ -n "${has_ch["${ck}"]:-}" ]] || continue
+                if ((${jump_cnt["${jk}"]:-0} != 1)) ||
+                    [[ "${first_r["${hk}"]:-}" != "-A ${hook} -j ${ch}" ]]; then
                     _afw_ensure_hook_head "${ipt}" "${tbl}" "${hook}" "${ch}" ||
                         return 1
                 fi
@@ -346,373 +314,6 @@ android_fw_ensure_hooks() {
     done
 }
 
-_afw_emit_mangle() {
-    local fam="$1" ws_v4="$2" ws_v6="$3" wg_p2p_v4="$4" with_tcpmss="${5:-1}"
-    printf '*mangle\n'
-    printf ':gcm_mangle_pre - [0:0]\n'
-    printf ':gcm_mangle_fwd - [0:0]\n'
-    if [[ "${fam}" == "v4" ]]; then
-        if [[ -n "${ws_v4}" || -n "${wg_p2p_v4}" ]]; then
-            printf '%s\n' '-A gcm_mangle_pre -i lo -j RETURN'
-        fi
-        if [[ -n "${ws_v4}" ]]; then
-            local ip4="${ws_v4%%/*}"
-            printf -- '-A gcm_mangle_pre ! -i %s ' "${GCM_IF_INET}"
-            printf -- '-d %s/32 ! -s %s/32 -j DROP\n' "${ip4}" "${ip4}"
-        fi
-        if [[ -n "${wg_p2p_v4}" ]]; then
-            local pip4="${wg_p2p_v4%%/*}"
-            printf -- '-A gcm_mangle_pre ! -i %s ' "${GCM_IF_P2P}"
-            printf -- '-d %s/32 ! -s %s/32 -j DROP\n' "${pip4}" "${pip4}"
-        fi
-    elif [[ -n "${ws_v6}" ]]; then
-        local ip6="${ws_v6%%/*}"
-        printf '%s\n' '-A gcm_mangle_pre -i lo -j RETURN'
-        printf -- '-A gcm_mangle_pre ! -i %s ' "${GCM_IF_INET}"
-        printf -- '-d %s/128 ! -s %s/128 -j DROP\n' "${ip6}" "${ip6}"
-    fi
-    if ((with_tcpmss == 1)); then
-        printf -- '-A gcm_mangle_fwd -p tcp -m tcp --tcp-flags SYN,RST SYN '
-        printf -- '-j TCPMSS --clamp-mss-to-pmtu\n'
-    fi
-    printf 'COMMIT\n'
-}
-
-_afw_emit_dns_guard_v4() {
-    local dns_mode="$1" has_v6="$2" has_d6="$3"
-    shift 3
-    local -a dns4=("$@")
-    printf ':gcm_dns_guard - [0:0]\n'
-    printf '%s\n' '-A gcm_dns_guard -o lo -j ACCEPT'
-    if [[ "${dns_mode}" == "dot" ]] &&
-        ((${#dns4[@]} > 0 || (has_v6 == 1 && has_d6 > 0))); then
-        local ip
-        for ip in "${dns4[@]}"; do
-            printf -- '-A gcm_dns_guard -o %s -d %s/32 -p tcp -m tcp ' \
-                "${GCM_IF_INET}" "${ip}"
-            printf -- '--dport 853 -j ACCEPT\n'
-        done
-    else
-        printf -- '-A gcm_dns_guard -o %s -d %s -p tcp -m tcp ' \
-            "${GCM_IF_INET}" "${GCM_ROBERT_DNS_SUBNET}"
-        printf -- '--dport 53 -j ACCEPT\n'
-        printf -- '-A gcm_dns_guard -o %s -d %s -p udp -m udp ' \
-            "${GCM_IF_INET}" "${GCM_ROBERT_DNS_SUBNET}"
-        printf -- '--dport 53 -j ACCEPT\n'
-    fi
-    printf '%s\n' \
-        '-A gcm_dns_guard -p tcp -m tcp --dport 53 -j DROP' \
-        '-A gcm_dns_guard -p udp -m udp --dport 53 -j DROP' \
-        '-A gcm_dns_guard -p tcp -m tcp --dport 853 -j DROP' \
-        '-A gcm_dns_guard -p udp -m udp --dport 853 -j DROP'
-}
-
-_afw_emit_dns_guard_v6() {
-    local dns_mode="$1" has_v6="$2"
-    shift 2
-    local -a dns6=("$@")
-    printf ':gcm_dns_guard - [0:0]\n'
-    printf '%s\n' '-A gcm_dns_guard -o lo -j ACCEPT'
-    if [[ "${dns_mode}" == "dot" ]] &&
-        ((has_v6 == 1 && ${#dns6[@]} > 0)); then
-        local ip
-        for ip in "${dns6[@]}"; do
-            printf -- '-A gcm_dns_guard -o %s -d %s/128 -p tcp -m tcp ' \
-                "${GCM_IF_INET}" "${ip}"
-            printf -- '--dport 853 -j ACCEPT\n'
-        done
-    fi
-    printf '%s\n' \
-        '-A gcm_dns_guard -p tcp -m tcp --dport 53 -j DROP' \
-        '-A gcm_dns_guard -p udp -m udp --dport 53 -j DROP' \
-        '-A gcm_dns_guard -p tcp -m tcp --dport 853 -j DROP' \
-        '-A gcm_dns_guard -p udp -m udp --dport 853 -j DROP'
-}
-
-_afw_emit_ims_chains() {
-    local _aic_fam="${1:?missing family (v4|v6)}"
-    local -n _aic_nets="${2:?missing ims array}"
-    printf ':gcm_ims_in - [0:0]\n'
-    printf ':gcm_ims_out - [0:0]\n'
-    local -A _aic_seen=()
-    local _aic_ent="" _aic_if="" _aic_t4="" _aic_t6="" _aic_tbl=""
-    for _aic_ent in "${_aic_nets[@]}"; do
-        IFS='|' read -r _ _aic_if _aic_t4 _aic_t6 <<<"${_aic_ent}"
-        if [[ "${_aic_fam}" == "v4" ]]; then
-            _aic_tbl="${_aic_t4}"
-        else
-            _aic_tbl="${_aic_t6}"
-        fi
-        [[ -n "${_aic_tbl}" && -n "${_aic_if}" ]] || continue
-        [[ -z "${_aic_seen[${_aic_if}]:-}" ]] || continue
-        _aic_seen["${_aic_if}"]=1
-        printf -- '-A gcm_ims_in -i %s -j ACCEPT\n' "${_aic_if}"
-        # 0xc0000/0xc0000 = AOSP PERMISSION_SYSTEM + PERMISSION_NETWORK bits.
-        printf -- '-A gcm_ims_out -o %s -m mark --mark %s ' \
-            "${_aic_if}" "${GCM_ANDROID_PERM_SYS_SPEC}"
-        printf -- '-j ACCEPT\n'
-        printf -- '-A gcm_ims_out -o %s -m owner --uid-owner 0 -j ACCEPT\n' \
-            "${_aic_if}"
-        printf -- '-A gcm_ims_out -o %s -m conntrack ' "${_aic_if}"
-        printf -- '--ctstate ESTABLISHED,RELATED -j ACCEPT\n'
-    done
-}
-
-_afw_emit_excludes_chains() {
-    local -n _aec_cidrs="${1:?missing cidr array}"
-    printf ':gcm_excludes_in - [0:0]\n'
-    printf ':gcm_excludes_out - [0:0]\n'
-    local _aec_ex=""
-    for _aec_ex in "${_aec_cidrs[@]}"; do
-        printf -- '-A gcm_excludes_in -s %s -j ACCEPT\n' "${_aec_ex}"
-        printf -- '-A gcm_excludes_out -d %s -j ACCEPT\n' "${_aec_ex}"
-    done
-}
-
-_afw_emit_forward_chain() {
-    printf ':gcm_forward - [0:0]\n'
-    printf -- '-A gcm_forward -i %s -j DROP\n' "${GCM_IF_INET}"
-    printf -- '-A gcm_forward -o %s -j DROP\n' "${GCM_IF_INET}"
-    printf -- '-A gcm_forward -i %s -j DROP\n' "${GCM_IF_P2P}"
-    printf -- '-A gcm_forward -o %s -j DROP\n' "${GCM_IF_P2P}"
-}
-
-_afw_emit_leak_port_drops() {
-    local lp=""
-    for lp in 137 138 5355; do
-        printf -- '-A gcm_output ! -o %s -p udp -m udp --dport %d -j DROP\n' \
-            "${GCM_IF_INET}" "${lp}"
-        printf -- '-A gcm_output ! -o %s -p tcp -m tcp --dport %d -j DROP\n' \
-            "${GCM_IF_INET}" "${lp}"
-    done
-}
-
-_afw_emit_lan_bypass() {
-    local _alb_ch="$1" _alb_if_f="$2" _alb_addr_f="$3" _alb_mdns="$4"
-    local -n _alb_nets="${5:?missing net array}"
-    local _alb_drop_dst="${6:-}"
-    if [[ -n "${_alb_drop_dst}" ]]; then
-        printf -- '-A %s ! %s %s %s %s -j DROP\n' \
-            "${_alb_ch}" "${_alb_if_f}" "${GCM_IF_INET}" \
-            "${_alb_addr_f}" "${_alb_drop_dst}"
-    fi
-    printf -- '-A %s ! %s %s -d %s -p udp -m udp --dport 5353 -j ACCEPT\n' \
-        "${_alb_ch}" "${_alb_if_f}" "${GCM_IF_INET}" "${_alb_mdns}"
-    local _alb_net=""
-    for _alb_net in "${_alb_nets[@]}"; do
-        printf -- '-A %s ! %s %s %s %s -j ACCEPT\n' \
-            "${_alb_ch}" "${_alb_if_f}" "${GCM_IF_INET}" \
-            "${_alb_addr_f}" "${_alb_net}"
-    done
-}
-
-_afw_emit_input_v4() {
-    local need_p2p_api="${1:-0}"
-    printf ':gcm_input - [0:0]\n'
-    printf '%s\n' \
-        '-A gcm_input -i lo -j ACCEPT' \
-        '-A gcm_input -j gcm_ims_in'
-    printf -- '-A gcm_input -p icmp -m icmp --icmp-type %s -j ACCEPT\n' \
-        'fragmentation-needed'
-    printf -- '-A gcm_input -i %s -s %s -j ACCEPT\n' \
-        "${GCM_IF_INET}" "${GCM_ROBERT_DNS_SUBNET}"
-    local net=""
-    for net in "${_AFW_RFC1918_V4[@]}"; do
-        printf -- '-A gcm_input -i %s -s %s -j DROP\n' "${GCM_IF_INET}" "${net}"
-    done
-    if ((need_p2p_api == 1)); then
-        for net in "${_AFW_RFC1918_V4[@]}"; do
-            printf -- '-A gcm_input -i %s -s %s -j DROP\n' \
-                "${GCM_IF_WSP2P}" "${net}"
-        done
-    fi
-    printf '%s\n' \
-        '-A gcm_input -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT'
-    printf -- '-A gcm_input -i %s -j ACCEPT\n' "${GCM_IF_INET}"
-    printf -- '-A gcm_input -i %s -j ACCEPT\n' "${GCM_IF_P2P}"
-    if ((need_p2p_api == 1)); then
-        printf -- '-A gcm_input -i %s -p udp -m udp -j ACCEPT\n' \
-            "${GCM_IF_WSP2P}"
-    fi
-    printf '%s\n' \
-        '-A gcm_input -p udp -m udp --sport 67 --dport 68 -j ACCEPT'
-    printf -- '-A gcm_input ! -i %s -j gcm_excludes_in\n' "${GCM_IF_INET}"
-    if ((${ALLOW_LAN_BYPASS:-1} == 1)); then
-        _afw_emit_lan_bypass gcm_input -i -s "224.0.0.251/32" \
-            _AFW_RFC1918_V4 "${GCM_ROBERT_DNS_SUBNET}"
-    fi
-    printf '%s\n' '-A gcm_input -j DROP'
-}
-
-_afw_emit_output_v4() {
-    local api_port="${1:?missing api port}"
-    local need_p2p_api="${2:-0}"
-    printf ':gcm_output - [0:0]\n'
-    printf '%s\n' \
-        '-A gcm_output -j gcm_ims_out' \
-        '-A gcm_output -j gcm_dns_guard' \
-        '-A gcm_output -o lo -j ACCEPT'
-    printf -- '-A gcm_output -o %s -d %s -j ACCEPT\n' \
-        "${GCM_IF_INET}" "${GCM_ROBERT_DNS_SUBNET}"
-    local net=""
-    for net in "${_AFW_RFC1918_V4[@]}"; do
-        printf -- '-A gcm_output -o %s -d %s -j DROP\n' \
-            "${GCM_IF_INET}" "${net}"
-    done
-    printf -- '-A gcm_output -o %s -m conntrack ' "${GCM_IF_INET}"
-    printf -- '--ctstate ESTABLISHED,RELATED -j ACCEPT\n'
-    printf -- '-A gcm_output -o %s -m conntrack ' "${GCM_IF_P2P}"
-    printf -- '--ctstate ESTABLISHED,RELATED -j ACCEPT\n'
-    printf -- '-A gcm_output -d %s ! -o %s -j DROP\n' \
-        "${P2P_SUBNET}" "${GCM_IF_P2P}"
-    printf -- '-A gcm_output -o %s -d %s -j ACCEPT\n' \
-        "${GCM_IF_P2P}" "${P2P_SUBNET}"
-    printf -- '-A gcm_output -o %s -j ACCEPT\n' "${GCM_IF_INET}"
-    _afw_emit_leak_port_drops
-    printf '%s\n' '-A gcm_output -p udp -m udp --sport 68 --dport 67 -j ACCEPT'
-    printf -- '-A gcm_output -p udp -m mark --mark %s/%s -j ACCEPT\n' \
-        "${GCM_ANDROID_FWMARK_DOMAIN}" "${GCM_ANDROID_FWMARK_MASK}"
-    printf -- '-A gcm_output -m owner --uid-owner 0 -p tcp -m tcp '
-    printf -- '--dport %s -j gcm_api_ips\n' "${api_port}"
-    if ((need_p2p_api == 1)); then
-        printf -- '-A gcm_output -o %s -m owner --uid-owner 0 ' \
-            "${GCM_IF_WSP2P}"
-        printf -- '-p tcp -m tcp --dport %s -j gcm_api_ips_p2p\n' "${api_port}"
-    fi
-    printf -- '-A gcm_output ! -o %s -j gcm_excludes_out\n' "${GCM_IF_INET}"
-    if ((${ALLOW_LAN_BYPASS:-1} == 1)); then
-        _afw_emit_lan_bypass gcm_output -o -d "224.0.0.251/32" \
-            _AFW_RFC1918_V4 "${GCM_ROBERT_DNS_SUBNET}"
-    fi
-    printf '%s\n' '-A gcm_output -j DROP'
-}
-
-_afw_emit_filter_v4() {
-    local dns_mode="$1" has_v6="$2" has_d6="$3" api_port="$4"
-    local ims_var="$5" d4_count="$6" api_count="$7"
-    shift 7
-    local -a dns4=("${@:1:d4_count}")
-    shift "${d4_count}"
-    local -a api_ips=("${@:1:api_count}")
-
-    local need_p2p_api=0
-    if ((${WS_P2P_ENABLED:-0} == 1)) && ! gcm_android_has_netns; then
-        need_p2p_api=1
-    fi
-
-    printf '*filter\n'
-    _afw_emit_dns_guard_v4 "${dns_mode}" "${has_v6}" "${has_d6}" "${dns4[@]}"
-    _afw_emit_ims_chains v4 "${ims_var}"
-
-    printf ':gcm_api_ips - [0:0]\n'
-    local aip=""
-    for aip in "${api_ips[@]}"; do
-        printf -- '-A gcm_api_ips -d %s/32 -j ACCEPT\n' "${aip}"
-    done
-
-    printf ':gcm_api_ips_p2p - [0:0]\n'
-    if ((need_p2p_api == 1)); then
-        for aip in "${api_ips[@]}"; do
-            printf -- '-A gcm_api_ips_p2p -d %s/32 -j ACCEPT\n' "${aip}"
-        done
-    fi
-
-    _afw_emit_excludes_chains GCM_EXCLUDES_V4
-    _afw_emit_input_v4 "${need_p2p_api}"
-    _afw_emit_output_v4 "${api_port}" "${need_p2p_api}"
-    _afw_emit_forward_chain
-    printf 'COMMIT\n'
-}
-
-_afw_emit_input_v6() {
-    local has_v6="${1:-0}"
-    printf ':gcm_input - [0:0]\n'
-    printf '%s\n' \
-        '-A gcm_input -i lo -j ACCEPT' \
-        '-A gcm_input -j gcm_ims_in'
-    printf -- '-A gcm_input -p ipv6-icmp -m icmp6 %s\n' \
-        '--icmpv6-type packet-too-big -j ACCEPT'
-    local net6=""
-    for net6 in "${_AFW_ULA_MCAST_V6[@]}"; do
-        printf -- '-A gcm_input -i %s -s %s -j DROP\n' \
-            "${GCM_IF_INET}" "${net6}"
-    done
-    printf '%s\n' \
-        '-A gcm_input -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT'
-    if ((has_v6 == 1)); then
-        printf -- '-A gcm_input -i %s -j ACCEPT\n' "${GCM_IF_INET}"
-        local ic=""
-        for ic in 1 2 3 4; do
-            printf -- '-A gcm_input -i %s -p ipv6-icmp -m icmp6 ' \
-                "${GCM_IF_INET}"
-            printf -- '--icmpv6-type %d -j ACCEPT\n' "${ic}"
-        done
-    fi
-    printf '%s\n' \
-        '-A gcm_input -p udp -m udp --sport 547 --dport 546 -j ACCEPT'
-    local nd_t=""
-    for nd_t in 130 131 132 134 135 136 143; do
-        printf -- '-A gcm_input -s fe80::/10 -p ipv6-icmp -m icmp6 '
-        printf -- '--icmpv6-type %d -j ACCEPT\n' "${nd_t}"
-    done
-    printf -- '-A gcm_input ! -i %s -j gcm_excludes_in\n' "${GCM_IF_INET}"
-    if ((${ALLOW_LAN_BYPASS:-1} == 1)); then
-        _afw_emit_lan_bypass gcm_input -i -s "ff02::fb/128" _AFW_LAN_V6
-    fi
-    printf '%s\n' '-A gcm_input -j DROP'
-}
-
-_afw_emit_output_v6() {
-    local has_v6="${1:-0}"
-    printf ':gcm_output - [0:0]\n'
-    printf '%s\n' \
-        '-A gcm_output -j gcm_ims_out' \
-        '-A gcm_output -j gcm_dns_guard' \
-        '-A gcm_output -o lo -j ACCEPT'
-    local net6=""
-    for net6 in "${_AFW_ULA_MCAST_V6[@]}"; do
-        printf -- '-A gcm_output -o %s -d %s -j DROP\n' \
-            "${GCM_IF_INET}" "${net6}"
-    done
-    if ((has_v6 == 1)); then
-        printf -- '-A gcm_output -o %s -m conntrack ' "${GCM_IF_INET}"
-        printf -- '--ctstate ESTABLISHED,RELATED -j ACCEPT\n'
-        printf -- '-A gcm_output -o %s -j ACCEPT\n' "${GCM_IF_INET}"
-    fi
-    _afw_emit_leak_port_drops
-    printf -- '-A gcm_output -p udp -m udp --sport 546 --dport 547 %s\n' \
-        '-j ACCEPT'
-    local nd_t=""
-    for nd_t in 130 131 132 133 135 136 143; do
-        printf -- '-A gcm_output -d fe80::/10 -p ipv6-icmp -m icmp6 '
-        printf -- '--icmpv6-type %d -j ACCEPT\n' "${nd_t}"
-        printf -- '-A gcm_output -d ff02::/16 -p ipv6-icmp -m icmp6 '
-        printf -- '--icmpv6-type %d -j ACCEPT\n' "${nd_t}"
-    done
-    printf -- '-A gcm_output -p udp -m mark --mark %s/%s -j ACCEPT\n' \
-        "${GCM_ANDROID_FWMARK_DOMAIN}" "${GCM_ANDROID_FWMARK_MASK}"
-    printf -- '-A gcm_output ! -o %s -j gcm_excludes_out\n' "${GCM_IF_INET}"
-    if ((${ALLOW_LAN_BYPASS:-1} == 1)); then
-        _afw_emit_lan_bypass gcm_output -o -d "ff02::fb/128" _AFW_LAN_V6
-    fi
-    printf '%s\n' '-A gcm_output -j DROP'
-}
-
-_afw_emit_filter_v6() {
-    local dns_mode="$1" has_v6="$2" ims_var="$3"
-    shift 3
-    local -a dns6=("$@")
-
-    printf '*filter\n'
-    _afw_emit_dns_guard_v6 "${dns_mode}" "${has_v6}" "${dns6[@]}"
-    _afw_emit_ims_chains v6 "${ims_var}"
-    _afw_emit_excludes_chains GCM_EXCLUDES_V6
-    _afw_emit_input_v6 "${has_v6}"
-    _afw_emit_output_v6 "${has_v6}"
-    _afw_emit_forward_chain
-    printf 'COMMIT\n'
-}
-
 _afw_apply_mangle_with_fallback() {
     local ws_v4="${1:-}" ws_v6="${2:-}" wg_p2p_v4="${3:-}"
     local fam="" rest_bin="" body="" err="" err_lc=""
@@ -722,7 +323,7 @@ _afw_apply_mangle_with_fallback() {
         else
             rest_bin="ip6tables-restore"
         fi
-        body="$(_afw_emit_mangle "${fam}" "${ws_v4}" "${ws_v6}" \
+        body="$(android_fw_emit_mangle "${fam}" "${ws_v4}" "${ws_v6}" \
             "${wg_p2p_v4}" 1)"
         if ! err="$(
             _afw_ipt_restore "${rest_bin}" <<<"${body}" 2>&1 >/dev/null
@@ -743,7 +344,7 @@ _afw_apply_mangle_with_fallback() {
             fi
             log_warn "${rest_bin} mangle restore with TCPMSS failed" \
                 "(${fam}${err:+: ${err}}); retrying without TCPMSS."
-            body="$(_afw_emit_mangle "${fam}" "${ws_v4}" "${ws_v6}" \
+            body="$(android_fw_emit_mangle "${fam}" "${ws_v4}" "${ws_v6}" \
                 "${wg_p2p_v4}" 0)"
             _afw_ipt_restore "${rest_bin}" <<<"${body}" || return 1
         fi
@@ -767,6 +368,70 @@ _afw_effective_dns_policy() {
     dns_upstream_ips "${_edp_d4_name}" "${_edp_d6_name}" "${_edp_peers}" \
         "${_edp_ups}"
     printf -v "${_edp_mode_out}" '%s' "${_edp_mode}"
+}
+
+_afw_chain_ready() {
+    local table="${1:?missing table}"
+    local chain="${2:?missing chain}"
+    ((GCM_DRY_RUN == 1)) && return 1
+    _afw_ipt iptables -t "${table}" -L "${chain}" -n >/dev/null 2>&1
+}
+
+_afw_sync_fingerprinted() {
+    local fp_name="${1:?missing fp_name}"
+    local table="${2:-}"
+    local chain="${3:-}"
+    local skip_hooks="${4:?missing skip_hooks}"
+    local fp="${5:?missing fp}"
+    local apply_fn="${6:?missing apply_fn}"
+    shift 6
+
+    ((GCM_DRY_RUN == 1)) && return 0
+    if [[ -n "${table}" && -n "${chain}" ]]; then
+        _afw_ipt iptables -t "${table}" -L "${chain}" -n >/dev/null 2>&1 ||
+            return 0
+    fi
+    if gcm_fp_matches "${fp_name}" "${fp}"; then
+        ((skip_hooks == 1)) || android_fw_ensure_hooks || return 1
+        log_debug "${fp_name} fingerprint unchanged; skipping flush."
+        return 0
+    fi
+
+    gcm_fp_clear "${fp_name}"
+    "${apply_fn}" "$@" || return 1
+    ((skip_hooks == 1)) || android_fw_ensure_hooks || return 1
+    gcm_fp_write "${fp_name}" "${fp}"
+}
+
+_afw_restore_filter_pair() {
+    local v4_body="${1:?missing v4 body}"
+    local v6_body="${2:?missing v6 body}"
+    printf '*filter\n%s\nCOMMIT\n' "${v4_body}" |
+        _afw_ipt_restore iptables-restore || return 1
+    printf '*filter\n%s\nCOMMIT\n' "${v6_body}" |
+        _afw_ipt_restore ip6tables-restore || return 1
+}
+
+_afw_restore_ims() {
+    local ims_var="${1:?missing ims var}"
+    local v4_body="" v6_body=""
+    v4_body="$(android_fw_emit_ims_chains v4 "${ims_var}")"
+    v6_body="$(android_fw_emit_ims_chains v6 "${ims_var}")"
+    _afw_restore_filter_pair "${v4_body}" "${v6_body}"
+}
+
+_afw_restore_dns_guard() {
+    local dns_mode="$1" has_v6="$2" d4_count="$3" d6_count="$4"
+    shift 4
+    local -a dns4=("${@:1:d4_count}")
+    shift "${d4_count}"
+    local -a dns6=("${@:1:d6_count}")
+    local v4_body="" v6_body=""
+    v4_body="$(android_fw_emit_dns_guard_v4 "${dns_mode}" "${has_v6}" \
+        "${d6_count}" "${dns4[@]}")"
+    v6_body="$(android_fw_emit_dns_guard_v6 "${dns_mode}" "${has_v6}" \
+        "${dns6[@]}")"
+    _afw_restore_filter_pair "${v4_body}" "${v6_body}"
 }
 
 android_fw_apply_ruleset() {
@@ -812,11 +477,12 @@ android_fw_apply_ruleset() {
     _afw_apply_mangle_with_fallback "${ws_inet_v4}" "${ws_inet_v6}" \
         "${wg_p2p_v4}" || return 1
 
-    _afw_emit_filter_v4 "${dns_mode}" "${has_v6}" "${#dns6[@]}" "${api_port}" \
-        ims_nets "${#dns4[@]}" "${#api_ips[@]}" "${dns4[@]}" "${api_ips[@]}" |
+    android_fw_emit_filter_v4 "${dns_mode}" "${has_v6}" "${#dns6[@]}" \
+        "${api_port}" ims_nets "${#dns4[@]}" "${#api_ips[@]}" \
+        "${dns4[@]}" "${api_ips[@]}" |
         _afw_ipt_restore iptables-restore || return 1
 
-    _afw_emit_filter_v6 "${dns_mode}" "${has_v6}" ims_nets "${dns6[@]}" |
+    android_fw_emit_filter_v6 "${dns_mode}" "${has_v6}" ims_nets "${dns6[@]}" |
         _afw_ipt_restore ip6tables-restore || return 1
 
     android_fw_ensure_hooks || return 1
@@ -824,42 +490,21 @@ android_fw_apply_ruleset() {
 
 android_fw_sync_ims() {
     local skip_hooks="${1:-0}"
-    ((GCM_DRY_RUN == 1)) && return 0
-    _afw_ipt iptables -t filter -L gcm_ims_out -n >/dev/null 2>&1 || return 0
+    _afw_chain_ready filter gcm_ims_out || return 0
 
     local -a ims_nets=()
     android_net_ims_networks ims_nets
 
     local fp=""
     fp="$(gcm_fp_hash "${ims_nets[*]}")"
-    if gcm_fp_matches "ims_fw" "${fp}"; then
-        ((skip_hooks == 1)) || android_fw_ensure_hooks || return 1
-        log_debug "ims_fw fingerprint unchanged; skipping iptables flush."
-        return 0
-    fi
-
-    gcm_fp_clear ims_fw
-    {
-        printf '*filter\n'
-        _afw_emit_ims_chains v4 ims_nets
-        printf 'COMMIT\n'
-    } | _afw_ipt_restore iptables-restore || return 1
-
-    {
-        printf '*filter\n'
-        _afw_emit_ims_chains v6 ims_nets
-        printf 'COMMIT\n'
-    } | _afw_ipt_restore ip6tables-restore || return 1
-
-    ((skip_hooks == 1)) || android_fw_ensure_hooks || return 1
-    gcm_fp_write "ims_fw" "${fp}"
+    _afw_sync_fingerprinted "ims_fw" "" "" "${skip_hooks}" "${fp}" \
+        _afw_restore_ims ims_nets
 }
 
 android_fw_sync_dns_guard() {
     local has_v6="${1:-0}"
     local skip_hooks="${2:-0}"
-    ((GCM_DRY_RUN == 1)) && return 0
-    _afw_ipt iptables -t filter -L gcm_dns_guard -n >/dev/null 2>&1 || return 0
+    _afw_chain_ready filter gcm_dns_guard || return 0
 
     local -a dns4=() dns6=()
     local dns_mode=""
@@ -869,28 +514,9 @@ android_fw_sync_dns_guard() {
     d4_str="${dns4[*]}"
     d6_str="${dns6[*]}"
     fp="$(gcm_fp_hash "${has_v6}" "${dns_mode}" "${d4_str}" "${d6_str}")"
-    if gcm_fp_matches "dns_guard" "${fp}"; then
-        ((skip_hooks == 1)) || android_fw_ensure_hooks || return 1
-        log_debug "dns_guard fingerprint unchanged; skipping iptables flush."
-        return 0
-    fi
-
-    gcm_fp_clear dns_guard
-    {
-        printf '*filter\n'
-        _afw_emit_dns_guard_v4 "${dns_mode}" "${has_v6}" "${#dns6[@]}" \
-            "${dns4[@]}"
-        printf 'COMMIT\n'
-    } | _afw_ipt_restore iptables-restore || return 1
-
-    {
-        printf '*filter\n'
-        _afw_emit_dns_guard_v6 "${dns_mode}" "${has_v6}" "${dns6[@]}"
-        printf 'COMMIT\n'
-    } | _afw_ipt_restore ip6tables-restore || return 1
-
-    ((skip_hooks == 1)) || android_fw_ensure_hooks || return 1
-    gcm_fp_write "dns_guard" "${fp}"
+    _afw_sync_fingerprinted "dns_guard" "" "" "${skip_hooks}" "${fp}" \
+        _afw_restore_dns_guard "${dns_mode}" "${has_v6}" \
+        "${#dns4[@]}" "${#dns6[@]}" "${dns4[@]}" "${dns6[@]}"
 }
 
 android_fw_sync_wg_raw_pre() {
@@ -906,22 +532,12 @@ android_fw_sync_wg_raw_pre() {
         die "Invalid ws_inet_v6 '${ws_inet_v6}'."
     [[ -z "${wg_p2p_v4}" ]] || is_valid_cidr "${wg_p2p_v4}" ||
         die "Invalid wg_p2p_v4 '${wg_p2p_v4}'."
-    _afw_ipt iptables -t mangle -L gcm_mangle_pre -n >/dev/null 2>&1 || return 0
 
     local fp=""
     fp="$(gcm_fp_hash "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}")"
-    if gcm_fp_matches "wg_raw_pre" "${fp}"; then
-        ((skip_hooks == 1)) || android_fw_ensure_hooks || return 1
-        log_debug "wg_raw_pre fingerprint unchanged; skipping mangle flush."
-        return 0
-    fi
-
-    gcm_fp_clear wg_raw_pre
-    _afw_apply_mangle_with_fallback "${ws_inet_v4}" "${ws_inet_v6}" \
-        "${wg_p2p_v4}" || return 1
-
-    ((skip_hooks == 1)) || android_fw_ensure_hooks || return 1
-    gcm_fp_write "wg_raw_pre" "${fp}"
+    _afw_sync_fingerprinted "wg_raw_pre" "mangle" "gcm_mangle_pre" \
+        "${skip_hooks}" "${fp}" _afw_apply_mangle_with_fallback \
+        "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}"
 }
 
 _afw_has_boot_dns_rule() {
@@ -936,68 +552,57 @@ _afw_has_boot_dns_rule() {
 android_fw_temp_allow_boot_dns() {
     ((GCM_DRY_RUN == 1)) && return 0
     gcm_fp_clear dns_guard
-    local ipt="" has_dg=0 has_out=0 batch="" out_rules=""
+    local ipt="" has_dg=0 has_out=0 need_any=0 batch=""
     local k_dg="filter:gcm_dns_guard" k_out="filter:gcm_output"
-    local k_t853="tcp:853" k_t53="tcp:53" k_u53="udp:53"
-    local need_t853=0 need_t53=0 need_u53=0
-    local -A has_ch=() boot_dns=()
+    local tup="" proto="" port="" i=0
+    local -A has_ch=() boot_dns=() need_bd=()
     for ipt in iptables ip6tables; do
         has_dg=0
         has_out=0
-        need_t853=0
-        need_t53=0
-        need_u53=0
+        need_any=0
+        need_bd=()
         if _afw_probe_family_state "${ipt}" "filter" has_ch "" "" boot_dns; then
-            [[ -n "${has_ch[${k_dg}]:-}" ]] && has_dg=1
-            [[ -n "${has_ch[${k_out}]:-}" ]] && has_out=1
+            [[ -n "${has_ch["${k_dg}"]:-}" ]] && has_dg=1
+            [[ -n "${has_ch["${k_out}"]:-}" ]] && has_out=1
             if ((has_out == 1)); then
-                [[ -z "${boot_dns[${k_t853}]:-}" ]] && need_t853=1
-                [[ -z "${boot_dns[${k_t53}]:-}" ]] && need_t53=1
-                [[ -z "${boot_dns[${k_u53}]:-}" ]] && need_u53=1
+                for tup in "${_AFW_BOOT_DNS_TUPLES[@]}"; do
+                    if [[ -z "${boot_dns["${tup}"]:-}" ]]; then
+                        need_bd["${tup}"]=1
+                        need_any=1
+                    fi
+                done
             fi
         else
-            if _afw_ipt "${ipt}" -t filter -L gcm_dns_guard -n \
-                >/dev/null 2>&1; then
-                has_dg=1
-            fi
+            _afw_ipt "${ipt}" -t filter -L gcm_dns_guard -n \
+                >/dev/null 2>&1 && has_dg=1
             if _afw_ipt "${ipt}" -t filter -L gcm_output -n \
                 >/dev/null 2>&1; then
                 has_out=1
-                _afw_has_boot_dns_rule "${ipt}" tcp 853 || need_t853=1
-                _afw_has_boot_dns_rule "${ipt}" tcp 53 || need_t53=1
-                _afw_has_boot_dns_rule "${ipt}" udp 53 || need_u53=1
+                for tup in "${_AFW_BOOT_DNS_TUPLES[@]}"; do
+                    IFS=':' read -r proto port <<<"${tup}"
+                    if ! _afw_has_boot_dns_rule "${ipt}" \
+                        "${proto}" "${port}"; then
+                        need_bd["${tup}"]=1
+                        need_any=1
+                    fi
+                done
             fi
         fi
-        ((has_dg == 1 || need_t853 == 1 || need_t53 == 1 || need_u53 == 1)) ||
-            continue
+        ((has_dg == 1 || need_any == 1)) || continue
         batch="*filter"$'\n'
         if ((has_dg == 1)); then
-            batch+=":gcm_dns_guard - [0:0]"$'\n'
-            batch+="-A gcm_dns_guard -m owner --uid-owner 0 -p udp -m udp"
-            batch+=" --dport 53 -j ACCEPT"$'\n'
-            batch+="-A gcm_dns_guard -m owner --uid-owner 0 -p tcp -m tcp"
-            batch+=" --dport 53 -j ACCEPT"$'\n'
-            batch+="-A gcm_dns_guard -m owner --uid-owner 0 -p tcp -m tcp"
-            batch+=" --dport 853 -j ACCEPT"$'\n'
-            batch+="-A gcm_dns_guard -p tcp -m tcp --dport 53 -j DROP"$'\n'
-            batch+="-A gcm_dns_guard -p udp -m udp --dport 53 -j DROP"$'\n'
-            batch+="-A gcm_dns_guard -p tcp -m tcp --dport 853 -j DROP"$'\n'
-            batch+="-A gcm_dns_guard -p udp -m udp --dport 853 -j DROP"$'\n'
+            batch+="$(android_fw_emit_boot_dns_guard)"$'\n'
         fi
-        out_rules=""
-        if ((need_t853 == 1)); then
-            out_rules+="-I gcm_output 1 -m owner --uid-owner 0 -p tcp -m tcp"
-            out_rules+=" --dport 853 -j ACCEPT"$'\n'
-        fi
-        if ((need_t53 == 1)); then
-            out_rules+="-I gcm_output 1 -m owner --uid-owner 0 -p tcp -m tcp"
-            out_rules+=" --dport 53 -j ACCEPT"$'\n'
-        fi
-        if ((need_u53 == 1)); then
-            out_rules+="-I gcm_output 1 -m owner --uid-owner 0 -p udp -m udp"
-            out_rules+=" --dport 53 -j ACCEPT"$'\n'
-        fi
-        batch+="${out_rules}COMMIT"$'\n'
+        # Emit -I gcm_output 1 in reverse tuple order (tcp:853, tcp:53, udp:53)
+        # so the resulting head order in gcm_output is udp:53, tcp:53, tcp:853.
+        for ((i = ${#_AFW_BOOT_DNS_TUPLES[@]} - 1; i >= 0; i--)); do
+            tup="${_AFW_BOOT_DNS_TUPLES[i]}"
+            [[ -n "${need_bd["${tup}"]:-}" ]] || continue
+            IFS=':' read -r proto port <<<"${tup}"
+            batch+="$(android_fw_emit_boot_dns_output_rule \
+                "${proto}" "${port}")"$'\n'
+        done
+        batch+="COMMIT"$'\n'
         _afw_ipt_restore "${ipt}-restore" <<<"${batch}" || return 1
     done
 }
@@ -1025,24 +630,22 @@ android_fw_sync_api_ips_p2p() {
 
 _afw_teardown_chains_fallback() {
     local ipt="${1:?missing ipt}"
-    local ch=""
-    for ch in "${_AFW_FILTER_CHAINS[@]}"; do
-        _afw_ipt "${ipt}" -t filter -F "${ch}" >/dev/null 2>&1 || true
+    local ch="" op=""
+    for op in -F -X; do
+        for ch in "${_AFW_FILTER_CHAINS[@]}"; do
+            _afw_ipt "${ipt}" -t filter "${op}" "${ch}" >/dev/null 2>&1 || true
+        done
     done
-    for ch in "${_AFW_FILTER_CHAINS[@]}"; do
-        _afw_ipt "${ipt}" -t filter -X "${ch}" >/dev/null 2>&1 || true
-    done
-    for ch in "${_AFW_MANGLE_CHAINS[@]}"; do
-        _afw_ipt "${ipt}" -t mangle -F "${ch}" >/dev/null 2>&1 || true
-    done
-    for ch in "${_AFW_MANGLE_CHAINS[@]}"; do
-        _afw_ipt "${ipt}" -t mangle -X "${ch}" >/dev/null 2>&1 || true
+    for op in -F -X; do
+        for ch in "${_AFW_MANGLE_CHAINS[@]}"; do
+            _afw_ipt "${ipt}" -t mangle "${op}" "${ch}" >/dev/null 2>&1 || true
+        done
     done
 }
 
 android_fw_teardown() {
     ((GCM_DRY_RUN == 1)) && return 0
-    local ipt="" rest_bin="" spec="" tbl="" hook="" ch="" d_tries=0
+    local ipt="" rest_bin="" spec="" tbl="" hook="" ch=""
     for ipt in iptables ip6tables; do
         rest_bin="${ipt}-restore"
         local -A has_ch=() jump_cnt=()
@@ -1051,50 +654,37 @@ android_fw_teardown() {
             for spec in "${_AFW_HOOK_SPECS[@]}"; do
                 IFS=':' read -r tbl hook ch <<<"${spec}"
                 local jk="${tbl}:${hook}:${ch}"
-                ((${jump_cnt[${jk}]:-0} > 0)) || continue
-                d_tries=0
-                while ((d_tries < 64)) &&
-                    _afw_ipt "${ipt}" -t "${tbl}" -D "${hook}" -j "${ch}" \
-                        >/dev/null 2>&1; do
-                    d_tries=$((d_tries + 1))
-                done
+                ((${jump_cnt["${jk}"]:-0} > 0)) || continue
+                _afw_delete_hook_jumps "${ipt}" "${tbl}" "${hook}" "${ch}"
             done
             local batch="" m_lines="" f_lines="" m_del="" f_del="" ck=""
             for ch in "${_AFW_MANGLE_CHAINS[@]}"; do
                 ck="mangle:${ch}"
-                if [[ -n "${has_ch[${ck}]:-}" ]]; then
+                if [[ -n "${has_ch["${ck}"]:-}" ]]; then
                     m_lines+=":${ch} - [0:0]"$'\n'
                     m_del+="-X ${ch}"$'\n'
                 fi
             done
             for ch in "${_AFW_FILTER_CHAINS[@]}"; do
                 ck="filter:${ch}"
-                if [[ -n "${has_ch[${ck}]:-}" ]]; then
+                if [[ -n "${has_ch["${ck}"]:-}" ]]; then
                     f_lines+=":${ch} - [0:0]"$'\n'
                     f_del+="-X ${ch}"$'\n'
                 fi
             done
-            if [[ -n "${m_lines}" ]]; then
+            [[ -n "${m_lines}" ]] &&
                 batch+="*mangle"$'\n'"${m_lines}${m_del}COMMIT"$'\n'
-            fi
-            if [[ -n "${f_lines}" ]]; then
+            [[ -n "${f_lines}" ]] &&
                 batch+="*filter"$'\n'"${f_lines}${f_del}COMMIT"$'\n'
-            fi
-            if [[ -n "${batch}" ]]; then
-                if ! _afw_ipt_restore "${rest_bin}" <<<"${batch}" \
+            if [[ -n "${batch}" ]] &&
+                ! _afw_ipt_restore "${rest_bin}" <<<"${batch}" \
                     >/dev/null 2>&1; then
-                    _afw_teardown_chains_fallback "${ipt}"
-                fi
+                _afw_teardown_chains_fallback "${ipt}"
             fi
         else
             for spec in "${_AFW_HOOK_SPECS[@]}"; do
                 IFS=':' read -r tbl hook ch <<<"${spec}"
-                d_tries=0
-                while ((d_tries < 64)) &&
-                    _afw_ipt "${ipt}" -t "${tbl}" -D "${hook}" -j "${ch}" \
-                        >/dev/null 2>&1; do
-                    d_tries=$((d_tries + 1))
-                done
+                _afw_delete_hook_jumps "${ipt}" "${tbl}" "${hook}" "${ch}"
             done
             _afw_teardown_chains_fallback "${ipt}"
         fi
