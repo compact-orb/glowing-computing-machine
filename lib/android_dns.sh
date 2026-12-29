@@ -281,15 +281,15 @@ _adns_prepare_context() {
         fi
     fi
 
-    _apc_ctx[vpn_mode]="${_apc_vmode}"
-    _apc_ctx[target_if]="${_apc_tif}"
-    _apc_ctx[eff_v6]="${_apc_ev6}"
-    _apc_ctx[cur_nid]="${_apc_nid}"
-    _apc_ctx[is_live]="${_apc_live}"
-    _apc_ctx[mode]="${_apc_mode}"
-    _apc_ctx[domain]="${_apc_dom}"
-    _apc_ctx[upstreams]="${_apc_ups}"
-    _apc_ctx[phys_dns_str]="${_apc_pstr}"
+    _apc_ctx["vpn_mode"]="${_apc_vmode}"
+    _apc_ctx["target_if"]="${_apc_tif}"
+    _apc_ctx["eff_v6"]="${_apc_ev6}"
+    _apc_ctx["cur_nid"]="${_apc_nid}"
+    _apc_ctx["is_live"]="${_apc_live}"
+    _apc_ctx["mode"]="${_apc_mode}"
+    _apc_ctx["domain"]="${_apc_dom}"
+    _apc_ctx["upstreams"]="${_apc_ups}"
+    _apc_ctx["phys_dns_str"]="${_apc_pstr}"
 }
 
 _adns_render_and_sync_conf() {
@@ -328,9 +328,9 @@ _adns_render_and_sync_conf() {
         gcm_fp_clear dns_apply
     fi
 
-    _ars_ctx[conf_body]="${_ars_body}"
-    _ars_ctx[changed]="${_ars_chg}"
-    _ars_ctx[need_restart]="${_ars_rst}"
+    _ars_ctx["conf_body"]="${_ars_body}"
+    _ars_ctx["changed"]="${_ars_chg}"
+    _ars_ctx["need_restart"]="${_ars_rst}"
 }
 
 _adns_apply_netd_vpn() {
