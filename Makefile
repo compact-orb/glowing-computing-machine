@@ -13,6 +13,7 @@ SYSTEMD_RUNTIME_DIR ?= /run/systemd/system
 SYSTEMD_UNITDIR ?= $(PREFIX)/lib/systemd/system
 SYSUSERSDIR ?= /usr/lib/sysusers.d
 
+AWK_LIBS := $(sort $(wildcard lib/*.awk))
 SHELL_LIBS := $(sort $(wildcard lib/*.sh))
 SHELL_TEST_EXCLUDES := \
 	./tests/test_client_e2e_netns.sh \
@@ -115,7 +116,7 @@ install: control-server
 		tmp=""; trap - EXIT
 	install -m 0755 control-server/gcm-control \
 		"$(DESTDIR)$(BINDIR)/gcm-control"
-	set -e; for f in $(SHELL_LIBS); do \
+	set -e; for f in $(SHELL_LIBS) $(AWK_LIBS); do \
 		install -m 0644 "$$f" "$(DESTDIR)$(LIBDIR)/$${f##*/}"; \
 	done
 	set -e; tmp=""; trap '[ -z "$$tmp" ] || rm -f "$$tmp"' EXIT; \
