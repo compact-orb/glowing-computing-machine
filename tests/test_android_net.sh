@@ -209,6 +209,7 @@ EOF
     declare -A chk_rt=() chk_rev=() chk_ex=()
     android_net_load_rt_tables chk_rt chk_rev
     android_net_build_excluded_set chk_rt chk_rev chk_ex
+    # shellcheck disable=SC2034
     declare -a chk_def=() chk_all=()
     chk_hnd=0
     for bad_netd in \
