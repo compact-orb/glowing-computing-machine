@@ -140,6 +140,11 @@ reconcile_init_p2p_only() {
                 # shellcheck source=../lib/android_net.sh
                 source "${GCM_LIB_DIR}/android_net.sh"
             fi
+            if [[ -z "${_GCM_ANDROID_DNS_LOADED:-}" ]]; then
+                # shellcheck source=../lib/android_dns.sh
+                source "${GCM_LIB_DIR}/android_dns.sh"
+            fi
+            android_dns_restore_phys || true
             android_net_destroy_vpn
         fi
         fw_teardown
@@ -152,6 +157,11 @@ reconcile_init_p2p_only() {
                 # shellcheck source=../lib/android_net.sh
                 source "${GCM_LIB_DIR}/android_net.sh"
             fi
+            if [[ -z "${_GCM_ANDROID_DNS_LOADED:-}" ]]; then
+                # shellcheck source=../lib/android_dns.sh
+                source "${GCM_LIB_DIR}/android_dns.sh"
+            fi
+            android_dns_restore_phys || true
             android_net_destroy_vpn
             reconcile_teardown_ws_inet 0
         else

@@ -31,6 +31,10 @@ if [[ -z "${_GCM_UNBOUND_DNS_LOADED:-}" ]]; then
     # shellcheck source=../lib/unbound_dns.sh
     source "${GCM_LIB_DIR}/unbound_dns.sh"
 fi
+if [[ -z "${_GCM_ANDROID_NET_LOADED:-}" ]]; then
+    # shellcheck source=../lib/android_net.sh
+    source "${GCM_LIB_DIR}/android_net.sh"
+fi
 
 readonly -a _AFW_RFC1918_V4=(
     "10.0.0.0/8"
@@ -53,6 +57,8 @@ readonly -a _AFW_FILTER_CHAINS=(
     gcm_output
     gcm_forward
     gcm_dns_guard
+    gcm_ims_in
+    gcm_ims_out
     gcm_api_ips
     gcm_api_ips_p2p
     gcm_excludes_in
@@ -423,6 +429,34 @@ _afw_emit_dns_guard_v6() {
         '-A gcm_dns_guard -p udp -m udp --dport 853 -j DROP'
 }
 
+_afw_emit_ims_chains() {
+    local _aic_fam="${1:?missing family (v4|v6)}"
+    local -n _aic_nets="${2:?missing ims array}"
+    printf ':gcm_ims_in - [0:0]\n'
+    printf ':gcm_ims_out - [0:0]\n'
+    local -A _aic_seen=()
+    local _aic_ent="" _aic_if="" _aic_t4="" _aic_t6="" _aic_tbl=""
+    for _aic_ent in "${_aic_nets[@]}"; do
+        IFS='|' read -r _ _aic_if _aic_t4 _aic_t6 <<<"${_aic_ent}"
+        if [[ "${_aic_fam}" == "v4" ]]; then
+            _aic_tbl="${_aic_t4}"
+        else
+            _aic_tbl="${_aic_t6}"
+        fi
+        [[ -n "${_aic_tbl}" && -n "${_aic_if}" ]] || continue
+        [[ -z "${_aic_seen[${_aic_if}]:-}" ]] || continue
+        _aic_seen["${_aic_if}"]=1
+        printf -- '-A gcm_ims_in -i %s -j ACCEPT\n' "${_aic_if}"
+        printf -- '-A gcm_ims_out -o %s -m mark --mark 0xc0000/0xc0000 ' \
+            "${_aic_if}"
+        printf -- '-j ACCEPT\n'
+        printf -- '-A gcm_ims_out -o %s -m owner --uid-owner 0 -j ACCEPT\n' \
+            "${_aic_if}"
+        printf -- '-A gcm_ims_out -o %s -m conntrack ' "${_aic_if}"
+        printf -- '--ctstate ESTABLISHED,RELATED -j ACCEPT\n'
+    done
+}
+
 _afw_emit_excludes_chains() {
     local -n _aec_cidrs="${1:?missing cidr array}"
     printf ':gcm_excludes_in - [0:0]\n'
@@ -474,7 +508,9 @@ _afw_emit_lan_bypass() {
 _afw_emit_input_v4() {
     local need_p2p_api="${1:-0}"
     printf ':gcm_input - [0:0]\n'
-    printf '%s\n' '-A gcm_input -i lo -j ACCEPT'
+    printf '%s\n' \
+        '-A gcm_input -i lo -j ACCEPT' \
+        '-A gcm_input -j gcm_ims_in'
     printf -- '-A gcm_input -p icmp -m icmp --icmp-type %s -j ACCEPT\n' \
         'fragmentation-needed'
     printf -- '-A gcm_input -i %s -s %s -j ACCEPT\n' \
@@ -512,6 +548,7 @@ _afw_emit_output_v4() {
     local need_p2p_api="${2:-0}"
     printf ':gcm_output - [0:0]\n'
     printf '%s\n' \
+        '-A gcm_output -j gcm_ims_out' \
         '-A gcm_output -j gcm_dns_guard' \
         '-A gcm_output -o lo -j ACCEPT'
     printf -- '-A gcm_output -o %s -d %s -j ACCEPT\n' \
@@ -551,8 +588,8 @@ _afw_emit_output_v4() {
 
 _afw_emit_filter_v4() {
     local dns_mode="$1" has_v6="$2" has_d6="$3" api_port="$4"
-    local d4_count="$5" api_count="$6"
-    shift 6
+    local ims_var="$5" d4_count="$6" api_count="$7"
+    shift 7
     local -a dns4=("${@:1:d4_count}")
     shift "${d4_count}"
     local -a api_ips=("${@:1:api_count}")
@@ -564,6 +601,7 @@ _afw_emit_filter_v4() {
 
     printf '*filter\n'
     _afw_emit_dns_guard_v4 "${dns_mode}" "${has_v6}" "${has_d6}" "${dns4[@]}"
+    _afw_emit_ims_chains v4 "${ims_var}"
 
     printf ':gcm_api_ips - [0:0]\n'
     local aip=""
@@ -588,7 +626,9 @@ _afw_emit_filter_v4() {
 _afw_emit_input_v6() {
     local has_v6="${1:-0}"
     printf ':gcm_input - [0:0]\n'
-    printf '%s\n' '-A gcm_input -i lo -j ACCEPT'
+    printf '%s\n' \
+        '-A gcm_input -i lo -j ACCEPT' \
+        '-A gcm_input -j gcm_ims_in'
     printf -- '-A gcm_input -p ipv6-icmp -m icmp6 %s\n' \
         '--icmpv6-type packet-too-big -j ACCEPT'
     local net6=""
@@ -625,6 +665,7 @@ _afw_emit_output_v6() {
     local has_v6="${1:-0}"
     printf ':gcm_output - [0:0]\n'
     printf '%s\n' \
+        '-A gcm_output -j gcm_ims_out' \
         '-A gcm_output -j gcm_dns_guard' \
         '-A gcm_output -o lo -j ACCEPT'
     local net6=""
@@ -657,12 +698,13 @@ _afw_emit_output_v6() {
 }
 
 _afw_emit_filter_v6() {
-    local dns_mode="$1" has_v6="$2"
-    shift 2
+    local dns_mode="$1" has_v6="$2" ims_var="$3"
+    shift 3
     local -a dns6=("$@")
 
     printf '*filter\n'
     _afw_emit_dns_guard_v6 "${dns_mode}" "${has_v6}" "${dns6[@]}"
+    _afw_emit_ims_chains v6 "${ims_var}"
     _afw_emit_excludes_chains GCM_EXCLUDES_V6
     _afw_emit_input_v6 "${has_v6}"
     _afw_emit_output_v6 "${has_v6}"
@@ -756,24 +798,60 @@ android_fw_apply_ruleset() {
     fi
 
     local -a dns4=() dns6=()
+    # shellcheck disable=SC2034
+    local -a ims_nets=()
     local dns_mode=""
     _afw_effective_dns_policy dns_mode dns4 dns6
+    android_net_ims_networks ims_nets
 
     local has_v6=0
     [[ -n "${ws_inet_v6}" ]] && has_v6=1
 
-    gcm_fp_clear dns_guard wg_raw_pre
+    gcm_fp_clear dns_guard wg_raw_pre ims_fw
     _afw_apply_mangle_with_fallback "${ws_inet_v4}" "${ws_inet_v6}" \
         "${wg_p2p_v4}" || return 1
 
     _afw_emit_filter_v4 "${dns_mode}" "${has_v6}" "${#dns6[@]}" "${api_port}" \
-        "${#dns4[@]}" "${#api_ips[@]}" "${dns4[@]}" "${api_ips[@]}" |
+        ims_nets "${#dns4[@]}" "${#api_ips[@]}" "${dns4[@]}" "${api_ips[@]}" |
         _afw_ipt_restore iptables-restore || return 1
 
-    _afw_emit_filter_v6 "${dns_mode}" "${has_v6}" "${dns6[@]}" |
+    _afw_emit_filter_v6 "${dns_mode}" "${has_v6}" ims_nets "${dns6[@]}" |
         _afw_ipt_restore ip6tables-restore || return 1
 
     android_fw_ensure_hooks || return 1
+}
+
+android_fw_sync_ims() {
+    local skip_hooks="${1:-0}"
+    ((GCM_DRY_RUN == 1)) && return 0
+    _afw_ipt iptables -t filter -L gcm_ims_out -n >/dev/null 2>&1 || return 0
+
+    local -a ims_nets=()
+    android_net_ims_networks ims_nets
+
+    local fp=""
+    fp="$(gcm_fp_hash "${ims_nets[*]}")"
+    if gcm_fp_matches "ims_fw" "${fp}"; then
+        ((skip_hooks == 1)) || android_fw_ensure_hooks || return 1
+        log_debug "ims_fw fingerprint unchanged; skipping iptables flush."
+        return 0
+    fi
+
+    gcm_fp_clear ims_fw
+    {
+        printf '*filter\n'
+        _afw_emit_ims_chains v4 ims_nets
+        printf 'COMMIT\n'
+    } | _afw_ipt_restore iptables-restore || return 1
+
+    {
+        printf '*filter\n'
+        _afw_emit_ims_chains v6 ims_nets
+        printf 'COMMIT\n'
+    } | _afw_ipt_restore ip6tables-restore || return 1
+
+    ((skip_hooks == 1)) || android_fw_ensure_hooks || return 1
+    gcm_fp_write "ims_fw" "${fp}"
 }
 
 android_fw_sync_dns_guard() {
@@ -1020,5 +1098,5 @@ android_fw_teardown() {
             _afw_teardown_chains_fallback "${ipt}"
         fi
     done
-    gcm_fp_clear dns_guard wg_raw_pre
+    gcm_fp_clear dns_guard wg_raw_pre ims_fw
 }

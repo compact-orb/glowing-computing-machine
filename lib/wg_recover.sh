@@ -257,7 +257,12 @@ recover_begin() {
                 # shellcheck source=../lib/android_net.sh
                 source "${GCM_LIB_DIR}/android_net.sh"
             fi
-            android_net_destroy_vpn
+            if [[ -z "${_GCM_ANDROID_DNS_LOADED:-}" ]]; then
+                # shellcheck source=../lib/android_dns.sh
+                source "${GCM_LIB_DIR}/android_dns.sh"
+            fi
+            android_rules_suspend_catchall
+            android_dns_restore_phys || true
             if ! is_valid_ipv4 "${_rb_host}"; then
                 fw_temp_allow_boot_dns
             fi

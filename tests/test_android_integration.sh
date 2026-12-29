@@ -549,13 +549,32 @@ EOF
         source "${REPO_ROOT}/lib/status_doctor.sh"
 
         cat >"${mock_state}/ip_rules_4" <<'EOF'
+600: from all not fwmark 0x05020000/0x0f020000 lookup 51801
 13000: from all fwmark 0xc03e7/0xcffff uidrange 0-99999999 lookup ws-inet
 EOF
         android_net_vpn_is_live 999 "ws-inet" ||
             die "vpn_is_live failed with uidrange 0-99999999"
         fw_uid_j="$(_status_collect_fw_json)"
         _assert_eq "true" "$(jq -r '.has_pref600' <<<"${fw_uid_j}")" \
-            "_status_collect_fw_json matches uidrange 0-99999999 VPN rule"
+            "_status_collect_fw_json matches pref 600 + uidrange VPN rule"
+
+        cat >"${mock_state}/ip_rules_4" <<'EOF'
+13000: from all fwmark 0xc03e7/0xcffff uidrange 0-99999999 lookup ws-inet
+EOF
+        fw_uid_j="$(_status_collect_fw_json)"
+        _assert_eq "false" "$(jq -r '.has_pref600' <<<"${fw_uid_j}")" \
+            "_status_collect_fw_json flags missing pref 600 on Android"
+
+        cat >"${mock_state}/ip_rules_4" <<'EOF'
+600: from all not fwmark 0x05020000/0x0f020000 lookup 51801
+EOF
+        fw_uid_j="$(_status_collect_fw_json)"
+        _assert_eq "false" "$(jq -r '.has_pref600' <<<"${fw_uid_j}")" \
+            "_status_collect_fw_json flags missing ndc VPN rule on Android"
+
+        cat >"${mock_state}/ip_rules_4" <<'EOF'
+13000: from all fwmark 0xc03e7/0xcffff uidrange 0-99999999 lookup ws-inet
+EOF
 
         rm -f "${run_dir}/android_netid"
         _reset_log
@@ -931,6 +950,86 @@ EOF
             "build_tools.sh reports unknown option on stderr"
         _assert_contains "$(<"${bt_err}")" "Usage: android/build_tools.sh" \
             "build_tools.sh prints usage to stderr on unknown option"
+
+        # 5) recover_begin with empty API cache suspends pref 50/600 and
+        # restores physical DNS before fw_resolve_api_ips.
+        # shellcheck source=../lib/wg_recover.sh
+        source "${REPO_ROOT}/lib/wg_recover.sh"
+        rm -f "${state_dir}/tunnels.json"
+        printf '999\n' >"${run_dir}/android_netid"
+        printf '249\t172.64.36.1,172.64.36.2\tbbrouter\n' \
+            >"${run_dir}/android_phys_dns"
+        cat >"${mock_state}/ip_rules_4" <<'EOF'
+50: from all to 10.255.255.0/24 lookup 51801
+600: from all not fwmark 0x05020000/0x0f020000 lookup 51801
+13000: from all fwmark 0xc03e7/0xcffff lookup ws-inet
+EOF
+        cat >"${mock_state}/dumpsys_dns" <<'EOF'
+NetId: 249
+  DNS servers: # IP
+    127.0.53.1 (1, 1)
+  search domains: gcm.internal
+EOF
+        _reset_log
+        rm -f "${mock_state}/ip_del_batch_v4"
+        fw_apply_ruleset() { :; }
+        fw_temp_allow_boot_dns() {
+            printf 'fw_temp_allow_boot_dns\n' >>"${MOCK_CALL_LOG}"
+        }
+        # shellcheck disable=SC2034
+        declare -a rec_ips=()
+        recover_begin rec_ips "${state_dir}"
+        recover_end
+        _assert_contains "$(<"${mock_state}/ip_del_batch_v4")" \
+            "rule del pref 600" \
+            "recover_begin suspends pref 600 before resolving API IPs"
+        _assert_contains "$(<"${call_log}")" \
+            "ndc network destroy 999" \
+            "recover_begin destroys active VPN netId before resolve"
+        restore_ln="$(
+            grep -n '^gcm-android-helper dns-set 249 172\.64\.36\.1' \
+                "${call_log}" | head -n 1 | cut -d: -f1 || true
+        )"
+        resolve_ln="$(
+            grep -n '^gcm-android-helper resolve ' \
+                "${call_log}" | head -n 1 | cut -d: -f1 || true
+        )"
+        [[ -n "${restore_ln}" && -n "${resolve_ln}" &&
+            "${restore_ln}" -lt "${resolve_ln}" ]] ||
+            die "recover_begin must restore physical DNS before resolve"
+        [[ ! -e "${run_dir}/android_phys_dns" ]] ||
+            die "recover_begin left android_phys_dns behind"
+
+        # 6) reconcile_init_p2p_only in direct_wan mode restores physical DNS
+        # even when has_wg_p2p=0 (no wg_p2p.key).
+        # shellcheck source=../lib/reconcile_init.sh
+        source "${REPO_ROOT}/lib/reconcile_init.sh"
+        (
+            export WS_INET_ENABLED=0
+            export WS_P2P_ENABLED=0
+            export P2P_DIRECT_WAN=1
+            export P2P_ASSIGNED_IP=""
+            rm -f "${cfg_dir}/wg_p2p.key" "${cfg_dir}/p2p.env"
+            printf '999\n' >"${run_dir}/android_netid"
+            printf '249\t172.64.36.1,172.64.36.2\tbbrouter\n' \
+                >"${run_dir}/android_phys_dns"
+            reconcile_teardown_ws_links() { :; }
+            fw_teardown() { :; }
+            rules_install_p2p_only() { :; }
+            reconcile_persist_state() { :; }
+            _reset_log
+            reconcile_init_p2p_only "${cfg_dir}" "${state_dir}"
+            dw_exp="gcm-android-helper dns-set 249 "
+            dw_exp+="172.64.36.1,172.64.36.2 bbrouter"
+            _assert_contains "$(<"${call_log}")" "${dw_exp}" \
+                "direct_wan p2p_only restores physical DNS"
+            _assert_contains "$(<"${call_log}")" \
+                "ndc network destroy 999" \
+                "direct_wan p2p_only destroys active VPN netId"
+            [[ ! -e "${run_dir}/android_phys_dns" ]] ||
+                die "direct_wan p2p_only left android_phys_dns behind"
+        )
+        rm -f "${mock_state}/dumpsys_dns"
     )
 )
 

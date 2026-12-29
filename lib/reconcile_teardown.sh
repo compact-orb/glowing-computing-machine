@@ -37,7 +37,7 @@ if [[ -z "${GCM_RECONCILE_LOCK:-}" ]]; then
 fi
 readonly GCM_RECONCILE_LOCK
 readonly -a _GCM_RECONCILE_FP_DOMAINS=(
-    wg_peers dns_guard wg_raw_pre dns_apply apps_nft android_rules
+    wg_peers dns_guard wg_raw_pre ims_fw dns_apply apps_nft android_rules
 )
 
 reconcile_teardown_ws_inet() {

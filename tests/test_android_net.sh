@@ -93,9 +93,27 @@ EOF
     _assert_eq $'1026\n1025' "${phys4_all[*]}" \
         "phys all resolves rmnet_data0 and wlan0"
 
+    _reset_log
     android_rules_install 1 1
+    calls="$(<"${call_log}")"
     b4="$(<"${mock_state}/ip_batch_v4")"
     b6="$(<"${mock_state}/ip_batch_v6")"
+    bh_m="blackhole default metric 10000 table ${TABLE_INET}"
+    p600_r="rule add not fwmark 0x05020000/0x0f020000"
+    p600_r+=" lookup ${TABLE_INET} pref 600"
+    _assert_contains "${calls}" \
+        "ip -4 route replace default dev ws-inet table ${TABLE_INET}" \
+        "TABLE_INET v4 default route"
+    _assert_contains "${calls}" "ip -4 route replace ${bh_m}" \
+        "TABLE_INET v4 blackhole route"
+    _assert_contains "${calls}" \
+        "ip -6 route replace default dev ws-inet table ${TABLE_INET}" \
+        "TABLE_INET v6 default route when has_v6=1"
+    _assert_contains "${calls}" "ip -6 route replace ${bh_m}" \
+        "TABLE_INET v6 blackhole route"
+    _assert_contains "${b4}" \
+        "rule add to 10.255.255.0/24 lookup ${TABLE_INET} pref 50" \
+        "pref 50 Robert DNS route"
     _assert_contains "${b4}" \
         "rule add to 198.19.240.0/24 lookup 51802 pref 100" \
         "pref 100 P2P route"
@@ -117,6 +135,49 @@ EOF
         "CONFIG_NET_NS=y omits pref 490"
     _assert_not_contains "${b4}" "pref 500" \
         "netd 31000 present omits static pref 500"
+    _assert_contains "${b4}" "${p600_r}" "pref 600 v4 catch-all"
+    _assert_contains "${b6}" "${p600_r}" "pref 600 v6 catch-all"
+    _assert_not_contains "${b4}" "not fwmark 0x05020000/0x0f020000 iif lo" \
+        "pref 600 v4 omits iif lo under FIB_RULE_INVERT"
+    _assert_not_contains "${b6}" "not fwmark 0x05020000/0x0f020000 iif lo" \
+        "pref 600 v6 omits iif lo under FIB_RULE_INVERT"
+
+    # v4-only (has_v6=0) + ALLOW_LAN_BYPASS=0: installs v6 unreachable (for
+    # immediate ENETUNREACH -> IPv4 fallback) before deleting v6 default route,
+    # keeps pref 600, and keeps pref 200 for DHCP/NDP.
+    ALLOW_LAN_BYPASS=0
+    _reset_log
+    android_rules_install 0 0
+    calls="$(<"${call_log}")"
+    b4="$(<"${mock_state}/ip_batch_v4")"
+    b6="$(<"${mock_state}/ip_batch_v6")"
+    unr_m="unreachable default metric 10000 table ${TABLE_INET}"
+    _assert_contains "${calls}" "ip -6 route replace ${unr_m}" \
+        "has_v6=0 installs v6 unreachable in TABLE_INET"
+    _assert_not_contains "${calls}" "ip -6 route replace ${bh_m}" \
+        "has_v6=0 replaces v6 blackhole with unreachable"
+    _assert_contains "${calls}" \
+        "ip -6 route del default dev ws-inet table ${TABLE_INET}" \
+        "has_v6=0 deletes v6 default route on ws-inet in TABLE_INET"
+    unr_ln="$(
+        grep -n "^ip -6 route replace ${unr_m}\$" "${call_log}" |
+            head -n 1 | cut -d: -f1
+    )"
+    del_ln="$(
+        grep -n "^ip -6 route del default dev ws-inet table ${TABLE_INET}\$" \
+            "${call_log}" | head -n 1 | cut -d: -f1
+    )"
+    [[ -n "${unr_ln}" && -n "${del_ln}" && "${unr_ln}" -lt "${del_ln}" ]] ||
+        die "has_v6=0 must install v6 unreachable before deleting default"
+    _assert_contains "${b4}" \
+        "rule add suppress_prefixlength 0 lookup 1025 pref 200" \
+        "ALLOW_LAN_BYPASS=0 retains v4 pref 200 for DHCP"
+    _assert_contains "${b6}" \
+        "rule add suppress_prefixlength 0 lookup 1025 pref 200" \
+        "ALLOW_LAN_BYPASS=0 retains v6 pref 200 for NDP"
+    _assert_contains "${b6}" "${p600_r}" \
+        "has_v6=0 keeps v6 pref 600 catch-all"
+    ALLOW_LAN_BYPASS=1
 
     # CONFIG_NET_NS=n and no 31000/29000 -> pref 490/491 + emergency 500/501
     export GCM_ANDROID_HAS_NETNS=0
@@ -353,13 +414,28 @@ EOF
 
     # android_rules_suspend_catchall and android_rules_teardown
     printf '999\n' >"${run_dir}/android_netid"
+    gcm_fp_write "android_rules" "dummy-fp"
     cat >"${mock_state}/ip_rules_4" <<'EOF'
+50: from all to 10.255.255.0/24 lookup 51801
+600: from all not fwmark 0x05020000/0x0f020000 lookup 51801
 13000: from all fwmark 0xc03e7/0xcffff lookup ws-inet
 EOF
+    cat >"${mock_state}/ip_rules_6" <<'EOF'
+600: from all not fwmark 0x05020000/0x0f020000 lookup 51801
+EOF
+    rm -f "${mock_state}/ip_del_batch_v4" "${mock_state}/ip_del_batch_v6"
     _reset_log
     android_rules_suspend_catchall
     _assert_contains "$(<"${call_log}")" "ndc network destroy 999" \
         "android_rules_suspend_catchall destroys active VPN netId"
+    _assert_contains "$(<"${mock_state}/ip_del_batch_v4")" "rule del pref 50" \
+        "android_rules_suspend_catchall deletes v4 pref 50"
+    _assert_contains "$(<"${mock_state}/ip_del_batch_v4")" "rule del pref 600" \
+        "android_rules_suspend_catchall deletes v4 pref 600"
+    _assert_contains "$(<"${mock_state}/ip_del_batch_v6")" "rule del pref 600" \
+        "android_rules_suspend_catchall deletes v6 pref 600"
+    [[ ! -e "${fp_ar}" ]] ||
+        die "android_rules_suspend_catchall left fp_android_rules behind"
 
     printf '888\n' >"${run_dir}/android_netid"
     gcm_fp_write "android_rules" "dummy-fp"
@@ -562,6 +638,220 @@ EOF
     GCM_DRY_RUN=1 android_net_captive_portal_restore
     _assert_not_contains "$(<"${call_log}")" "settings " \
         "dry-run never calls settings"
+)
+
+# === 5. Android 14+ *_local (pref 200) and carrier IMS/EIMS (pref 550) ===
+(
+    export GCM_DRY_RUN=0
+    export GCM_ANDROID_HAS_NETNS=1
+    export WS_P2P_ENABLED=0
+    export P2P_SUBNET="198.19.240.0/24"
+    export ALLOW_LAN_BYPASS=1
+    export GCM_EXCLUDES_V4=("203.0.113.0/24")
+    export GCM_EXCLUDES_V6=()
+
+    cat >"${GCM_ANDROID_RT_TABLES}" <<'EOF'
+1012 dummy0
+1000000012 dummy0_local
+1003 rmnet0
+1000000003 rmnet0_local
+1009 rmnet6
+1000000009 rmnet6_local
+1018 wlan0
+1000000018 wlan0_local
+EOF
+
+    # 5a) Standard Android 14+ 26000: lookup wlan0_local -> pref 200 only
+    cat >"${mock_state}/ip_rules_4" <<'EOF'
+26000: from all fwmark 0x0/0x10000 iif lo lookup dummy0_local
+26000: from all fwmark 0x0/0x10000 iif lo lookup wlan0_local
+31000: from all fwmark 0x0/0xffff iif lo lookup wlan0
+EOF
+    cat >"${mock_state}/ip_rules_6" <<'EOF'
+26000: from all fwmark 0x0/0x10000 iif lo lookup 1000000018
+31000: from all fwmark 0x0/0xffff iif lo lookup 1018
+EOF
+    declare -a p4_def=() p4_all=()
+    android_net_phys_tables -4 default p4_def
+    android_net_phys_tables -4 all p4_all
+    _assert_eq "1018" "${p4_def[*]}" \
+        "26000 wlan0_local never enters phys default"
+    _assert_contains "${p4_all[*]}" "1000000018" \
+        "26000 wlan0_local enters phys all for mDNS pref 200"
+    _assert_not_contains "${p4_all[*]}" "1000000012" \
+        "26000 dummy0_local is excluded from phys all"
+
+    android_rules_install 0 0
+    b4="$(<"${mock_state}/ip_batch_v4")"
+    b6="$(<"${mock_state}/ip_batch_v6")"
+    _assert_contains "${b4}" \
+        "rule add suppress_prefixlength 0 lookup 1000000018 pref 200" \
+        "pref 200 v4 includes wlan0_local (1000000018)"
+    _assert_contains "${b6}" \
+        "rule add suppress_prefixlength 0 lookup 1000000018 pref 200" \
+        "pref 200 v6 includes wlan0_local (1000000018)"
+    _assert_not_contains "${b4}" "lookup 1000000018 pref 300" \
+        "pref 300 excludes never target wlan0_local"
+    _assert_not_contains "${b4}" "1000000012" \
+        "dummy0_local excluded from ip batch"
+    _assert_not_contains "${b4}" "1000000009" \
+        "rmnet6_local (non-default IMS) excluded from pref 200"
+
+    # 5b) Samsung OneUI topology: 25000 per-UID lookup wlan0_local without
+    # 26000, both with rt_tables and without rt_tables (numeric IDs), plus
+    # background rmnet0 preceding wlan0 in 23000 (rmnet0_local must not pair
+    # when absent from 25000, and wlan0_local must precede rmnet0_local if
+    # both appear in 25000).
+    {
+        printf '16000: from all fwmark 0xd00f0/0xdffff iif lo lookup rmnet6\n'
+        printf '17000: from all fwmark 0xc0000/0xc0000 iif lo oif rmnet6 '
+        printf 'lookup rmnet6\n'
+        printf '23000: from all fwmark 0xfd/0x1ffff iif lo lookup rmnet0\n'
+        printf '23000: from all fwmark 0xf9/0x1ffff iif lo lookup wlan0\n'
+        printf '25000: from all fwmark 0x0/0x10000 iif lo '
+        printf 'uidrange 10109-10109 lookup wlan0_local\n'
+        printf '31000: from all fwmark 0x0/0xffff iif lo lookup wlan0\n'
+    } >"${mock_state}/ip_rules_4"
+    {
+        printf '16000: from all fwmark 0xd00f0/0xdffff iif lo lookup 1009\n'
+        printf '17000: from all fwmark 0xc0000/0xc0000 iif lo oif rmnet6 '
+        printf 'lookup 1009\n'
+        printf '17000: from all fwmark 0xc0000/0xc0000 iif lo oif rmnet7 '
+        printf 'lookup 1010\n'
+        printf '25000: from all fwmark 0x0/0x10000 iif lo '
+        printf 'uidrange 10109-10109 lookup 1000000018\n'
+        printf '31000: from all fwmark 0x0/0xffff iif lo lookup 1018\n'
+    } >"${mock_state}/ip_rules_6"
+    declare -a p4_oneui=()
+    android_net_phys_tables -4 all p4_oneui
+    _assert_contains "${p4_oneui[*]}" "1000000018" \
+        "OneUI 25000 pairs default wlan0 with wlan0_local (1000000018)"
+    _assert_not_contains "${p4_oneui[*]}" "1000000003" \
+        "inactive rmnet0_local absent from 25000 never hijacks mDNS"
+    (
+        # When both rmnet0_local and wlan0_local appear in 25000, default
+        # network wlan0_local must precede background rmnet0_local.
+        rules_both="$(<"${mock_state}/ip_rules_4")"$'\n'
+        rules_both+="25000: from all fwmark 0x0/0x10000 iif lo "
+        rules_both+="uidrange 10109-10109 lookup rmnet0_local"
+        declare -a p4_both=()
+        android_net_phys_tables -4 all p4_both "${rules_both}"
+        joined=$'\n'"${p4_both[*]}"$'\n'
+        [[ "${joined}" == *$'\n'"1000000018"$'\n'*"1000000003"$'\n'* ]] ||
+            die "wlan0_local (1000000018) must precede rmnet0_local"
+
+        # Custom non-1e9 numeric *_local table ID in rt_tables + 25000
+        custom_rt="${tmp_dir}/custom_rt_tables"
+        cat >"${custom_rt}" <<'EOF'
+1018 wlan0
+20018 wlan0_local
+EOF
+        export GCM_ANDROID_RT_TABLES="${custom_rt}"
+        rules_cust="25000: from all fwmark 0x0/0x10000 iif lo "
+        rules_cust+="uidrange 10109-10109 lookup 20018"$'\n'
+        rules_cust+="31000: from all fwmark 0x0/0xffff iif lo lookup 1018"
+        declare -a p4_cust=()
+        android_net_phys_tables -4 all p4_cust "${rules_cust}"
+        _assert_contains "${p4_cust[*]}" "20018" \
+            "custom numeric *_local table ID in rt_tables pairs via 25000"
+    )
+    (
+        export GCM_ANDROID_RT_TABLES="${tmp_dir}/no_rt_tables"
+        declare -a p6_all=() p6_def=()
+        android_net_phys_tables -6 all p6_all
+        android_net_phys_tables -6 default p6_def
+        _assert_eq "1018" "${p6_def[*]}" \
+            "numeric 25000 local table never enters phys default"
+        _assert_contains "${p6_all[*]}" "1000000018" \
+            "numeric 25000 pairs 1018 with 1000000018 without rt_tables"
+    )
+
+    # 5c) Verified carrier IMS/EIMS bypass (pref 550) + negative filters
+    {
+        printf 'Active default network: 249\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{240} lp{{InterfaceName: rmnet6}}'
+        printf ' nc{[ Transports: CELLULAR Capabilities:'
+        printf ' IMS&NOT_METERED&TRUSTED&NOT_VPN&VALIDATED&MMTEL ]}}\n'
+        printf '  NetworkAgentInfo{network{241} lp{{InterfaceName: rmnet7}}'
+        printf ' nc{[ Transports: CELLULAR Capabilities:'
+        printf ' EIMS&TRUSTED&NOT_VPN ]}}\n'
+        printf '  NetworkAgentInfo{network{242} lp{{InterfaceName: rmnet2}}'
+        printf ' nc{[ Transports: CELLULAR Capabilities:'
+        printf ' IMS&INTERNET&TRUSTED&NOT_VPN ]}}\n'
+        printf '  NetworkAgentInfo{network{243} lp{{InterfaceName: rmnet3}}'
+        printf ' nc{[ Transports: CELLULAR Capabilities:'
+        printf ' IMS&NOT_RESTRICTED&TRUSTED&NOT_VPN ]}}\n'
+        printf '  NetworkAgentInfo{network{244} lp{{InterfaceName: wlan1}}'
+        printf ' nc{[ Transports: WIFI Capabilities:'
+        printf ' IMS&TRUSTED&NOT_VPN ]}}\n'
+        printf '  NetworkAgentInfo{network{245} lp{{InterfaceName: tun9}}'
+        printf ' nc{[ Transports: CELLULAR Capabilities: IMS&TRUSTED ]}}\n'
+        printf '  NetworkAgentInfo{network{246} lp{{InterfaceName: rmnet8}}'
+        printf ' nc{[ Transports: CELLULAR Capabilities:'
+        printf ' IMS&TRUSTED&NOT_VPN ]}}\n'
+        printf '  NetworkAgentInfo{network{249} lp{{InterfaceName: wlan0}}'
+        printf ' nc{[ Transports: WIFI Capabilities:'
+        printf ' INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN ]}}\n'
+    } >"${mock_state}/dumpsys_conn"
+    # Give rmnet8 a non-PERMISSION_SYSTEM 16000 rule (must be rejected)
+    printf '16000: from all fwmark 0x100f6/0x1ffff iif lo lookup 1020\n' \
+        >>"${mock_state}/ip_rules_4"
+
+    gcm_fp_clear android_rules
+    android_rules_install 0 0
+    b4="$(<"${mock_state}/ip_batch_v4")"
+    b6="$(<"${mock_state}/ip_batch_v6")"
+    _assert_contains "${b4}" \
+        "rule add fwmark 0xd00f0/0xdffff iif lo lookup 1009 pref 550" \
+        "v4 pref 550 bypasses verified IMS netId 240 (0xd00f0)"
+    ims_oif="rule add fwmark 0xc0000/0xc0000 iif lo oif rmnet6"
+    ims_oif+=" lookup 1009 pref 550"
+    _assert_contains "${b4}" "${ims_oif}" \
+        "v4 pref 550 bypasses verified IMS oif rmnet6"
+    _assert_contains "${b4}" \
+        "rule add iif lo oif rmnet6 uidrange 0-0 lookup 1009 pref 550" \
+        "v4 pref 550 bypasses root oif rmnet6"
+    _assert_contains "${b6}" \
+        "rule add fwmark 0xd00f0/0xdffff iif lo lookup 1009 pref 550" \
+        "v6 pref 550 bypasses verified IMS netId 240"
+    _assert_contains "${b6}" \
+        "rule add fwmark 0xd00f1/0xdffff iif lo lookup 1010 pref 550" \
+        "v6 pref 550 bypasses verified EIMS netId 241 via 17000"
+    _assert_not_contains "${b4}" "0xd00f1" \
+        "v4 pref 550 omits EIMS netId 241 lacking v4 netd rule"
+    for bad_ims in rmnet2 rmnet3 wlan1 tun9 rmnet8 0xd00f2 0xd00f3 0xd00f6; do
+        _assert_not_contains "${b4}" "${bad_ims}" \
+            "v4 pref 550 rejects unverified/non-restricted ${bad_ims}"
+        _assert_not_contains "${b6}" "${bad_ims}" \
+            "v6 pref 550 rejects unverified/non-restricted ${bad_ims}"
+    done
+
+    # Snapshot caches dumpsys connectivity across sync + ims + phys_internet
+    _reset_log
+    android_net_snapshot_begin
+    android_rules_sync 0 0
+    declare -a snap_ims=()
+    android_net_ims_networks snap_ims
+    _snap_inet="$(android_net_phys_internet_netids)"
+    android_net_snapshot_end
+    _assert_eq "249" "${_snap_inet}" \
+        "android_net_phys_internet_netids returns only INTERNET netId 249"
+    _assert_eq "2" "${#snap_ims[@]}" \
+        "android_net_ims_networks returns both verified IMS/EIMS entries"
+    _assert_eq "1" "$(grep -c '^dumpsys connectivity$' "${call_log}")" \
+        "snapshot reuses single dumpsys connectivity call"
+
+    # IMS disappearing invalidates android_rules fingerprint and removes 550
+    printf 'Active default network: 249\n' >"${mock_state}/dumpsys_conn"
+    _reset_log
+    android_rules_sync 0 0
+    _assert_contains "$(<"${call_log}")" "ip -4 -batch -" \
+        "IMS disappearance updates android_rules fingerprint"
+    _assert_not_contains "$(<"${mock_state}/ip_batch_v4")" "pref 550" \
+        "IMS disappearance removes v4 pref 550"
+    _assert_not_contains "$(<"${mock_state}/ip_batch_v6")" "pref 550" \
+        "IMS disappearance removes v6 pref 550"
+    rm -f "${mock_state}/dumpsys_conn"
 )
 
 printf 'All test_android_net.sh tests passed.\n'

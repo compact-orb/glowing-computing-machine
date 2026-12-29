@@ -74,9 +74,16 @@ _reconcile_delta_p2p_and_apps() {
                 # shellcheck source=../lib/android_net.sh
                 source "${GCM_LIB_DIR}/android_net.sh"
             fi
+            if [[ -z "${_GCM_ANDROID_FW_LOADED:-}" ]]; then
+                # shellcheck source=../lib/android_fw.sh
+                source "${GCM_LIB_DIR}/android_fw.sh"
+            fi
             local snap_rc=0
             android_net_snapshot_begin
             android_rules_sync "${has_wg_p2p}" "${has_v6}" || snap_rc=$?
+            if ((snap_rc == 0)); then
+                android_fw_sync_ims 1 || snap_rc=$?
+            fi
             if ((snap_rc == 0)) && [[ -n "${ws_inet_v4}" ]]; then
                 fw_sync_wg_raw_pre "${ws_inet_v4}" "${ws_inet_v6}" \
                     "${wg_p2p_v4}" 1 || snap_rc=$?

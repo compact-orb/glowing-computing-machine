@@ -168,13 +168,15 @@ _status_collect_fw_json() {
         fi
         local IFS='|'
         _rule_re="^(${GCM_ANDROID_RULE_PREFS[*]}):"
-        local _vpn_re=""
+        local _vpn_re="" _has_p600=0 _has_vpn=0
         _vpn_re="$(android_net_vpn_rule_regex)"
         while IFS= read -r _r_line; do
             [[ "${_r_line}" =~ ${_rule_re} ]] &&
                 rule_count=$((rule_count + 1))
-            [[ "${_r_line}" =~ ${_vpn_re} ]] && has_pref600=1
+            [[ "${_r_line}" == 600:* ]] && _has_p600=1
+            [[ "${_r_line}" =~ ${_vpn_re} ]] && _has_vpn=1
         done < <(run_ip rule list 2>/dev/null || true)
+        ((_has_p600 == 1 && _has_vpn == 1)) && has_pref600=1
     else
         if command -v nft >/dev/null 2>&1 &&
             run_nft list table "${GCM_NFT_TABLE}" >/dev/null 2>&1; then
@@ -534,7 +536,8 @@ _doctor_check_full_tunnel() {
     if gcm_is_android; then
         fw_tbl_msg="iptables gcm_output chain is absent;"
         fw_api_msg="iptables gcm_api_ips/gcm_api_ips_p2p chain is non-empty"
-        fw_p600_msg="Android ndc VPN rule is absent;"
+        fw_p600_msg="Catch-all policy rule pref 600 or Android ndc VPN rule"
+        fw_p600_msg+=" is absent;"
         min_rules=2
     else
         fw_tbl_msg="nftables table 'inet gcm' is absent;"

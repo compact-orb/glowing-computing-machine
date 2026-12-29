@@ -34,6 +34,10 @@ _GCM_ANDROID_LAST_NDC_OUT=""
 _ANET_SNAP_ACTIVE=0
 _ANET_SNAP_HAS_R4=0
 _ANET_SNAP_R4=""
+_ANET_SNAP_HAS_R6=0
+_ANET_SNAP_R6=""
+_ANET_SNAP_HAS_CONN=0
+_ANET_SNAP_CONN=""
 _ANET_SNAP_HAS_RT=0
 declare -gA _ANET_SNAP_RT=()
 declare -gA _ANET_SNAP_REV=()
@@ -41,14 +45,19 @@ declare -gA _ANET_SNAP_REV=()
 _anet_snapshot_clear() {
     _ANET_SNAP_HAS_R4=0
     _ANET_SNAP_R4=""
+    _ANET_SNAP_HAS_R6=0
+    _ANET_SNAP_R6=""
+    _ANET_SNAP_HAS_CONN=0
+    _ANET_SNAP_CONN=""
     _ANET_SNAP_HAS_RT=0
     _ANET_SNAP_RT=()
     _ANET_SNAP_REV=()
 }
 
-# Cycle-scoped ip -4 rule show snapshot: caches rule/table lookups for a
-# single reconcile/status cycle; mutating paths clear it via
-# _anet_snapshot_clear, and callers end it with android_net_snapshot_end.
+# Cycle-scoped ip -4/-6 rule show, rt_tables, and dumpsys connectivity
+# snapshot: caches lookups for a single reconcile/status cycle; mutating
+# paths clear it via _anet_snapshot_clear, and callers end it with
+# android_net_snapshot_end.
 android_net_snapshot_begin() {
     _ANET_SNAP_ACTIVE=1
     _anet_snapshot_clear
@@ -72,6 +81,185 @@ _anet_get_rules4() {
     local _agr_val=""
     _agr_val="$(run_ip -4 rule show 2>/dev/null || true)"
     printf -v "${_agr_out}" '%s' "${_agr_val}"
+}
+
+_anet_get_rules6() {
+    local _agr6_out="${1:?missing outvar}"
+    if ((_ANET_SNAP_ACTIVE == 1)); then
+        if ((_ANET_SNAP_HAS_R6 == 0)); then
+            _ANET_SNAP_R6="$(run_ip -6 rule show 2>/dev/null || true)"
+            _ANET_SNAP_HAS_R6=1
+        fi
+        printf -v "${_agr6_out}" '%s' "${_ANET_SNAP_R6}"
+        return 0
+    fi
+    local _agr6_val=""
+    _agr6_val="$(run_ip -6 rule show 2>/dev/null || true)"
+    printf -v "${_agr6_out}" '%s' "${_agr6_val}"
+}
+
+_anet_parse_connectivity() {
+    awk '
+        BEGIN {
+            def_nid = ""
+            saw_agent = 0
+            inet_cnt = 0
+            ims_cnt = 0
+            stop_re = "^(Status for known UIDs:|Network Requests:"
+            stop_re = stop_re "|mLegacyTypeTracker:|Events"
+            stop_re = stop_re "|Event log:|Log:)"
+        }
+        {
+            sub(/\r$/, "")
+            if ($0 ~ stop_re) {
+                exit
+            }
+            if (/^[ \t]*Active default network:[ \t]*[0-9]+/) {
+                line = $0
+                sub(/^.*Active default network:[ \t]*/, "", line)
+                sub(/[^0-9].*$/, "", line)
+                def_nid = line
+                next
+            }
+            if (/NetworkAgentInfo\{/) {
+                saw_agent = 1
+                nid = ""
+                if (match($0, /[Nn]etwork\{[0-9]+\}/)) {
+                    nid = substr($0, RSTART, RLENGTH)
+                    sub(/^[Nn]etwork\{/, "", nid)
+                    sub(/\}$/, "", nid)
+                } else if (match($0, /netId=[0-9]+/)) {
+                    nid = substr($0, RSTART + 6, RLENGTH - 6)
+                }
+                if (nid == "") {
+                    next
+                }
+                nv = nid + 0
+                if (nv < 100 || nv > 65535) {
+                    next
+                }
+                if (!match($0, /Capabilities:[ \t]*[^ \t\]]+/)) {
+                    next
+                }
+                caps = substr($0, RSTART, RLENGTH)
+                sub(/^Capabilities:[ \t]*/, "", caps)
+                caps = "&" caps "&"
+                if (index(caps, "&NOT_VPN&") == 0) {
+                    next
+                }
+                if (index(caps, "&INTERNET&") > 0 &&
+                    index(caps, "&NOT_RESTRICTED&") > 0) {
+                    if (!(nid in seen_inet)) {
+                        seen_inet[nid] = 1
+                        inet_ord[++inet_cnt] = nid
+                    }
+                    next
+                }
+                if (index(caps, "&INTERNET&") == 0 &&
+                    index(caps, "&NOT_RESTRICTED&") == 0 &&
+                    (index(caps, "&IMS&") > 0 ||
+                        index(caps, "&EIMS&") > 0)) {
+                    if (!match($0, /Transports:[ \t]*[^ \t\]]+/)) {
+                        next
+                    }
+                    tr = substr($0, RSTART, RLENGTH)
+                    sub(/^Transports:[ \t]*/, "", tr)
+                    tr = "|" tr "|"
+                    if (index(tr, "|CELLULAR|") == 0) {
+                        next
+                    }
+                    if (!match($0, /InterfaceName:[ \t]*[^ \t,\}\]]+/)) {
+                        next
+                    }
+                    iface = substr($0, RSTART, RLENGTH)
+                    sub(/^InterfaceName:[ \t]*/, "", iface)
+                    if (iface == "" || iface == "null" ||
+                        iface == "<none>") {
+                        next
+                    }
+                    key = nid "|" iface
+                    if (!(key in seen_ims)) {
+                        seen_ims[key] = 1
+                        ims_ord[++ims_cnt] = nid " " iface
+                    }
+                }
+            }
+        }
+        END {
+            if (def_nid != "") {
+                dv = def_nid + 0
+                if (dv >= 100 && dv <= 65535) {
+                    print "DEF", def_nid
+                }
+            }
+            if (saw_agent) {
+                for (i = 1; i <= inet_cnt; i++) {
+                    print "INET", inet_ord[i]
+                }
+            } else if (def_nid != "") {
+                dv = def_nid + 0
+                if (dv >= 100 && dv <= 65535) {
+                    print "INET", def_nid
+                }
+            }
+            for (i = 1; i <= ims_cnt; i++) {
+                print "IMS", ims_ord[i]
+            }
+        }
+    ' 2>/dev/null || true
+}
+
+_anet_get_connectivity() {
+    local _agc_out="${1:?missing outvar}"
+    if ((_ANET_SNAP_ACTIVE == 1)); then
+        if ((_ANET_SNAP_HAS_CONN == 0)); then
+            if command -v dumpsys >/dev/null 2>&1; then
+                _ANET_SNAP_CONN="$(
+                    dumpsys connectivity 2>/dev/null |
+                        _anet_parse_connectivity || true
+                )"
+            else
+                _ANET_SNAP_CONN=""
+            fi
+            _ANET_SNAP_HAS_CONN=1
+        fi
+        printf -v "${_agc_out}" '%s' "${_ANET_SNAP_CONN}"
+        return 0
+    fi
+    local _agc_val=""
+    if command -v dumpsys >/dev/null 2>&1; then
+        _agc_val="$(
+            dumpsys connectivity 2>/dev/null |
+                _anet_parse_connectivity || true
+        )"
+    fi
+    printf -v "${_agc_out}" '%s' "${_agc_val}"
+}
+
+android_net_phys_internet_netids() {
+    local skip_nid="${1:-}"
+    local conn="" tag="" nid=""
+    _anet_get_connectivity conn
+    [[ -n "${conn}" ]] || return 0
+    while IFS=' ' read -r tag nid _; do
+        [[ "${tag}" == "INET" && "${nid}" =~ ^[0-9]+$ ]] || continue
+        [[ -n "${skip_nid}" && "${nid}" == "${skip_nid}" ]] && continue
+        printf '%s\n' "${nid}"
+    done <<<"${conn}"
+}
+
+android_net_default_phys_netid() {
+    local skip_nid="${1:-}"
+    local conn="" tag="" nid=""
+    _anet_get_connectivity conn
+    [[ -n "${conn}" ]] || return 0
+    while IFS=' ' read -r tag nid _; do
+        [[ "${tag}" == "DEF" && "${nid}" =~ ^[0-9]+$ ]] || continue
+        if [[ -z "${skip_nid}" || "${nid}" != "${skip_nid}" ]]; then
+            printf '%s\n' "${nid}"
+        fi
+        return 0
+    done <<<"${conn}"
 }
 
 _anet_netid_file() {
@@ -515,6 +703,8 @@ _anet_build_excluded_set() {
     # Table 97 is AOSP's built-in local_network routing table ID.
     for _abes_tok in \
         "${GCM_IF_INET}" "${GCM_IF_WSP2P}" "${GCM_IF_P2P}" \
+        "${GCM_IF_INET}_local" "${GCM_IF_WSP2P}_local" \
+        "${GCM_IF_P2P}_local" dummy0_local \
         local main default unspec dummy0 local_network \
         0 97 253 254 255 \
         "${TABLE_INET:-51801}" "${TABLE_P2P:-51802}" "${GCM_TABLE_WSP2P}"; do
@@ -522,8 +712,10 @@ _anet_build_excluded_set() {
     done
     if [[ -n "${_abes_rt_var}" ]]; then
         local -n _abes_rt="${_abes_rt_var}"
-        for _abes_tok in dummy0 local_network \
-            "${GCM_IF_INET}" "${GCM_IF_WSP2P}" "${GCM_IF_P2P}"; do
+        for _abes_tok in dummy0 dummy0_local local_network \
+            "${GCM_IF_INET}" "${GCM_IF_WSP2P}" "${GCM_IF_P2P}" \
+            "${GCM_IF_INET}_local" "${GCM_IF_WSP2P}_local" \
+            "${GCM_IF_P2P}_local"; do
             _abes_tid="${_abes_rt[${_abes_tok}]:-}"
             [[ -n "${_abes_tid}" ]] && _abes_out["${_abes_tid}"]=1
         done
@@ -532,8 +724,10 @@ _anet_build_excluded_set() {
         local -n _abes_rev="${_abes_rev_var}"
         for _abes_tid in "${!_abes_rev[@]}"; do
             case "${_abes_rev[${_abes_tid}]:-}" in
-            dummy0 | local_network | \
-                "${GCM_IF_INET}" | "${GCM_IF_WSP2P}" | "${GCM_IF_P2P}")
+            dummy0 | dummy0_local | local_network | \
+                "${GCM_IF_INET}" | "${GCM_IF_WSP2P}" | "${GCM_IF_P2P}" | \
+                "${GCM_IF_INET}_local" | "${GCM_IF_WSP2P}_local" | \
+                "${GCM_IF_P2P}_local")
                 _abes_out["${_abes_tid}"]=1
                 ;;
             esac
@@ -543,6 +737,7 @@ _anet_build_excluded_set() {
         "${GCM_IF_P2P}"; do
         if _anet_iface_table_id "${_abes_tok}" _abes_tid; then
             _abes_out["${_abes_tid}"]=1
+            _abes_out["$((1000000000 + 10#${_abes_tid} - 1000))"]=1
         fi
     done
 }
@@ -589,6 +784,111 @@ _anet_rule_matches_gcm_marks() {
     return 0
 }
 
+_anet_find_ims_rule_table() {
+    local _afir_rules="${1:-}"
+    local _afir_nid="${2:?missing netid}"
+    local _afir_iface="${3:?missing iface}"
+    local _afir_rt_var="${4:?missing rt var}"
+    local _afir_ex_var="${5:?missing ex var}"
+    local _afir_out="${6:?missing outvar}"
+    printf -v "${_afir_out}" '%s' ""
+    [[ -n "${_afir_rules}" ]] || return 1
+
+    local _afir_want_m=$((0xd0000 | 10#${_afir_nid}))
+    local _afir_mre='[[:space:]]fwmark[[:space:]]+'
+    _afir_mre+='(0x[0-9a-fA-F]+)/(0x[0-9a-fA-F]+)'
+    local _afir_lre='[[:space:]]lookup[[:space:]]+([^[:space:]]+)'
+    local _afir_ore='[[:space:]]oif[[:space:]]+([^[:space:]]+)'
+    local _afir_line="" _afir_pref="" _afir_mv="" _afir_mm="" _afir_res=""
+    local _afir_fb=""
+
+    while IFS= read -r _afir_line; do
+        [[ -n "${_afir_line}" ]] || continue
+        _afir_pref="${_afir_line%%:*}"
+        _afir_pref="${_afir_pref//[$'\t ']/}"
+        [[ "${_afir_line}" =~ ${_afir_mre} ]] || continue
+        _afir_mv="${BASH_REMATCH[1]}"
+        _afir_mm="${BASH_REMATCH[2]}"
+        [[ "${_afir_line}" =~ ${_afir_lre} ]] || continue
+        _afir_res=""
+        _anet_resolve_table_token "${BASH_REMATCH[1]}" "${_afir_rt_var}" \
+            "${_afir_ex_var}" _afir_res || continue
+        if [[ "${_afir_pref}" == "16000" ]]; then
+            if (((_afir_mv & 0xdffff) == _afir_want_m)) &&
+                (((_afir_mm & 0xdffff) == 0xdffff)); then
+                printf -v "${_afir_out}" '%s' "${_afir_res}"
+                return 0
+            fi
+        elif [[ "${_afir_pref}" == "17000" && -z "${_afir_fb}" ]]; then
+            if (((_afir_mv & 0xc0000) == 0xc0000)) &&
+                (((_afir_mm & 0xc0000) == 0xc0000)) &&
+                [[ "${_afir_line}" =~ ${_afir_ore} &&
+                    "${BASH_REMATCH[1]}" == "${_afir_iface}" ]]; then
+                _afir_fb="${_afir_res}"
+            fi
+        fi
+    done < <(
+        awk '/^[ \t]*(16000|17000):/' <<<"${_afir_rules}" 2>/dev/null || true
+    )
+
+    if [[ -n "${_afir_fb}" ]]; then
+        printf -v "${_afir_out}" '%s' "${_afir_fb}"
+        return 0
+    fi
+    return 1
+}
+
+android_net_ims_networks() {
+    local -n _anim_out="${1:?missing out array}"
+    _anim_out=()
+
+    local _anim_conn=""
+    _anet_get_connectivity _anim_conn
+    [[ -n "${_anim_conn}" ]] || return 0
+
+    local _anim_r4="" _anim_r6="" _anim_rt_var="${4:-}" _anim_ex_var="${5:-}"
+    if (($# >= 2)); then
+        _anim_r4="$2"
+    else
+        _anet_get_rules4 _anim_r4
+    fi
+    if (($# >= 3)); then
+        _anim_r6="$3"
+    else
+        _anet_get_rules6 _anim_r6
+    fi
+    if [[ -z "${_anim_rt_var}" || -z "${_anim_ex_var}" ]]; then
+        # shellcheck disable=SC2034
+        local -A _anim_lrt=() _anim_lrev=() _anim_lex=()
+        _anet_load_rt_tables _anim_lrt _anim_lrev
+        _anet_build_excluded_set _anim_lrt _anim_lrev _anim_lex
+        _anim_rt_var="_anim_lrt"
+        _anim_ex_var="_anim_lex"
+    fi
+
+    local _anim_if_re='^[a-zA-Z0-9_.:-]{1,15}$'
+    local _anim_tag="" _anim_nid="" _anim_if="" _anim_t4="" _anim_t6=""
+    while IFS=' ' read -r _anim_tag _anim_nid _anim_if _; do
+        [[ "${_anim_tag}" == "IMS" && "${_anim_nid}" =~ ^[0-9]+$ ]] ||
+            continue
+        [[ "${_anim_if}" =~ ${_anim_if_re} ]] || continue
+        case "${_anim_if}" in
+        lo | dummy0 | "${GCM_IF_INET}" | "${GCM_IF_WSP2P}" | "${GCM_IF_P2P}")
+            continue
+            ;;
+        esac
+        _anim_t4=""
+        _anim_t6=""
+        _anet_find_ims_rule_table "${_anim_r4}" "${_anim_nid}" "${_anim_if}" \
+            "${_anim_rt_var}" "${_anim_ex_var}" _anim_t4 || true
+        _anet_find_ims_rule_table "${_anim_r6}" "${_anim_nid}" "${_anim_if}" \
+            "${_anim_rt_var}" "${_anim_ex_var}" _anim_t6 || true
+        if [[ -n "${_anim_t4}" || -n "${_anim_t6}" ]]; then
+            _anim_out+=("${_anim_nid}|${_anim_if}|${_anim_t4}|${_anim_t6}")
+        fi
+    done <<<"${_anim_conn}"
+}
+
 _anet_analyze_rules() {
     local _aar_rules="${1:-}"
     local _aar_rt_var="${2:?missing rt var}"
@@ -596,26 +896,45 @@ _anet_analyze_rules() {
     local -n _aar_def="${4:?missing def out}"
     local -n _aar_all="${5:?missing all out}"
     local _aar_hnd_out="${6:?missing has_netd out}"
+    local _aar_rev_var="${7:-}"
     _aar_def=()
     _aar_all=()
     printf -v "${_aar_hnd_out}" '%d' 0
     [[ -n "${_aar_rules}" ]] || return 0
 
     # AOSP RouteController tiers: 31000 primary default, 29000 fallback,
-    # 26000 non-default physical ("all" only), 23000 legacy/OEM default.
+    # 26000 non-default/local physical ("all" only), 25000 per-UID *_local
+    # (paired with physical tables in "all"), 23000 legacy/OEM default.
     local -a _aar_t31=() _aar_t29=() _aar_t23=()
-    local -A _aar_s_all=() _aar_s31=() _aar_s29=() _aar_s23=()
+    local -A _aar_s_all=() _aar_s31=() _aar_s29=() _aar_s23=() _aar_s25=()
+    local -n _aar_rt_m="${_aar_rt_var}"
+    local -n _aar_ex_m="${_aar_ex_var}"
+    if [[ -n "${_aar_rev_var}" ]]; then
+        local -n _aar_rev_m="${_aar_rev_var}"
+    fi
     local _aar_lre='[[:space:]]lookup[[:space:]]+([^[:space:]]+)'
-    local _aar_line="" _aar_pref="" _aar_res="" _aar_hnd=0
+    local _aar_line="" _aar_pref="" _aar_raw="" _aar_res="" _aar_hnd=0
 
     while IFS= read -r _aar_line; do
         [[ -n "${_aar_line}" ]] || continue
         _aar_pref="${_aar_line%%:*}"
         _aar_pref="${_aar_pref//[$'\t ']/}"
-        _anet_rule_includes_uid0 "${_aar_line}" || continue
         [[ "${_aar_line}" =~ ${_aar_lre} ]] || continue
-        _anet_resolve_table_token "${BASH_REMATCH[1]}" "${_aar_rt_var}" \
+        _aar_raw="${BASH_REMATCH[1]}"
+        _anet_resolve_table_token "${_aar_raw}" "${_aar_rt_var}" \
             "${_aar_ex_var}" _aar_res || continue
+
+        if [[ "${_aar_pref}" == "25000" || "${_aar_pref}" == "26000" ]]; then
+            if [[ "${_aar_raw}" == *_local ]] ||
+                [[ -n "${_aar_rev_var}" &&
+                    "${_aar_rev_m[${_aar_res}]:-}" == *_local ]] ||
+                { [[ "${_aar_res}" =~ ^[0-9]+$ ]] &&
+                    ((10#${_aar_res} >= 1000000000)); }; then
+                _aar_s25["${_aar_res}"]=1
+            fi
+            [[ "${_aar_pref}" == "25000" ]] && continue
+        fi
+        _anet_rule_includes_uid0 "${_aar_line}" || continue
 
         if [[ -z "${_aar_s_all[${_aar_res}]:-}" ]]; then
             _aar_s_all["${_aar_res}"]=1
@@ -640,6 +959,10 @@ _anet_analyze_rules() {
                 _aar_t29+=("${_aar_res}")
             fi
             ;;
+        26000)
+            # Non-default/local physical routes (e.g. Android 14+ *_local for
+            # mDNS 224.0.0.0/24) belong in _aar_all (pref 200), never _aar_def.
+            ;;
         23000)
             if [[ -z "${_aar_s23[${_aar_res}]:-}" ]]; then
                 _aar_s23["${_aar_res}"]=1
@@ -648,7 +971,7 @@ _anet_analyze_rules() {
             ;;
         esac
     done < <(
-        awk '/^[ \t]*(31000|29000|26000|23000):/' <<<"${_aar_rules}" \
+        awk '/^[ \t]*(31000|29000|26000|25000|23000):/' <<<"${_aar_rules}" \
             2>/dev/null || true
     )
 
@@ -659,6 +982,40 @@ _anet_analyze_rules() {
     elif ((${#_aar_t23[@]} > 0)); then
         _aar_def=("${_aar_t23[@]}")
     fi
+
+    # Pair discovered physical tables (default network first) with active
+    # Android 14+ *_local tables present in 25000/26000 rules so background
+    # cellular *_local tables never hijack Wi-Fi mDNS (224.0.0.0/24).
+    local -a _aar_pair_ord=("${_aar_def[@]}" "${_aar_all[@]}")
+    local _aar_t="" _aar_tn="" _aar_lt=""
+    for _aar_t in "${_aar_pair_ord[@]}"; do
+        _aar_lt=""
+        if [[ -n "${_aar_rev_var}" ]]; then
+            _aar_tn="${_aar_rev_m[${_aar_t}]:-}"
+            if [[ -n "${_aar_tn}" && "${_aar_tn}" != *_local &&
+                -n "${_aar_rt_m[${_aar_tn}_local]:-}" ]]; then
+                _aar_lt="${_aar_rt_m[${_aar_tn}_local]}"
+            fi
+        fi
+        if [[ -z "${_aar_lt}" ]]; then
+            if [[ "${_aar_t}" =~ ^[0-9]+$ ]] &&
+                ((10#${_aar_t} >= 1000 && 10#${_aar_t} < 1000000)); then
+                local _aar_cid="$((1000000000 + 10#${_aar_t} - 1000))"
+                [[ -n "${_aar_s25[${_aar_cid}]:-}" ]] &&
+                    _aar_lt="${_aar_cid}"
+            elif [[ "${_aar_t}" != *_local &&
+                -n "${_aar_s25[${_aar_t}_local]:-}" ]]; then
+                _aar_lt="${_aar_t}_local"
+            fi
+        fi
+        if [[ -n "${_aar_lt}" && -n "${_aar_s25[${_aar_lt}]:-}" &&
+            -z "${_aar_ex_m[${_aar_lt}]:-}" &&
+            -z "${_aar_s_all[${_aar_lt}]:-}" ]]; then
+            _aar_s_all["${_aar_lt}"]=1
+            _aar_all+=("${_aar_lt}")
+        fi
+    done
+
     printf -v "${_aar_hnd_out}" '%d' "${_aar_hnd}"
 }
 
@@ -682,7 +1039,7 @@ android_net_phys_tables() {
     elif [[ "${_anpt_fam}" == "-4" ]]; then
         _anet_get_rules4 _anpt_rules
     else
-        _anpt_rules="$(run_ip "${_anpt_fam}" rule show 2>/dev/null || true)"
+        _anet_get_rules6 _anpt_rules
     fi
     [[ -n "${_anpt_rules}" ]] || return 0
 
@@ -691,7 +1048,7 @@ android_net_phys_tables() {
     local -a _anpt_def=() _anpt_all=()
     local _anpt_hnd=0
     _anet_analyze_rules "${_anpt_rules}" "${_anpt_rt_var}" _anpt_ex \
-        _anpt_def _anpt_all _anpt_hnd
+        _anpt_def _anpt_all _anpt_hnd "${_anpt_rev_var}"
     if [[ "${_anpt_mode}" == "all" ]]; then
         _anpt_out=("${_anpt_all[@]}")
     else
@@ -720,7 +1077,7 @@ _anet_has_netd_default_rules() {
     elif [[ "${_hnd_fam}" == "-4" ]]; then
         _anet_get_rules4 _hnd_rules
     else
-        _hnd_rules="$(run_ip "${_hnd_fam}" rule show 2>/dev/null || true)"
+        _anet_get_rules6 _hnd_rules
     fi
     [[ -n "${_hnd_rules}" ]] || return 1
     local _hnd_rt_var="${3:-}" _hnd_rev_var="${4:-}"
@@ -735,7 +1092,7 @@ _anet_has_netd_default_rules() {
     local -a _hnd_def=() _hnd_all=()
     local _hnd_has=0
     _anet_analyze_rules "${_hnd_rules}" "${_hnd_rt_var}" _hnd_ex \
-        _hnd_def _hnd_all _hnd_has
+        _hnd_def _hnd_all _hnd_has "${_hnd_rev_var}"
     ((_hnd_has == 1))
 }
 
@@ -747,7 +1104,30 @@ android_rules_clear() {
 
 android_rules_suspend_catchall() {
     ((${GCM_DRY_RUN:-0} == 1)) && return 0
+    gcm_fp_clear android_rules
+    del_rules_for_prefs 50 600
     android_net_destroy_vpn
+}
+
+_anet_sync_inet_routes() {
+    local has_v6="${1:-0}"
+    run_ip -4 route replace default dev "${GCM_IF_INET}" \
+        table "${TABLE_INET}" || return 1
+    run_ip -4 route replace blackhole default metric 10000 \
+        table "${TABLE_INET}" || return 1
+    if ((has_v6 == 1)); then
+        run_ip -6 route replace default dev "${GCM_IF_INET}" \
+            table "${TABLE_INET}" || return 1
+        run_ip -6 route replace blackhole default metric 10000 \
+            table "${TABLE_INET}" || return 1
+    else
+        # Use unreachable (ENETUNREACH) on IPv4-only tunnels so dual-stack
+        # apps fall back to IPv4 immediately instead of stalling on drops.
+        run_ip -6 route replace unreachable default metric 10000 \
+            table "${TABLE_INET}" || return 1
+        run_ip -6 route del default dev "${GCM_IF_INET}" \
+            table "${TABLE_INET}" 2>/dev/null || true
+    fi
 }
 
 _anet_use_wsp2p_ul() {
@@ -802,7 +1182,7 @@ _anet_apply_full_rules() {
 
     if ((GCM_DRY_RUN == 1)); then
         if ((sync_mode == 0)); then
-            log_info "Dry-run: would install Android ip rules (100..501)"
+            log_info "Dry-run: would install Android ip rules (50..600)"
         fi
         return 0
     fi
@@ -817,23 +1197,24 @@ _anet_apply_full_rules() {
 
     local rules4="" rules6=""
     _anet_get_rules4 rules4
-    rules6="$(run_ip -6 rule show 2>/dev/null || true)"
+    _anet_get_rules6 rules6
 
     local -a phys4_def=() phys6_def=() phys4_all=() phys6_all=()
+    local -a ims_nets=()
     local has_netd_v4=0 has_netd_v6=0
     _anet_analyze_rules "${rules4}" rt_name ex_set \
-        phys4_def phys4_all has_netd_v4
+        phys4_def phys4_all has_netd_v4 rt_rev
     _anet_analyze_rules "${rules6}" rt_name ex_set \
-        phys6_def phys6_all has_netd_v6
+        phys6_def phys6_all has_netd_v6 rt_rev
+    android_net_ims_networks ims_nets "${rules4}" "${rules6}" rt_name ex_set
 
     local fp=""
     fp="$(
         gcm_fp_hash "${has_wg_p2p}" "${has_v6}" "${use_wsp2p_ul}" \
-            "${P2P_SUBNET}" "${ALLOW_LAN_BYPASS:-1}" \
-            "${GCM_EXCLUDES_V4[*]}" "${GCM_EXCLUDES_V6[*]}" \
+            "${P2P_SUBNET}" "${GCM_EXCLUDES_V4[*]}" "${GCM_EXCLUDES_V6[*]}" \
             "${phys4_def[*]}" "${phys6_def[*]}" \
             "${phys4_all[*]}" "${phys6_all[*]}" \
-            "${has_netd_v4}" "${has_netd_v6}"
+            "${has_netd_v4}" "${has_netd_v6}" "${ims_nets[*]}"
     )"
     if ((sync_mode == 1)) && gcm_fp_matches "android_rules" "${fp}"; then
         log_debug "android_rules fingerprint unchanged; skipping rule refresh."
@@ -841,24 +1222,25 @@ _anet_apply_full_rules() {
     fi
 
     gcm_fp_clear android_rules
+    _anet_sync_inet_routes "${has_v6}" || return 1
     _anet_sync_p2p_routes "${has_wg_p2p}" "${use_wsp2p_ul}" || return 1
 
     local batch_v4="" batch_v6="" tbl cidr
     android_rules_clear
+    batch_v4+="rule add to ${GCM_ROBERT_DNS_SUBNET}"
+    batch_v4+=" lookup ${TABLE_INET} pref 50"$'\n'
     _anet_emit_p2p_head_rules batch_v4
 
-    if ((${ALLOW_LAN_BYPASS:-1} == 1)); then
-        for tbl in "${phys4_all[@]}"; do
-            batch_v4+="rule add suppress_prefixlength 0"
-            batch_v4+=" lookup ${tbl} pref 200"$'\n'
-        done
-        batch_v4+="rule add suppress_prefixlength 0 lookup 97 pref 200"$'\n'
-        for tbl in "${phys6_all[@]}"; do
-            batch_v6+="rule add suppress_prefixlength 0"
-            batch_v6+=" lookup ${tbl} pref 200"$'\n'
-        done
-        batch_v6+="rule add suppress_prefixlength 0 lookup 97 pref 200"$'\n'
-    fi
+    for tbl in "${phys4_all[@]}"; do
+        batch_v4+="rule add suppress_prefixlength 0"
+        batch_v4+=" lookup ${tbl} pref 200"$'\n'
+    done
+    batch_v4+="rule add suppress_prefixlength 0 lookup 97 pref 200"$'\n'
+    for tbl in "${phys6_all[@]}"; do
+        batch_v6+="rule add suppress_prefixlength 0"
+        batch_v6+=" lookup ${tbl} pref 200"$'\n'
+    done
+    batch_v6+="rule add suppress_prefixlength 0 lookup 97 pref 200"$'\n'
 
     for cidr in "${GCM_EXCLUDES_V4[@]}"; do
         for tbl in "${phys4_def[@]}"; do
@@ -881,6 +1263,35 @@ _anet_apply_full_rules() {
         batch_v6+="rule add fwmark ${GCM_ANDROID_FWMARK_SPEC}"
         batch_v6+=" lookup ${phys6_def[0]} pref 501"$'\n'
     fi
+
+    # Bypass verified restricted non-INTERNET IMS/EIMS carrier networks
+    # (PERMISSION_SYSTEM marks / root oif) before the pref 600 catch-all.
+    local ims_ent="" ims_nid="" ims_if="" ims_t4="" ims_t6="" ims_mark=""
+    for ims_ent in "${ims_nets[@]}"; do
+        IFS='|' read -r ims_nid ims_if ims_t4 ims_t6 <<<"${ims_ent}"
+        printf -v ims_mark '0x%x' "$((0xd0000 | 10#${ims_nid}))"
+        if [[ -n "${ims_t4}" ]]; then
+            batch_v4+="rule add fwmark ${ims_mark}/0xdffff iif lo"
+            batch_v4+=" lookup ${ims_t4} pref 550"$'\n'
+            batch_v4+="rule add fwmark 0xc0000/0xc0000 iif lo oif ${ims_if}"
+            batch_v4+=" lookup ${ims_t4} pref 550"$'\n'
+            batch_v4+="rule add iif lo oif ${ims_if} uidrange 0-0"
+            batch_v4+=" lookup ${ims_t4} pref 550"$'\n'
+        fi
+        if [[ -n "${ims_t6}" ]]; then
+            batch_v6+="rule add fwmark ${ims_mark}/0xdffff iif lo"
+            batch_v6+=" lookup ${ims_t6} pref 550"$'\n'
+            batch_v6+="rule add fwmark 0xc0000/0xc0000 iif lo oif ${ims_if}"
+            batch_v6+=" lookup ${ims_t6} pref 550"$'\n'
+            batch_v6+="rule add iif lo oif ${ims_if} uidrange 0-0"
+            batch_v6+=" lookup ${ims_t6} pref 550"$'\n'
+        fi
+    done
+
+    batch_v4+="rule add not fwmark ${GCM_ANDROID_FWMARK_SPEC}"
+    batch_v4+=" lookup ${TABLE_INET} pref 600"$'\n'
+    batch_v6+="rule add not fwmark ${GCM_ANDROID_FWMARK_SPEC}"
+    batch_v6+=" lookup ${TABLE_INET} pref 600"$'\n'
 
     if [[ -n "${batch_v4}" ]]; then
         run_ip -4 -batch - <<<"${batch_v4}" || return 1
@@ -925,7 +1336,7 @@ _anet_apply_p2p_only_rules() {
     local -a phys4_def=() phys4_all=()
     local has_netd_v4=0
     _anet_analyze_rules "${rules4}" rt_name ex_set \
-        phys4_def phys4_all has_netd_v4
+        phys4_def phys4_all has_netd_v4 rt_rev
 
     local fp=""
     fp="$(

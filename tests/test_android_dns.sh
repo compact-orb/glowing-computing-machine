@@ -30,7 +30,9 @@ EOF
         "${mock_state}/dumpsys_dns" "${mock_state}/dumpsys_conn" \
         "${mock_state}/getprop_net_dns"*
     _reset_log
-    android_dns_apply "ws-inet" "10.255.255.1" 0 ""
+    apply_out="$(android_dns_apply "ws-inet" "10.255.255.1" 0 "")"
+    _assert_eq "" "${apply_out}" \
+        "android_dns_apply emits zero stdout with IPv6 physical DNS"
     nid="$(<"${run_dir}/android_netid")"
     calls="$(<"${call_log}")"
     conf1="$(<"${GCM_UNBOUND_CONF}")"
@@ -38,8 +40,6 @@ EOF
         "Mode 1 validates unbound.conf"
     _assert_contains "${calls}" "unbound -c ${GCM_UNBOUND_CONF}" \
         "Mode 1 starts local unbound even without P2P"
-    _assert_not_contains "${calls}" "dumpsys " \
-        "Mode 1 Full-Tunnel makes zero dumpsys calls"
     _assert_contains "${calls}" \
         "gcm-android-helper dns-set ${nid} 127.0.53.1 gcm.internal" \
         "Mode 1 points IDnsResolver to 127.0.53.1 with domain"
@@ -81,8 +81,6 @@ EOF
     _assert_contains "${calls}" \
         "gcm-android-helper dns-set ${nid} 127.0.53.1 mesh.example" \
         "Mode 2 configures Unbound + search domain"
-    _assert_not_contains "${calls}" "dumpsys " \
-        "Mode 2 Full-Tunnel + P2P makes zero dumpsys calls"
     pid1="$(<"${GCM_UNBOUND_PIDFILE}")"
     kill -0 "${pid1}" 2>/dev/null || die "Mode 2 unbound not running"
 
@@ -436,6 +434,320 @@ EOF
     _assert_eq $'198.51.100.10\n203.0.113.42' "${resolved}" \
         "android_resolve_api_ips filters IPv4 and deduplicates"
     rm -f "${mock_state}/resolved_ips"
+)
+
+# === 3. Full-Tunnel physical internet netId DNS override & restore ===
+(
+    export GCM_DRY_RUN=0
+    export WS_INET_ENABLED=1
+    export P2P_SUBNET="198.19.240.0/24"
+    phys_f="${run_dir}/android_phys_dns"
+    rm -f "${cfg_dir}/wg_p2p.key" "${cfg_dir}/p2p.env" "${phys_f}"
+    cat >"${mock_state}/ip_rules_4" <<'EOF'
+31000: from all fwmark 0x0/0xffff lookup wlan0
+EOF
+
+    # Real-world Samsung OneUI topology:
+    # - 240 (rmnet6): IMS (restricted, no INTERNET/NOT_RESTRICTED) -> untouched
+    # - 249 (wlan0): INTERNET&NOT_RESTRICTED&NOT_VPN -> overridden & saved
+    # - 253 (rmnet0): INTERNET&NOT_RESTRICTED&NOT_VPN -> overridden & saved
+    # - 255 (tun0): another VPN (no NOT_VPN) -> untouched
+    {
+        printf 'Active default network: 249\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{240} lp{{InterfaceName: rmnet6}}'
+        printf ' nc{[ Transports: CELLULAR Capabilities:'
+        printf ' IMS&NOT_METERED&TRUSTED&NOT_VPN&VALIDATED ]}}\n'
+        printf '  NetworkAgentInfo{network{249} lp{{InterfaceName: wlan0}}'
+        printf ' nc{[ Transports: WIFI Capabilities:'
+        printf ' NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN ]}}\n'
+        printf '  NetworkAgentInfo{network{253} lp{{InterfaceName: rmnet0}}'
+        printf ' nc{[ Transports: CELLULAR Capabilities:'
+        printf ' SUPL&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN ]}}\n'
+        printf '  NetworkAgentInfo{network{255} lp{{InterfaceName: tun0}}'
+        printf ' nc{[ Transports: VPN Capabilities:'
+        printf ' INTERNET&NOT_RESTRICTED&TRUSTED ]}}\n'
+        printf 'Status for known UIDs:\n'
+        printf '  NetworkAgentInfo{network{299} lp{{InterfaceName: bogus}}'
+        printf ' nc{[ Transports: WIFI Capabilities:'
+        printf ' INTERNET&NOT_RESTRICTED&NOT_VPN ]}}\n'
+    } >"${mock_state}/dumpsys_conn"
+    cat >"${mock_state}/dumpsys_dns" <<'EOF'
+NetId: 240
+  DNS servers: # IP
+    10.12.193.5 <no data>
+  Interface names: [rmnet6]
+  No search domains defined
+
+NetId: 249
+  DNS servers: # IP (total, successes)
+    172.64.36.1 (64, 64, 0, 0, 0, 81ms, 12s)
+    172.64.36.2 <no data>
+    2001:4860:4860::8888 <no data>
+  Interface names: [wlan0]
+  search domains: bbrouter
+
+NetId: 253
+  DNS servers: # IP
+    180.191.13.206 (3, 3, 0, 0, 0, 629ms, 1034s)
+    180.191.13.204 <no data>
+  Interface names: [rmnet0]
+  No search domains defined
+
+NetId: 255
+  DNS servers: # IP
+    8.8.8.8 <no data>
+  No search domains defined
+
+PrivateDnsLog:
+NetId: 299
+  DNS servers: # IP
+    9.9.9.9 <no data>
+EOF
+
+    _reset_log
+    apply_out="$(android_dns_apply "ws-inet" "10.255.255.1" 0 "")"
+    _assert_eq "" "${apply_out}" \
+        "android_dns_apply emits zero stdout with IPv6 physical DNS"
+    nid="$(<"${run_dir}/android_netid")"
+    calls="$(<"${call_log}")"
+    _assert_contains "${calls}" \
+        "gcm-android-helper dns-set ${nid} 127.0.53.1 gcm.internal" \
+        "Full-Tunnel sets VPN netId DNS"
+    _assert_contains "${calls}" \
+        "gcm-android-helper dns-set 249 127.0.53.1 gcm.internal" \
+        "Full-Tunnel overrides wlan0 netId 249 to 127.0.53.1"
+    _assert_contains "${calls}" \
+        "gcm-android-helper dns-set 253 127.0.53.1 gcm.internal" \
+        "Full-Tunnel overrides rmnet0 netId 253 to 127.0.53.1"
+    _assert_not_contains "${calls}" "dns-set 240 " \
+        "IMS netId 240 is never overridden"
+    _assert_not_contains "${calls}" "dns-set 255 " \
+        "non-NOT_VPN netId 255 is never overridden"
+    _assert_not_contains "${calls}" "dns-set 299 " \
+        "entries after Status for known UIDs/PrivateDnsLog are ignored"
+    [[ -f "${phys_f}" ]] || die "android_phys_dns state file missing"
+    _assert_eq "600" "$(_mode_of "${phys_f}")" \
+        "android_phys_dns mode is 0600"
+    saved_txt="$(<"${phys_f}")"
+    srv249="172.64.36.1,172.64.36.2,2001:4860:4860::8888"
+    _assert_contains "${saved_txt}" $'249\t'"${srv249}"$'\tbbrouter' \
+        "saved 249 original v4+v6 servers and search domain"
+    _assert_contains "${saved_txt}" $'253\t180.191.13.206,180.191.13.204\t' \
+        "saved 253 original servers with empty search domain"
+
+    # Delta tick when 249 and 253 already point to 127.0.53.1 + gcm.internal:
+    # zero dns-set calls and saved original DNS preserved.
+    cat >"${mock_state}/dumpsys_dns" <<'EOF'
+NetId: 249
+  DNS servers: # IP
+    127.0.53.1 (10, 10)
+  search domains: gcm.internal
+
+NetId: 253
+  DNS servers: # IP
+    127.0.53.1 (2, 2)
+  search domains: gcm.internal
+EOF
+    _reset_log
+    android_dns_apply "ws-inet" "10.255.255.1" 0 ""
+    calls="$(<"${call_log}")"
+    _assert_not_contains "${calls}" "gcm-android-helper dns-set" \
+        "unchanged physical overrides skip redundant dns-set calls"
+    _assert_not_contains "${calls}" "unbound-checkconf" \
+        "unchanged input_fp skips Unbound reload"
+    _assert_contains "$(<"${phys_f}")" \
+        $'249\t'"${srv249}"$'\tbbrouter' \
+        "unchanged delta preserves original saved DNS"
+
+    # Roaming / DHCP refresh on unchanged Unbound input_fp:
+    # 253 vanished (pruned), 249 DHCP refreshed, new Wi-Fi 260 appeared.
+    {
+        printf 'Active default network: 260\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{249} lp{{InterfaceName: wlan0}}'
+        printf ' nc{[ Transports: WIFI Capabilities:'
+        printf ' INTERNET&NOT_RESTRICTED&NOT_VPN ]}}\n'
+        printf '  NetworkAgentInfo{network{260} lp{{InterfaceName: wlan1}}'
+        printf ' nc{[ Transports: WIFI Capabilities:'
+        printf ' INTERNET&NOT_RESTRICTED&NOT_VPN ]}}\n'
+    } >"${mock_state}/dumpsys_conn"
+    cat >"${mock_state}/dumpsys_dns" <<'EOF'
+NetId: 249
+  DNS servers: # IP
+    172.64.36.9 <no data>
+  search domains: bbrouter
+
+NetId: 260
+  DNS servers: # IP
+    192.168.50.1 <no data>
+  No search domains defined
+EOF
+    _reset_log
+    android_dns_apply "ws-inet" "10.255.255.1" 0 ""
+    calls="$(<"${call_log}")"
+    _assert_contains "${calls}" \
+        "gcm-android-helper dns-set 249 127.0.53.1 gcm.internal" \
+        "delta re-overrides DHCP-refreshed netId 249"
+    _assert_contains "${calls}" \
+        "gcm-android-helper dns-set 260 127.0.53.1 gcm.internal" \
+        "delta overrides newly roamed netId 260"
+    _assert_not_contains "${calls}" "unbound-checkconf" \
+        "physical override healing does not reload Unbound"
+    saved_txt="$(<"${phys_f}")"
+    _assert_not_contains "${saved_txt}" $'253\t' \
+        "dead netId 253 pruned from saved physical DNS"
+    _assert_contains "${saved_txt}" $'249\t172.64.36.9\tbbrouter' \
+        "DHCP-refreshed 249 updated saved original DNS"
+    _assert_contains "${saved_txt}" $'260\t192.168.50.1\t' \
+        "newly roamed 260 saved original DNS"
+
+    # Restore: 249 still 127.0.53.1 -> restored; 260 vanished -> NOT called;
+    # plus test skipping a netId already replaced by ConnectivityService.
+    printf '261\t10.1.1.1\tcorp.lan\n' >>"${phys_f}"
+    cat >"${mock_state}/dumpsys_dns" <<'EOF'
+NetId: 249
+  DNS servers: # IP
+    127.0.53.1 (10, 10)
+  search domains: gcm.internal
+
+NetId: 261
+  DNS servers: # IP
+    10.2.2.2 <no data>
+  search domains: fresh.lan
+EOF
+    _reset_log
+    android_dns_revert "ws-inet"
+    calls="$(<"${call_log}")"
+    _assert_contains "${calls}" \
+        "gcm-android-helper dns-set 249 172.64.36.9 bbrouter" \
+        "revert restores live netId 249 original DNS and search domain"
+    _assert_not_contains "${calls}" "dns-set 260 " \
+        "revert never calls dns-set on gone netId 260"
+    _assert_not_contains "${calls}" "dns-set 261 " \
+        "revert skips netId 261 whose DNS was already replaced"
+    [[ ! -e "${phys_f}" ]] || die "revert left android_phys_dns behind"
+
+    # Failed restore retains entry in android_phys_dns for retry.
+    printf '249\t172.64.36.1\tbbrouter\n' >"${phys_f}"
+    cat >"${mock_state}/dumpsys_dns" <<'EOF'
+NetId: 249
+  DNS servers: # IP
+    127.0.53.1 (1, 1)
+EOF
+    : >"${mock_state}/dns_set_fail"
+    android_dns_restore_phys 2>/dev/null
+    [[ -f "${phys_f}" ]] ||
+        die "failed restore deleted android_phys_dns prematurely"
+    rm -f "${mock_state}/dns_set_fail"
+    _reset_log
+    android_dns_restore_phys
+    _assert_contains "$(<"${call_log}")" \
+        "gcm-android-helper dns-set 249 172.64.36.1 bbrouter" \
+        "retry restore succeeds for retained entry"
+    [[ ! -e "${phys_f}" ]] ||
+        die "successful retry left android_phys_dns behind"
+
+    # Failed override rolls back newly added entry instead of leaving stale
+    # state in android_phys_dns.
+    rm -f "${phys_f}"
+    cat >"${mock_state}/dumpsys_dns" <<'EOF'
+NetId: 249
+  DNS servers: # IP
+    172.64.36.1 <no data>
+  search domains: bbrouter
+EOF
+    : >"${mock_state}/dns_set_fail"
+    _adns_override_phys_dns "99999" "gcm.internal" 2>/dev/null
+    rm -f "${mock_state}/dns_set_fail"
+    [[ ! -e "${phys_f}" ]] ||
+        die "failed physical DNS override left stale android_phys_dns"
+
+    # Saved file without trailing newline is still restored cleanly.
+    printf '249\t172.64.36.1\tbbrouter' >"${phys_f}"
+    cat >"${mock_state}/dumpsys_dns" <<'EOF'
+NetId: 249
+  DNS servers: # IP
+    127.0.53.1 (1, 1)
+EOF
+    _reset_log
+    android_dns_restore_phys
+    _assert_contains "$(<"${call_log}")" \
+        "gcm-android-helper dns-set 249 172.64.36.1 bbrouter" \
+        "restore handles android_phys_dns lacking trailing newline"
+    [[ ! -e "${phys_f}" ]] ||
+        die "restore of no-newline file left android_phys_dns behind"
+
+    # Full-Tunnel -> P2P-only restores physical DNS before P2P DNS discovery.
+    printf '249\t172.64.36.1\tbbrouter\n' >"${phys_f}"
+    export WS_INET_ENABLED=0
+    _reset_log
+    android_dns_apply "wg-p2p" "10.255.255.1" 0 ""
+    _assert_contains "$(<"${call_log}")" \
+        "gcm-android-helper dns-set 249 172.64.36.1 bbrouter" \
+        "P2P-only android_dns_apply restores leftover physical DNS override"
+    [[ ! -e "${phys_f}" ]] ||
+        die "P2P-only android_dns_apply left android_phys_dns behind"
+
+    # Private DNS mode STRICT on already-overridden netId forces dns-set
+    # re-override to clear TLS fields; restore warns only when global
+    # private_dns_mode=hostname.
+    export WS_INET_ENABLED=1
+    cat >"${mock_state}/dumpsys_dns" <<'EOF'
+NetId: 249
+  DNS servers: # IP
+    127.0.53.1 (1, 1)
+  search domains: gcm.internal
+  Private DNS mode: STRICT
+EOF
+    _reset_log
+    _adns_override_phys_dns "99999" "gcm.internal"
+    _assert_contains "$(<"${call_log}")" \
+        "gcm-android-helper dns-set 249 127.0.53.1 gcm.internal" \
+        "STRICT Private DNS on overridden netId triggers dns-set to clear TLS"
+
+    cat >"${mock_state}/dumpsys_dns" <<'EOF'
+NetId: 249
+  DNS servers: # IP
+    127.0.53.1 (1, 1)
+  search domains: gcm.internal
+  Private DNS mode: strict
+EOF
+    _reset_log
+    _adns_override_phys_dns "99999" "gcm.internal"
+    _assert_contains "$(<"${call_log}")" \
+        "gcm-android-helper dns-set 249 127.0.53.1 gcm.internal" \
+        "lowercase strict Private DNS triggers dns-set to clear TLS"
+
+    pdns_bin="${tmp_dir}/pdns_bin"
+    create_directory "${pdns_bin}"
+    cat >"${pdns_bin}/settings" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "get" && "${2:-}" == "global" &&
+    "${3:-}" == "private_dns_mode" ]]; then
+    cat "${MOCK_STATE_DIR}/pdns_mode_val"
+fi
+EOF
+    chmod 0755 "${pdns_bin}/settings"
+    (
+        export PATH="${pdns_bin}:${PATH}"
+        printf 'hostname\n' >"${mock_state}/pdns_mode_val"
+        printf '249\t172.64.36.1\tbbrouter\n' >"${phys_f}"
+        pdns_err="${tmp_dir}/pdns_restore.err"
+        android_dns_restore_phys 2>"${pdns_err}"
+        _assert_contains "$(<"${pdns_err}")" \
+            "Strict Private DNS TLS settings" \
+            "restore warns when private_dns_mode=hostname"
+
+        printf 'opportunistic\n' >"${mock_state}/pdns_mode_val"
+        printf '249\t172.64.36.1\tbbrouter\n' >"${phys_f}"
+        : >"${pdns_err}"
+        android_dns_restore_phys 2>"${pdns_err}"
+        _assert_not_contains "$(<"${pdns_err}")" "Strict Private DNS" \
+            "restore does not warn when private_dns_mode=opportunistic"
+    )
+
+    android_dns_revert "wg-p2p"
+    rm -f "${mock_state}/dumpsys_conn" "${mock_state}/dumpsys_dns"
 )
 
 printf 'All test_android_dns.sh tests passed.\n'

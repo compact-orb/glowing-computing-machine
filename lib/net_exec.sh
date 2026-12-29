@@ -102,10 +102,11 @@ unset _gcm_ul_spec
 # shellcheck disable=SC2034
 readonly GCM_TABLE_WSP2P="51803"
 # Priorities 490 and 491 route wg-p2p underlay fwmark and ws-p2p output
-# traffic via GCM_TABLE_WSP2P (CONFIG_NET_NS=n fallback).
+# traffic via GCM_TABLE_WSP2P (CONFIG_NET_NS=n fallback); 550 bypasses
+# verified restricted non-INTERNET IMS/EIMS carrier networks before 600.
 # shellcheck disable=SC2034
 readonly -a GCM_ANDROID_RULE_PREFS=(
-    50 100 101 200 300 301 490 491 500 501 600
+    50 100 101 200 300 301 490 491 500 501 550 600
 )
 
 gcm_mark_inet() {

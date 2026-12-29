@@ -154,15 +154,29 @@ if [[ "${1:-}" == "-6" && "${2:-}" == "-batch" && "${3:-}" == "-" ]]; then
     [[ -f "${MOCK_STATE_DIR}/ip_batch_v6_fail" ]] && exit 1
     exit 0
 fi
-if [[ "${1:-}" == "-4" && "${2:-}" == "rule" && "${3:-}" == "show" ]]; then
-    if [[ -f "${MOCK_STATE_DIR}/log_rule_show" ]]; then
+if [[ "${1:-}" == "-4" && "${2:-}" == "-force" && "${3:-}" == "-batch" &&
+    "${4:-}" == "-" ]]; then
+    cat >"${MOCK_STATE_DIR}/ip_del_batch_v4"
+    printf 'ip -4 -force -batch -\n' >>"${MOCK_CALL_LOG}"
+    exit 0
+fi
+if [[ "${1:-}" == "-6" && "${2:-}" == "-force" && "${3:-}" == "-batch" &&
+    "${4:-}" == "-" ]]; then
+    cat >"${MOCK_STATE_DIR}/ip_del_batch_v6"
+    printf 'ip -6 -force -batch -\n' >>"${MOCK_CALL_LOG}"
+    exit 0
+fi
+if [[ "${1:-}" == "-4" && "${2:-}" == "rule" &&
+    ("${3:-}" == "show" || "${3:-}" == "list") ]]; then
+    if [[ "${3:-}" == "show" && -f "${MOCK_STATE_DIR}/log_rule_show" ]]; then
         printf 'ip -4 rule show\n' >>"${MOCK_STATE_DIR}/rule_show.log"
     fi
     [[ -f "${MOCK_STATE_DIR}/ip_rules_4" ]] &&
         cat "${MOCK_STATE_DIR}/ip_rules_4"
     exit 0
 fi
-if [[ "${1:-}" == "-6" && "${2:-}" == "rule" && "${3:-}" == "show" ]]; then
+if [[ "${1:-}" == "-6" && "${2:-}" == "rule" &&
+    ("${3:-}" == "show" || "${3:-}" == "list") ]]; then
     [[ -f "${MOCK_STATE_DIR}/ip_rules_6" ]] &&
         cat "${MOCK_STATE_DIR}/ip_rules_6"
     exit 0

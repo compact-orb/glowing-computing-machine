@@ -537,4 +537,114 @@ EOF
         "sync_api_ips_p2p skips invalid IPv4 tokens"
 )
 
+# === 3. Verified IMS/EIMS chains (gcm_ims_in/out) & android_fw_sync_ims ===
+(
+    export GCM_DRY_RUN=0
+    export GCM_ANDROID_HAS_NETNS=1
+    export WS_P2P_ENABLED=0
+    export P2P_SUBNET="198.19.240.0/24"
+    export ALLOW_LAN_BYPASS=1
+    export GCM_EXCLUDES_V4=()
+    export GCM_EXCLUDES_V6=()
+
+    cat >"${GCM_ANDROID_RT_TABLES}" <<'EOF'
+1009 rmnet6
+1018 wlan0
+EOF
+    cat >"${mock_state}/ip_rules_4" <<'EOF'
+16000: from all fwmark 0xd00f0/0xdffff iif lo lookup rmnet6
+31000: from all fwmark 0x0/0xffff iif lo lookup wlan0
+EOF
+    cat >"${mock_state}/ip_rules_6" <<'EOF'
+16000: from all fwmark 0xd00f0/0xdffff iif lo lookup 1009
+31000: from all fwmark 0x0/0xffff iif lo lookup 1018
+EOF
+    {
+        printf 'Active default network: 249\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{240} lp{{InterfaceName: rmnet6}}'
+        printf ' nc{[ Transports: CELLULAR Capabilities:'
+        printf ' IMS&NOT_METERED&TRUSTED&NOT_VPN&VALIDATED&MMTEL ]}}\n'
+        printf '  NetworkAgentInfo{network{249} lp{{InterfaceName: wlan0}}'
+        printf ' nc{[ Transports: WIFI Capabilities:'
+        printf ' INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN ]}}\n'
+    } >"${mock_state}/dumpsys_conn"
+
+    _reset_log
+    android_fw_apply_ruleset "100.64.0.2/32" "" "" 443 "198.51.100.10"
+    r4="$(<"${mock_state}/ipt_restore_v4")"
+    r6="$(<"${mock_state}/ipt_restore_v6")"
+    for body in "${r4}" "${r6}"; do
+        _assert_contains "${body}" "-A gcm_input -j gcm_ims_in" \
+            "gcm_input jumps to gcm_ims_in"
+        _assert_contains "${body}" "-A gcm_output -j gcm_ims_out" \
+            "gcm_output jumps to gcm_ims_out"
+        _assert_contains "${body}" "-A gcm_ims_in -i rmnet6 -j ACCEPT" \
+            "gcm_ims_in allows verified IMS ingress"
+        ims_mk="-A gcm_ims_out -o rmnet6 -m mark --mark 0xc0000/0xc0000"
+        ims_mk+=" -j ACCEPT"
+        _assert_contains "${body}" "${ims_mk}" \
+            "gcm_ims_out allows PERMISSION_SYSTEM marked IMS egress"
+        _assert_contains "${body}" \
+            "-A gcm_ims_out -o rmnet6 -m owner --uid-owner 0 -j ACCEPT" \
+            "gcm_ims_out allows root IMS egress"
+        ims_ct="-A gcm_ims_out -o rmnet6 -m conntrack"
+        ims_ct+=" --ctstate ESTABLISHED,RELATED -j ACCEPT"
+        _assert_contains "${body}" "${ims_ct}" \
+            "gcm_ims_out allows established IMS replies"
+        ims_ln="$(
+            grep -n '^-A gcm_output -j gcm_ims_out$' <<<"${body}" |
+                head -n 1 | cut -d: -f1
+        )"
+        dns_ln="$(
+            grep -n '^-A gcm_output -j gcm_dns_guard$' <<<"${body}" |
+                head -n 1 | cut -d: -f1
+        )"
+        [[ -n "${ims_ln}" && -n "${dns_ln}" && "${ims_ln}" -lt "${dns_ln}" ]] ||
+            die "gcm_ims_out must precede gcm_dns_guard in gcm_output"
+    done
+
+    # android_fw_sync_ims caches fingerprint and updates on IMS disappearance
+    fp_ims="$(gcm_fp_path ims_fw)"
+    _reset_log
+    android_fw_sync_ims 1
+    [[ -f "${fp_ims}" ]] || die "android_fw_sync_ims did not write fp_ims_fw"
+    _assert_contains "$(<"${call_log}")" "iptables-restore -w --noflush" \
+        "cold android_fw_sync_ims restores gcm_ims_* chains"
+
+    _reset_log
+    android_fw_sync_ims 1
+    _assert_not_contains "$(<"${call_log}")" "iptables-restore" \
+        "unchanged android_fw_sync_ims skips restore via fingerprint"
+
+    printf 'Active default network: 249\n' >"${mock_state}/dumpsys_conn"
+    _reset_log
+    android_fw_sync_ims 1
+    _assert_not_contains "$(<"${mock_state}/ipt_restore_v4")" "rmnet6" \
+        "IMS disappearance clears gcm_ims_* chains in v4"
+    _assert_not_contains "$(<"${mock_state}/ipt_restore_v6")" "rmnet6" \
+        "IMS disappearance clears gcm_ims_* chains in v6"
+
+    # Partial IPv6 restore failure clears fp_ims_fw
+    gcm_fp_write ims_fw "stale-ims"
+    : >"${mock_state}/ipt_restore_v6_fail"
+    if android_fw_sync_ims 1 2>/dev/null; then
+        die "android_fw_sync_ims should fail on ip6tables-restore failure"
+    fi
+    [[ ! -e "${fp_ims}" ]] ||
+        die "android_fw_sync_ims left stale fp_ims_fw on v6 failure"
+    rm -f "${mock_state}/ipt_restore_v6_fail"
+
+    # android_fw_teardown removes gcm_ims_in/out and clears fp_ims_fw
+    gcm_fp_write ims_fw "stale-ims"
+    _reset_log
+    android_fw_teardown
+    calls="$(<"${call_log}")"
+    _assert_contains "${calls}" "iptables -w -t filter -X gcm_ims_in" \
+        "teardown deletes gcm_ims_in"
+    _assert_contains "${calls}" "iptables -w -t filter -X gcm_ims_out" \
+        "teardown deletes gcm_ims_out"
+    [[ ! -e "${fp_ims}" ]] || die "teardown left fp_ims_fw behind"
+    rm -f "${mock_state}/dumpsys_conn"
+)
+
 printf 'All test_android_fw.sh tests passed.\n'

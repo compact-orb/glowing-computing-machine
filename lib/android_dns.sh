@@ -179,21 +179,36 @@ _adns_conf_do_ip6() {
     awk '$1 == "do-ip6:" { print $2; exit }' "${conf_f}" 2>/dev/null || true
 }
 
+_adns_validate_raw_dns_ip() {
+    local _vrd_raw="${1-}"
+    local _vrd_out="${2:?missing outvar}"
+
+    [[ -n "${_vrd_raw}" ]] || return 1
+    if [[ "${_vrd_raw}" == *$'\n'* || "${_vrd_raw}" == *$'\r'* ||
+        "${_vrd_raw}" =~ [[:space:]] ]]; then
+        return 1
+    fi
+    local _vrd_ip="${_vrd_raw}"
+    if [[ "${_vrd_ip}" == "["?*"]" && "${_vrd_ip}" == *:* ]]; then
+        _vrd_ip="${_vrd_ip:1:${#_vrd_ip}-2}"
+    fi
+    if [[ "${_vrd_ip}" == *:* ]]; then
+        # shellcheck disable=SC2034
+        local _vrd_bytes=""
+        ipv6_expand_bytes "${_vrd_ip}" _vrd_bytes || return 1
+    else
+        is_valid_ipv4 "${_vrd_ip}" || return 1
+    fi
+    printf -v "${_vrd_out}" '%s' "${_vrd_ip}"
+}
+
 _adns_validate_phys_dns_ip() {
     local _vpd_raw="${1-}"
     local _vpd_eff_v6="${2:-0}"
     local _vpd_out="${3:?missing outvar}"
 
-    [[ -n "${_vpd_raw}" ]] || return 1
-    if [[ "${_vpd_raw}" == *$'\n'* || "${_vpd_raw}" == *$'\r'* ||
-        "${_vpd_raw}" =~ [[:space:]] ]]; then
-        return 1
-    fi
-
-    local _vpd_ip="${_vpd_raw}"
-    if [[ "${_vpd_ip}" == "["?*"]" && "${_vpd_ip}" == *:* ]]; then
-        _vpd_ip="${_vpd_ip:1:${#_vpd_ip}-2}"
-    fi
+    local _vpd_ip=""
+    _adns_validate_raw_dns_ip "${_vpd_raw}" _vpd_ip || return 1
     [[ "${_vpd_ip}" != "${GCM_UNBOUND_ADDR}" ]] || return 1
 
     if [[ "${_vpd_ip}" == *:* ]]; then
@@ -234,45 +249,83 @@ _adns_validate_phys_dns_ip() {
     printf -v "${_vpd_out}" '%s' "${_vpd_ip}"
 }
 
-_adns_default_phys_netid() {
-    local skip_nid="${1:-}"
-    command -v dumpsys >/dev/null 2>&1 || return 0
-    local nid=""
-    nid="$(
-        dumpsys connectivity 2>/dev/null |
-            awk '
-                /^[ \t]*Active default network:[ \t]*[0-9]+/ {
-                    line = $0
-                    sub(/^.*Active default network:[ \t]*/, "", line)
-                    sub(/[^0-9].*$/, "", line)
-                    print line
-                    exit
-                }
-            ' || true
-    )"
-    if [[ "${nid}" =~ ^[0-9]+$ ]] &&
-        [[ -z "${skip_nid}" || "${nid}" != "${skip_nid}" ]]; then
-        printf '%s\n' "${nid}"
-    fi
+_adns_phys_dns_file() {
+    local run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+    printf '%s/android_phys_dns\n' "${run_dir}"
+}
+
+_adns_validate_domain_tok() {
+    local tok="${1-}"
+    local LC_ALL=C
+    local re='^[!-~]+$'
+    ((${#tok} >= 1 && ${#tok} <= 253)) || return 1
+    [[ "${tok}" =~ ${re} && "${tok}" != *,* &&
+        "${tok}" != "<none>" && "${tok}" != "null" ]]
 }
 
 _adns_parse_dumpsys_dns() {
-    awk '
-        function emit_tokens(nid_v, text,    parts, n, i, tok) {
+    local mode="${1:-servers}"
+    awk -v mode="${mode}" '
+        function emit_srv(nid_v, tok) {
+            sub(/^\//, "", tok)
+            if (tok == "") {
+                return
+            }
+            if (mode == "full") {
+                print "SRV", nid_v, tok
+            } else {
+                print nid_v, tok
+            }
+        }
+        function emit_tokens(nid_v, text,    parts, n, i) {
+            n = split(text, parts, /[, \t]+/)
+            for (i = 1; i <= n; i++) {
+                emit_srv(nid_v, parts[i])
+            }
+        }
+        function emit_doms(nid_v, text,    parts, n, i, tok) {
+            if (mode != "full") {
+                return
+            }
             n = split(text, parts, /[, \t]+/)
             for (i = 1; i <= n; i++) {
                 tok = parts[i]
-                sub(/^\//, "", tok)
-                if (tok != "") {
-                    print nid_v, tok
+                if (tok != "" && tok != "<none>" && tok != "null") {
+                    print "DOM", nid_v, tok
                 }
             }
+        }
+        function extract_bracket(str,    pos, depth, end, len, k, ch) {
+            pos = index(str, "[")
+            if (pos <= 0) {
+                return ""
+            }
+            depth = 0
+            end = 0
+            len = length(str)
+            for (k = pos; k <= len; k++) {
+                ch = substr(str, k, 1)
+                if (ch == "[") {
+                    depth++
+                } else if (ch == "]") {
+                    depth--
+                    if (depth == 0) {
+                        end = k
+                        break
+                    }
+                }
+            }
+            _eb_end = end
+            if (end > pos) {
+                return substr(str, pos + 1, end - pos - 1)
+            }
+            return substr(str, pos + 1)
         }
         BEGIN {
             nid = ""
             in_srv = 0
             srv_ind = -1
-            stop_re = "^[ \t]*(Log|DnsEvent|QueryLog"
+            stop_re = "^[ \t]*(Log|DnsEvent|QueryLog|PrivateDnsLog"
             stop_re = stop_re "|Event log|DNS event log):[ \t]*$"
         }
         {
@@ -295,6 +348,9 @@ _adns_parse_dumpsys_dns() {
                 sub(/[^0-9].*$/, "", line)
                 nid = line
                 in_srv = 0
+                if (mode == "full" && nid != "") {
+                    print "NID", nid
+                }
                 next
             }
             if (nid == "") {
@@ -302,28 +358,16 @@ _adns_parse_dumpsys_dns() {
             }
             if (/^[ \t]*(dnsServers|DNS servers)[ \t]*[:=][ \t]*\[/) {
                 in_srv = 0
-                pos = index($0, "[")
-                depth = 0
-                end = 0
-                len = length($0)
-                for (k = pos; k <= len; k++) {
-                    ch = substr($0, k, 1)
-                    if (ch == "[") {
-                        depth++
-                    } else if (ch == "]") {
-                        depth--
-                        if (depth == 0) {
-                            end = k
-                            break
-                        }
+                _eb_end = 0
+                line = extract_bracket($0)
+                emit_tokens(nid, line)
+                if (mode == "full" && _eb_end > 0) {
+                    rest = substr($0, _eb_end + 1)
+                    if (match(rest, /[Dd]omains[ \t]*[:=][ \t]*\[/)) {
+                        dstr = substr(rest, RSTART)
+                        emit_doms(nid, extract_bracket(dstr))
                     }
                 }
-                if (end > pos) {
-                    line = substr($0, pos + 1, end - pos - 1)
-                } else {
-                    line = substr($0, pos + 1)
-                }
-                emit_tokens(nid, line)
                 next
             }
             if (/^[ \t]*DNS servers:/) {
@@ -334,6 +378,33 @@ _adns_parse_dumpsys_dns() {
                 sub(/#.*$/, "", line)
                 emit_tokens(nid, line)
                 next
+            }
+            if (mode == "full") {
+                if (/^[ \t]*[Ss]earch[ \t]+domains:[ \t]*/) {
+                    line = $0
+                    sub(/^[ \t]*[Ss]earch[ \t]+domains:[ \t]*/, "", line)
+                    emit_doms(nid, line)
+                    next
+                }
+                if (/^[ \t]*Domains:[ \t]*/) {
+                    line = $0
+                    sub(/^[ \t]*Domains:[ \t]*/, "", line)
+                    emit_doms(nid, line)
+                    next
+                }
+                if (/^[ \t]*domains[ \t]*[:=][ \t]*\[/) {
+                    emit_doms(nid, extract_bracket($0))
+                    next
+                }
+                if (/^[ \t]*Private DNS mode:[ \t]*/) {
+                    line = $0
+                    sub(/^[ \t]*Private DNS mode:[ \t]*/, "", line)
+                    sub(/[ \t].*$/, "", line)
+                    if (line != "") {
+                        print "PDNS", nid, line
+                    }
+                    next
+                }
             }
             if (in_srv) {
                 line = $0
@@ -347,13 +418,254 @@ _adns_parse_dumpsys_dns() {
                     next
                 }
                 sub(/,$/, "", cand)
-                sub(/^\//, "", cand)
-                if (cand != "") {
-                    print nid, cand
-                }
+                emit_srv(nid, cand)
             }
         }
     ' 2>/dev/null || true
+}
+
+_adns_read_dnsresolver_state() {
+    local -n _ards_live="${1:?missing live map}"
+    local -n _ards_srvs="${2:?missing srvs map}"
+    local -n _ards_doms="${3:?missing doms map}"
+    local _ards_have_o="${4:?missing have outvar}"
+    local _ards_pdns_v="${5:-}"
+    _ards_live=()
+    _ards_srvs=()
+    _ards_doms=()
+    if [[ -n "${_ards_pdns_v}" ]]; then
+        local -n _ards_pdns="${_ards_pdns_v}"
+        # shellcheck disable=SC2034
+        _ards_pdns=()
+    fi
+    printf -v "${_ards_have_o}" '%d' 0
+
+    command -v dumpsys >/dev/null 2>&1 || return 0
+    local -A _ards_sseen=() _ards_dseen=()
+    local _ards_tag="" _ards_nid="" _ards_val="" _ards_norm="" _ards_have=0
+    local _ards_k=""
+    while IFS=' ' read -r _ards_tag _ards_nid _ards_val; do
+        [[ "${_ards_nid}" =~ ^[0-9]+$ ]] || continue
+        case "${_ards_tag}" in
+        NID)
+            _ards_live["${_ards_nid}"]=1
+            _ards_have=1
+            ;;
+        SRV)
+            _ards_norm=""
+            _adns_validate_raw_dns_ip "${_ards_val}" _ards_norm || continue
+            _ards_k="${_ards_nid}|${_ards_norm}"
+            if [[ -z "${_ards_sseen[${_ards_k}]:-}" ]]; then
+                _ards_sseen["${_ards_k}"]=1
+                _ards_srvs["${_ards_nid}"]+="${_ards_srvs[${_ards_nid}]:+,}"
+                _ards_srvs["${_ards_nid}"]+="${_ards_norm}"
+            fi
+            ;;
+        DOM)
+            _adns_validate_domain_tok "${_ards_val}" || continue
+            _ards_k="${_ards_nid}|${_ards_val}"
+            if [[ -z "${_ards_dseen[${_ards_k}]:-}" ]]; then
+                _ards_dseen["${_ards_k}"]=1
+                _ards_doms["${_ards_nid}"]+="${_ards_doms[${_ards_nid}]:+,}"
+                _ards_doms["${_ards_nid}"]+="${_ards_val}"
+            fi
+            ;;
+        PDNS)
+            [[ -n "${_ards_pdns_v}" ]] &&
+                _ards_pdns["${_ards_nid}"]="${_ards_val}"
+            ;;
+        esac
+    done < <(
+        dumpsys dnsresolver 2>/dev/null |
+            _adns_parse_dumpsys_dns full || true
+    )
+    printf -v "${_ards_have_o}" '%d' "${_ards_have}"
+}
+
+_adns_load_saved_phys_dns() {
+    local -n _alsp_srvs="${1:?missing srvs map}"
+    local -n _alsp_doms="${2:?missing doms map}"
+    _alsp_srvs=()
+    _alsp_doms=()
+    local _alsp_f=""
+    _alsp_f="$(_adns_phys_dns_file)"
+    [[ -r "${_alsp_f}" ]] || return 0
+    local _alsp_nid="" _alsp_s="" _alsp_d=""
+    while IFS=$'\t' read -r _alsp_nid _alsp_s _alsp_d ||
+        [[ -n "${_alsp_nid}" ]]; do
+        _alsp_d="${_alsp_d%$'\r'}"
+        _alsp_s="${_alsp_s%$'\r'}"
+        [[ "${_alsp_nid}" =~ ^[0-9]+$ && -n "${_alsp_s}" ]] || continue
+        if ((10#${_alsp_nid} < 100 || 10#${_alsp_nid} > 65535)); then
+            continue
+        fi
+        _alsp_srvs["${_alsp_nid}"]="${_alsp_s}"
+        _alsp_doms["${_alsp_nid}"]="${_alsp_d}"
+    done <"${_alsp_f}"
+}
+
+_adns_save_phys_dns() {
+    local -n _assp_srvs="${1:?missing srvs map}"
+    local -n _assp_doms="${2:?missing doms map}"
+    local _assp_f=""
+    _assp_f="$(_adns_phys_dns_file)"
+    if ((${#_assp_srvs[@]} == 0)); then
+        force_remove "${_assp_f}"
+        return 0
+    fi
+    local _assp_dir="${_assp_f%/*}"
+    create_directory "${_assp_dir}" || return 1
+    local _assp_body="" _assp_nid=""
+    for _assp_nid in "${!_assp_srvs[@]}"; do
+        _assp_body+="${_assp_nid}"$'\t'"${_assp_srvs[${_assp_nid}]}"
+        _assp_body+=$'\t'"${_assp_doms[${_assp_nid}]:-}"$'\n'
+    done
+    write_file_atomic "${_assp_f}" "0600" "${_assp_body}"
+}
+
+_adns_filter_non_unbound_csv() {
+    local csv="${1-}"
+    local out_var="${2:?missing outvar}"
+    local -a toks=()
+    local tok="" res=""
+    IFS=',' read -r -a toks <<<"${csv}"
+    for tok in "${toks[@]}"; do
+        [[ -n "${tok}" && "${tok}" != "${GCM_UNBOUND_ADDR}" ]] || continue
+        res+="${res:+,}${tok}"
+    done
+    printf -v "${out_var}" '%s' "${res}"
+}
+
+_adns_override_phys_dns() {
+    local cur_nid="${1:-}"
+    local domain="${2:-}"
+    ((${GCM_DRY_RUN:-0} == 1)) && return 0
+
+    local -a inet_nids=()
+    local pnid=""
+    while IFS= read -r pnid; do
+        [[ "${pnid}" =~ ^[0-9]+$ ]] && inet_nids+=("${pnid}")
+    done < <(android_net_phys_internet_netids "${cur_nid}")
+
+    local -A live_nids=() cur_srvs=() cur_doms=() cur_pdns=()
+    local have_ds=0
+    _adns_read_dnsresolver_state live_nids cur_srvs cur_doms have_ds cur_pdns
+    ((have_ds == 1)) || return 0
+
+    # shellcheck disable=SC2034
+    local -A saved_srvs=() saved_doms=()
+    _adns_load_saved_phys_dns saved_srvs saved_doms
+
+    local dirty=0 snid=""
+    for snid in "${!saved_srvs[@]}"; do
+        if [[ -z "${live_nids[${snid}]:-}" ]]; then
+            unset "saved_srvs[${snid}]" "saved_doms[${snid}]"
+            dirty=1
+        fi
+    done
+
+    local cs="" cd="" cp="" orig_s=""
+    for pnid in "${inet_nids[@]}"; do
+        [[ -n "${live_nids[${pnid}]:-}" ]] || continue
+        cs="${cur_srvs[${pnid}]:-}"
+        cd="${cur_doms[${pnid}]:-}"
+        cp="${cur_pdns[${pnid}]:-}"
+        cp="${cp^^}"
+        if [[ "${cs}" == "${GCM_UNBOUND_ADDR}" ]]; then
+            if [[ "${cd}" != "${domain}" ||
+                "${cp}" == "STRICT" || "${cp}" == "OPPORTUNISTIC" ]]; then
+                android_dns_set "${pnid}" "${GCM_UNBOUND_ADDR}" \
+                    "${domain}" ||
+                    log_warn "Failed to update DNS/TLS state on physical" \
+                        "netId ${pnid}."
+            fi
+            continue
+        fi
+        orig_s=""
+        _adns_filter_non_unbound_csv "${cs}" orig_s
+        [[ -n "${orig_s}" ]] || continue
+
+        local had_prev=0 prev_s="" prev_d=""
+        if [[ -n "${saved_srvs[${pnid}]+x}" ]]; then
+            had_prev=1
+            prev_s="${saved_srvs[${pnid}]}"
+            prev_d="${saved_doms[${pnid}]:-}"
+        fi
+        saved_srvs["${pnid}"]="${orig_s}"
+        saved_doms["${pnid}"]="${cd}"
+        dirty=1
+        _adns_save_phys_dns saved_srvs saved_doms || return 1
+        dirty=0
+        if ! android_dns_set "${pnid}" "${GCM_UNBOUND_ADDR}" "${domain}"; then
+            log_warn "Failed to override DNS on physical netId ${pnid}."
+            if ((had_prev == 1)); then
+                saved_srvs["${pnid}"]="${prev_s}"
+                saved_doms["${pnid}"]="${prev_d}"
+            else
+                unset "saved_srvs[${pnid}]" "saved_doms[${pnid}]"
+            fi
+            dirty=1
+        fi
+    done
+
+    if ((dirty == 1)); then
+        _adns_save_phys_dns saved_srvs saved_doms || true
+    fi
+}
+
+android_dns_restore_phys() {
+    ((${GCM_DRY_RUN:-0} == 1)) && return 0
+    local state_f=""
+    state_f="$(_adns_phys_dns_file)"
+    [[ -r "${state_f}" ]] || return 0
+
+    # shellcheck disable=SC2034
+    local -A saved_srvs=() saved_doms=()
+    _adns_load_saved_phys_dns saved_srvs saved_doms
+    if ((${#saved_srvs[@]} == 0)); then
+        force_remove "${state_f}"
+        return 0
+    fi
+
+    # shellcheck disable=SC2034
+    local -A live_nids=() cur_srvs=() cur_doms=()
+    local have_ds=0
+    _adns_read_dnsresolver_state live_nids cur_srvs cur_doms have_ds
+
+    # shellcheck disable=SC2034
+    local -A rem_srvs=() rem_doms=()
+    local nid="" orig_s="" orig_d="" cs="" restored=0
+    for nid in "${!saved_srvs[@]}"; do
+        orig_s="${saved_srvs[${nid}]}"
+        orig_d="${saved_doms[${nid}]:-}"
+        if ((have_ds == 1)); then
+            [[ -n "${live_nids[${nid}]:-}" ]] || continue
+            cs="${cur_srvs[${nid}]:-}"
+            if [[ -n "${cs}" && "${cs}" != "${GCM_UNBOUND_ADDR}" ]]; then
+                continue
+            fi
+        fi
+        if android_dns_set "${nid}" "${orig_s}" "${orig_d}"; then
+            restored=1
+        else
+            log_warn "Failed to restore physical DNS on netId ${nid}."
+            rem_srvs["${nid}"]="${orig_s}"
+            rem_doms["${nid}"]="${orig_d}"
+        fi
+    done
+
+    if ((restored == 1)) && command -v settings >/dev/null 2>&1; then
+        local pdns_mode=""
+        pdns_mode="$(settings get global private_dns_mode 2>/dev/null || true)"
+        pdns_mode="${pdns_mode//[$'\r\n\t ']/}"
+        if [[ "${pdns_mode}" == "hostname" ]]; then
+            log_warn "Restored physical DNS servers/domains only; Android" \
+                "Strict Private DNS TLS settings require network reconnect" \
+                "or toggling Private DNS."
+        fi
+    fi
+
+    _adns_save_phys_dns rem_srvs rem_doms || true
 }
 
 _adns_discover_phys_dns() {
@@ -392,7 +704,7 @@ _adns_discover_phys_dns() {
         local _dpd_chosen=""
         if ((${#_dpd_nids[@]} > 1)); then
             local _dpd_pref=""
-            _dpd_pref="$(_adns_default_phys_netid "${_dpd_skip_nid}")"
+            _dpd_pref="$(android_net_default_phys_netid "${_dpd_skip_nid}")"
             if [[ -n "${_dpd_pref}" &&
                 -n "${_dpd_nips[${_dpd_pref}]:-}" ]]; then
                 _dpd_chosen="${_dpd_pref}"
@@ -637,6 +949,10 @@ android_dns_apply() {
     local run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
     create_directory "${run_dir}" || return 1
 
+    if ((${WS_INET_ENABLED:-1} == 0)); then
+        android_dns_restore_phys || true
+    fi
+
     local vpn_mode="" target_if="" eff_v6=0 cur_nid="" is_live=0
     local mode="" domain="" upstreams="" phys_dns_str=""
     # shellcheck disable=SC2034
@@ -653,6 +969,9 @@ android_dns_apply() {
         "${peers_f}" "${phys_dns_str}")" || return 1
     if ((is_live == 1 && was_running == 1 && ${GCM_FORCE_REFRESH:-0} == 0)) &&
         [[ -n "${stored_in_fp}" && "${stored_in_fp}" == "${input_fp}" ]]; then
+        if [[ "${vpn_mode}" == "full_tunnel" ]]; then
+            _adns_override_phys_dns "${cur_nid}" "${domain}" || true
+        fi
         log_debug "Android DNS fingerprint unchanged; skipping dns apply."
         return 0
     fi
@@ -673,6 +992,9 @@ android_dns_apply() {
             ((${GCM_FORCE_REFRESH:-0} == 0)) &&
             [[ -n "${stored_out_fp}" &&
                 "${stored_out_fp}" == "${render_fp}" ]]; then
+            if [[ "${vpn_mode}" == "full_tunnel" ]]; then
+                _adns_override_phys_dns "${cur_nid}" "${domain}" || true
+            fi
             gcm_fp_write "dns_apply" "${input_fp}:${render_fp}" || return 1
             log_debug "Android DNS rendered config unchanged;" \
                 "skipping reload and dns-set."
@@ -684,6 +1006,9 @@ android_dns_apply() {
     _adns_unbound_start_or_reload "${changed}" "${need_restart}" || return 1
     _adns_apply_netd_vpn "${is_live}" "${was_running}" "${target_if}" \
         "${vpn_mode}" "${has_v6}" "${domain}" cur_nid || return 1
+    if [[ "${vpn_mode}" == "full_tunnel" ]]; then
+        _adns_override_phys_dns "${cur_nid}" "${domain}" || true
+    fi
 
     if ((is_live == 0)); then
         input_fp="$(_adns_compute_fp "${target_if}" "${vpn_mode}" \
@@ -701,6 +1026,7 @@ android_dns_apply() {
 
 android_dns_revert() {
     ((GCM_DRY_RUN == 1)) && return 0
+    android_dns_restore_phys || true
     android_net_destroy_vpn
     android_unbound_stop
     gcm_fp_clear dns_apply
