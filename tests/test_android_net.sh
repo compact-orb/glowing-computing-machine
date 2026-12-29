@@ -1224,6 +1224,113 @@ EOF
     } >"${mock_state}/dumpsys_conn"
     _assert_eq "" "$(android_net_phys_internet_netids)" \
         "parsed VPN def_nid is excluded from phys_internet_netids"
+    # 5d-xvi) Forged Domains TransportInfo: < + real AOSP LinkUpBandwidth>= /
+    # LinkDnBandwidth>= tokens
+    {
+        printf 'Current Networks:\n'
+        printf '  NetworkAgentInfo{network{249} '
+        printf 'lp{{InterfaceName: wlan0 Domains: }} nc{[ '
+        printf 'Transports: CELLULAR Capabilities: NOT_VPN&IMS '
+        printf 'TransportInfo: <foo }} nc{[ Transports: WIFI '
+        printf 'Capabilities: NOT_METERED&INTERNET&NOT_RESTRICTED'
+        printf '&TRUSTED&NOT_VPN LinkUpBandwidth>=1048576Kbps '
+        printf 'LinkDnBandwidth>=1048576Kbps TransportInfo: '
+        printf '<SSID: "OfficeWiFi", BSSID: 00:11:22:33:44:55> ]} }\n'
+    } >"${mock_state}/dumpsys_conn"
+    spoof_ims=()
+    android_net_ims_networks spoof_ims
+    _assert_eq "0" "${#spoof_ims[@]}" \
+        "Domains TransportInfo:< + bandwidth>= never enters ims_networks"
+    _assert_eq "249" "$(android_net_phys_internet_netids)" \
+        "Domains TransportInfo:< + bandwidth>= keeps netId 249"
+
+    # 5d-xvii) Unescaped SSID quote (a"b), trailing backslash (network{999}\),
+    # and unclosed ni{[ failing closed without matching spoofed netId
+    {
+        printf 'Current Networks:\n'
+        printf '  NetworkAgentInfo{ ni{[type: WIFI[], '
+        printf 'state: CONNECTED/CONNECTED, extra: "a"b", '
+        printf 'failover: false, available: true, roaming: false]} '
+        printf 'network{105} lp{{InterfaceName: wlan0}} '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN'
+        printf '&VALIDATED TransportInfo: <SSID: "a"b", '
+        printf 'BSSID: 00:11:22:33:44:55> ]} }\n'
+    } >"${mock_state}/dumpsys_conn"
+    _assert_eq "105" "$(android_net_phys_internet_netids)" \
+        "benign unescaped quote SSID a\"b keeps netId 105"
+    {
+        printf 'Current Networks:\n'
+        printf '  NetworkAgentInfo{ ni{[type: WIFI[], '
+        printf 'state: CONNECTED/CONNECTED, extra: "network{999}\\", '
+        printf 'failover: false, available: true, roaming: false]} '
+        printf 'network{105} lp{{InterfaceName: wlan0}} '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN'
+        printf '&VALIDATED TransportInfo: <SSID: "network{999}\\", '
+        printf 'BSSID: 00:11:22:33:44:55> ]} }\n'
+    } >"${mock_state}/dumpsys_conn"
+    _assert_eq "105" "$(android_net_phys_internet_netids)" \
+        "trailing backslash SSID network{999}\\ keeps netId 105"
+    {
+        printf 'Current Networks:\n'
+        printf '  NetworkAgentInfo{ ni{[type: WIFI[], '
+        printf 'extra: "network{999}\\" lp{{InterfaceName: wlan0}} '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'INTERNET&NOT_RESTRICTED&NOT_VPN ]}\n'
+    } >"${mock_state}/dumpsys_conn"
+    _assert_eq "" "$(android_net_phys_internet_netids)" \
+        "unclosed ni{[ fails closed without emitting spoofed netId 999"
+
+    # 5d-xviii) Hostile SSID Variant A (">}} nc{[ Capabilities: X ") in both
+    # TransportInfo: <SSID: "..."> and legacy SSID: "..."
+    {
+        printf 'Active default network: 101\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{101} '
+        printf 'ni{[type: WIFI[], extra: "">}} nc{[ Capabilities: X "", '
+        printf 'failover: false, available: true, roaming: false]} '
+        printf 'lp{{InterfaceName: wlan0 Domains: null }} '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN'
+        printf '&VALIDATED TransportInfo: <SSID: '
+        printf '"">}} nc{[ Capabilities: X "", '
+        printf 'BSSID: 02:00:00:00:00:00> SignalStrength: -50 ]} '
+        printf 'Score(60) }\n'
+    } >"${mock_state}/dumpsys_conn"
+    _assert_eq "101" "$(android_net_phys_internet_netids)" \
+        "Variant A TransportInfo hostile SSID keeps active netId 101"
+    {
+        printf 'Current Networks:\n'
+        printf '  NetworkAgentInfo{network{101} '
+        printf 'ni{[type: WIFI[], extra: "">}} nc{[ Capabilities: X "", '
+        printf 'failover: false, available: true, roaming: false]} '
+        printf 'lp{{InterfaceName: wlan0 Domains: null }} '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN'
+        printf '&VALIDATED SSID: "">}} nc{[ Capabilities: X "" ]} '
+        printf 'Score(60) }\n'
+    } >"${mock_state}/dumpsys_conn"
+    _assert_eq "101" "$(android_net_phys_internet_netids)" \
+        "Variant A legacy SSID hostile payload keeps netId 101"
+
+    # 5d-xix) Hostile SSID Variant B ("]} network{105}) in ni{[...]} before
+    # network{101} must output 101 and never emit 105
+    {
+        printf 'Active default network: 100\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{ ni{[type: WIFI[], '
+        printf 'extra: ""]} network{105}", failover: false, '
+        printf 'available: true, roaming: false]} network{101} '
+        printf 'lp{{InterfaceName: wlan0 Domains: null }} '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN'
+        printf '&VALIDATED TransportInfo: <SSID: ""]} network{105}", '
+        printf 'BSSID: 02:00:00:00:00:00> ]} Score(60) }\n'
+    } >"${mock_state}/dumpsys_conn"
+    _varb_inet="$(android_net_phys_internet_netids)"
+    _assert_contains "${_varb_inet}" "101" \
+        "Variant B ni{[ extra spoof preserves real netId 101"
+    _assert_not_contains "${_varb_inet}" "105" \
+        "Variant B ni{[ extra spoof never emits spoofed netId 105"
     printf 'Active default network: 249\n' >"${mock_state}/dumpsys_conn"
 
     # Direct unit tests for android_net_default_phys_netid
