@@ -509,6 +509,127 @@ android_supervisor_run() {
         "${sup_trap}" "${fg_trap}"
 }
 
+_asup_with_start_lock() {
+    local run_dir="${1:?missing run dir}"
+    local cb="${2:?missing callback}"
+    shift 2
+    local lock_fd="" lock_trap="" rc=0
+    exec {lock_fd}>"${run_dir}/supervisor.start.lock" || return 1
+    gcm_push_trap "_asup_release_fd ${lock_fd}" lock_trap
+    if flock "${lock_fd}"; then
+        "${cb}" "${lock_fd}" "$@"
+        rc=$?
+    else
+        rc=$?
+    fi
+    _asup_release_fd "${lock_fd}"
+    gcm_disarm_trap "${lock_trap}"
+    return "${rc}"
+}
+
+_asup_enable_locked() {
+    local cfg_dir="${2:?missing cfg dir}"
+    if ((${_GCM_ANDROID_CONNECT_SPAWNED:-0} == 0)); then
+        write_file_atomic "${cfg_dir}/enabled" "0644" $'1\n' || return 1
+    fi
+}
+
+_asup_is_running() {
+    local run_dir="${1:?missing run dir}"
+    local existing_pid="" lock_busy=0 probe_fd=""
+    if ! (
+        exec {probe_fd}>"${run_dir}/supervisor.lock" &&
+            flock --nonblock "${probe_fd}"
+    ); then
+        lock_busy=1
+    fi
+    if gcm_pidfile_matches "${run_dir}/supervisor.pid" "gcm" existing_pid ||
+        ((lock_busy == 1)); then
+        if [[ -n "${existing_pid}" ]]; then
+            log_info "Android gcm supervisor already running" \
+                "(PID ${existing_pid})."
+            kill -USR1 "${existing_pid}" 2>/dev/null || true
+        else
+            log_info "Android gcm supervisor already running."
+        fi
+        return 0
+    fi
+    return 1
+}
+
+_asup_spawn_detached() {
+    local start_fd="${1:?missing start fd}"
+    local cfg_dir="${2:?missing cfg dir}"
+    local state_dir="${3:?missing state dir}"
+    local log_f="${4:?missing log file}"
+    local out_var="${5:?missing out var}"
+    local gcm_bin="" launcher="nohup"
+    gcm_bin="$(_asup_gcm_bin)"
+    if command -v setsid >/dev/null 2>&1; then
+        launcher="setsid"
+    fi
+    # Close start_fd in the detached child so the long-lived supervisor does
+    # not inherit and hold supervisor.start.lock after parent exits.
+    (
+        { exec {start_fd}>&-; } 2>/dev/null || true
+        export _GCM_ANDROID_CONNECT_SPAWNED=1
+        exec "${launcher}" "${gcm_bin}" -c "${cfg_dir}" -s "${state_dir}" \
+            connect --foreground
+    ) </dev/null >>"${log_f}" 2>&1 &
+    printf -v "${out_var}" '%s' "$!"
+}
+
+_asup_wait_supervisor_ready() {
+    local run_dir="${1:?missing run dir}"
+    local child_pid="${2:?missing child pid}"
+    local i=0
+    while ((i < 20)); do
+        if gcm_pidfile_matches "${run_dir}/supervisor.pid" "gcm"; then
+            return 0
+        fi
+        kill -0 "${child_pid}" 2>/dev/null || break
+        sleep 0.1
+        i=$((i + 1))
+    done
+    gcm_pidfile_matches "${run_dir}/supervisor.pid" "gcm"
+}
+
+_asup_connect_detached_locked() {
+    local start_fd="${1:?missing start fd}"
+    local cfg_dir="${2:?missing cfg dir}"
+    local run_dir="${3:?missing run dir}"
+    local had_enabled=0
+    if ((${_GCM_ANDROID_CONNECT_SPAWNED:-0} == 0)); then
+        if [[ -e "${cfg_dir}/enabled" ]]; then
+            had_enabled=1
+        fi
+        write_file_atomic "${cfg_dir}/enabled" "0644" $'1\n' || return 1
+    fi
+    if _asup_is_running "${run_dir}"; then
+        return 0
+    fi
+    local state_dir="${GCM_STATE_DIR:-$(gcm_default_state_dir)}"
+    local log_f="${run_dir}/gcm.log" child_pid=""
+    _asup_spawn_detached "${start_fd}" "${cfg_dir}" "${state_dir}" \
+        "${log_f}" child_pid || {
+        if ((had_enabled == 0)); then
+            force_remove "${cfg_dir}/enabled"
+        fi
+        return 1
+    }
+    if ! _asup_wait_supervisor_ready "${run_dir}" "${child_pid}"; then
+        if ! kill -0 "${child_pid}" 2>/dev/null; then
+            wait "${child_pid}" 2>/dev/null || true
+        fi
+        if ((had_enabled == 0)); then
+            force_remove "${cfg_dir}/enabled"
+        fi
+        log_error "Android gcm supervisor failed to start (log: ${log_f})."
+        return 1
+    fi
+    log_info "Started Android gcm supervisor (log: ${log_f})."
+}
+
 android_cmd_connect() {
     local fg="${1:-0}"
     local cfg_dir="${GCM_CONFIG_DIR:-$(gcm_default_config_dir)}"
@@ -531,135 +652,20 @@ android_cmd_connect() {
         fi
     fi
 
-    local start_fd="" start_trap=""
-    exec {start_fd}>"${run_dir}/supervisor.start.lock" || return 1
-    gcm_push_trap "_asup_release_fd ${start_fd}" start_trap
-    flock "${start_fd}" || {
-        _asup_release_fd "${start_fd}"
-        gcm_disarm_trap "${start_trap}"
-        return 1
-    }
-
-    local had_enabled=0
-    if ((${_GCM_ANDROID_CONNECT_SPAWNED:-0} == 0)); then
-        if [[ -e "${cfg_dir}/enabled" ]]; then
-            had_enabled=1
-        fi
-        if ! write_file_atomic "${cfg_dir}/enabled" "0644" $'1\n'; then
-            _asup_release_fd "${start_fd}"
-            gcm_disarm_trap "${start_trap}"
-            return 1
-        fi
-    fi
-
     if ((fg == 1)); then
-        _asup_release_fd "${start_fd}"
-        gcm_disarm_trap "${start_trap}"
+        _asup_with_start_lock "${run_dir}" _asup_enable_locked "${cfg_dir}" ||
+            return $?
         android_supervisor_run 1
         return $?
     fi
 
-    local existing_pid="" lock_busy=0 probe_fd=""
-    if ! (
-        exec {probe_fd}>"${run_dir}/supervisor.lock" &&
-            flock --nonblock "${probe_fd}"
-    ); then
-        lock_busy=1
-    fi
-    if gcm_pidfile_matches "${run_dir}/supervisor.pid" "gcm" existing_pid ||
-        ((lock_busy == 1)); then
-        if [[ -n "${existing_pid}" ]]; then
-            log_info "Android gcm supervisor already running" \
-                "(PID ${existing_pid})."
-            kill -USR1 "${existing_pid}" 2>/dev/null || true
-        else
-            log_info "Android gcm supervisor already running."
-        fi
-        _asup_release_fd "${start_fd}"
-        gcm_disarm_trap "${start_trap}"
-        return 0
-    fi
-
-    local gcm_bin="" state_dir="${GCM_STATE_DIR:-$(gcm_default_state_dir)}"
-    gcm_bin="$(_asup_gcm_bin)"
-    local log_f="${run_dir}/gcm.log"
-    # Close start_fd in the detached child so the long-lived supervisor does
-    # not inherit and hold supervisor.start.lock after parent exits.
-    if command -v setsid >/dev/null 2>&1; then
-        (
-            { exec {start_fd}>&-; } 2>/dev/null || true
-            export _GCM_ANDROID_CONNECT_SPAWNED=1
-            exec setsid "${gcm_bin}" -c "${cfg_dir}" -s "${state_dir}" \
-                connect --foreground
-        ) </dev/null >>"${log_f}" 2>&1 &
-    else
-        (
-            { exec {start_fd}>&-; } 2>/dev/null || true
-            export _GCM_ANDROID_CONNECT_SPAWNED=1
-            exec nohup "${gcm_bin}" -c "${cfg_dir}" -s "${state_dir}" \
-                connect --foreground
-        ) </dev/null >>"${log_f}" 2>&1 &
-    fi
-    local child_pid="$!"
-    local started=0 i=0
-    while ((i < 20)); do
-        if gcm_pidfile_matches "${run_dir}/supervisor.pid" "gcm"; then
-            started=1
-            break
-        fi
-        kill -0 "${child_pid}" 2>/dev/null || break
-        sleep 0.1
-        i=$((i + 1))
-    done
-    if ((started == 0)) &&
-        gcm_pidfile_matches "${run_dir}/supervisor.pid" "gcm"; then
-        started=1
-    fi
-    if ((started == 0)); then
-        if ! kill -0 "${child_pid}" 2>/dev/null; then
-            wait "${child_pid}" 2>/dev/null || true
-        fi
-        if ((had_enabled == 0)); then
-            force_remove "${cfg_dir}/enabled"
-        fi
-        _asup_release_fd "${start_fd}"
-        gcm_disarm_trap "${start_trap}"
-        log_error "Android gcm supervisor failed to start (log: ${log_f})."
-        return 1
-    fi
-    _asup_release_fd "${start_fd}"
-    gcm_disarm_trap "${start_trap}"
-    log_info "Started Android gcm supervisor (log: ${log_f})."
+    _asup_with_start_lock "${run_dir}" _asup_connect_detached_locked \
+        "${cfg_dir}" "${run_dir}"
 }
 
-android_cmd_disconnect() {
-    local sys_mode="${1:-0}"
-    local cfg_dir="${GCM_CONFIG_DIR:-$(gcm_default_config_dir)}"
-    local run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
-
-    if ((sys_mode == 1)); then
-        if [[ -z "${_GCM_RECONCILE_TEARDOWN_LOADED:-}" ]]; then
-            # shellcheck source=../lib/reconcile_teardown.sh
-            source "${GCM_LIB_DIR}/reconcile_teardown.sh"
-        fi
-        with_flock "${GCM_RECONCILE_LOCK}" teardown_system_impl
-        return $?
-    fi
-
-    if ((${GCM_DRY_RUN:-0} == 1)); then
-        log_info "Dry-run: would disable and stop Android gcm supervisor"
-        return 0
-    fi
-
-    create_directory "${run_dir}" || return 1
-    local stop_fd="" stop_trap=""
-    exec {stop_fd}>"${run_dir}/supervisor.start.lock" || return 1
-    gcm_push_trap "_asup_release_fd ${stop_fd}" stop_trap
-    flock "${stop_fd}" || {
-        _asup_release_fd "${stop_fd}"
-        gcm_disarm_trap "${stop_trap}"
-        return 1
-    }
+_asup_disconnect_locked() {
+    local cfg_dir="${2:?missing cfg dir}"
+    local run_dir="${3:?missing run dir}"
     force_remove "${cfg_dir}/enabled"
     gcm_stop_pidfile "${run_dir}/supervisor.pid" "gcm"
     local sync_pid="" nm_pid=""
@@ -685,11 +691,33 @@ android_cmd_disconnect() {
         # shellcheck source=../lib/reconcile_teardown.sh
         source "${GCM_LIB_DIR}/reconcile_teardown.sh"
     fi
-    # Hold supervisor.start.lock (stop_fd) across GCM_RECONCILE_LOCK teardown
-    # and release it last so a concurrent connect cannot race teardown.
+    # Hold supervisor.start.lock across GCM_RECONCILE_LOCK teardown and
+    # release it last so a concurrent connect cannot race teardown.
     local td_rc=0
     with_flock "${GCM_RECONCILE_LOCK}" teardown_system_impl || td_rc=$?
-    _asup_release_fd "${stop_fd}"
-    gcm_disarm_trap "${stop_trap}"
     return "${td_rc}"
+}
+
+android_cmd_disconnect() {
+    local sys_mode="${1:-0}"
+    local cfg_dir="${GCM_CONFIG_DIR:-$(gcm_default_config_dir)}"
+    local run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+
+    if ((sys_mode == 1)); then
+        if [[ -z "${_GCM_RECONCILE_TEARDOWN_LOADED:-}" ]]; then
+            # shellcheck source=../lib/reconcile_teardown.sh
+            source "${GCM_LIB_DIR}/reconcile_teardown.sh"
+        fi
+        with_flock "${GCM_RECONCILE_LOCK}" teardown_system_impl
+        return $?
+    fi
+
+    if ((${GCM_DRY_RUN:-0} == 1)); then
+        log_info "Dry-run: would disable and stop Android gcm supervisor"
+        return 0
+    fi
+
+    create_directory "${run_dir}" || return 1
+    _asup_with_start_lock "${run_dir}" _asup_disconnect_locked \
+        "${cfg_dir}" "${run_dir}"
 }

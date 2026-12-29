@@ -324,6 +324,11 @@ EOF
         die "failed connect left newly created enabled marker"
     _assert_contains "$(<"${fail_err}")" "${run_dir}/gcm.log" \
         "failed connect logs error pointing to gcm.log"
+    (
+        probe_fd=""
+        exec {probe_fd}>"${run_dir}/supervisor.start.lock"
+        flock --nonblock "${probe_fd}"
+    ) || die "failed connect left supervisor.start.lock held"
 
     # 5d) startup failure preserves pre-existing enabled marker
     printf '1\n' >"${cfg_dir}/enabled"
@@ -332,6 +337,11 @@ EOF
     fi
     [[ -e "${cfg_dir}/enabled" ]] ||
         die "failed connect removed pre-existing enabled marker"
+    (
+        probe_fd=""
+        exec {probe_fd}>"${run_dir}/supervisor.start.lock"
+        flock --nonblock "${probe_fd}"
+    ) || die "failed connect (pre-existing enabled) left start.lock held"
     rm -f "${cfg_dir}/enabled"
 )
 printf 'PASS: detached setsid/nohup spawns and startup failure markers.\n'
@@ -615,5 +625,115 @@ EOF
     done
 )
 printf 'PASS: batched teardown in supervisor cleanup and disconnect.\n'
+
+# === 9. Scoped start.lock: fg handoff, already-running, non-zero teardown ===
+(
+    # shellcheck source=../lib/reconcile_teardown.sh
+    source "${REPO_ROOT}/lib/reconcile_teardown.sh"
+    # shellcheck source=../lib/android_dns.sh
+    source "${REPO_ROOT}/lib/android_dns.sh"
+
+    _start_lock_is_free() {
+        (
+            local pfd=""
+            exec {pfd}>"${run_dir}/supervisor.start.lock"
+            flock --nonblock "${pfd}"
+        )
+    }
+
+    # 9a) Foreground handoff writes enabled and releases start.lock first.
+    rm -f "${cfg_dir}/enabled"
+    fg_log="${tmp_dir}/fg_handoff.log"
+    : >"${fg_log}"
+    android_supervisor_run() {
+        printf 'fg=%s\n' "$1" >>"${fg_log}"
+        [[ -e "${cfg_dir}/enabled" ]] ||
+            die "enabled missing before android_supervisor_run 1"
+        _start_lock_is_free ||
+            die "supervisor.start.lock still held in android_supervisor_run 1"
+        return 0
+    }
+    android_cmd_connect 1
+    _assert_eq "fg=1" "$(<"${fg_log}")" \
+        "foreground connect hands off to android_supervisor_run 1"
+    _start_lock_is_free || die "foreground connect left start.lock held"
+    rm -f "${cfg_dir}/enabled"
+
+    # 9b) Already-running connect sends SIGUSR1, skips spawn, releases lock.
+    usr1_mark="${tmp_dir}/already_usr1.mark"
+    spawn_mark="${tmp_dir}/already_spawn.mark"
+    already_out="${tmp_dir}/already_running.out"
+    rm -f "${usr1_mark}" "${spawn_mark}" "${already_out}"
+
+    already_sup="${tmp_dir}/gcm_already_sup.sh"
+    cat >"${already_sup}" <<EOF
+#!/usr/bin/env bash
+trap ': >"${usr1_mark}"' USR1
+while true; do
+    sleep 5 &
+    wait "\$!" || true
+done
+EOF
+    chmod 0755 "${already_sup}"
+    bash "${already_sup}" gcm &
+    already_pid="$!"
+    gcm_push_trap "gcm_terminate_pids ${already_pid}"
+    printf '%s\n' "${already_pid}" >"${run_dir}/supervisor.pid"
+    sleep 0.1
+
+    no_spawn_gcm="${tmp_dir}/gcm_no_spawn.sh"
+    cat >"${no_spawn_gcm}" <<EOF
+#!/usr/bin/env bash
+: >"${spawn_mark}"
+exit 1
+EOF
+    chmod 0755 "${no_spawn_gcm}"
+    export GCM_BIN="${no_spawn_gcm}"
+
+    android_cmd_connect 0 >"${already_out}" 2>&1
+    _assert_contains "$(<"${already_out}")" "already running (PID" \
+        "already-running connect logs existing PID"
+    for ((i = 0; i < 40; i++)); do
+        [[ -e "${usr1_mark}" ]] && break
+        sleep 0.05
+    done
+    [[ -e "${usr1_mark}" ]] ||
+        die "already-running connect did not send SIGUSR1"
+    [[ ! -e "${spawn_mark}" ]] ||
+        die "already-running connect spawned duplicate supervisor"
+    _start_lock_is_free || die "already-running connect left start.lock held"
+    gcm_terminate_pids "${already_pid}"
+    rm -f "${run_dir}/supervisor.pid" "${cfg_dir}/enabled"
+
+    # 9c) Already-running via held supervisor.lock without pidfile.
+    : >"${already_out}"
+    rm -f "${spawn_mark}"
+    sup_lock_fd=""
+    exec {sup_lock_fd}>"${run_dir}/supervisor.lock"
+    flock --nonblock "${sup_lock_fd}"
+    gcm_push_trap "_asup_release_fd ${sup_lock_fd}"
+    android_cmd_connect 0 >"${already_out}" 2>&1
+    _assert_contains "$(<"${already_out}")" "already running." \
+        "lock-busy connect logs already running"
+    [[ ! -e "${spawn_mark}" ]] ||
+        die "lock-busy connect spawned duplicate supervisor"
+    _start_lock_is_free || die "lock-busy connect left start.lock held"
+    _asup_release_fd "${sup_lock_fd}"
+    rm -f "${cfg_dir}/enabled"
+
+    # 9d) Non-zero teardown exit code preserved and start.lock released.
+    printf '1\n' >"${cfg_dir}/enabled"
+    android_unbound_stop() { return 0; }
+    teardown_system_impl() { return 42; }
+    disc_rc=0
+    android_cmd_disconnect 0 || disc_rc=$?
+    _assert_eq "42" "${disc_rc}" \
+        "android_cmd_disconnect preserves non-zero teardown_system_impl rc"
+    [[ ! -e "${cfg_dir}/enabled" ]] ||
+        die "non-zero disconnect left enabled marker"
+    _start_lock_is_free ||
+        die "non-zero disconnect left supervisor.start.lock held"
+)
+printf 'PASS: scoped start.lock fg handoff, already-running, and teardown.\n'
 
 printf 'All test_android_supervisor.sh tests passed.\n'
