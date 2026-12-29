@@ -658,4 +658,128 @@ EOF
     rm -f "${mock_state}/dumpsys_conn"
 )
 
+# === 4. Isolated android_fw_rules.sh, parameterized awk & shared helpers ===
+(
+    # 4a. Isolated sourcing of lib/android_fw_rules.sh without android_fw.sh,
+    # android_net*.sh, or unbound_dns.sh.
+    iso_out="$(
+        env -u GCM_LIB_DIR GCM_PLATFORM=android bash \
+            "${REPO_ROOT}/tests/helpers/check_module_isolation.sh" \
+            android_fw_rules "${REPO_ROOT}"
+    )"
+    exp_dg="-A gcm_dns_guard -m owner --uid-owner 0"
+    exp_dg+=" -p udp -m udp --dport 53 -j ACCEPT"
+    _assert_contains "${iso_out}" "${exp_dg}" \
+        "isolated android_fw_rules.sh emits boot-DNS udp:53 guard rule"
+    _assert_contains "${iso_out}" \
+        "-A gcm_dns_guard -p udp -m udp --dport 853 -j DROP" \
+        "isolated android_fw_rules.sh emits shared DNS-guard drop rules"
+    exp_out="-I gcm_output 1 -m owner --uid-owner 0"
+    exp_out+=" -p tcp -m tcp --dport 853 -j ACCEPT"
+    _assert_contains "${iso_out}" "${exp_out}" \
+        "isolated android_fw_rules.sh emits boot-DNS output rule"
+
+    # 4b. Parameterized _afw_awk_parse_save boot-DNS matching (default + custom)
+    sample_save="$(
+        cat <<'EOF'
+*filter
+:gcm_output - [0:0]
+-A gcm_output -m owner --uid-owner 0 -p udp -m udp --dport 53 -j ACCEPT
+-A gcm_output -m owner --uid-owner 0 -p udp -m udp --dport 853 -j ACCEPT
+-A gcm_output -o eth0 -m owner --uid-owner 0 -p tcp --dport 53 -j ACCEPT
+-A gcm_output ! -o lo -m owner --uid-owner 0 -p tcp --dport 853 -j ACCEPT
+COMMIT
+EOF
+    )"
+    parsed_def="$(_afw_awk_parse_save "filter" <<<"${sample_save}")"
+    _assert_contains "${parsed_def}" $'BD\tudp:53' \
+        "default boot-DNS parse matches udp:53"
+    _assert_not_contains "${parsed_def}" $'BD\tudp:853' \
+        "default boot-DNS parse ignores non-default udp:853"
+    _assert_not_contains "${parsed_def}" $'BD\ttcp:53' \
+        "boot-DNS parse rejects rule with -o flag"
+    _assert_not_contains "${parsed_def}" $'BD\ttcp:853' \
+        "boot-DNS parse rejects negated rule with !"
+
+    parsed_custom="$(
+        _afw_awk_parse_save "filter" "udp:853" <<<"${sample_save}"
+    )"
+    _assert_contains "${parsed_custom}" $'BD\tudp:853' \
+        "custom boot-DNS tuple parameter matches udp:853"
+    _assert_not_contains "${parsed_custom}" $'BD\tudp:53' \
+        "custom boot-DNS tuple parameter excludes unlisted udp:53"
+
+    # 4c. Exact -I gcm_output 1 insertion order (tcp:853, tcp:53, udp:53)
+    export GCM_DRY_RUN=0
+    cat >"${mock_state}/ipt_save_v4" <<'EOF'
+*filter
+:gcm_dns_guard - [0:0]
+:gcm_output - [0:0]
+-A gcm_output -j DROP
+COMMIT
+EOF
+    cp -- "${mock_state}/ipt_save_v4" "${mock_state}/ipt_save_v6"
+    android_fw_temp_allow_boot_dns
+    order_v4="$(
+        grep '^-I gcm_output 1 ' "${mock_state}/ipt_restore_v4" |
+            sed -nE 's/.*-p ([a-z]+).*--dport ([0-9]+).*/\1:\2/p' |
+            tr '\n' ','
+    )"
+    _assert_eq "tcp:853,tcp:53,udp:53," "${order_v4}" \
+        "temp_allow_boot_dns preserves exact -I gcm_output 1 insertion order"
+    rm -f "${mock_state}/ipt_save_v4" "${mock_state}/ipt_save_v6"
+
+    # 4d. Shared _afw_delete_hook_jumps helper loops until -D fails
+    del_count=0
+    _afw_ipt() {
+        if [[ "${4:-} ${5:-} ${6:-} ${7:-}" == "-D INPUT -j gcm_input" ]]; then
+            del_count=$((del_count + 1))
+            ((del_count <= 3))
+            return
+        fi
+        return 1
+    }
+    _afw_delete_hook_jumps iptables filter INPUT gcm_input
+    _assert_eq "4" "${del_count}" \
+        "_afw_delete_hook_jumps deletes duplicate jumps until -D fails"
+
+    # 4e. Shared _afw_sync_fingerprinted helper (dry-run, chain, hit, miss, err)
+    sync_calls=0
+    hook_calls=0
+    _afw_ipt() { return 0; }
+    android_fw_ensure_hooks() {
+        hook_calls=$((hook_calls + 1))
+        return 0
+    }
+    _test_sync_ok() {
+        sync_calls=$((sync_calls + 1))
+        return 0
+    }
+    _test_sync_fail() {
+        sync_calls=$((sync_calls + 1))
+        return 1
+    }
+    gcm_fp_clear test_sync
+    GCM_DRY_RUN=1 _afw_sync_fingerprinted test_sync filter gcm_input 0 \
+        "fp-1" _test_sync_ok
+    _assert_eq "0" "${sync_calls}" \
+        "_afw_sync_fingerprinted skips apply in dry-run"
+    _afw_sync_fingerprinted test_sync filter gcm_input 0 "fp-1" _test_sync_ok
+    _assert_eq "1" "${sync_calls}" \
+        "_afw_sync_fingerprinted applies on cold fingerprint"
+    _assert_eq "1" "${hook_calls}" \
+        "_afw_sync_fingerprinted ensures hooks when skip_hooks=0"
+    _afw_sync_fingerprinted test_sync filter gcm_input 1 "fp-1" _test_sync_ok
+    _assert_eq "1" "${sync_calls}" \
+        "_afw_sync_fingerprinted skips apply on fingerprint hit"
+    _assert_eq "1" "${hook_calls}" \
+        "_afw_sync_fingerprinted skips hooks when skip_hooks=1"
+    if _afw_sync_fingerprinted test_sync filter gcm_input 1 "fp-2" \
+        _test_sync_fail; then
+        die "_afw_sync_fingerprinted should propagate apply failure"
+    fi
+    [[ ! -e "$(gcm_fp_path test_sync)" ]] ||
+        die "_afw_sync_fingerprinted left stale fp on apply failure"
+)
+
 printf 'All test_android_fw.sh tests passed.\n'

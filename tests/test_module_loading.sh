@@ -36,8 +36,9 @@ _trace_sources() {
     _assert_eq "0" "${redundant}" "${label} redundant source count"
     _assert_eq "${expected_unique}" "${unique}" "${label} unique source count"
     local and_mod=""
-    for and_mod in android_net_discover.sh android_net.sh android_fw.sh \
-        android_dns_phys.sh android_dns.sh android_supervisor.sh; do
+    for and_mod in android_net_discover.sh android_net.sh \
+        android_fw_rules.sh android_fw.sh android_dns_phys.sh \
+        android_dns.sh android_supervisor.sh; do
         _assert_not_contains "${lines}" "${and_mod}" \
             "${label} does not source ${and_mod} on linux"
     done

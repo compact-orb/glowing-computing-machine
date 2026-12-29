@@ -187,6 +187,20 @@ ws_guard)
     [[ -z "${_GCM_WS_API_LOADED:-}" ]]
     printf 'ok'
     ;;
+android_fw_rules)
+    # shellcheck source=../../lib/android_fw_rules.sh
+    source "${repo}/lib/android_fw_rules.sh"
+    [[ "${_GCM_ANDROID_FW_RULES_LOADED:-}" == "1" ]]
+    [[ -z "${_GCM_ANDROID_FW_LOADED:-}" ]]
+    [[ -z "${_GCM_ANDROID_NET_LOADED:-}" ]]
+    [[ -z "${_GCM_ANDROID_NET_DISCOVER_LOADED:-}" ]]
+    [[ -z "${_GCM_UNBOUND_DNS_LOADED:-}" ]]
+    _afw_emit_mangle v4 "100.64.0.2/32" "" "" 1 >/dev/null
+    _afw_emit_dns_guard_v4 dot 0 0 "1.1.1.1" >/dev/null
+    _afw_emit_dns_guard_v6 dot 0 >/dev/null
+    android_fw_emit_boot_dns_guard
+    android_fw_emit_boot_dns_output_rule tcp 853
+    ;;
 *)
     printf 'Unknown check_module_isolation mode: %s\n' "${mode}" >&2
     exit 2
