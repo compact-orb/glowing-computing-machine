@@ -30,6 +30,11 @@ if [[ -d "${REPO_ROOT}/android/module" ]]; then
     )
 fi
 
+AWK_FILES=()
+mapfile -t AWK_FILES < <(
+    find "${REPO_ROOT}/lib" -maxdepth 1 -type f -name '*.awk' | sort
+)
+
 if ((${#SHELL_FILES[@]} == 0)); then
     printf 'No shell files found to lint.\n' >&2
     exit 1
@@ -46,6 +51,24 @@ if ((${#POSIX_FILES[@]} > 0)); then
     for f in "${POSIX_FILES[@]}"; do
         "${_sh_bin}" -n "${f}"
     done
+fi
+
+if ((${#AWK_FILES[@]} > 0)); then
+    _awk_bin="$(command -v awk 2>/dev/null || true)"
+    if [[ -z "${_awk_bin}" && -x /usr/bin/awk ]]; then
+        _awk_bin="/usr/bin/awk"
+    fi
+    if [[ -n "${_awk_bin}" ]]; then
+        printf 'Checking AWK syntax...\n'
+        for f in "${AWK_FILES[@]}"; do
+            "${_awk_bin}" -f "${f}" </dev/null >/dev/null
+        done
+    elif ((REQUIRE_TOOLS == 1)); then
+        printf 'ERROR: awk is not installed\n' >&2
+        exit 1
+    else
+        printf 'SKIP: awk is not installed\n'
+    fi
 fi
 
 printf 'Checking line lengths (<=80), tabs, and sorted GNU long flags...\n'
@@ -509,6 +532,7 @@ check_files = sorted(
     + list((root / "control-server" / "src").glob("*.cpp"))
     + list((root / "control-server" / "tests").glob("*.hpp"))
     + list((root / "control-server" / "tests").glob("*.cpp"))
+    + list((root / "lib").glob("*.awk"))
     + list((root / "tests").rglob("*.py"))
 )
 
@@ -567,6 +591,7 @@ for p in check_files:
             root / "tests",
         }
         or p == root / "android" / "src" / "gcm_android_helper.c"
+        or (p.parent == root / "lib" and p.suffix == ".awk")
         or (p.is_relative_to(root / "tests") and p.suffix == ".py")
         or (
             p.parent == root / "systemd"
@@ -574,7 +599,10 @@ for p in check_files:
         )
     )
     if check_len:
+        check_tabs = p.parent == root / "lib" and p.suffix == ".awk"
         for idx, line in enumerate(p.read_text().splitlines(), 1):
+            if check_tabs and "\t" in line:
+                errors.append(f"{p}:{idx}: tab character found")
             if len(line) > 80 and not line.rstrip().endswith(
                 "# gcm-lint: long-line"
             ):

@@ -168,7 +168,8 @@ sed -e '1s|^#!/usr/bin/env bash$|#!/data/adb/modules/gcm/bin/bash|' \
     "${REPO_ROOT}/bin/gcm" >"${MOD_DIR}/bin/gcm"
 chmod 0755 "${MOD_DIR}/bin/gcm"
 
-for f in "${REPO_ROOT}/lib/"*.sh; do
+for f in "${REPO_ROOT}/lib/"*.sh "${REPO_ROOT}/lib/"*.awk; do
+    [[ -e "${f}" ]] || continue
     base="${f##*/}"
     case "${base}" in
     apps_*.sh) continue ;;
