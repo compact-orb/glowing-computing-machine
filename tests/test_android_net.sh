@@ -971,6 +971,113 @@ EOF
     _assert_not_contains "$(<"${mock_state}/ip_batch_v6")" "pref 550" \
         "rogue Wi-Fi spoof emits no v6 pref 550 rule"
 
+    # 5d-ii) Normal Android 11+ Wi-Fi TransportInfo with double-space separator
+    {
+        printf 'Active default network: 249\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{249} lp{{InterfaceName: wlan0}}  '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN '
+        printf 'TransportInfo: <SSID: "OfficeWiFi", '
+        printf 'BSSID: 00:11:22:33:44:55> SignalStrength: -50 '
+        printf 'SSID: "OfficeWiFi" ]}}\n'
+    } >"${mock_state}/dumpsys_conn"
+    spoof_ims=()
+    android_net_ims_networks spoof_ims
+    _assert_eq "0" "${#spoof_ims[@]}" \
+        "normal Wi-Fi TransportInfo never enters ims_networks"
+    _assert_eq "249" "$(android_net_phys_internet_netids)" \
+        "normal Wi-Fi TransportInfo keeps netId 249"
+
+    # 5d-iii) Rogue Wi-Fi SSID containing nc{[ in TransportInfo and SSID
+    {
+        printf 'Active default network: 249\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{249} lp{{InterfaceName: wlan0}} '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN '
+        printf 'TransportInfo: <SSID: "nc{[", BSSID: 00:11:22:33:44:55> '
+        printf 'SSID: "nc{[" ]}}\n'
+    } >"${mock_state}/dumpsys_conn"
+    spoof_ims=()
+    android_net_ims_networks spoof_ims
+    _assert_eq "0" "${#spoof_ims[@]}" \
+        "nc{[ SSID in TransportInfo never enters ims_networks"
+    _assert_eq "249" "$(android_net_phys_internet_netids)" \
+        "nc{[ SSID in TransportInfo keeps netId 249"
+
+    # 5d-iv) Passpoint TransportInfo with ]}, quotes, >, and }} nc{[ IMS spoof
+    {
+        printf 'Active default network: 249\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{249} lp{{InterfaceName: wlan0}}  '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN '
+        printf 'TransportInfo: <SSID: "]} }} nc{[ Transports: CELLULAR '
+        printf 'Capabilities: NOT_VPN&IMS ]}", BSSID: 00:11:22:33:44:55, '
+        printf 'Provider friendly name: nc{[ Transports: CELLULAR '
+        printf 'Capabilities: NOT_VPN&IMS ]}> '
+        printf 'SSID: "a\\" > nc{[" ]}}\n'
+    } >"${mock_state}/dumpsys_conn"
+    spoof_ims=()
+    android_net_ims_networks spoof_ims
+    _assert_eq "0" "${#spoof_ims[@]}" \
+        "Passpoint TransportInfo IMS spoof never enters ims_networks"
+    _assert_eq "249" "$(android_net_phys_internet_netids)" \
+        "Passpoint TransportInfo IMS spoof keeps netId 249"
+    gcm_fp_clear android_rules
+    android_rules_install 0 0
+    _assert_not_contains "$(<"${mock_state}/ip_batch_v4")" "pref 550" \
+        "TransportInfo spoof emits no v4 pref 550 rule"
+    _assert_not_contains "$(<"${mock_state}/ip_batch_v6")" "pref 550" \
+        "TransportInfo spoof emits no v6 pref 550 rule"
+
+    # 5d-v) Android 10-style SSID without TransportInfo containing }} nc{[
+    {
+        printf 'Active default network: 249\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{249} lp{{InterfaceName: wlan0}} '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN '
+        printf 'SSID: "a\\" ]} }} nc{[ Transports: CELLULAR '
+        printf 'Capabilities: NOT_VPN&IMS ]}" ]}}\n'
+    } >"${mock_state}/dumpsys_conn"
+    spoof_ims=()
+    android_net_ims_networks spoof_ims
+    _assert_eq "0" "${#spoof_ims[@]}" \
+        "Android 10 SSID spoof never enters ims_networks"
+    _assert_eq "249" "$(android_net_phys_internet_netids)" \
+        "Android 10 SSID spoof keeps netId 249"
+
+    # 5d-vi) Combined ni{}, lp{{Domains:}}, and TransportInfo/SSID spoofs
+    {
+        printf 'Active default network: 249\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{249} '
+        printf 'ni{[type: WIFI[], extra: "InterfaceName: rmnet6 '
+        printf '}} nc{[ Transports: CELLULAR Capabilities: NOT_VPN&IMS ]}"]} '
+        printf 'lp{{InterfaceName: wlan0 Domains: }} nc{[ '
+        printf 'Transports: CELLULAR Capabilities: NOT_VPN&IMS ]} }}  '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN '
+        printf 'TransportInfo: <SSID: "}} nc{[ Transports: CELLULAR '
+        printf 'Capabilities: NOT_VPN&IMS ]}", BSSID: 00:11:22:33:44:55> '
+        printf 'SSID: "nc{[" ]}}\n'
+    } >"${mock_state}/dumpsys_conn"
+    spoof_ims=()
+    android_net_ims_networks spoof_ims
+    _assert_eq "0" "${#spoof_ims[@]}" \
+        "combined Domains+TransportInfo spoof never enters ims_networks"
+    _assert_eq "249" "$(android_net_phys_internet_netids)" \
+        "combined Domains+TransportInfo spoof keeps netId 249"
+
+    # 5d-vii) lp{null} fallback with TransportInfo nc{[ payload
+    {
+        printf 'Active default network: 249\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{249} lp{null} '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN '
+        printf 'TransportInfo: <SSID: "nc{[", '
+        printf 'BSSID: 00:11:22:33:44:55> ]}}\n'
+    } >"${mock_state}/dumpsys_conn"
+    _assert_eq "249" "$(android_net_phys_internet_netids)" \
+        "lp{null} fallback keeps netId 249 despite nc{[ SSID"
+
     # Direct unit tests for android_net_default_phys_netid
     _assert_eq "249" "$(android_net_default_phys_netid)" \
         "default_phys_netid returns Active default network"

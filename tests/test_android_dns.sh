@@ -883,6 +883,58 @@ EOF
         "gcm-android-helper dns-set 249 127.0.53.1 gcm.internal" \
         "spoofed Wi-Fi netId 249 still gets physical DNS override"
 
+    # Normal Android 11+ Wi-Fi TransportInfo gets physical DNS override
+    rm -f "${phys_f}"
+    {
+        printf 'Active default network: 249\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{249} lp{{InterfaceName: wlan0}}  '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN '
+        printf 'TransportInfo: <SSID: "OfficeWiFi", '
+        printf 'BSSID: 00:11:22:33:44:55> SSID: "OfficeWiFi" ]}}\n'
+    } >"${mock_state}/dumpsys_conn"
+    _reset_log
+    android_dns_override_phys "99999" "gcm.internal"
+    _assert_contains "$(<"${call_log}")" \
+        "gcm-android-helper dns-set 249 127.0.53.1 gcm.internal" \
+        "normal Wi-Fi TransportInfo netId 249 gets physical DNS override"
+
+    # Rogue Wi-Fi SSID containing nc{[ in TransportInfo/SSID must not bypass
+    # physical DNS override
+    rm -f "${phys_f}"
+    {
+        printf 'Active default network: 249\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{249} lp{{InterfaceName: wlan0}} '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN '
+        printf 'TransportInfo: <SSID: "nc{[", BSSID: 00:11:22:33:44:55> '
+        printf 'SSID: "nc{[" ]}}\n'
+    } >"${mock_state}/dumpsys_conn"
+    _reset_log
+    android_dns_override_phys "99999" "gcm.internal"
+    _assert_contains "$(<"${call_log}")" \
+        "gcm-android-helper dns-set 249 127.0.53.1 gcm.internal" \
+        "nc{[ SSID Wi-Fi netId 249 still gets physical DNS override"
+
+    # Combined Domains + TransportInfo spoof with ]}, quotes, and }} nc{[
+    rm -f "${phys_f}"
+    {
+        printf 'Active default network: 249\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{249} '
+        printf 'lp{{InterfaceName: wlan0 Domains: }} nc{[ '
+        printf 'Transports: CELLULAR Capabilities: NOT_VPN&IMS ]} }}  '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN '
+        printf 'TransportInfo: <SSID: "a\\" ]} }} nc{[ '
+        printf 'Transports: CELLULAR Capabilities: NOT_VPN&IMS ]}", '
+        printf 'BSSID: 00:11:22:33:44:55> SSID: "nc{[" ]}}\n'
+    } >"${mock_state}/dumpsys_conn"
+    _reset_log
+    android_dns_override_phys "99999" "gcm.internal"
+    _assert_contains "$(<"${call_log}")" \
+        "gcm-android-helper dns-set 249 127.0.53.1 gcm.internal" \
+        "combined Domains+TransportInfo spoof still gets physical DNS override"
+
     android_dns_revert "wg-p2p"
     rm -f "${mock_state}/dumpsys_conn" "${mock_state}/dumpsys_dns"
 )
