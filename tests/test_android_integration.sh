@@ -596,6 +596,19 @@ EOF
             "$(jq -r '.ws_inet_dns' <<<"${dns_stale_j}")" \
             "missing netId in dumpsys reports stale_netid=42424"
 
+        for log_hdr in "Log:" "Event log:" "PrivateDnsLog:"; do
+            printf 'NetId: 100\n  dnsServers=[8.8.8.8]\n\n%s\nNetId: 42424\n' \
+                "${log_hdr}" >"${mock_state}/dumpsys_dns"
+            printf '  dnsServers=[127.0.53.1]\n' >>"${mock_state}/dumpsys_dns"
+            dns_log_j="$(_status_collect_dns_json)"
+            _assert_eq "false" \
+                "$(jq -r '.resolv_conf_stub_127_0_0_53' <<<"${dns_log_j}")" \
+                "trailing ${log_hdr} netId sets stub_127_0_0_53=false"
+            _assert_eq "stale_netid=42424" \
+                "$(jq -r '.ws_inet_dns' <<<"${dns_log_j}")" \
+                "trailing ${log_hdr} netId reports stale_netid=42424"
+        done
+
         : >"${mock_state}/dumpsys_dns"
         : >"${mock_state}/ip_rules_4"
         dns_dead_j="$(_status_collect_dns_json)"

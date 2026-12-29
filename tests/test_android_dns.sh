@@ -263,7 +263,7 @@ EOF
     # Streaming dumpsys with >128KB trailing DNS event log (SIGPIPE under -eo)
     : >"${mock_state}/dumpsys_dns_big"
     declare -a big_dns=()
-    _adns_discover_phys_dns "" 0 big_dns
+    android_dns_discover_phys "" 0 big_dns
     _assert_eq $'10.0.2.3\n8.8.8.8' "${big_dns[*]}" \
         "streaming dumpsys exits early on DNS event log without SIGPIPE fail"
     rm -f "${mock_state}/dumpsys_dns_big"
@@ -272,7 +272,7 @@ EOF
     : >"${mock_state}/dumpsys_dns_fail"
     printf '9.9.9.9\n' >"${mock_state}/getprop_net_dns1"
     declare -a fail_dns=()
-    _adns_discover_phys_dns "" 0 fail_dns
+    android_dns_discover_phys "" 0 fail_dns
     _assert_eq "9.9.9.9" "${fail_dns[*]}" \
         "non-zero dumpsys dnsresolver falls back to getprop net.dns*"
     rm -f "${mock_state}/dumpsys_dns_fail" "${mock_state}/getprop_net_dns"*
@@ -656,10 +656,97 @@ NetId: 249
   search domains: bbrouter
 EOF
     : >"${mock_state}/dns_set_fail"
-    _adns_override_phys_dns "99999" "gcm.internal" 2>/dev/null
+    android_dns_override_phys "99999" "gcm.internal" 2>/dev/null
     rm -f "${mock_state}/dns_set_fail"
     [[ ! -e "${phys_f}" ]] ||
         die "failed physical DNS override left stale android_phys_dns"
+
+    # Failed override with had_prev==1 rolls back to previous saved entry.
+    printf '249\t172.64.36.1\tbbrouter\n' >"${phys_f}"
+    cat >"${mock_state}/dumpsys_dns" <<'EOF'
+NetId: 249
+  DNS servers: # IP
+    192.168.50.1 <no data>
+  search domains: new.lan
+EOF
+    : >"${mock_state}/dns_set_fail"
+    android_dns_override_phys "99999" "gcm.internal" 2>/dev/null
+    rm -f "${mock_state}/dns_set_fail"
+    [[ -f "${phys_f}" ]] ||
+        die "had_prev==1 rollback deleted android_phys_dns"
+    _assert_eq $'249\t172.64.36.1\tbbrouter' "$(<"${phys_f}")" \
+        "had_prev==1 failed override restores prior saved servers and domain"
+
+    # Mixed CSV filtering strips GCM_UNBOUND_ADDR while preserving others.
+    filtered_csv=""
+    _adns_filter_non_unbound_csv \
+        "127.0.53.1,8.8.8.8,127.0.53.1,1.1.1.1" filtered_csv
+    _assert_eq "8.8.8.8,1.1.1.1" "${filtered_csv}" \
+        "_adns_filter_non_unbound_csv strips unbound addr from mixed CSV"
+    _adns_filter_non_unbound_csv "127.0.53.1" filtered_csv
+    _assert_eq "" "${filtered_csv}" \
+        "_adns_filter_non_unbound_csv returns empty for unbound-only CSV"
+
+    # Bracketed Domains: [...] lines strip brackets before saving.
+    cat >"${mock_state}/dumpsys_dns" <<'EOF'
+NetId: 249
+  DNS servers: 172.64.36.1
+  Domains: [corp.lan, home.lan]
+
+NetId: 260
+  DNS servers: 192.168.50.1
+  Domains=[alpha.lan, beta.lan]
+EOF
+    # shellcheck disable=SC2034
+    declare -A br_live=() br_srvs=() br_doms=()
+    br_have=0
+    android_dns_read_resolver_state br_live br_srvs br_doms br_have
+    _assert_eq "1" "${br_have}" \
+        "bracketed Domains: [...] sets have_ds=1"
+    _assert_eq "corp.lan,home.lan" "${br_doms[249]:-}" \
+        "Domains: [...] parses bracketed domain list cleanly"
+    _assert_eq "alpha.lan,beta.lan" "${br_doms[260]:-}" \
+        "Domains=[...] parses bracketed domain list cleanly"
+
+    # Partial multi-netId restore retains only failed netId for retry.
+    printf '249\t172.64.36.1\tbbrouter\n260\t192.168.50.1\t\n' >"${phys_f}"
+    cat >"${mock_state}/dumpsys_dns" <<'EOF'
+NetId: 249
+  DNS servers: # IP
+    127.0.53.1 (1, 1)
+
+NetId: 260
+  DNS servers: # IP
+    127.0.53.1 (1, 1)
+EOF
+    (
+        android_dns_set() {
+            printf 'partial-dns-set %s %s %s\n' "$1" "$2" "${3:-}" \
+                >>"${call_log}"
+            [[ "$1" != "260" ]]
+        }
+        _reset_log
+        android_dns_restore_phys 2>/dev/null
+    )
+    calls="$(<"${call_log}")"
+    _assert_contains "${calls}" "partial-dns-set 249 172.64.36.1 bbrouter" \
+        "partial restore applies succeeding netId 249"
+    _assert_contains "${calls}" "partial-dns-set 260 192.168.50.1 " \
+        "partial restore attempts failing netId 260"
+    _assert_eq $'260\t192.168.50.1\t' "$(<"${phys_f}")" \
+        "partial restore retains only failing netId 260 in android_phys_dns"
+
+    # dumpsys-unavailable fallback still restores saved physical DNS entries.
+    printf '249\t172.64.36.1\tbbrouter\n' >"${phys_f}"
+    : >"${mock_state}/dumpsys_dns_fail"
+    _reset_log
+    android_dns_restore_phys
+    rm -f "${mock_state}/dumpsys_dns_fail"
+    _assert_contains "$(<"${call_log}")" \
+        "gcm-android-helper dns-set 249 172.64.36.1 bbrouter" \
+        "dumpsys-unavailable fallback still restores saved netId 249"
+    [[ ! -e "${phys_f}" ]] ||
+        die "dumpsys-unavailable restore left android_phys_dns behind"
 
     # Saved file without trailing newline is still restored cleanly.
     printf '249\t172.64.36.1\tbbrouter' >"${phys_f}"
@@ -687,8 +774,8 @@ EOF
     [[ ! -e "${phys_f}" ]] ||
         die "P2P-only android_dns_apply left android_phys_dns behind"
 
-    # Private DNS mode STRICT on already-overridden netId forces dns-set
-    # re-override to clear TLS fields; restore warns only when global
+    # Private DNS mode STRICT/OPPORTUNISTIC on already-overridden netId forces
+    # dns-set re-override to clear TLS fields; restore warns only when global
     # private_dns_mode=hostname.
     export WS_INET_ENABLED=1
     cat >"${mock_state}/dumpsys_dns" <<'EOF'
@@ -699,7 +786,7 @@ NetId: 249
   Private DNS mode: STRICT
 EOF
     _reset_log
-    _adns_override_phys_dns "99999" "gcm.internal"
+    android_dns_override_phys "99999" "gcm.internal"
     _assert_contains "$(<"${call_log}")" \
         "gcm-android-helper dns-set 249 127.0.53.1 gcm.internal" \
         "STRICT Private DNS on overridden netId triggers dns-set to clear TLS"
@@ -712,10 +799,36 @@ NetId: 249
   Private DNS mode: strict
 EOF
     _reset_log
-    _adns_override_phys_dns "99999" "gcm.internal"
+    android_dns_override_phys "99999" "gcm.internal"
     _assert_contains "$(<"${call_log}")" \
         "gcm-android-helper dns-set 249 127.0.53.1 gcm.internal" \
         "lowercase strict Private DNS triggers dns-set to clear TLS"
+
+    cat >"${mock_state}/dumpsys_dns" <<'EOF'
+NetId: 249
+  DNS servers: # IP
+    127.0.53.1 (1, 1)
+  search domains: gcm.internal
+  Private DNS mode: OPPORTUNISTIC
+EOF
+    _reset_log
+    android_dns_override_phys "99999" "gcm.internal"
+    _assert_contains "$(<"${call_log}")" \
+        "gcm-android-helper dns-set 249 127.0.53.1 gcm.internal" \
+        "OPPORTUNISTIC Private DNS drift triggers dns-set to clear TLS"
+
+    cat >"${mock_state}/dumpsys_dns" <<'EOF'
+NetId: 249
+  DNS servers: # IP
+    127.0.53.1 (1, 1)
+  search domains: gcm.internal
+  Private DNS mode: opportunistic
+EOF
+    _reset_log
+    android_dns_override_phys "99999" "gcm.internal"
+    _assert_contains "$(<"${call_log}")" \
+        "gcm-android-helper dns-set 249 127.0.53.1 gcm.internal" \
+        "lowercase opportunistic Private DNS triggers dns-set to clear TLS"
 
     pdns_bin="${tmp_dir}/pdns_bin"
     create_directory "${pdns_bin}"
