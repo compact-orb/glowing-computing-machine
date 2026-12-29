@@ -362,6 +362,8 @@ android_dns_override_phys() {
         cp="${cur_pdns[${pnid}]:-}"
         cp="${cp^^}"
         if [[ "${cs}" == "${GCM_UNBOUND_ADDR}" ]]; then
+            # Re-call android_dns_set when Private DNS flips to STRICT or
+            # OPPORTUNISTIC so IDnsResolver clears TLS fields for Unbound.
             if [[ "${cd}" != "${domain}" ||
                 "${cp}" == "STRICT" || "${cp}" == "OPPORTUNISTIC" ]]; then
                 android_dns_set "${pnid}" "${GCM_UNBOUND_ADDR}" \
@@ -381,6 +383,8 @@ android_dns_override_phys() {
             prev_s="${saved_srvs[${pnid}]}"
             prev_d="${saved_doms[${pnid}]:-}"
         fi
+        # Persist original DNS before overriding so a crash mid-apply still
+        # allows restore; roll back the saved entry if android_dns_set fails.
         saved_srvs["${pnid}"]="${orig_s}"
         saved_doms["${pnid}"]="${cd}"
         dirty=1

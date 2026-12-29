@@ -99,6 +99,21 @@ _gcm_ul_spec="${GCM_ANDROID_MARK_WGP2P_UL}/${GCM_ANDROID_FWMARK_WGP2P_UL_MASK}"
 # shellcheck disable=SC2034
 readonly GCM_ANDROID_WGP2P_UL_SPEC="${_gcm_ul_spec}"
 unset _gcm_ul_spec
+# AOSP RouteController / Fwmark.h permission and explicit-netId bits:
+# 0xc0000 = PERMISSION_SYSTEM (bit 19) | PERMISSION_NETWORK (bit 18);
+# 0xd0000 = explicitlySelected (bit 16) | 0xc0000; 0xdffff masks those
+# bits plus the 16-bit netId (bits 0..15).
+# shellcheck disable=SC2034
+readonly GCM_ANDROID_PERM_SYS_MARK="0xc0000"
+# shellcheck disable=SC2034
+readonly GCM_ANDROID_PERM_SYS_SPEC="0xc0000/0xc0000"
+# shellcheck disable=SC2034
+readonly GCM_ANDROID_IMS_MARK_BASE="0xd0000"
+# shellcheck disable=SC2034
+readonly GCM_ANDROID_IMS_MARK_MASK="0xdffff"
+# Android 14+ RouteController local table offset (ROUTE_TABLE_OFFSET_LOCAL).
+# shellcheck disable=SC2034
+readonly GCM_ANDROID_LOCAL_TABLE_OFFSET=1000000000
 # shellcheck disable=SC2034
 readonly GCM_TABLE_WSP2P="51803"
 # Priorities 490 and 491 route wg-p2p underlay fwmark and ws-p2p output
