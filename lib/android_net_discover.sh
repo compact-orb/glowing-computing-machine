@@ -89,9 +89,9 @@ android_net_get_rules() {
     printf -v "${_agr_out}" '%s' "${_agr_val}"
 }
 
-# Anchors Capabilities:/Transports: to the trailing nc{[ ... ]} block and
-# InterfaceName: to lp{{...}} before nc{[ so untrusted SSID/Domains fields
-# cannot spoof IMS capabilities or interfaces.
+# Anchors nc{[ ... ]} to the lp{{...}} boundary (with lp{null} fallback),
+# stops before TransportInfo:/SSID:, and truncates nc_blk before those
+# untrusted fields so Wi-Fi SSID/Domains payloads cannot drop or spoof netIds.
 readonly _ANET_AWK_PARSE_CONNECTIVITY='
     BEGIN {
         def_nid = ""
@@ -131,13 +131,32 @@ readonly _ANET_AWK_PARSE_CONNECTIVITY='
             if (nv < 100 || nv > 65535) {
                 next
             }
+            scan_start = index($0, "lp{{")
+            if (scan_start > 0) {
+                scan_start += 4
+                nc_re = "[}][}][ \t]+nc[{][[]"
+            } else {
+                scan_start = 1
+                nc_re = "[}][ \t]+nc[{][[]"
+            }
             nc_pos = 0
-            rest = $0
-            off = 0
-            while ((p = index(rest, "nc{[")) > 0) {
-                nc_pos = off + p
-                off += p + 3
-                rest = substr($0, off + 1)
+            off = scan_start - 1
+            while (match(substr($0, off + 1), nc_re)) {
+                m_end = off + RSTART + RLENGTH - 1
+                cand = m_end - 3
+                if (nc_pos > 0) {
+                    seg = substr($0, nc_pos + 4, cand - nc_pos - 4)
+                    end_p = index(seg, "]}")
+                    ti_p = 0
+                    if (match(seg, /(^|[ \t])(TransportInfo|SSID):/)) {
+                        ti_p = RSTART
+                    }
+                    if (ti_p > 0 && (end_p == 0 || ti_p < end_p)) {
+                        break
+                    }
+                }
+                nc_pos = cand
+                off = m_end
             }
             if (nc_pos == 0) {
                 next
@@ -148,6 +167,9 @@ readonly _ANET_AWK_PARSE_CONNECTIVITY='
                 next
             }
             nc_blk = substr(nc_tail, 1, nc_end - 1)
+            if (match(nc_blk, /(^|[ \t])(TransportInfo|SSID):/)) {
+                nc_blk = substr(nc_blk, 1, RSTART - 1)
+            }
             if (!match(nc_blk, /Capabilities:[ \t]*[^ \t\]]+/)) {
                 next
             }
