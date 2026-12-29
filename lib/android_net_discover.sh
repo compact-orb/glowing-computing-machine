@@ -89,33 +89,78 @@ android_net_get_rules() {
     printf -v "${_agr_out}" '%s' "${_agr_val}"
 }
 
-# Anchors nc{[ ... ]} structurally past ni{[...]} to the top-level lp{{...}}
-# or lp{null} boundary, breaks early only inside open balanced
-# TransportInfo: <...> or SSID: "..." delimiters before the final ]}, and
-# truncates nc_blk before those untrusted fields so Wi-Fi SSID/Domains
-# payloads cannot drop or spoof netIds.
+# Structurally anchors ni{[...]}, network{N}, lp{{...}}/lp{null}, and
+# nc{[ ... ]} without trusting quote parity or <...> balance inside
+# untrusted Wi-Fi SSID fields; ignores <=/>= comparison operators, fails
+# closed on unclosed ni{[, truncates nc_blk before TransportInfo:/SSID:,
+# and preserves def_nid fallback when Capabilities: cannot be parsed.
 readonly _ANET_AWK_PARSE_CONNECTIVITY='
-    function anet_skip_ni(s, pos,    i, len, in_q, esc, ch) {
+    function anet_valid_netid(nid,    nv) {
+        if (nid == "") {
+            return 0
+        }
+        nv = nid + 0
+        return (nv >= 100 && nv <= 65535)
+    }
+    function anet_skip_ws(s, pos,    len) {
         len = length(s)
-        in_q = 0
-        esc = 0
-        for (i = pos + 4; i <= len; i++) {
-            ch = substr(s, i, 1)
-            if (in_q) {
-                if (esc) {
-                    esc = 0
-                } else if (ch == "\\") {
-                    esc = 1
-                } else if (ch == "\"") {
-                    in_q = 0
-                }
-            } else {
-                if (ch == "\"") {
-                    in_q = 1
-                } else if (ch == "]" && substr(s, i + 1, 1) == "}") {
-                    return i + 2
-                }
+        while (pos <= len && substr(s, pos, 1) ~ /[ \t]/) {
+            pos++
+        }
+        return pos
+    }
+    function anet_skip_ni(s, pos, has_nid,
+        tail, len, next_re, aosp_re, fo_re, off, p, end_rel, ch) {
+        len = length(s)
+        tail = substr(s, pos + 4)
+        aosp_re = ",[ \t]*failover:[ \t]*(true|false)"
+        aosp_re = aosp_re ",[ \t]*available:[ \t]*(true|false)"
+        aosp_re = aosp_re ",[ \t]*roaming:[ \t]*(true|false)\\]\\}"
+        if (match(tail, aosp_re)) {
+            end_rel = RSTART + RLENGTH
+            ch = substr(tail, end_rel, 1)
+            if (ch == "" || ch ~ /[ \t}]/) {
+                return pos + 3 + end_rel
             }
+        }
+        if (has_nid) {
+            next_re = "^[ \t]+((net)?handle\\{[0-9]+\\}[ \t]+)?"
+            next_re = next_re "(lp\\{\\{|lp\\{null\\}|nc\\{\\[)"
+        } else {
+            next_re = "^[ \t]+([Nn]etwork\\{[0-9]+\\}|netId=[0-9]+)"
+            next_re = next_re "[ \t]+((net)?handle\\{[0-9]+\\}[ \t]+)?"
+            next_re = next_re "(lp\\{\\{|lp\\{null\\}|nc\\{\\[)"
+        }
+        fo_re = ",[ \t]*failover:[ \t]*(true|false)\\]\\}"
+        if (match(tail, fo_re)) {
+            end_rel = RSTART + RLENGTH
+            if (substr(tail, end_rel) ~ next_re) {
+                return pos + 3 + end_rel
+            }
+        }
+        off = 0
+        while ((p = index(substr(tail, off + 1), "]}")) > 0) {
+            end_rel = off + p + 2
+            if (substr(tail, end_rel) ~ next_re) {
+                return pos + 3 + end_rel
+            }
+            off = off + p + 1
+        }
+        return len + 1
+    }
+    function anet_skip_ws_and_ni(s, pos, has_nid,    rest) {
+        pos = anet_skip_ws(s, pos)
+        if (has_nid) {
+            rest = substr(s, pos)
+            if (match(rest, /^(net)?handle\{[0-9]+\}/)) {
+                pos = anet_skip_ws(s, pos + RLENGTH)
+            }
+        }
+        if (substr(s, pos, 4) == "ni{[") {
+            pos = anet_skip_ni(s, pos, has_nid)
+            pos = anet_skip_ws(s, pos)
+        } else if (substr(s, pos, 8) == "ni{null}") {
+            pos = anet_skip_ws(s, pos + 8)
         }
         return pos
     }
@@ -128,122 +173,226 @@ readonly _ANET_AWK_PARSE_CONNECTIVITY='
         }
         return last
     }
-    function anet_in_open_delim(seg, suf,
-        i, j, n, m, mode, ti_depth, in_q, esc, ch, prev, qcnt) {
+    function anet_open_delim_mode(seg,    i, j, n, ch, prev) {
         n = length(seg)
-        mode = 0
-        ti_depth = 0
-        in_q = 0
-        esc = 0
         for (i = 1; i <= n; i++) {
             ch = substr(seg, i, 1)
-            if (mode == 0) {
-                if (ch == "]" && substr(seg, i + 1, 1) == "}") {
-                    return 0
-                }
-                prev = (i > 1 ? substr(seg, i - 1, 1) : "")
-                if (i == 1 || prev == " " || prev == "\t") {
-                    if (substr(seg, i, 14) == "TransportInfo:") {
-                        j = i + 14
-                        while (j <= n && substr(seg, j, 1) ~ /[ \t]/) {
-                            j++
-                        }
-                        if (j <= n && substr(seg, j, 1) == "<") {
-                            mode = 1
-                            ti_depth = 1
-                            in_q = 0
-                            esc = 0
-                            i = j
-                            continue
-                        }
-                    } else if (substr(seg, i, 5) == "SSID:") {
-                        j = i + 5
-                        while (j <= n && substr(seg, j, 1) ~ /[ \t]/) {
-                            j++
-                        }
-                        if (j <= n && substr(seg, j, 1) == "\"") {
-                            mode = 2
-                            in_q = 1
-                            esc = 0
-                            i = j
-                            continue
-                        }
+            if (ch == "]" && substr(seg, i + 1, 1) == "}") {
+                return 0
+            }
+            prev = (i > 1 ? substr(seg, i - 1, 1) : "")
+            if (i == 1 || prev == " " || prev == "\t") {
+                if (substr(seg, i, 14) == "TransportInfo:") {
+                    j = anet_skip_ws(seg, i + 14)
+                    if (j <= n && substr(seg, j, 1) == "<") {
+                        return 1
                     }
-                }
-            } else if (mode == 1) {
-                if (in_q) {
-                    if (esc) {
-                        esc = 0
-                    } else if (ch == "\\") {
-                        esc = 1
-                    } else if (ch == "\"") {
-                        in_q = 0
+                } else if (substr(seg, i, 5) == "SSID:") {
+                    j = anet_skip_ws(seg, i + 5)
+                    if (j <= n && substr(seg, j, 1) == "\"") {
+                        return 2
                     }
-                } else {
-                    if (ch == "\"") {
-                        in_q = 1
-                    } else if (ch == "<") {
-                        ti_depth++
-                    } else if (ch == ">") {
-                        ti_depth--
-                        if (ti_depth == 0) {
-                            mode = 0
-                        }
-                    }
-                }
-            } else if (mode == 2) {
-                if (esc) {
-                    esc = 0
-                } else if (ch == "\\") {
-                    esc = 1
-                } else if (ch == "\"") {
-                    in_q = 0
-                    mode = 0
                 }
             }
         }
-        m = length(suf)
+        return 0
+    }
+    function anet_suf_closes_delim(suf, mode,
+        i, n, ti_depth, ch, c_end, pre, post, open_re) {
         if (mode == 1) {
-            for (i = 1; i <= m; i++) {
+            if (match(suf, /Capabilities:[ \t]*[^ \t\]]+/)) {
+                c_end = RSTART + RLENGTH
+                if (match(substr(suf, c_end),
+                    /(^|[ \t])TransportInfo:[ \t]*</)) {
+                    suf = substr(suf, 1, c_end + RSTART - 2)
+                }
+            }
+            n = length(suf)
+            ti_depth = 1
+            open_re = "(Specifier|TransportInfo|SSID):[ \t]*$"
+            for (i = 1; i <= n; i++) {
                 ch = substr(suf, i, 1)
-                if (in_q) {
-                    if (esc) {
-                        esc = 0
-                    } else if (ch == "\\") {
-                        esc = 1
-                    } else if (ch == "\"") {
-                        in_q = 0
-                    }
-                } else {
-                    if (ch == "\"") {
-                        in_q = 1
-                    } else if (ch == "<") {
+                if ((ch == "<" || ch == ">") &&
+                    substr(suf, i + 1, 1) == "=") {
+                    i++
+                    continue
+                }
+                if (ch == "<") {
+                    if (substr(suf, 1, i - 1) ~ open_re) {
                         ti_depth++
-                    } else if (ch == ">") {
-                        ti_depth--
-                        if (ti_depth == 0) {
-                            return 1
-                        }
+                    }
+                } else if (ch == ">") {
+                    ti_depth--
+                    if (ti_depth == 0) {
+                        return 1
                     }
                 }
             }
             return 0
         }
         if (mode == 2) {
-            qcnt = 0
-            for (i = 1; i <= m; i++) {
-                ch = substr(suf, i, 1)
-                if (esc) {
-                    esc = 0
-                } else if (ch == "\\") {
-                    esc = 1
-                } else if (ch == "\"") {
-                    qcnt++
+            if (match(suf, /(^|[ \t])SSID:[ \t]*"/)) {
+                pre = substr(suf, 1, RSTART - 1)
+                if (index(pre, "\"") > 0) {
+                    return 1
                 }
+                post = substr(suf, RSTART + RLENGTH)
+                return (index(post, "\"") == 0)
             }
-            return (qcnt % 2) == 1
+            return (index(suf, "\"") > 0)
         }
         return 0
+    }
+    function anet_in_open_delim(seg, suf,    mode) {
+        mode = anet_open_delim_mode(seg)
+        if (mode == 0) {
+            return 0
+        }
+        return anet_suf_closes_delim(suf, mode)
+    }
+    function anet_extract_netid(s, cur, out,    rest, nid) {
+        cur = anet_skip_ws_and_ni(s, cur, 0)
+        if (cur > length(s)) {
+            return 0
+        }
+        nid = ""
+        rest = substr(s, cur)
+        if (match(rest, /^[Nn]etwork\{[0-9]+\}/)) {
+            nid = substr(rest, RSTART, RLENGTH)
+            sub(/^[Nn]etwork\{/, "", nid)
+            sub(/\}$/, "", nid)
+            cur = cur + RLENGTH
+        } else if (match(rest, /^netId=[0-9]+/)) {
+            nid = substr(rest, 7, RLENGTH - 6)
+            cur = cur + RLENGTH
+        }
+        if (!anet_valid_netid(nid)) {
+            return 0
+        }
+        cur = anet_skip_ws_and_ni(s, cur, 1)
+        if (cur > length(s)) {
+            return 0
+        }
+        out["nid"] = nid
+        out["cur"] = cur
+        return 1
+    }
+    function anet_anchor_blocks(s, cur, out,
+        last_end, lp_pos, rest, tok, tok_pos, scan_start,
+        nc_re, nc_pos, off, m_end, cand, seg, suf) {
+        last_end = anet_find_last_end(s)
+        if (last_end == 0) {
+            return 0
+        }
+        lp_pos = 0
+        rest = substr(s, cur)
+        if (match(rest, /(^|[ \t}])(lp\{\{|lp\{null\}|nc\{\[)/)) {
+            tok = substr(rest, RSTART, RLENGTH)
+            sub(/^[ \t}]+/, "", tok)
+            tok_pos = cur + RSTART + RLENGTH - length(tok) - 1
+            if (tok == "lp{{") {
+                lp_pos = tok_pos
+                scan_start = lp_pos + 4
+                nc_re = "[}][}][ \t]+nc[{][[]"
+            } else if (tok == "lp{null}") {
+                scan_start = tok_pos + 7
+                nc_re = "[}][ \t]+nc[{][[]"
+            } else {
+                scan_start = (cur > 1 ? cur - 1 : 1)
+                nc_re = "[}][ \t]+nc[{][[]"
+            }
+        } else {
+            scan_start = (cur > 1 ? cur - 1 : 1)
+            nc_re = "[}][ \t]+nc[{][[]"
+        }
+        nc_pos = 0
+        off = scan_start - 1
+        while (match(substr(s, off + 1), nc_re)) {
+            m_end = off + RSTART + RLENGTH - 1
+            cand = m_end - 3
+            if (cand >= last_end) {
+                break
+            }
+            if (nc_pos > 0) {
+                seg = substr(s, nc_pos + 4, cand - nc_pos - 4)
+                suf = substr(s, cand, last_end - cand)
+                if (anet_in_open_delim(seg, suf)) {
+                    break
+                }
+            }
+            nc_pos = cand
+            off = m_end
+        }
+        if (nc_pos == 0) {
+            return 0
+        }
+        out["lp_pos"] = lp_pos
+        out["nc_pos"] = nc_pos
+        return 1
+    }
+    function anet_extract_nc_blk(s, nc_pos,    nc_tail, nc_end, nc_blk) {
+        nc_tail = substr(s, nc_pos + 4)
+        nc_end = index(nc_tail, "]}")
+        if (nc_end == 0) {
+            return ""
+        }
+        nc_blk = substr(nc_tail, 1, nc_end - 1)
+        if (match(nc_blk, /(^|[ \t])(TransportInfo|SSID):/)) {
+            nc_blk = substr(nc_blk, 1, RSTART - 1)
+        }
+        return nc_blk
+    }
+    function anet_record_network(s, nid, lp_pos, nc_pos, nc_blk,
+        caps, tr, lp_blk, iface, key) {
+        if (!match(nc_blk, /Capabilities:[ \t]*[^ \t\]]+/)) {
+            return
+        }
+        parsed_caps[nid] = 1
+        caps = substr(nc_blk, RSTART, RLENGTH)
+        sub(/^Capabilities:[ \t]*/, "", caps)
+        caps = "&" caps "&"
+        if (index(caps, "&NOT_VPN&") == 0) {
+            return
+        }
+        if (index(caps, "&INTERNET&") > 0 &&
+            index(caps, "&NOT_RESTRICTED&") > 0) {
+            if (!(nid in seen_inet)) {
+                seen_inet[nid] = 1
+                inet_ord[++inet_cnt] = nid
+            }
+            return
+        }
+        if (index(caps, "&INTERNET&") == 0 &&
+            index(caps, "&NOT_RESTRICTED&") == 0 &&
+            (index(caps, "&IMS&") > 0 ||
+                index(caps, "&EIMS&") > 0)) {
+            if (!match(nc_blk, /Transports:[ \t]*[^ \t\]]+/)) {
+                return
+            }
+            tr = substr(nc_blk, RSTART, RLENGTH)
+            sub(/^Transports:[ \t]*/, "", tr)
+            tr = "|" tr "|"
+            if (index(tr, "|CELLULAR|") == 0) {
+                return
+            }
+            if (lp_pos == 0 || lp_pos + 4 >= nc_pos) {
+                return
+            }
+            lp_blk = substr(s, lp_pos + 4, nc_pos - lp_pos - 4)
+            if (!match(lp_blk, /InterfaceName:[ \t]*[^ \t,\}\]]+/)) {
+                return
+            }
+            iface = substr(lp_blk, RSTART, RLENGTH)
+            sub(/^InterfaceName:[ \t]*/, "", iface)
+            if (iface == "" || iface == "null" || iface == "<none>") {
+                return
+            }
+            key = nid "|" iface
+            if (!(key in seen_ims)) {
+                seen_ims[key] = 1
+                ims_ord[++ims_cnt] = nid " " iface
+            }
+        }
     }
     BEGIN {
         def_nid = ""
@@ -267,159 +416,30 @@ readonly _ANET_AWK_PARSE_CONNECTIVITY='
         }
         if (/NetworkAgentInfo\{/) {
             cur = index($0, "NetworkAgentInfo{") + 17
-            while (substr($0, cur, 1) ~ /[ \t]/) {
-                cur++
-            }
-            if (substr($0, cur, 4) == "ni{[") {
-                cur = anet_skip_ni($0, cur)
-            }
-            nid = ""
-            rest = substr($0, cur)
-            if (match(rest, /[Nn]etwork\{[0-9]+\}/)) {
-                nid = substr(rest, RSTART, RLENGTH)
-                sub(/^[Nn]etwork\{/, "", nid)
-                sub(/\}$/, "", nid)
-                cur = cur + RSTART + RLENGTH - 1
-            } else if (match(rest, /netId=[0-9]+/)) {
-                nid = substr(rest, RSTART + 6, RLENGTH - 6)
-                cur = cur + RSTART + RLENGTH - 1
-            }
-            if (nid == "") {
+            if (!anet_extract_netid($0, cur, st)) {
                 next
             }
-            nv = nid + 0
-            if (nv < 100 || nv > 65535) {
+            if (!anet_anchor_blocks($0, st["cur"], st)) {
                 next
             }
-            while (substr($0, cur, 1) ~ /[ \t]/) {
-                cur++
-            }
-            if (substr($0, cur, 4) == "ni{[") {
-                cur = anet_skip_ni($0, cur)
-            }
-            last_end = anet_find_last_end($0)
-            if (last_end == 0) {
+            nc_blk = anet_extract_nc_blk($0, st["nc_pos"])
+            if (nc_blk == "") {
                 next
             }
-            lp_pos = 0
-            rest = substr($0, cur)
-            if (match(rest, /(^|[ \t}])(lp\{\{|lp\{null\}|nc\{\[)/)) {
-                tok = substr(rest, RSTART, RLENGTH)
-                sub(/^[ \t}]+/, "", tok)
-                tok_pos = cur + RSTART + RLENGTH - length(tok) - 1
-                if (tok == "lp{{") {
-                    lp_pos = tok_pos
-                    scan_start = lp_pos + 4
-                    nc_re = "[}][}][ \t]+nc[{][[]"
-                } else if (tok == "lp{null}") {
-                    scan_start = tok_pos + 7
-                    nc_re = "[}][ \t]+nc[{][[]"
-                } else {
-                    scan_start = (cur > 1 ? cur - 1 : 1)
-                    nc_re = "[}][ \t]+nc[{][[]"
-                }
-            } else {
-                scan_start = (cur > 1 ? cur - 1 : 1)
-                nc_re = "[}][ \t]+nc[{][[]"
-            }
-            nc_pos = 0
-            off = scan_start - 1
-            while (match(substr($0, off + 1), nc_re)) {
-                m_end = off + RSTART + RLENGTH - 1
-                cand = m_end - 3
-                if (cand >= last_end) {
-                    break
-                }
-                if (nc_pos > 0) {
-                    seg = substr($0, nc_pos + 4, cand - nc_pos - 4)
-                    suf = substr($0, cand, last_end - cand)
-                    if (anet_in_open_delim(seg, suf)) {
-                        break
-                    }
-                }
-                nc_pos = cand
-                off = m_end
-            }
-            if (nc_pos == 0) {
-                next
-            }
-            nc_tail = substr($0, nc_pos + 4)
-            nc_end = index(nc_tail, "]}")
-            if (nc_end == 0) {
-                next
-            }
-            nc_blk = substr(nc_tail, 1, nc_end - 1)
-            if (match(nc_blk, /(^|[ \t])(TransportInfo|SSID):/)) {
-                nc_blk = substr(nc_blk, 1, RSTART - 1)
-            }
-            if (!match(nc_blk, /Capabilities:[ \t]*[^ \t\]]+/)) {
-                next
-            }
-            parsed_caps[nid] = 1
-            caps = substr(nc_blk, RSTART, RLENGTH)
-            sub(/^Capabilities:[ \t]*/, "", caps)
-            caps = "&" caps "&"
-            if (index(caps, "&NOT_VPN&") == 0) {
-                next
-            }
-            if (index(caps, "&INTERNET&") > 0 &&
-                index(caps, "&NOT_RESTRICTED&") > 0) {
-                if (!(nid in seen_inet)) {
-                    seen_inet[nid] = 1
-                    inet_ord[++inet_cnt] = nid
-                }
-                next
-            }
-            if (index(caps, "&INTERNET&") == 0 &&
-                index(caps, "&NOT_RESTRICTED&") == 0 &&
-                (index(caps, "&IMS&") > 0 ||
-                    index(caps, "&EIMS&") > 0)) {
-                if (!match(nc_blk, /Transports:[ \t]*[^ \t\]]+/)) {
-                    next
-                }
-                tr = substr(nc_blk, RSTART, RLENGTH)
-                sub(/^Transports:[ \t]*/, "", tr)
-                tr = "|" tr "|"
-                if (index(tr, "|CELLULAR|") == 0) {
-                    next
-                }
-                if (lp_pos == 0 || lp_pos + 4 >= nc_pos) {
-                    next
-                }
-                lp_blk = substr($0, lp_pos + 4, nc_pos - lp_pos - 4)
-                if (!match(lp_blk, /InterfaceName:[ \t]*[^ \t,\}\]]+/)) {
-                    next
-                }
-                iface = substr(lp_blk, RSTART, RLENGTH)
-                sub(/^InterfaceName:[ \t]*/, "", iface)
-                if (iface == "" || iface == "null" ||
-                    iface == "<none>") {
-                    next
-                }
-                key = nid "|" iface
-                if (!(key in seen_ims)) {
-                    seen_ims[key] = 1
-                    ims_ord[++ims_cnt] = nid " " iface
-                }
-            }
+            anet_record_network($0, st["nid"], st["lp_pos"],
+                st["nc_pos"], nc_blk)
         }
     }
     END {
-        if (def_nid != "") {
-            dv = def_nid + 0
-            if (dv >= 100 && dv <= 65535) {
-                print "DEF", def_nid
-            }
+        if (anet_valid_netid(def_nid)) {
+            print "DEF", def_nid
         }
         for (i = 1; i <= inet_cnt; i++) {
             print "INET", inet_ord[i]
         }
-        if (def_nid != "" && !(def_nid in parsed_caps) &&
+        if (anet_valid_netid(def_nid) && !(def_nid in parsed_caps) &&
             !(def_nid in seen_inet)) {
-            dv = def_nid + 0
-            if (dv >= 100 && dv <= 65535) {
-                print "INET", def_nid
-            }
+            print "INET", def_nid
         }
         for (i = 1; i <= ims_cnt; i++) {
             print "IMS", ims_ord[i]
