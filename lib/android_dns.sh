@@ -649,7 +649,9 @@ android_dns_restore_phys() {
             restored=1
         else
             log_warn "Failed to restore physical DNS on netId ${nid}."
+            # shellcheck disable=SC2034
             rem_srvs["${nid}"]="${orig_s}"
+            # shellcheck disable=SC2034
             rem_doms["${nid}"]="${orig_d}"
         fi
     done
