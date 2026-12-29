@@ -197,12 +197,55 @@ readonly _ANET_AWK_PARSE_CONNECTIVITY='
         }
         return 0
     }
-    function anet_suf_closes_delim(suf, mode,
-        i, n, ti_depth, ch, pre, post, open_re) {
+    function anet_lp_may_spoof(s, lp_pos, nc_pos,    lp_seg) {
+        if (lp_pos == 0 || nc_pos <= lp_pos + 4) {
+            return 0
+        }
+        lp_seg = substr(s, lp_pos + 4, nc_pos - lp_pos - 4)
+        return (lp_seg ~ /(^|[ \t])(Domains|HttpProxy):/)
+    }
+    function anet_skip_ssid_quote(s, pos,
+        j, n, ch, nxt, tail, last, dup_re) {
+        n = length(s)
+        last = 0
+        dup_re = "^,[ \t]*BSSID:[^,]*\",[ \t]*BSSID:"
+        for (j = pos + 1; j <= n; j++) {
+            ch = substr(s, j, 1)
+            if (ch == "\\") {
+                nxt = substr(s, j + 1, 1)
+                if (nxt == "\\") {
+                    j++
+                    continue
+                }
+                if (nxt == "\"" &&
+                    substr(s, j + 2) !~ /^,[ \t]*BSSID:/) {
+                    j++
+                    continue
+                }
+            }
+            if (ch == "\"") {
+                tail = substr(s, j + 1)
+                if (tail ~ /^,[ \t]*BSSID:/ || tail ~ /^[ \t]*>/) {
+                    last = j
+                    if (tail !~ dup_re) {
+                        return j
+                    }
+                }
+            }
+        }
+        return last
+    }
+    function anet_suf_closes_delim(suf, mode, may_lp,
+        i, n, ti_depth, ch, prev, pre, post, ti_open, sp_open,
+        ti_re, sp_re, q_end) {
         if (mode == 1) {
             n = length(suf)
             ti_depth = 1
-            open_re = "(^|[ \t])(Specifier|TransportInfo):[ \t]*$"
+            ti_open = "(^|[ \t])TransportInfo:[ \t]*$"
+            sp_open = "(^|[ \t])Specifier:[ \t]*$"
+            ti_re = "^(SSID:[ \t]*(\"|<unknown ssid>)"
+            ti_re = ti_re "|VcnTransportInfo)"
+            sp_re = "^([0-9]+>|[A-Za-z0-9_.]+[ \t]*\\[)"
             for (i = 1; i <= n; i++) {
                 ch = substr(suf, i, 1)
                 if ((ch == "<" || ch == ">") &&
@@ -210,16 +253,35 @@ readonly _ANET_AWK_PARSE_CONNECTIVITY='
                     i++
                     continue
                 }
+                if (ti_depth > 1 && ch == "S") {
+                    prev = (i > 1 ? substr(suf, i - 1, 1) : "")
+                    if ((i == 1 || prev == "<" || prev == " " ||
+                        prev == "\t") &&
+                        match(substr(suf, i), /^SSID:[ \t]*"/)) {
+                        q_end = anet_skip_ssid_quote(suf,
+                            i + RLENGTH - 1)
+                        if (q_end > 0) {
+                            i = q_end
+                            continue
+                        }
+                    }
+                }
                 if (ch == "<") {
                     if (substr(suf, i, 14) == "<unknown ssid>") {
                         i += 13
                         continue
                     }
+                    if (!may_lp) {
+                        continue
+                    }
                     pre = substr(suf, 1, i - 1)
-                    if (pre ~ open_re &&
-                        pre ~ /(^|[ \t])Transports:[ \t]*[^ \t\]]+/ &&
+                    if (pre ~ /(^|[ \t])Transports:[ \t]*[^ \t\]]+/ &&
                         pre ~ /(^|[ \t])Capabilities:[ \t]*[^ \t\]]+/) {
-                        ti_depth++
+                        post = substr(suf, i + 1)
+                        if ((pre ~ ti_open && post ~ ti_re) ||
+                            (pre ~ sp_open && post ~ sp_re)) {
+                            ti_depth++
+                        }
                     }
                 } else if (ch == ">") {
                     ti_depth--
@@ -245,16 +307,27 @@ readonly _ANET_AWK_PARSE_CONNECTIVITY='
                     return (index(post, "\"") == 0)
                 }
             }
+            if (may_lp &&
+                match(suf, /(^|[ \t<])SSID:[ \t]*<unknown ssid>/)) {
+                pre = substr(suf, 1, RSTART - 1)
+                if (index(pre, "\"") > 0) {
+                    return 1
+                }
+                if (pre ~ /(^|[ \t])Transports:[ \t]*[^ \t\]]+/ &&
+                    pre ~ /(^|[ \t])Capabilities:[ \t]*[^ \t\]]+/) {
+                    return 0
+                }
+            }
             return (index(suf, "\"") > 0)
         }
         return 0
     }
-    function anet_in_open_delim(seg, suf,    mode) {
+    function anet_in_open_delim(seg, suf, may_lp,    mode) {
         mode = anet_open_delim_mode(seg)
         if (mode == 0) {
             return 0
         }
-        return anet_suf_closes_delim(suf, mode)
+        return anet_suf_closes_delim(suf, mode, may_lp)
     }
     function anet_extract_netid(s, cur, out,    rest, nid) {
         cur = anet_skip_ws_and_ni(s, cur, 0)
@@ -325,7 +398,8 @@ readonly _ANET_AWK_PARSE_CONNECTIVITY='
             if (nc_pos > 0) {
                 seg = substr(s, nc_pos + 4, cand - nc_pos - 4)
                 suf = substr(s, cand, last_end - cand)
-                if (anet_in_open_delim(seg, suf)) {
+                if (anet_in_open_delim(seg, suf,
+                    anet_lp_may_spoof(s, lp_pos, nc_pos))) {
                     break
                 }
             }
