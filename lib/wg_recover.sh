@@ -185,8 +185,59 @@ _recover_cleanup() {
     _recover_reset_ctx
 }
 
+_recover_snapshot_awg() {
+    local state_dir="${1:?missing state dir}"
+    local awg_dir="${2:-}"
+    [[ "${_GCM_RECOVER_CTX[prev_kind]}" == "amneziawg" &&
+        -n "${awg_dir}" ]] || return 0
+    if [[ -r "${state_dir}/awg_active.json" ]]; then
+        copy_file "${state_dir}/awg_active.json" "${awg_dir}/prev_awg.json"
+        set_permissions 0600 "${awg_dir}/prev_awg.json"
+        _GCM_RECOVER_CTX[prev_awg_json]="${awg_dir}/prev_awg.json"
+    elif { gcm_is_android && gcm_find_wg_bin awg >/dev/null 2>&1; } ||
+        command -v awg >/dev/null 2>&1; then
+        local awg_conf="${awg_dir}/prev_awg.conf"
+        if (
+            umask 077
+            run_wg_kind amneziawg showconf "${GCM_IF_INET}" \
+                >"${awg_conf}" 2>/dev/null
+        ); then
+            _GCM_RECOVER_CTX[prev_awg_conf]="${awg_conf}"
+        fi
+    fi
+}
+
+_recover_resolve_api_ips() {
+    local -n _rrai_ips="${1:?missing api_ips outvar}"
+    local _rrai_state_dir="${2:?missing state dir}"
+    local _rrai_host="${3:?missing api host}"
+    local _rrai_suspended_var="${4:?missing suspended outvar}"
+
+    _rrai_ips=()
+    printf -v "${_rrai_suspended_var}" '%d' 0
+    mapfile -t _rrai_ips < <(fw_cached_api_ips "${_rrai_state_dir}")
+    if ((${#_rrai_ips[@]} == 0)); then
+        if gcm_is_android; then
+            rules_suspend_catchall
+            dns_revert "${GCM_IF_INET}"
+            printf -v "${_rrai_suspended_var}" '%d' 1
+            if ! is_valid_ipv4 "${_rrai_host}"; then
+                fw_temp_allow_boot_dns
+            fi
+        elif ! is_valid_ipv4 "${_rrai_host}" && run_nft list chain \
+            "${GCM_NFT_TABLE}" dns_guard >/dev/null 2>&1; then
+            fw_temp_allow_boot_dns
+        fi
+        mapfile -t _rrai_ips < <(fw_resolve_api_ips "${_rrai_state_dir}")
+    fi
+    ((${#_rrai_ips[@]} > 0)) ||
+        die "Unable to resolve Windscribe API endpoint (${_rrai_host});" \
+            "check DNS or cached tunnels.json."
+}
+
 recover_begin() {
-    local -n _rb_api_ips="${1:?missing api_ips outvar}"
+    local _rb_ips_var="${1:?missing api_ips outvar}"
+    local -n _rb_api_ips="${_rb_ips_var}"
     local _rb_state_dir="${2:?missing state dir}"
     local _rb_req_name="${3:-}"
     local _rb_v4="" _rb_v6="" _rb_wgp2p=""
@@ -225,59 +276,19 @@ recover_begin() {
     _GCM_RECOVER_CTX[prev_mtu]="${_rb_mtu}"
     _GCM_RECOVER_CTX[prev_psk]="${_rb_psk}"
     _GCM_RECOVER_CTX[prev_kind]="$(wg_link_kind "${GCM_IF_INET}")"
-    if [[ "${_GCM_RECOVER_CTX[prev_kind]}" == "amneziawg" &&
-        -n "${_rb_awg_dir}" ]]; then
-        if [[ -r "${_rb_state_dir}/awg_active.json" ]]; then
-            copy_file "${_rb_state_dir}/awg_active.json" \
-                "${_rb_awg_dir}/prev_awg.json"
-            set_permissions 0600 "${_rb_awg_dir}/prev_awg.json"
-            _GCM_RECOVER_CTX[prev_awg_json]="${_rb_awg_dir}/prev_awg.json"
-        elif { gcm_is_android && gcm_find_wg_bin awg >/dev/null 2>&1; } ||
-            command -v awg >/dev/null 2>&1; then
-            local _rb_awg_conf="${_rb_awg_dir}/prev_awg.conf"
-            if (
-                umask 077
-                run_wg_kind amneziawg showconf "${GCM_IF_INET}" \
-                    >"${_rb_awg_conf}" 2>/dev/null
-            ); then
-                _GCM_RECOVER_CTX[prev_awg_conf]="${_rb_awg_conf}"
-            fi
-        fi
-    fi
+    _recover_snapshot_awg "${_rb_state_dir}" "${_rb_awg_dir}"
     _GCM_RECOVER_CTX[active]=1
     local _rb_trap=""
     gcm_push_trap "_recover_cleanup" _rb_trap
     _GCM_RECOVER_CTX[trap_handle]="${_rb_trap}"
 
-    _rb_api_ips=()
-    mapfile -t _rb_api_ips < <(fw_cached_api_ips "${_rb_state_dir}")
-    if ((${#_rb_api_ips[@]} == 0)); then
-        if gcm_is_android; then
-            if [[ -z "${_GCM_ANDROID_NET_LOADED:-}" ]]; then
-                # shellcheck source=../lib/android_net.sh
-                source "${GCM_LIB_DIR}/android_net.sh"
-            fi
-            if [[ -z "${_GCM_ANDROID_DNS_LOADED:-}" ]]; then
-                # shellcheck source=../lib/android_dns.sh
-                source "${GCM_LIB_DIR}/android_dns.sh"
-            fi
-            android_rules_suspend_catchall
-            android_dns_restore_phys || true
-            if ! is_valid_ipv4 "${_rb_host}"; then
-                fw_temp_allow_boot_dns
-            fi
-        elif ! is_valid_ipv4 "${_rb_host}" && run_nft list chain \
-            "${GCM_NFT_TABLE}" dns_guard >/dev/null 2>&1; then
-            fw_temp_allow_boot_dns
-        fi
-        mapfile -t _rb_api_ips < <(fw_resolve_api_ips "${_rb_state_dir}")
+    local _rb_suspended=0
+    _recover_resolve_api_ips "${_rb_ips_var}" "${_rb_state_dir}" \
+        "${_rb_host}" _rb_suspended
+    if ((_rb_suspended == 0)); then
+        rules_suspend_catchall
+        dns_revert "${GCM_IF_INET}"
     fi
-    ((${#_rb_api_ips[@]} > 0)) ||
-        die "Unable to resolve Windscribe API endpoint (${_rb_host});" \
-            "check DNS or cached tunnels.json."
-
-    rules_suspend_catchall
-    dns_revert "${GCM_IF_INET}"
     if [[ -z "${WS_CURL_RESOLVE:-}" ]] && ! is_valid_ipv4 "${_rb_host}"; then
         local _rb_ips_csv=""
         printf -v _rb_ips_csv '%s,' "${_rb_api_ips[@]}"
