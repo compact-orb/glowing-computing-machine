@@ -935,6 +935,60 @@ EOF
         "gcm-android-helper dns-set 249 127.0.53.1 gcm.internal" \
         "combined Domains+TransportInfo spoof still gets physical DNS override"
 
+    # Hostile 17-byte ni{ extra: "lp{{}} nc{[ SSID:" } must not bypass DNS
+    rm -f "${phys_f}"
+    {
+        printf 'Current Networks:\n'
+        printf '  NetworkAgentInfo{ ni{[type: WIFI[], '
+        printf 'state: CONNECTED/CONNECTED, '
+        printf 'extra: "lp{{}} nc{[ SSID:", failover: false]} '
+        printf 'network{249} lp{{InterfaceName: wlan0 '
+        printf 'LinkAddresses: [192.0.2.10/24]}} '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN&VALIDATED '
+        printf 'TransportInfo: <SSID: "lp{{}} nc{[ SSID:"> ]} }\n'
+    } >"${mock_state}/dumpsys_conn"
+    _reset_log
+    android_dns_override_phys "99999" "gcm.internal"
+    _assert_contains "$(<"${call_log}")" \
+        "gcm-android-helper dns-set 249 127.0.53.1 gcm.internal" \
+        "ni extra lp{{ SSID spoof still gets physical DNS override"
+
+    # Unclosed lp{{ Domains: }} nc{[ ... TransportInfo: marker }} must not
+    # bypass physical DNS override
+    rm -f "${phys_f}"
+    {
+        printf 'Current Networks:\n'
+        printf '  NetworkAgentInfo{ ni{[type: WIFI[], '
+        printf 'state: CONNECTED/CONNECTED, extra: "corp"]} '
+        printf 'network{249} lp{{InterfaceName: wlan0 Domains: }} '
+        printf 'nc{[ Capabilities: NOT_VPN TransportInfo: marker }} '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN&VALIDATED '
+        printf ']} }\n'
+    } >"${mock_state}/dumpsys_conn"
+    _reset_log
+    android_dns_override_phys "99999" "gcm.internal"
+    _assert_contains "$(<"${call_log}")" \
+        "gcm-android-helper dns-set 249 127.0.53.1 gcm.internal" \
+        "unclosed Domains TransportInfo spoof still gets physical DNS override"
+
+    # Forged Domains containing SSID: x ]} }} must not bypass DNS override
+    rm -f "${phys_f}"
+    {
+        printf 'Current Networks:\n'
+        printf '  NetworkAgentInfo{network{249} '
+        printf 'lp{{InterfaceName: wlan0 Domains: }} nc{[ '
+        printf 'Transports: CELLULAR Capabilities: NOT_VPN&IMS '
+        printf 'SSID: x ]} }} nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN ]} }\n'
+    } >"${mock_state}/dumpsys_conn"
+    _reset_log
+    android_dns_override_phys "99999" "gcm.internal"
+    _assert_contains "$(<"${call_log}")" \
+        "gcm-android-helper dns-set 249 127.0.53.1 gcm.internal" \
+        "forged Domains SSID: x spoof still gets physical DNS override"
+
     android_dns_revert "wg-p2p"
     rm -f "${mock_state}/dumpsys_conn" "${mock_state}/dumpsys_dns"
 )
