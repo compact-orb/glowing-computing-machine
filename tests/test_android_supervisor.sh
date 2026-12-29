@@ -18,6 +18,29 @@ export GCM_ANDROID_HAS_NETNS=1
 source "${REPO_ROOT}/lib/android_supervisor.sh"
 config_set_defaults
 
+_asup_wait_file_ready() {
+    local path="$1" pid="$2" label="${3:-process}" i=0
+    for ((i = 0; i < 60; i++)); do
+        [[ -e "${path}" ]] && return 0
+        kill -0 "${pid}" 2>/dev/null ||
+            die "${label} exited before becoming ready"
+        sleep 0.05
+    done
+    [[ -e "${path}" ]] || die "Timed out waiting for ${label} readiness"
+}
+
+_asup_wait_proc_cmdline() {
+    local pid="$1" needle="$2" label="${3:-process}" i=0 cmd=""
+    for ((i = 0; i < 60; i++)); do
+        cmd="$(tr '\0' ' ' <"/proc/${pid}/cmdline" 2>/dev/null || true)"
+        [[ "${cmd}" == *"${needle}"* ]] && return 0
+        kill -0 "${pid}" 2>/dev/null ||
+            die "${label} exited before cmdline became ready"
+        sleep 0.05
+    done
+    die "Timed out waiting for ${label} cmdline (${needle})"
+}
+
 # === 1. _asup_init_loop: exponential backoff, wg warning, SIGUSR1 reset ===
 (
     init_calls="${tmp_dir}/init_calls.log"
@@ -226,7 +249,19 @@ printf 'PASS: _asup_sync_reconcile exit-78, backoff, and token removal.\n'
     trap 'nm_usr1=$((nm_usr1 + 1))' USR1
     printf '1\n' >"${cfg_dir}/enabled"
     nm_phase="${mock_state}/nm_sup_phase"
+    nm_ign_done="${mock_state}/nm_sup_ign_done"
+    rm -f "${nm_ign_done}"
     printf 'ignore\n' >"${nm_phase}"
+    gcm_interruptible_sleep() {
+        if [[ "$(<"${nm_phase}")" == "ignore" ]]; then
+            : >"${nm_ign_done}"
+            while [[ -e "${cfg_dir}/enabled" &&
+                "$(<"${nm_phase}")" == "ignore" ]]; do
+                sleep 0.02
+            done
+        fi
+        return 0
+    }
     ip() {
         if [[ "${1:-}" == "monitor" ]]; then
             if [[ "$(<"${nm_phase}")" == "ignore" ]]; then
@@ -246,7 +281,8 @@ printf 'PASS: _asup_sync_reconcile exit-78, backoff, and token removal.\n'
     _asup_start_netmon "${BASHPID}" "${run_dir}" "${cfg_dir}"
     gcm_push_trap \
         "rm -f ${cfg_dir}/enabled; gcm_terminate_pids ${_ASUP_NETMON_PID}"
-    sleep 0.3
+    _asup_wait_file_ready "${nm_ign_done}" "${_ASUP_NETMON_PID}" \
+        "netmon ignore cycle"
     _assert_eq "0" "${nm_usr1}" \
         "netmon ignores pref 600 and GCM_UNBOUND_ADDR events"
     printf 'ext\n' >"${nm_phase}"
@@ -391,7 +427,9 @@ EOF
     printf '%s\n' "${p_sup}" >"${run_dir}/supervisor.pid"
     printf '%s\n' "${p_sync}" >"${run_dir}/sync.pid"
     printf '%s\n' "${p_nm}" >"${run_dir}/netmon.pid"
-    sleep 0.1
+    _asup_wait_proc_cmdline "${p_sup}" "gcm" "mock supervisor"
+    _asup_wait_proc_cmdline "${p_sync}" "p2p sync" "mock sync"
+    _asup_wait_proc_cmdline "${p_nm}" "gcm" "mock netmon"
 
     android_cmd_disconnect 0
     for lp in "${p_sup}" "${p_sync}" "${p_nm}"; do
@@ -661,14 +699,16 @@ printf 'PASS: batched teardown in supervisor cleanup and disconnect.\n'
 
     # 9b) Already-running connect sends SIGUSR1, skips spawn, releases lock.
     usr1_mark="${tmp_dir}/already_usr1.mark"
+    already_ready="${tmp_dir}/already_ready.mark"
     spawn_mark="${tmp_dir}/already_spawn.mark"
     already_out="${tmp_dir}/already_running.out"
-    rm -f "${usr1_mark}" "${spawn_mark}" "${already_out}"
+    rm -f "${usr1_mark}" "${already_ready}" "${spawn_mark}" "${already_out}"
 
     already_sup="${tmp_dir}/gcm_already_sup.sh"
     cat >"${already_sup}" <<EOF
 #!/usr/bin/env bash
 trap ': >"${usr1_mark}"' USR1
+: >"${already_ready}"
 while true; do
     sleep 5 &
     wait "\$!" || true
@@ -679,7 +719,7 @@ EOF
     already_pid="$!"
     gcm_push_trap "gcm_terminate_pids ${already_pid}"
     printf '%s\n' "${already_pid}" >"${run_dir}/supervisor.pid"
-    sleep 0.1
+    _asup_wait_file_ready "${already_ready}" "${already_pid}" "already_sup"
 
     no_spawn_gcm="${tmp_dir}/gcm_no_spawn.sh"
     cat >"${no_spawn_gcm}" <<EOF
@@ -735,5 +775,135 @@ EOF
         die "non-zero disconnect left supervisor.start.lock held"
 )
 printf 'PASS: scoped start.lock fg handoff, already-running, and teardown.\n'
+
+# === 10. Error hardening: missing binary, early write fail, set -e lock ===
+(
+    _lock_is_free() {
+        local lock_path="$1"
+        (
+            local pfd=""
+            exec {pfd}>"${lock_path}"
+            flock --nonblock "${pfd}"
+        )
+    }
+
+    # 10a) Missing or empty _asup_gcm_bin rolls back immediately without spawn.
+    wait_called="${tmp_dir}/asup_wait_called"
+    rm -f "${wait_called}" "${cfg_dir}/enabled" "${run_dir}/supervisor.pid"
+    (
+        _asup_gcm_bin() { return 1; }
+        _asup_wait_supervisor_ready() {
+            : >"${wait_called}"
+            return 1
+        }
+        if android_cmd_connect 0 >/dev/null 2>&1; then
+            die "connect returned 0 when _asup_gcm_bin failed"
+        fi
+    )
+    [[ ! -e "${wait_called}" ]] ||
+        die "connect waited for readiness after _asup_gcm_bin failure"
+    [[ ! -e "${cfg_dir}/enabled" ]] ||
+        die "failing _asup_gcm_bin left newly created enabled marker"
+    _lock_is_free "${run_dir}/supervisor.start.lock" ||
+        die "failing _asup_gcm_bin left supervisor.start.lock held"
+
+    # Empty _asup_gcm_bin output preserves pre-existing enabled marker.
+    printf '1\n' >"${cfg_dir}/enabled"
+    rm -f "${wait_called}"
+    (
+        _asup_gcm_bin() { return 0; }
+        _asup_wait_supervisor_ready() {
+            : >"${wait_called}"
+            return 1
+        }
+        if android_cmd_connect 0 >/dev/null 2>&1; then
+            die "connect returned 0 when _asup_gcm_bin returned empty"
+        fi
+    )
+    [[ ! -e "${wait_called}" ]] ||
+        die "connect waited for readiness after empty _asup_gcm_bin"
+    [[ -e "${cfg_dir}/enabled" ]] ||
+        die "empty _asup_gcm_bin removed pre-existing enabled marker"
+    _lock_is_free "${run_dir}/supervisor.start.lock" ||
+        die "empty _asup_gcm_bin left supervisor.start.lock held"
+    rm -f "${cfg_dir}/enabled"
+
+    # 10b) Early write_file_atomic failures release supervisor.lock & traps.
+    (
+        gcm_init_traps
+        _GCM_RECONCILE_DELTA_LOADED=1
+        fail_target="${cfg_dir}/enabled"
+        _real_wfa_def="$(declare -f write_file_atomic)"
+        eval "_real_${_real_wfa_def}"
+        write_file_atomic() {
+            if [[ "${1:-}" == "${fail_target}" ]]; then
+                return 1
+            fi
+            _real_write_file_atomic "$@"
+        }
+
+        rc=0
+        android_supervisor_run 1 || rc=$?
+        _assert_eq "1" "${rc}" \
+            "android_supervisor_run returns 1 on enabled write failure"
+        _lock_is_free "${run_dir}/supervisor.lock" ||
+            die "enabled write failure left supervisor.lock held"
+        _assert_eq "0" "${#_GCM_TRAP_ORDER[@]}" \
+            "enabled write failure disarms sup_trap and fg_trap"
+
+        fail_target="${run_dir}/supervisor.pid"
+        rc=0
+        android_supervisor_run 1 || rc=$?
+        _assert_eq "1" "${rc}" \
+            "android_supervisor_run returns 1 on supervisor.pid write failure"
+        _lock_is_free "${run_dir}/supervisor.lock" ||
+            die "supervisor.pid write failure left supervisor.lock held"
+        _assert_eq "0" "${#_GCM_TRAP_ORDER[@]}" \
+            "supervisor.pid write failure disarms sup_trap and fg_trap"
+
+        rc=0
+        android_supervisor_run 0 || rc=$?
+        _assert_eq "1" "${rc}" \
+            "android_supervisor_run fg=0 returns 1 on supervisor.pid failure"
+        _lock_is_free "${run_dir}/supervisor.lock" ||
+            die "fg=0 supervisor.pid failure left supervisor.lock held"
+        _assert_eq "0" "${#_GCM_TRAP_ORDER[@]}" \
+            "fg=0 supervisor.pid failure disarms sup_trap"
+    )
+    rm -f "${cfg_dir}/enabled" "${run_dir}/supervisor.pid"
+
+    # 10c) _asup_with_start_lock cleans up under set -e when cb fails.
+    cb_log="${tmp_dir}/start_lock_errexit.log"
+    : >"${cb_log}"
+    (
+        set -euo pipefail
+        gcm_init_traps
+        _real_rel_def="$(declare -f _asup_release_fd)"
+        eval "_real_${_real_rel_def}"
+        _asup_release_fd() {
+            printf 'release\n' >>"${cb_log}"
+            _real__asup_release_fd "$@"
+        }
+        _real_dis_def="$(declare -f gcm_disarm_trap)"
+        eval "_real_${_real_dis_def}"
+        gcm_disarm_trap() {
+            printf 'disarm\n' >>"${cb_log}"
+            _real_gcm_disarm_trap "$@"
+        }
+        _asup_test_fail_cb() {
+            return 23
+        }
+        _asup_with_start_lock "${run_dir}" _asup_test_fail_cb
+    ) &
+    sub_rc=0
+    wait "$!" || sub_rc=$?
+    _assert_eq "23" "${sub_rc}" \
+        "_asup_with_start_lock preserves non-zero cb exit code under set -e"
+    _assert_eq $'release\ndisarm' "$(<"${cb_log}")" \
+        "_asup_with_start_lock releases fd and disarms trap before returning"
+    _lock_is_free "${run_dir}/supervisor.start.lock" ||
+        die "_asup_with_start_lock left supervisor.start.lock held under set -e"
+)
+printf 'PASS: spawn rollback, early write cleanup, and set -e start.lock.\n'
 
 printf 'All test_android_supervisor.sh tests passed.\n'

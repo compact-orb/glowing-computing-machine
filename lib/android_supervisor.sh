@@ -468,7 +468,11 @@ android_supervisor_run() {
     gcm_push_trap "_asup_cleanup ${run_q} ${sup_lock_fd}" sup_trap
 
     if ((${_GCM_ANDROID_CONNECT_SPAWNED:-0} == 0)); then
-        write_file_atomic "${cfg_dir}/enabled" "0644" $'1\n' || return 1
+        if ! write_file_atomic "${cfg_dir}/enabled" "0644" $'1\n'; then
+            _asup_teardown_run_state "${run_dir}" "${sup_lock_fd}" \
+                "${sup_trap}" "${fg_trap}"
+            return 1
+        fi
     fi
     if [[ -z "${GCM_ANDROID_HAS_NETNS:-}" ]]; then
         if gcm_android_has_netns >/dev/null 2>&1; then
@@ -494,8 +498,12 @@ android_supervisor_run() {
 
     trap '_GCM_SIGUSR1_DIRTY=1' USR1
     local sup_pid="${BASHPID}"
-    write_file_atomic "${run_dir}/supervisor.pid" "0600" "${sup_pid}"$'\n' ||
+    if ! write_file_atomic "${run_dir}/supervisor.pid" "0600" \
+        "${sup_pid}"$'\n'; then
+        _asup_teardown_run_state "${run_dir}" "${sup_lock_fd}" \
+            "${sup_trap}" "${fg_trap}"
         return 1
+    fi
     _asup_start_netmon "${sup_pid}" "${run_dir}" "${cfg_dir}" "${sup_lock_fd}"
 
     if _asup_init_loop "${cfg_dir}" "${sup_lock_fd}"; then
@@ -517,8 +525,7 @@ _asup_with_start_lock() {
     exec {lock_fd}>"${run_dir}/supervisor.start.lock" || return 1
     gcm_push_trap "_asup_release_fd ${lock_fd}" lock_trap
     if flock "${lock_fd}"; then
-        "${cb}" "${lock_fd}" "$@"
-        rc=$?
+        "${cb}" "${lock_fd}" "$@" || rc=$?
     else
         rc=$?
     fi
@@ -564,7 +571,8 @@ _asup_spawn_detached() {
     local log_f="${4:?missing log file}"
     local out_var="${5:?missing out var}"
     local gcm_bin="" launcher="nohup"
-    gcm_bin="$(_asup_gcm_bin)"
+    gcm_bin="$(_asup_gcm_bin)" || return 1
+    [[ -n "${gcm_bin}" ]] || return 1
     if command -v setsid >/dev/null 2>&1; then
         launcher="setsid"
     fi
