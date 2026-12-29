@@ -243,9 +243,9 @@ _adns_prepare_context() {
     local -n _apc_ctx="${1:?missing ctx map}"
     local -n _apc_pdns="${2:?missing phys_dns array}"
 
-    local _apc_vmode="full_tunnel" _apc_ev6="${_apc_ctx[has_v6]}"
-    local _apc_tif="${_apc_ctx[iface]}"
-    local _apc_peers_f="${_apc_ctx[peers_f]}"
+    local _apc_vmode="full_tunnel" _apc_ev6="${_apc_ctx["has_v6"]}"
+    local _apc_tif="${_apc_ctx["iface"]}"
+    local _apc_peers_f="${_apc_ctx["peers_f"]}"
     if ((${WS_INET_ENABLED:-1} == 0)); then
         _apc_vmode="p2p_only"
         _apc_tif="${GCM_IF_P2P}"
@@ -297,9 +297,10 @@ _adns_render_and_sync_conf() {
     local -n _ars_pdns="${2:?missing phys_dns array}"
 
     local _ars_ca="" _ars_pidf="" _ars_prev6="" _ars_next6="no" _ars_rst=0
+    local _ars_ev6="${_ars_ctx["eff_v6"]}"
     _ars_ca="$(gcm_ca_bundle)"
     _ars_pidf="$(android_unbound_pidfile)"
-    ((_ars_ctx[eff_v6] == 1)) && _ars_next6="yes"
+    ((_ars_ev6 == 1)) && _ars_next6="yes"
     _ars_prev6="$(_adns_conf_do_ip6 "${GCM_UNBOUND_CONF}")"
     if [[ -n "${_ars_prev6}" && "${_ars_prev6}" != "${_ars_next6}" ]]; then
         _ars_rst=1
@@ -307,10 +308,10 @@ _adns_render_and_sync_conf() {
 
     local _ars_body="" _ars_chg=0
     _ars_body="$(
-        unbound_render_conf "${_ars_ctx[mode]}" "${_ars_ctx[domain]}" \
-            "${_ars_ctx[upstreams]}" "${_ars_ctx[eff_v6]}" \
-            "${_ars_ctx[robert_dns]}" "${_ars_ctx[cfg_dir]}" \
-            "${_ars_ctx[peers_f]}" "${_ars_pidf}" "${_ars_ca}"
+        unbound_render_conf "${_ars_ctx["mode"]}" "${_ars_ctx["domain"]}" \
+            "${_ars_ctx["upstreams"]}" "${_ars_ev6}" \
+            "${_ars_ctx["robert_dns"]}" "${_ars_ctx["cfg_dir"]}" \
+            "${_ars_ctx["peers_f"]}" "${_ars_pidf}" "${_ars_ca}"
     )" || return 1
     if ((${WS_INET_ENABLED:-1} == 0 && ${#_ars_pdns[@]} > 0)) &&
         [[ "${_ars_body}" != *"forward-zone:"* ]]; then
