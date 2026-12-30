@@ -14,7 +14,7 @@
 #     cp_depth, cp_scan, cp_close, cp_nonws, cp_after, cp_post_scan
 #   CaptivePortalApiUrl: url_init, url_ok, url_end, url_kw_end
 #
-# State-key schema for idx[] (47 keys, lazy per-line suffix index):
+# State-key schema for idx[] (48 keys, lazy per-line suffix index):
 #   Last-delim caches: last_gt, last_q
 #   ">" index (gt_ready): g[i], gt_cnt, gt_i
 #   Quote index (q_ready): q[i], q_cnt, q_i
@@ -26,7 +26,7 @@
 #     unk_i
 #   Nested "<" tags (lt_ready): ls[i], lt[i], le[i], lt_cnt, lt_i
 #   Per-position memoization: wc[q_end], qe[si], ti_dead[pos],
-#     ti_dead_notc[pos]
+#     ti_dead_notc[pos], ti_dead_tc[tc_ready,pos]
 
 function anet_valid_netid(nid,    nv) {
     if (nid == "") {
@@ -1218,14 +1218,14 @@ function anet_ti_walk(s, scan_start, pos, end_pos, tc_ready, idx,
     d_key = (tc_ready > end_pos ? "ti_dead_notc" : "ti_dead")
     v_cnt = 0
     while (pos <= end_pos) {
-        # Candidate-independent transition graph holds for pos > tc_ready
-        # and when tc_ready > end_pos (nested < tags uniformly disabled).
         if (tc_ready > end_pos || pos > tc_ready) {
             if ((d_key, pos) in idx) {
                 break
             }
-            vis[++v_cnt] = pos
+        } else if (("ti_dead_tc", tc_ready, pos) in idx) {
+            break
         }
+        vis[++v_cnt] = pos
         anet_ti_next_ev(idx, pos, tc_ready, end_pos, cur)
         if (cur["kind"] == 0) {
             break
@@ -1249,7 +1249,11 @@ function anet_ti_walk(s, scan_start, pos, end_pos, tc_ready, idx,
         }
     }
     for (vi = 1; vi <= v_cnt; vi++) {
-        idx[d_key, vis[vi]] = 1
+        if (tc_ready > end_pos || vis[vi] > tc_ready) {
+            idx[d_key, vis[vi]] = 1
+        } else {
+            idx["ti_dead_tc", tc_ready, vis[vi]] = 1
+        }
     }
     return 0
 }
