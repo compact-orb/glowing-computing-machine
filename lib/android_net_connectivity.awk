@@ -35,8 +35,75 @@ function anet_skip_ws_lim(s, pos, end_pos,    ch) {
     return pos
 }
 
+function anet_skip_digits(s, pos, len) {
+    while (pos <= len && index("0123456789", substr(s, pos, 1)) > 0) {
+        pos++
+    }
+    return pos
+}
+
+function anet_ni_next_at(s, pos, has_nid,    len, p, q, ch) {
+    len = length(s)
+    p = anet_skip_ws_lim(s, pos, len)
+    if (p == pos || p > len) {
+        return 0
+    }
+    if (!has_nid) {
+        ch = substr(s, p, 1)
+        if ((ch == "N" || ch == "n") && p + 7 <= len &&
+            substr(s, p + 1, 7) == "etwork{") {
+            q = anet_skip_digits(s, p + 8, len)
+            if (q == p + 8 || q > len || substr(s, q, 1) != "}") {
+                return 0
+            }
+            p = q + 1
+        } else if (p + 5 <= len && substr(s, p, 6) == "netId=") {
+            q = anet_skip_digits(s, p + 6, len)
+            if (q == p + 6) {
+                return 0
+            }
+            p = q
+        } else {
+            return 0
+        }
+        q = anet_skip_ws_lim(s, p, len)
+        if (q == p || q > len) {
+            return 0
+        }
+        p = q
+    }
+    if (p + 9 <= len && substr(s, p, 10) == "nethandle{") {
+        q = anet_skip_digits(s, p + 10, len)
+        if (q == p + 10 || q > len || substr(s, q, 1) != "}") {
+            return 0
+        }
+        p = q + 1
+        q = anet_skip_ws_lim(s, p, len)
+        if (q == p || q > len) {
+            return 0
+        }
+        p = q
+    } else if (p + 6 <= len && substr(s, p, 7) == "handle{") {
+        q = anet_skip_digits(s, p + 7, len)
+        if (q == p + 7 || q > len || substr(s, q, 1) != "}") {
+            return 0
+        }
+        p = q + 1
+        q = anet_skip_ws_lim(s, p, len)
+        if (q == p || q > len) {
+            return 0
+        }
+        p = q
+    }
+    if (p + 3 <= len && (substr(s, p, 4) == "lp{{" ||
+        substr(s, p, 4) == "nc{[")) {
+        return 1
+    }
+    return (p + 7 <= len && substr(s, p, 8) == "lp{null}")
+}
+
 function anet_skip_ni(s, pos, has_nid,
-    tail, len, next_re, aosp_re, fo_re, off, p, end_rel, ch) {
+    tail, len, aosp_re, fo_re, end_rel, ch, n, k, parts) {
     len = length(s)
     tail = substr(s, pos + 4)
     aosp_re = ",[ \t]*failover:[ \t]*(true|false)"
@@ -49,28 +116,20 @@ function anet_skip_ni(s, pos, has_nid,
             return pos + 3 + end_rel
         }
     }
-    if (has_nid) {
-        next_re = "^[ \t]+((net)?handle\\{[0-9]+\\}[ \t]+)?"
-        next_re = next_re "(lp\\{\\{|lp\\{null\\}|nc\\{\\[)"
-    } else {
-        next_re = "^[ \t]+([Nn]etwork\\{[0-9]+\\}|netId=[0-9]+)"
-        next_re = next_re "[ \t]+((net)?handle\\{[0-9]+\\}[ \t]+)?"
-        next_re = next_re "(lp\\{\\{|lp\\{null\\}|nc\\{\\[)"
-    }
     fo_re = ",[ \t]*failover:[ \t]*(true|false)\\]\\}"
     if (match(tail, fo_re)) {
         end_rel = RSTART + RLENGTH
-        if (substr(tail, end_rel) ~ next_re) {
+        if (anet_ni_next_at(tail, end_rel, has_nid)) {
             return pos + 3 + end_rel
         }
     }
-    off = 0
-    while ((p = index(substr(tail, off + 1), "]}")) > 0) {
-        end_rel = off + p + 2
-        if (substr(tail, end_rel) ~ next_re) {
+    n = split(tail, parts, /\]\}/)
+    end_rel = 1
+    for (k = 1; k < n; k++) {
+        end_rel += length(parts[k]) + 2
+        if (anet_ni_next_at(tail, end_rel, has_nid)) {
             return pos + 3 + end_rel
         }
-        off = off + p + 1
     }
     return len + 1
 }
@@ -149,11 +208,31 @@ function anet_open_delim_mode(seg,    p, p1, p2) {
     return 0
 }
 
+function anet_seg_is_inet(seg,    head, caps) {
+    head = seg
+    if (match(head, /(^|[ \t])(TransportInfo|SSID):/)) {
+        head = substr(head, 1, RSTART - 1)
+    }
+    if (!anet_has_transports_caps(head)) {
+        return 0
+    }
+    if (!match(head, /Capabilities:[ \t]*[^ \t\]]+/)) {
+        return 0
+    }
+    caps = substr(head, RSTART, RLENGTH)
+    sub(/^Capabilities:[ \t]*/, "", caps)
+    caps = "&" caps "&"
+    return (index(caps, "&NOT_VPN&") > 0 &&
+        index(caps, "&INTERNET&") > 0 &&
+        index(caps, "&NOT_RESTRICTED&") > 0)
+}
+
 # Check whether the segment between a candidate nc{[ and the next nc{[
 # still looks like a spoofed LinkProperties fragment (missing Transports:
 # or Capabilities: before TransportInfo:/SSID:, containing trailing
 # LinkProperties fields, or having an unclosed/invalid TransportInfo:).
-function anet_seg_looks_spoofed(seg,    head, tok, tail, lp_re, ti_re) {
+function anet_seg_looks_spoofed(seg,
+    head, tok, tail, lp_re, ti_re, b_rest) {
     head = seg
     tok = ""
     tail = ""
@@ -183,6 +262,13 @@ function anet_seg_looks_spoofed(seg,    head, tok, tail, lp_re, ti_re) {
         }
         if (tail ~ /^<[ \t]*SSID:[ \t]*"[^"]*"[ \t]*[^,]/) {
             return 1
+        }
+        if (match(tail, BSSID_TOK_RE)) {
+            b_rest = substr(tail, RSTART + RLENGTH)
+            sub(/^[ \t]+/, "", b_rest)
+            if (substr(b_rest, 1, 1) != ",") {
+                return 1
+            }
         }
     }
     return 0
@@ -559,6 +645,27 @@ function anet_ensure_q_idx(s, scan_start, end_pos, idx,
     idx["q_i"] = 1
 }
 
+function anet_is_ti_header(s, scan_start, pos, end_pos, idx,    p) {
+    pos = anet_skip_ws_lim(s, pos, end_pos)
+    if (pos + 4 <= end_pos && substr(s, pos, 5) == "SSID:") {
+        p = anet_skip_ws_lim(s, pos + 5, end_pos)
+        if (p <= end_pos && substr(s, p, 1) == "\"") {
+            return 1
+        }
+        return (p + 13 <= end_pos &&
+            substr(s, p, 14) == "<unknown ssid>")
+    }
+    if (pos + 15 <= end_pos &&
+        substr(s, pos, 16) == "VcnTransportInfo") {
+        p = anet_skip_ws_lim(s, pos + 16, end_pos)
+        if (p <= end_pos && substr(s, p, 1) == "{") {
+            return (anet_match_balanced_closer(s, scan_start,
+                end_pos, p, 1, idx) > 0)
+        }
+    }
+    return 0
+}
+
 function anet_index_ssid_quotes(s, scan_start, end_pos, idx,
     q_cnt, k, q, qb_cnt, qend_last, qgt_last, span, n, pos, prev, j,
     tib_cnt, parts) {
@@ -590,7 +697,9 @@ function anet_index_ssid_quotes(s, scan_start, end_pos, idx,
             prev = substr(s, pos - 1, 1)
             if (prev == " " || prev == "\t") {
                 j = anet_skip_ws_lim(s, pos + 14, end_pos)
-                if (j <= end_pos && substr(s, j, 1) == "<") {
+                if (j <= end_pos && substr(s, j, 1) == "<" &&
+                    anet_is_ti_header(s, scan_start, j + 1, end_pos,
+                        idx)) {
                     idx["tib", ++tib_cnt] = pos
                 }
             }
@@ -606,28 +715,27 @@ function anet_index_ssid_quotes(s, scan_start, end_pos, idx,
 # "TransportInfo: <" boundary; when allow_end is set, falls back to
 # trailing SSID terminators before end/]} or a field name, then bare ">".
 function anet_skip_ssid_quote_idx(s, scan_start, pos, end_pos,
-    allow_end, idx,    qb_cnt, bi, first_b, tib_cnt, ti, lim) {
+    allow_end, idx,    qb_cnt, bi, tib_cnt, ti, lim) {
     if (!("qidx_ready" in idx)) {
         anet_index_ssid_quotes(s, scan_start, end_pos, idx)
         idx["qidx_ready"] = 1
     }
+    tib_cnt = idx["tib_cnt"]
+    ti = anet_upper_bound(idx, "tib", tib_cnt, pos)
+    lim = (ti <= tib_cnt ? idx["tib", ti] : end_pos + 1)
     qb_cnt = idx["qb_cnt"]
     bi = anet_upper_bound(idx, "qb", qb_cnt, pos)
-    if (bi <= qb_cnt) {
-        first_b = idx["qb", bi]
-        tib_cnt = idx["tib_cnt"]
-        ti = anet_upper_bound(idx, "tib", tib_cnt, first_b)
+    if (bi <= qb_cnt && idx["qb", bi] < lim) {
         if (ti > tib_cnt) {
             return idx["qb", qb_cnt]
         }
-        lim = idx["tib", ti]
         return idx["qb",
             anet_lower_bound(idx, "qb", bi, qb_cnt, lim) - 1]
     }
-    if (allow_end && idx["qend_last"] > pos) {
+    if (allow_end && idx["qend_last"] > pos && idx["qend_last"] < lim) {
         return idx["qend_last"]
     }
-    if (idx["qgt_last"] > pos) {
+    if (idx["qgt_last"] > pos && idx["qgt_last"] < lim) {
         return idx["qgt_last"]
     }
     return 0
@@ -680,7 +788,10 @@ function anet_match_balanced_closer(s, scan_start, end_pos, open_pos,
     }
     close_pos = idx[key, open_pos]
     q = anet_skip_ws_lim(s, close_pos + 1, end_pos)
-    return (q <= end_pos && substr(s, q, 1) == ">")
+    if (q <= end_pos && substr(s, q, 1) == ">") {
+        return q
+    }
+    return 0
 }
 
 function anet_placeholder_len(s, pos,    i, n) {
@@ -751,10 +862,46 @@ function anet_wifi_info_closed(s, pos, end_pos, last_gt,    p, q, ch) {
     return (last_gt >= p)
 }
 
+function anet_is_nc_gt_end(s, gt_pos, end_pos,    p) {
+    if (gt_pos < end_pos && substr(s, gt_pos + 1, 1) == "=") {
+        return 0
+    }
+    p = anet_skip_ws_lim(s, gt_pos + 1, end_pos)
+    if (p > end_pos) {
+        return 1
+    }
+    if (p + 1 <= end_pos && substr(s, p, 2) == "]}") {
+        return 1
+    }
+    if (p == gt_pos + 1) {
+        return 0
+    }
+    return (substr(s, p, 24) ~ NC_FIELD_RE)
+}
+
+function anet_wifi_close_gt(s, scan_start, pos, end_pos, idx,
+    tib_cnt, ti, lim, gi) {
+    if (!("qidx_ready" in idx)) {
+        anet_index_ssid_quotes(s, scan_start, end_pos, idx)
+        idx["qidx_ready"] = 1
+    }
+    lim = end_pos
+    tib_cnt = idx["tib_cnt"]
+    ti = anet_upper_bound(idx, "tib", tib_cnt, pos)
+    if (ti <= tib_cnt && idx["tib", ti] - 1 < lim) {
+        lim = idx["tib", ti] - 1
+    }
+    gi = anet_upper_bound(idx, "g", idx["gt_cnt"], lim) - 1
+    if (gi >= 1 && idx["g", gi] >= pos) {
+        return idx["g", gi]
+    }
+    return 0
+}
+
 # Validate that a nested TransportInfo: <...> or Specifier: <...> tag has
-# a complete, closed AOSP body before incrementing ti_depth, preventing
-# unclosed forged headers inside Passpoint Provider friendly name from
-# inflating ti_depth even when lp{{...}} contains a benign Domains: field.
+# a complete, closed AOSP body and return its closing ">" position (or 0),
+# preventing unclosed forged headers or bare Passpoint ">" characters from
+# collapsing nested tag tracking.
 function anet_valid_nested_tag(s, scan_start, pos, end_pos, kind,
     last_gt, idx,    p, q, r, q_end, b_end, res) {
     if (kind == 1) {
@@ -770,12 +917,14 @@ function anet_valid_nested_tag(s, scan_start, pos, end_pos, kind,
                     return idx["wc", q_end]
                 }
                 if (anet_match_gt(s, q_end + 1, end_pos)) {
-                    res = 1
+                    r = anet_skip_ws_lim(s, q_end + 1, end_pos)
+                    res = (anet_is_nc_gt_end(s, r, end_pos) ? r : 0)
                 } else {
                     b_end = anet_match_bssid(s, q_end + 1, end_pos, 0)
-                    if (b_end > 0) {
-                        res = anet_wifi_info_closed(s, b_end, end_pos,
-                            last_gt)
+                    if (b_end > 0 && anet_wifi_info_closed(s, b_end,
+                        end_pos, last_gt)) {
+                        res = anet_wifi_close_gt(s, scan_start, b_end,
+                            end_pos, idx)
                     } else {
                         res = 0
                     }
@@ -787,9 +936,10 @@ function anet_valid_nested_tag(s, scan_start, pos, end_pos, kind,
                 substr(s, p, 14) == "<unknown ssid>") {
                 r = anet_skip_ws_lim(s, p + 14, end_pos)
                 b_end = anet_match_bssid(s, r, end_pos, 0)
-                if (b_end > 0) {
-                    return anet_wifi_info_closed(s, b_end, end_pos,
-                        last_gt)
+                if (b_end > 0 && anet_wifi_info_closed(s, b_end,
+                    end_pos, last_gt)) {
+                    return anet_wifi_close_gt(s, scan_start, b_end,
+                        end_pos, idx)
                 }
                 return 0
             }
@@ -811,7 +961,7 @@ function anet_valid_nested_tag(s, scan_start, pos, end_pos, kind,
             p++
         }
         if (p > pos && p <= end_pos && substr(s, p, 1) == ">") {
-            return 1
+            return p
         }
         p = pos
         while (p <= end_pos && substr(s, p, 1) ~ /[A-Za-z0-9_.]/) {
@@ -833,7 +983,7 @@ function anet_find_last_gt(s, scan_start, end_pos,    p) {
     for (p = end_pos; p >= scan_start; p--) {
         if (substr(s, p, 1) == ">" &&
             !anet_is_placeholder_gt(s, scan_start, p) &&
-            (p == end_pos || substr(s, p + 1, 1) != "=")) {
+            anet_is_nc_gt_end(s, p, end_pos)) {
             return p
         }
     }
@@ -883,7 +1033,7 @@ function anet_ensure_gt_idx(s, scan_start, end_pos, idx,
     for (k = 1; k < n; k++) {
         pos += length(parts[k])
         if (!anet_is_placeholder_gt(s, scan_start, pos) &&
-            (pos == end_pos || substr(s, pos + 1, 1) != "=")) {
+            anet_is_nc_gt_end(s, pos, end_pos)) {
             idx["g", ++gt_cnt] = pos
         }
         pos++
@@ -932,7 +1082,7 @@ function anet_ensure_tc_idx(s, scan_start, end_pos, idx,
 }
 
 function anet_ensure_lt_idx(s, scan_start, end_pos, last_gt, idx,
-    span, n, k, pos, prev, tlen, kind, lt, lt_cnt, parts) {
+    span, n, k, pos, prev, tlen, kind, lt, tag_end, lt_cnt, parts) {
     if ("lt_ready" in idx) {
         return
     }
@@ -960,11 +1110,14 @@ function anet_ensure_lt_idx(s, scan_start, end_pos, last_gt, idx,
             lt = anet_skip_ws_lim(s, pos + tlen, end_pos)
             if (lt <= end_pos && substr(s, lt, 1) == "<") {
                 if ((lt == end_pos || substr(s, lt + 1, 1) != "=") &&
-                    anet_placeholder_len(s, lt) == 0 &&
-                    anet_valid_nested_tag(s, scan_start, lt + 1,
-                        end_pos, kind, last_gt, idx)) {
-                    idx["ls", ++lt_cnt] = pos
-                    idx["lt", lt_cnt] = lt
+                    anet_placeholder_len(s, lt) == 0) {
+                    tag_end = anet_valid_nested_tag(s, scan_start,
+                        lt + 1, end_pos, kind, last_gt, idx)
+                    if (tag_end > 0) {
+                        idx["ls", ++lt_cnt] = pos
+                        idx["lt", lt_cnt] = lt
+                        idx["le", lt_cnt] = tag_end
+                    }
                 }
             }
         }
@@ -1001,8 +1154,8 @@ function anet_tc_ready(idx, cand, last_end,
 
 function anet_suf_closes_ti(s, scan_start, cand, last_end, may_lp, idx,
     end_pos, gt_i, gt_cnt, first_gt, tc_ready, ssid_i, ssid_cnt,
-    first_ssid, lt_i, lt_cnt, pos, ti_depth, gi, li, si, l_min,
-    next_g, next_lt, next_ss, ev, q_key, q_end) {
+    first_ssid, lt_i, lt_cnt, pos, gi, li, si, l_min, next_g,
+    next_lt, next_ss, ev, q_end, v_cnt, vi, vis) {
     end_pos = last_end - 1
     if (!("last_gt" in idx)) {
         idx["last_gt"] = anet_find_last_gt(s, scan_start, end_pos)
@@ -1018,6 +1171,9 @@ function anet_suf_closes_ti(s, scan_start, cand, last_end, may_lp, idx,
     anet_ensure_lt_idx(s, scan_start, end_pos, idx["last_gt"], idx)
     gt_i = anet_advance_idx(idx, "gt_i", "gt_cnt", "g", cand)
     gt_cnt = idx["gt_cnt"]
+    if (gt_i > gt_cnt) {
+        return 0
+    }
     first_gt = idx["g", gt_i]
     tc_ready = anet_tc_ready(idx, cand, last_end)
     ssid_i = anet_advance_idx(idx, "ssid_i", "ssid_cnt", "ss", cand)
@@ -1033,27 +1189,29 @@ function anet_suf_closes_ti(s, scan_start, cand, last_end, may_lp, idx,
     if (first_ssid > 0 && first_ssid <= tc_ready) {
         pos = first_ssid
     }
-    ti_depth = 1
     gi = gt_i
     li = lt_i
     si = ssid_i
+    v_cnt = 0
     while (pos <= end_pos) {
+        if (pos > tc_ready) {
+            if (("ti_dead", pos) in idx) {
+                break
+            }
+            vis[++v_cnt] = pos
+        }
         if (gi <= gt_cnt && idx["g", gi] < pos) {
             gi = anet_lower_bound(idx, "g", gi, gt_cnt, pos)
         }
         next_g = (gi <= gt_cnt ? idx["g", gi] : end_pos + 1)
         if (next_g > end_pos) {
-            return 0
+            break
         }
-        if (ti_depth == 1) {
-            l_min = (pos > tc_ready + 1 ? pos : tc_ready + 1)
-            if (li <= lt_cnt && idx["lt", li] < l_min) {
-                li = anet_lower_bound(idx, "lt", li, lt_cnt, l_min)
-            }
-            next_lt = (li <= lt_cnt ? idx["lt", li] : end_pos + 1)
-        } else {
-            next_lt = end_pos + 1
+        l_min = (pos > tc_ready + 1 ? pos : tc_ready + 1)
+        if (li <= lt_cnt && idx["lt", li] < l_min) {
+            li = anet_lower_bound(idx, "lt", li, lt_cnt, l_min)
         }
+        next_lt = (li <= lt_cnt ? idx["lt", li] : end_pos + 1)
         if (si <= ssid_cnt && idx["ss", si] < pos) {
             si = anet_lower_bound(idx, "ss", si, ssid_cnt, pos)
         }
@@ -1066,28 +1224,24 @@ function anet_suf_closes_ti(s, scan_start, cand, last_end, may_lp, idx,
             ev = next_ss
         }
         if (ev == next_ss) {
-            q_key = (ti_depth == 1 ? "qe1" : "qe0")
-            if ((q_key, si) in idx) {
-                q_end = idx[q_key, si]
+            if (("qe", si) in idx) {
+                q_end = idx["qe", si]
             } else {
                 q_end = anet_skip_ssid_quote_idx(s, scan_start,
-                    idx["sq", si], end_pos, ti_depth == 1, idx)
-                idx[q_key, si] = q_end
+                    idx["sq", si], end_pos, 1, idx)
+                idx["qe", si] = q_end
             }
             si++
             pos = (q_end > 0 ? q_end + 1 : next_ss + 1)
         } else if (ev == next_lt) {
-            ti_depth++
+            pos = idx["le", li] + 1
             li++
-            pos = next_lt + 1
         } else {
-            ti_depth--
-            gi++
-            if (ti_depth == 0) {
-                return 1
-            }
-            pos = next_g + 1
+            return 1
         }
+    }
+    for (vi = 1; vi <= v_cnt; vi++) {
+        idx["ti_dead", vis[vi]] = 1
     }
     return 0
 }
@@ -1185,9 +1339,9 @@ function anet_extract_netid(s, cur, out,    rest, nid) {
 }
 
 function anet_collect_nc_cands(s, scan_start, last_end, need_two,
-    cands, cand_has_tc, meta,
+    cands, cand_has_tc, cand_is_inet, meta,
     nparts, pi, pos, cand, nc_cnt, ci, seg_end, cseg,
-    last_tc, last_after, parts) {
+    last_tc, last_after, last_inet, parts) {
     nparts = split(substr(s, scan_start, last_end - scan_start),
         parts, /nc\{\[/)
     nc_cnt = 0
@@ -1201,12 +1355,19 @@ function anet_collect_nc_cands(s, scan_start, last_end, need_two,
     }
     last_tc = 0
     last_after = 0
+    last_inet = 0
     for (ci = 1; ci <= nc_cnt; ci++) {
         seg_end = (ci < nc_cnt ? cands[ci + 1] : last_end)
         cseg = substr(s, cands[ci] + 4, seg_end - cands[ci] - 4)
         cand_has_tc[ci] = anet_has_transports_caps(cseg)
         if (cand_has_tc[ci]) {
             last_tc = ci
+            cand_is_inet[ci] = anet_seg_is_inet(cseg)
+            if (cand_is_inet[ci]) {
+                last_inet = ci
+            }
+        } else {
+            cand_is_inet[ci] = 0
         }
         if (ci < nc_cnt && cseg ~ AFTER_RE) {
             last_after = ci + 1
@@ -1215,13 +1376,15 @@ function anet_collect_nc_cands(s, scan_start, last_end, need_two,
     meta["nc_cnt"] = nc_cnt
     meta["last_tc"] = last_tc
     meta["last_after"] = last_after
+    meta["last_inet"] = last_inet
     return nc_cnt
 }
 
 function anet_anchor_blocks(s, cur, out,
     last_end, lp_pos, rest, tok, tok_pos, scan_start,
-    nc_pos, nc_cnt, ci, cand, seg, mode, may_lp,
-    last_tc, last_after, cands, cand_has_tc, meta, lp_st, idx) {
+    nc_pos, nc_ci, nc_cnt, ci, cand, seg, mode, may_lp,
+    last_tc, last_after, last_inet, cands, cand_has_tc, cand_is_inet,
+    meta, lp_st, idx) {
     last_end = anet_find_last_end(s)
     if (last_end == 0) {
         return 0
@@ -1252,10 +1415,12 @@ function anet_anchor_blocks(s, cur, out,
         return 0
     }
     nc_cnt = anet_collect_nc_cands(s, scan_start, last_end,
-        lp_pos > 0, cands, cand_has_tc, meta)
+        lp_pos > 0, cands, cand_has_tc, cand_is_inet, meta)
     last_tc = meta["last_tc"]
     last_after = meta["last_after"]
+    last_inet = meta["last_inet"]
     nc_pos = 0
+    nc_ci = 0
     for (ci = 1; ci <= nc_cnt; ci++) {
         cand = cands[ci]
         if (nc_pos > 0) {
@@ -1264,10 +1429,17 @@ function anet_anchor_blocks(s, cur, out,
             if (mode > 0) {
                 may_lp = anet_lp_may_spoof(s, lp_pos, nc_pos, seg,
                     lp_st)
+                if (!may_lp && lp_pos > 0 && !cand_is_inet[nc_ci] &&
+                    last_inet >= ci && (lp_st["kind"] == "HttpProxy:" ||
+                    lp_st["kind"] == "CaptivePortalData:" ||
+                    lp_st["kind"] == "CaptivePortalApiUrl:")) {
+                    may_lp = 1
+                }
                 if ((may_lp || (mode == 2 && lp_pos > 0 &&
                     lp_st["kind"] != "")) && ci < last_tc &&
                     (ci < last_after || !cand_has_tc[ci])) {
                     nc_pos = cand
+                    nc_ci = ci
                     continue
                 }
                 if (anet_suf_closes_delim(s, scan_start, cand,
@@ -1277,6 +1449,7 @@ function anet_anchor_blocks(s, cur, out,
             }
         }
         nc_pos = cand
+        nc_ci = ci
     }
     if (nc_pos == 0) {
         return 0
@@ -1387,6 +1560,19 @@ BEGIN {
     }
     hx = "[0-9A-Fa-f][0-9A-Fa-f]"
     MAC_RE = "^" hx ":" hx ":" hx ":" hx ":" hx ":" hx "$"
+    BSSID_TOK_RE = ",[ \t]*BSSID:[ \t]*(<none>|null|" hx ":" hx ":"
+    BSSID_TOK_RE = BSSID_TOK_RE hx ":" hx ":" hx ":" hx ")"
+    nc_list = "SignalStrength: AdministratorUids: RequestorUid:"
+    nc_list = nc_list " RequestorPackageName: UnderlyingNetworks:"
+    nc_list = nc_list " Specifier: TransportInfo: Uids: AllowedUids:"
+    nc_list = nc_list " SSID: SubscriptionIds: EnterpriseIds: OwnerUid:"
+    nc_list = nc_list " ReservationId: LinkUpBandwidth>= LinkDnBandwidth>="
+    n_nc = split(nc_list, nc_arr, " ")
+    nc_alt = ""
+    for (i = 1; i <= n_nc; i++) {
+        nc_alt = (i == 1 ? nc_arr[i] : nc_alt "|" nc_arr[i])
+    }
+    NC_FIELD_RE = "^(" nc_alt ")"
 }
 
 {
