@@ -665,22 +665,44 @@ function anet_ensure_q_idx(s, scan_start, end_pos, idx,    n, k, offs) {
     idx["q_i"] = 1
 }
 
-function anet_is_ti_header(s, scan_start, pos, end_pos, idx,    p) {
+function anet_is_ti_header(s, scan_start, pos, end_pos, idx,
+    p, bi, q, b_end, last_gt) {
+    last_gt = ("last_gt" in idx ? idx["last_gt"] : end_pos)
     pos = anet_skip_ws(s, pos, end_pos)
     if (pos + 4 <= end_pos && substr(s, pos, 5) == "SSID:") {
         p = anet_skip_ws(s, pos + 5, end_pos)
         if (p <= end_pos && substr(s, p, 1) == "\"") {
-            return 1
+            bi = anet_bsearch(idx, "qb", 1, idx["qb_cnt"], p, 1)
+            if (bi <= idx["qb_cnt"]) {
+                q = idx["qb", bi]
+                b_end = anet_match_bssid(s, q + 1, end_pos, 0)
+                return (b_end > 0 && anet_wifi_info_closed(s, b_end,
+                    end_pos, last_gt))
+            }
+            q = idx["qgt_last"]
+            if (q > p) {
+                q = anet_skip_ws(s, q + 1, end_pos)
+                return (q <= end_pos && substr(s, q, 1) == ">" &&
+                    anet_is_nc_gt_end(s, q, end_pos))
+            }
+            return 0
         }
-        return (p + 13 <= end_pos &&
-            substr(s, p, 14) == "<unknown ssid>")
+        if (p + 13 <= end_pos &&
+            substr(s, p, 14) == "<unknown ssid>") {
+            p = anet_skip_ws(s, p + 14, end_pos)
+            b_end = anet_match_bssid(s, p, end_pos, 0)
+            return (b_end > 0 && anet_wifi_info_closed(s, b_end,
+                end_pos, last_gt))
+        }
+        return 0
     }
     if (pos + 15 <= end_pos &&
         substr(s, pos, 16) == "VcnTransportInfo") {
         p = anet_skip_ws(s, pos + 16, end_pos)
         if (p <= end_pos && substr(s, p, 1) == "{") {
-            return (anet_match_balanced_closer(s, scan_start,
-                end_pos, p, 1, idx) > 0)
+            q = anet_match_balanced_closer(s, scan_start,
+                end_pos, p, 1, idx)
+            return (q > 0 && anet_is_nc_gt_end(s, q, end_pos))
         }
     }
     return 0
@@ -754,28 +776,27 @@ function anet_skip_ssid_quote_idx(s, scan_start, pos, end_pos,
     if (allow_end && idx["qend_last"] > pos && idx["qend_last"] < lim) {
         return idx["qend_last"]
     }
+    # Embedded "TransportInfo: <SSID:" inside an SSID creates a false
+    # tib boundary before the real ", BSSID:" quote; prefer qb over
+    # fallback qgt_last when searching past tib.
+    if (!allow_end && ti <= tib_cnt && bi <= qb_cnt) {
+        ti = anet_bsearch(idx, "tib", ti, tib_cnt, idx["qb", bi], 1)
+        if (ti > tib_cnt) {
+            return idx["qb", qb_cnt]
+        }
+        lim = idx["tib", ti]
+        return idx["qb",
+            anet_bsearch(idx, "qb", bi, qb_cnt, lim, 0) - 1]
+    }
     if (idx["qgt_last"] > pos && idx["qgt_last"] < lim) {
         return idx["qgt_last"]
     }
-    # Embedded "TransportInfo: <SSID:" inside an SSID creates a false
-    # tib boundary before the real closing quote; search past tib.
-    if (ti <= tib_cnt) {
-        if (!allow_end && bi <= qb_cnt) {
-            ti = anet_bsearch(idx, "tib", ti, tib_cnt, idx["qb", bi], 1)
-            if (ti > tib_cnt) {
-                return idx["qb", qb_cnt]
-            }
-            lim = idx["tib", ti]
-            return idx["qb",
-                anet_bsearch(idx, "qb", bi, qb_cnt, lim, 0) - 1]
+    if (ti <= tib_cnt && bi > qb_cnt) {
+        if (allow_end && idx["qend_last"] > pos) {
+            return idx["qend_last"]
         }
-        if (bi > qb_cnt) {
-            if (allow_end && idx["qend_last"] > pos) {
-                return idx["qend_last"]
-            }
-            if (!allow_end && idx["qgt_last"] > pos) {
-                return idx["qgt_last"]
-            }
+        if (!allow_end && idx["qgt_last"] > pos) {
+            return idx["qgt_last"]
         }
     }
     return 0
@@ -899,14 +920,28 @@ function anet_is_nc_gt_end(s, gt_pos, end_pos,    p) {
 }
 
 function anet_wifi_close_gt(s, scan_start, pos, end_pos, idx,
-    tib_cnt, ti, lim, gi) {
+    tib_cnt, ti, lim, gi, tsi, csi) {
     if (!("qidx_ready" in idx)) {
         anet_index_ssid_quotes(s, scan_start, end_pos, idx)
         idx["qidx_ready"] = 1
     }
-    lim = end_pos
     tib_cnt = idx["tib_cnt"]
-    ti = anet_bsearch(idx, "tib", 1, tib_cnt, pos, 1)
+    ti = tib_cnt + 1
+    if ("tc_ready" in idx) {
+        tsi = anet_bsearch(idx, "ts", 1, idx["tr_cnt"], pos, 1)
+        csi = anet_bsearch(idx, "cs", 1, idx["cap_cnt"], pos, 1)
+        if (tsi <= idx["tr_cnt"] && csi <= idx["cap_cnt"]) {
+            if (idx["te", tsi] > idx["ce", csi]) {
+                lim = idx["te", tsi]
+            } else {
+                lim = idx["ce", csi]
+            }
+            ti = anet_bsearch(idx, "tib", 1, tib_cnt, lim, 1)
+        }
+    } else {
+        ti = anet_bsearch(idx, "tib", 1, tib_cnt, pos, 1)
+    }
+    lim = end_pos
     if (ti <= tib_cnt && idx["tib", ti] - 1 < lim) {
         lim = idx["tib", ti] - 1
     }
