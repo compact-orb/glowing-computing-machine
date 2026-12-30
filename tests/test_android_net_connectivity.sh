@@ -1493,6 +1493,140 @@ _assert_connectivity_awk_parity() {
         done
     done
 
+    # 5d-xxxviii) Linear scaling, timing guard, and AWK parity for repeated
+    # VcnTransportInfo {, Specifier: <... [, TransportInfo: <SSID: ",
+    # CaptivePortalData{, HttpProxy:, CaptivePortalApiUrl:, and mode == 2
+    # unclosed SSID: " lines.
+    _assert_connectivity_awk_bounded() {
+        local label="$1"
+        local expect_inet="$2"
+        local max_ms="$3"
+        local t0=0 t1=0 dt=0 awk_bin=""
+
+        _assert_connectivity_awk_parity "${label}" "${expect_inet}"
+        for awk_bin in awk mawk gawk; do
+            if command -v "${awk_bin}" >/dev/null 2>&1; then
+                t0="$(date +%s%3N)"
+                "${awk_bin}" -f \
+                    "${GCM_LIB_DIR}/android_net_connectivity.awk" \
+                    "${mock_state}/dumpsys_conn" >/dev/null
+                t1="$(date +%s%3N)"
+                dt=$((t1 - t0))
+                if ((dt > max_ms)); then
+                    _fail "${awk_bin} ${label} took ${dt}ms (>${max_ms}ms)"
+                fi
+            fi
+        done
+    }
+
+    scale_vcn=""
+    scale_vcn_n=""
+    scale_vcn_c=""
+    scale_spec=""
+    scale_ssid=""
+    for ((scale_i = 0; scale_i < 500; scale_i++)); do
+        scale_vcn+='TransportInfo: <VcnTransportInfo { '
+        scale_vcn_n+='TransportInfo: <VcnTransportInfo { mSubId: 1 '
+        scale_vcn_c+='} '
+        scale_spec+='Specifier: <WifiNetworkSpecifier [ '
+        scale_ssid+='TransportInfo: <SSID: "x", BSSID: 00:11:22:33:44:55, a:, '
+    done
+    for lp_tag_case in \
+        "vcn_unclosed|${scale_vcn}" \
+        "vcn_nested|${scale_vcn_n}${scale_vcn_c}x" \
+        "spec_bracket|${scale_spec}" \
+        "ssid_quote|${scale_ssid}Passpoint unique id: ok"; do
+        tag_lbl="${lp_tag_case%%|*}"
+        tag_body="${lp_tag_case#*|}"
+        {
+            printf 'Active default network: 104\nCurrent Networks:\n'
+            printf '  NetworkAgentInfo{network{104} '
+            printf 'lp{{InterfaceName: wlan0 Domains: lan}} '
+            printf 'nc{[ Transports: WIFI Capabilities: '
+            printf 'INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN TransportInfo: '
+            printf '<SSID: "TestNet", BSSID: 00:11:22:33:44:55, '
+            printf 'Provider friendly name: }} nc{[ Transports: CELLULAR '
+            printf 'Capabilities: NOT_VPN&IMS %s>]} }\n' "${tag_body}"
+        } >"${mock_state}/dumpsys_conn"
+        spoof_ims=()
+        android_net_ims_networks spoof_ims
+        _assert_eq "0" "${#spoof_ims[@]}" \
+            "linear ${tag_lbl} blocks ims"
+        _assert_eq "104" "$(android_net_phys_internet_netids)" \
+            "linear ${tag_lbl} keeps netId 104"
+        _assert_connectivity_awk_bounded "linear ${tag_lbl}" "104" 2000
+    done
+
+    # may_lp == 0 fast path: Domains+MTU skips nested lt indexing entirely.
+    {
+        printf 'Active default network: 104\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{104} '
+        printf 'lp{{InterfaceName: wlan0 Domains: lan MTU: 1500}} '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN TransportInfo: '
+        printf '<SSID: "TestNet", BSSID: 00:11:22:33:44:55, '
+        printf 'Provider friendly name: }} nc{[ Transports: CELLULAR '
+        printf 'Capabilities: NOT_VPN&IMS %s%s>]} }\n' \
+            "${scale_vcn_n}" "${scale_vcn_c}"
+    } >"${mock_state}/dumpsys_conn"
+    spoof_ims=()
+    android_net_ims_networks spoof_ims
+    _assert_eq "0" "${#spoof_ims[@]}" \
+        "linear vcn_nested_mtu blocks ims"
+    _assert_eq "104" "$(android_net_phys_internet_netids)" \
+        "linear vcn_nested_mtu keeps netId 104"
+    _assert_connectivity_awk_bounded "linear vcn_nested_mtu" "104" 2000
+
+    scale_lp=""
+    scale_m2=""
+    for ((scale_i = 0; scale_i < 400; scale_i++)); do
+        scale_lp+='}} nc{[ Transports: CELLULAR Capabilities: NOT_VPN&IMS '
+        scale_lp+='TransportInfo: <SSID: "x", BSSID: 00:11:22:33:44:55 '
+        scale_m2+='}} nc{[ Transports: CELLULAR Capabilities: NOT_VPN&IMS '
+        scale_m2+='SSID: "x '
+    done
+    for lp_scale_case in \
+        'cpdata|CaptivePortalData: CaptivePortalData{x=1 |}}' \
+        'http_proxy|HttpProxy: [proxy.example | ] 8080' \
+        'cpurl|CaptivePortalApiUrl: https://portal.example/a b | '; do
+        lp_lbl="${lp_scale_case%%|*}"
+        lp_rest="${lp_scale_case#*|}"
+        lp_pre="${lp_rest%%|*}"
+        lp_suf="${lp_rest#*|}"
+        {
+            printf 'Active default network: 101\nCurrent Networks:\n'
+            printf '  NetworkAgentInfo{network{101} '
+            printf 'lp{{InterfaceName: wlan0 %s%s%s}} ' \
+                "${lp_pre}" "${scale_lp}" "${lp_suf}"
+            printf 'nc{[ Transports: WIFI Capabilities: '
+            printf 'INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN TransportInfo: '
+            printf '<SSID: "TestNet", BSSID: 00:11:22:33:44:55>]} }\n'
+        } >"${mock_state}/dumpsys_conn"
+        spoof_ims=()
+        android_net_ims_networks spoof_ims
+        _assert_eq "0" "${#spoof_ims[@]}" \
+            "linear ${lp_lbl} blocks ims"
+        _assert_eq "101" "$(android_net_phys_internet_netids)" \
+            "linear ${lp_lbl} keeps netId 101"
+        _assert_connectivity_awk_bounded "linear ${lp_lbl}" "101" 2000
+    done
+
+    {
+        printf 'Active default network: 101\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{101} '
+        printf 'lp{{InterfaceName: wlan0 Domains: lan %s }} ' "${scale_m2}"
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN '
+        printf 'SSID: "TestNet" ]} }\n'
+    } >"${mock_state}/dumpsys_conn"
+    spoof_ims=()
+    android_net_ims_networks spoof_ims
+    _assert_eq "0" "${#spoof_ims[@]}" \
+        "linear mode 2 unclosed SSID blocks ims"
+    _assert_eq "101" "$(android_net_phys_internet_netids)" \
+        "linear mode 2 unclosed SSID keeps netId 101"
+    _assert_connectivity_awk_bounded "linear mode 2 SSID" "101" 2000
+
     # 5d-xxx) Missing/unreadable AWK parser warns and fails closed
     {
         printf 'Active default network: 249\n'
