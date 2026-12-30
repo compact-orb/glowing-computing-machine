@@ -1501,7 +1501,7 @@ function anet_classify_nc_cands(s, last_end, nc_cnt, cands,
         if (cand_has_tc[ci]) {
             meta["last_tc"] = ci
             cand_is_inet[ci] = anet_seg_is_inet(cseg)
-            if (cand_is_inet[ci]) {
+            if (cand_is_inet[ci] && !anet_seg_looks_spoofed(cseg)) {
                 meta["last_inet"] = ci
             }
         } else {
@@ -1554,7 +1554,7 @@ function anet_find_block_start(s, cur, out,    rest, tok, tok_pos) {
 }
 
 function anet_check_nc_break(s, out, ci, cand, cand_has_tc,
-    cand_is_inet, meta, lp_st, idx,    seg, mode, may_lp) {
+    cand_is_inet, meta, lp_st, idx,    seg, mode, may_lp, spoofed) {
     seg = substr(s, out["nc_pos"] + 4, cand - out["nc_pos"] - 4)
     mode = anet_open_delim_mode(seg)
     if (mode == 0) {
@@ -1562,21 +1562,24 @@ function anet_check_nc_break(s, out, ci, cand, cand_has_tc,
     }
     may_lp = anet_lp_may_spoof(s, out["lp_pos"], out["nc_pos"],
         seg, lp_st)
+    spoofed = anet_seg_looks_spoofed(seg)
     # Re-enable may_lp for balanced-prefix HttpProxy:/CaptivePortalData:/
     # CaptivePortalApiUrl: or Domains:/PrivateDns* before a later INET nc{[.
     if (!may_lp && out["lp_pos"] > 0 && !cand_is_inet[out["nc_ci"]] &&
         meta["last_inet"] >= ci && lp_st["kind"] != "") {
         may_lp = 1
     }
-    # Keep a valid INET nc{[ anchored when no later INET candidate exists
-    # so forged nested TransportInfo: inside Passpoint cannot claim its ">".
-    if (may_lp && mode == 1 && cand_is_inet[out["nc_ci"]] &&
-        meta["last_inet"] < ci && !anet_seg_looks_spoofed(seg)) {
+    # Keep a valid non-spoofed INET nc{[ anchored so decoy INET or forged
+    # nested TransportInfo: inside Passpoint cannot claim its ">".
+    if (may_lp && mode == 1 && cand_is_inet[out["nc_ci"]] && !spoofed) {
         may_lp = 0
     }
     # Prevent double "}} nc{[ }} nc{[" inside TransportInfo: after
-    # AFTER_RE fields from returning 0 and bypassing anet_suf_closes_delim.
-    if (!(cand_has_tc[out["nc_ci"]] && lp_st["has_after"]) &&
+    # AFTER_RE fields or a valid non-spoofed nc{[ from returning 0 and
+    # bypassing anet_suf_closes_delim.
+    if (!(cand_has_tc[out["nc_ci"]] && (lp_st["has_after"] ||
+        (!spoofed && (cand_is_inet[out["nc_ci"]] ||
+        (mode == 1 && meta["last_inet"] < ci))))) &&
         (may_lp || (mode == 2 && out["lp_pos"] > 0 &&
         lp_st["kind"] != "")) && ci < meta["last_tc"] &&
         (ci < meta["last_after"] || !cand_has_tc[ci])) {
