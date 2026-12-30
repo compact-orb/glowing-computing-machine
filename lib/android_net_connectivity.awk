@@ -88,10 +88,14 @@ function anet_find_last_end(s,    off, p, last) {
     return last
 }
 
-function anet_bssid_tok_re(    hx, mac) {
+function anet_bssid_val_re(    hx, mac) {
     hx = "[0-9A-Fa-f][0-9A-Fa-f]"
     mac = hx ":" hx ":" hx ":" hx ":" hx ":" hx
-    return "(" mac "|<none>|null)([ \t]*[,>])"
+    return "(" mac "|<none>|null)"
+}
+
+function anet_bssid_tok_re() {
+    return anet_bssid_val_re() "([ \t]*[,>])"
 }
 
 function anet_has_transports_caps(s) {
@@ -124,24 +128,72 @@ function anet_open_delim_mode(seg,    i, j, n, ch, prev) {
     return 0
 }
 
+# Check whether the segment between a candidate nc{[ and the next nc{[
+# still looks like a spoofed LinkProperties fragment (missing Transports:
+# or Capabilities: before TransportInfo:/SSID:, or containing trailing
+# LinkProperties fields).
+function anet_seg_looks_spoofed(seg,    head, lp_re) {
+    head = seg
+    if (match(head, /(^|[ \t])(TransportInfo|SSID):/)) {
+        head = substr(head, 1, RSTART - 1)
+    }
+    if (!anet_has_transports_caps(head)) {
+        return 1
+    }
+    lp_re = "(^|[ \t])(InterfaceName|LinkAddresses|DnsAddresses"
+    lp_re = lp_re "|Domains|MTU|TcpBufferSizes|Routes|HttpProxy"
+    lp_re = lp_re "|Stacked|Nat64Prefix):"
+    return (seg ~ lp_re)
+}
+
+function anet_http_proxy_balanced(tail,    s, re) {
+    s = tail
+    sub(/[ \t]*\}\}[ \t]*$/, "", s)
+    re = "^[ \t]*\\[[^\\[\\] \t]+\\][ \t]+[0-9]+"
+    re = re "([ \t]+xl=[^ \t]+)?[ \t]*$"
+    if (s ~ re) {
+        return 1
+    }
+    if (s ~ /^[ \t]*PAC([ \t]+Script)?:[ \t]*[^ \t\[\]]+[ \t]*$/) {
+        return 1
+    }
+    if (s ~ /^[ \t]*\[ProxyProperties\.mHost == null\][ \t]*$/) {
+        return 1
+    }
+    return 0
+}
+
 # Domains: and HttpProxy: inside lp{{...}} carry untrusted DHCP/proxy text
-# that can spoof "}} nc{[" ahead of the real nc{[ block. If later
-# LinkProperties fields appear after the last Domains:/HttpProxy: token
-# before nc_pos, lp{{...}} has already moved past those untrusted fields.
-function anet_lp_may_spoof(s, lp_pos, nc_pos,
-    lp_seg, tail, found, after_re) {
+# that can spoof "}} nc{[" ahead of the real nc{[ block. Keep may_lp
+# enabled when seg looks spoofed (even if MTU:/Routes:/etc. were injected
+# inside Domains:/HttpProxy:), while narrowing balanced HttpProxy: entries
+# and Domains: followed by real LinkProperties fields.
+function anet_lp_may_spoof(s, lp_pos, nc_pos, seg,
+    lp_seg, tail, found, kind, after_re) {
     if (lp_pos == 0 || nc_pos <= lp_pos + 4) {
         return 0
     }
     lp_seg = substr(s, lp_pos + 4, nc_pos - lp_pos - 4)
     found = 0
+    kind = ""
     tail = lp_seg
     while (match(tail, /(^|[ \t])(Domains|HttpProxy):/)) {
         found = 1
+        kind = substr(tail, RSTART, RLENGTH)
+        sub(/^[ \t]+/, "", kind)
         tail = substr(tail, RSTART + RLENGTH)
     }
     if (!found) {
         return 0
+    }
+    if (anet_seg_looks_spoofed(seg)) {
+        return 1
+    }
+    if (kind == "HttpProxy:") {
+        if (anet_http_proxy_balanced(tail)) {
+            return 0
+        }
+        return 1
     }
     after_re = "(^|[ \t])(MTU|TcpBufferSizes|Routes|Stacked|Nat64Prefix):"
     if (tail ~ after_re) {
@@ -217,21 +269,58 @@ function anet_has_balanced_closers(s, start, open_c, close_c,
     return 0
 }
 
+function anet_has_closing_gt(s,    i, n, ch) {
+    n = length(s)
+    for (i = 1; i <= n; i++) {
+        ch = substr(s, i, 1)
+        if ((ch == "<" || ch == ">") && substr(s, i + 1, 1) == "=") {
+            i++
+            continue
+        }
+        if (ch == ">") {
+            return 1
+        }
+    }
+    return 0
+}
+
+function anet_wifi_info_closed(rest) {
+    if (rest ~ /^[ \t]*>([^=]|$)/) {
+        return 1
+    }
+    if (match(rest, /^[ \t]*,[ \t]*[A-Za-z][A-Za-z0-9 _-]*:/)) {
+        return anet_has_closing_gt(substr(rest, RSTART + RLENGTH))
+    }
+    return 0
+}
+
 # Validate that a nested TransportInfo: <...> or Specifier: <...> tag has
-# a complete AOSP body before incrementing ti_depth, preventing unclosed
-# forged headers inside Passpoint Provider friendly name from inflating
-# ti_depth even when lp{{...}} contains a benign Domains: field.
+# a complete, closed AOSP body before incrementing ti_depth, preventing
+# unclosed forged headers inside Passpoint Provider friendly name from
+# inflating ti_depth even when lp{{...}} contains a benign Domains: field.
 function anet_valid_nested_tag(pre, post, ti_open, sp_open,
-    q_end, unk_re) {
+    q_end, tail, bssid_re, unk_re) {
     if (pre ~ ti_open) {
         if (match(post, /^SSID:[ \t]*"/)) {
             q_end = anet_skip_ssid_quote(post, RLENGTH)
-            return (q_end > 0)
+            if (q_end == 0) {
+                return 0
+            }
+            tail = substr(post, q_end + 1)
+            if (tail ~ /^[ \t]*>([^=]|$)/) {
+                return 1
+            }
+            bssid_re = "^,[ \t]*BSSID:[ \t]*" anet_bssid_val_re()
+            if (match(tail, bssid_re)) {
+                return anet_wifi_info_closed(substr(tail,
+                    RSTART + RLENGTH))
+            }
+            return 0
         }
         unk_re = "^SSID:[ \t]*<unknown ssid>[ \t]*,[ \t]*BSSID:[ \t]*"
-        unk_re = unk_re anet_bssid_tok_re()
-        if (post ~ unk_re) {
-            return 1
+        unk_re = unk_re anet_bssid_val_re()
+        if (match(post, unk_re)) {
+            return anet_wifi_info_closed(substr(post, RSTART + RLENGTH))
         }
         if (match(post, /^VcnTransportInfo[ \t]*\{/)) {
             return anet_has_balanced_closers(post, RSTART + RLENGTH,
@@ -417,7 +506,7 @@ function anet_anchor_blocks(s, cur, out,
             seg = substr(s, nc_pos + 4, cand - nc_pos - 4)
             suf = substr(s, cand, last_end - cand)
             if (anet_in_open_delim(seg, suf,
-                anet_lp_may_spoof(s, lp_pos, nc_pos))) {
+                anet_lp_may_spoof(s, lp_pos, nc_pos, seg))) {
                 break
             }
         }
@@ -447,6 +536,9 @@ function anet_extract_nc_blk(s, nc_pos,    nc_tail, nc_end, nc_blk) {
 
 function anet_record_network(s, nid, lp_pos, nc_pos, nc_blk,
     caps, tr, lp_blk, iface, key) {
+    if (!anet_has_transports_caps(nc_blk)) {
+        return
+    }
     if (!match(nc_blk, /Capabilities:[ \t]*[^ \t\]]+/)) {
         return
     }
