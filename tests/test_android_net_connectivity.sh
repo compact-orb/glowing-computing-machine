@@ -592,7 +592,8 @@ test_passpoint_and_lp_field_spoofing() {
     local bal_ti="" ssid_emb="" pp_fp_nc="" pp_ti_var="" pp_ti_lbl=""
     local pp_ti_val="" awk_def_out="" lp_nest_case="" lp_nest_lbl=""
     local lp_nest_val="" lp_nest_nc="" pp_clamp_var="" pp_clamp_lbl=""
-    local pp_clamp_val=""
+    local pp_clamp_val="" pp_dbl_lp="" pp_dbl_lbl="" pp_dbl_val=""
+    local pp_dbl_decoy="" pp_dbl_decoy_lbl="" pp_dbl_decoy_val="" pp_dbl_nc=""
     local -a ph_lp_cases=() ph_lp_tails=() ph_lp_tails2=()
     local -a ph_ti_cases=() ph_ti_tails=() lp_nest_cases=()
 
@@ -1596,6 +1597,55 @@ test_passpoint_and_lp_field_spoofing() {
             printf 'INTERNET&NOT_RESTRICTED&NOT_VPN SignalStrength: -50 '
             printf 'SSID: "",BSSID:null,X:1> Uids:"]} score{60}}\n'
         )
+
+    # 5d-lvi) Double "}} nc{[ ... MTU: 0 }} nc{[" inside Passpoint Provider
+    # friendly name with trailing PrivateDnsServerName: or unbalanced
+    # CaptivePortalData: must keep the real INET nc{[ anchored and block
+    # forged NOT_VPN or CELLULAR IMS blocks.
+    for pp_dbl_lp in \
+        'privdns|UsePrivateDns: true PrivateDnsServerName: dns.example' \
+        'cpdata_unbal|CaptivePortalData: CaptivePortalData{venue=Cafe{'; do
+        pp_dbl_lbl="${pp_dbl_lp%%|*}"
+        pp_dbl_val="${pp_dbl_lp#*|}"
+        for pp_dbl_decoy in \
+            'mtu_head|MTU: 0' \
+            'mtu_ti|TransportInfo: <SSID: "x" MTU: 0'; do
+            pp_dbl_decoy_lbl="${pp_dbl_decoy%%|*}"
+            pp_dbl_decoy_val="Transports: WIFI Capabilities: "
+            pp_dbl_decoy_val+="INTERNET&NOT_RESTRICTED&NOT_VPN "
+            pp_dbl_decoy_val+="${pp_dbl_decoy#*|}"
+            for pp_dbl_nc in \
+                'Transports: WIFI Capabilities: NOT_VPN' \
+                'Transports: CELLULAR Capabilities: NOT_VPN&IMS'; do
+                _assert_conn_spoof_blocked \
+                    "Passpoint dbl nc ${pp_dbl_lbl} ${pp_dbl_decoy_lbl}" \
+                    "100" --parity < <(
+                        printf 'Active default network: 100\n'
+                        printf 'Current Networks:\n'
+                        printf '  NetworkAgentInfo{ network{100} '
+                        printf 'lp{{InterfaceName: wlan0 '
+                        printf 'LinkAddresses: [192.168.1.5/24] '
+                        printf 'DnsAddresses: [192.168.1.1] MTU: 0 '
+                        printf 'Routes: [0.0.0.0/0 -> 192.168.1.1 wlan0] '
+                        printf '%s}} nc{[ Transports: WIFI Capabilities: ' \
+                            "${pp_dbl_val}"
+                        printf 'INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN'
+                        printf '&VALIDATED TransportInfo: <SSID: "test", '
+                        printf 'BSSID: 00:11:22:33:44:55, '
+                        printf 'Provider friendly name: }} nc{[ %s ' \
+                            "${pp_dbl_decoy_val}"
+                        printf '}} nc{[ %s ]}> SignalStrength: -50 ]} }\n' \
+                            "${pp_dbl_nc}"
+                    )
+                awk_def_out="$(
+                    awk -f "${GCM_LIB_DIR}/android_net_connectivity.awk" \
+                        "${mock_state}/dumpsys_conn"
+                )"
+                _assert_contains "${awk_def_out}" "DEF 100" \
+                    "Passpoint double nc{[ ${pp_dbl_lbl} emits DEF 100"
+            done
+        done
+    done
 }
 
 test_linear_scaling_and_awk_parity() {
