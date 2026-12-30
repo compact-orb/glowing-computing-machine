@@ -3,7 +3,7 @@
 # quote parity or <...> balance inside untrusted Wi-Fi SSID/Passpoint
 # fields. Ignores <=/>= comparison operators, fails closed on unclosed
 # ni{[, truncates nc_blk before TransportInfo:/SSID:, and preserves
-# def_nid fallback when Capabilities: cannot be parsed.
+# def_nid fallback when Transports: or Capabilities: cannot be parsed.
 
 function anet_valid_netid(nid,    nv) {
     if (nid == "") {
@@ -131,19 +131,36 @@ function anet_open_delim_mode(seg,    i, j, n, ch, prev) {
 # Check whether the segment between a candidate nc{[ and the next nc{[
 # still looks like a spoofed LinkProperties fragment (missing Transports:
 # or Capabilities: before TransportInfo:/SSID:, or containing trailing
-# LinkProperties fields).
-function anet_seg_looks_spoofed(seg,    head, lp_re) {
+# LinkProperties fields). Scope lp_re to head and inspect a TransportInfo:
+# tail only when it does not start with a valid AOSP TransportInfo header.
+function anet_seg_looks_spoofed(seg,    head, tok, tail, lp_re, ti_re) {
     head = seg
-    if (match(head, /(^|[ \t])(TransportInfo|SSID):/)) {
-        head = substr(head, 1, RSTART - 1)
+    tok = ""
+    tail = ""
+    if (match(seg, /(^|[ \t])(TransportInfo|SSID):/)) {
+        head = substr(seg, 1, RSTART - 1)
+        tok = substr(seg, RSTART, RLENGTH)
+        sub(/^[ \t]+/, "", tok)
+        tail = substr(seg, RSTART + RLENGTH)
+        sub(/^[ \t]+/, "", tail)
     }
     if (!anet_has_transports_caps(head)) {
         return 1
     }
     lp_re = "(^|[ \t])(InterfaceName|LinkAddresses|DnsAddresses"
     lp_re = lp_re "|Domains|MTU|TcpBufferSizes|Routes|HttpProxy"
-    lp_re = lp_re "|Stacked|Nat64Prefix):"
-    return (seg ~ lp_re)
+    lp_re = lp_re "|Stacked|Nat64Prefix|CaptivePortalApiUrl"
+    lp_re = lp_re "|CaptivePortalData|PrivateDnsServerName"
+    lp_re = lp_re "|PcscfAddresses|UsePrivateDns):"
+    if (head ~ lp_re) {
+        return 1
+    }
+    ti_re = "^<[ \t]*(SSID:[ \t]*(\"|<unknown ssid>)"
+    ti_re = ti_re "|VcnTransportInfo[ \t]*\\{)"
+    if (tok == "TransportInfo:" && tail !~ ti_re) {
+        return (tail ~ lp_re)
+    }
+    return 0
 }
 
 function anet_http_proxy_balanced(tail,    s, re) {
@@ -163,13 +180,41 @@ function anet_http_proxy_balanced(tail,    s, re) {
     return 0
 }
 
-# Domains: and HttpProxy: inside lp{{...}} carry untrusted DHCP/proxy text
-# that can spoof "}} nc{[" ahead of the real nc{[ block. Keep may_lp
-# enabled when seg looks spoofed (even if MTU:/Routes:/etc. were injected
-# inside Domains:/HttpProxy:), while narrowing balanced HttpProxy: entries
-# and Domains: followed by real LinkProperties fields.
+function anet_captive_portal_balanced(tail, after_re,
+    s, i, n, depth, ch, rest) {
+    s = tail
+    sub(/[ \t]*\}\}[ \t]*$/, "", s)
+    if (s ~ /^[ \t]*null[ \t]*$/) {
+        return 1
+    }
+    if (!match(s, /^[ \t]*CaptivePortalData\{/)) {
+        return 0
+    }
+    n = length(s)
+    depth = 1
+    for (i = RSTART + RLENGTH; i <= n; i++) {
+        ch = substr(s, i, 1)
+        if (ch == "{") {
+            depth++
+        } else if (ch == "}") {
+            depth--
+            if (depth == 0) {
+                rest = substr(s, i + 1)
+                return (rest ~ /^[ \t]*$/ || rest ~ after_re)
+            }
+        }
+    }
+    return 0
+}
+
+# Untrusted LinkProperties string fields (Domains:, HttpProxy:,
+# PrivateDnsServerName:, CaptivePortalApiUrl:, CaptivePortalData:) can
+# spoof "}} nc{[" ahead of the real nc{[ block. Keep may_lp enabled when
+# seg looks spoofed or CaptivePortalApiUrl: is trailing, while narrowing
+# balanced HttpProxy:/CaptivePortalData: entries and Domains:/
+# PrivateDnsServerName: followed by trusted LinkProperties fields.
 function anet_lp_may_spoof(s, lp_pos, nc_pos, seg,
-    lp_seg, tail, found, kind, after_re) {
+    lp_seg, tail, found, kind, untrusted_re, after_re) {
     if (lp_pos == 0 || nc_pos <= lp_pos + 4) {
         return 0
     }
@@ -177,7 +222,9 @@ function anet_lp_may_spoof(s, lp_pos, nc_pos, seg,
     found = 0
     kind = ""
     tail = lp_seg
-    while (match(tail, /(^|[ \t])(Domains|HttpProxy):/)) {
+    untrusted_re = "(^|[ \t])(Domains|HttpProxy|PrivateDnsServerName"
+    untrusted_re = untrusted_re "|CaptivePortalApiUrl|CaptivePortalData):"
+    while (match(tail, untrusted_re)) {
         found = 1
         kind = substr(tail, RSTART, RLENGTH)
         sub(/^[ \t]+/, "", kind)
@@ -189,13 +236,23 @@ function anet_lp_may_spoof(s, lp_pos, nc_pos, seg,
     if (anet_seg_looks_spoofed(seg)) {
         return 1
     }
+    after_re = "(^|[ \t])(MTU|TcpBufferSizes|Routes|Stacked"
+    after_re = after_re "|Nat64Prefix|PcscfAddresses|UsePrivateDns):"
     if (kind == "HttpProxy:") {
         if (anet_http_proxy_balanced(tail)) {
             return 0
         }
         return 1
     }
-    after_re = "(^|[ \t])(MTU|TcpBufferSizes|Routes|Stacked|Nat64Prefix):"
+    if (kind == "CaptivePortalData:") {
+        if (anet_captive_portal_balanced(tail, after_re)) {
+            return 0
+        }
+        return 1
+    }
+    if (kind == "CaptivePortalApiUrl:") {
+        return 1
+    }
     if (tail ~ after_re) {
         return 0
     }
@@ -269,13 +326,36 @@ function anet_has_balanced_closers(s, start, open_c, close_c,
     return 0
 }
 
-function anet_has_closing_gt(s,    i, n, ch) {
+function anet_placeholder_len(s, pos) {
+    if (substr(s, pos, 6) == "<none>") {
+        return 6
+    }
+    if (substr(s, pos, 14) == "<unknown ssid>") {
+        return 14
+    }
+    if (substr(s, pos, 10) == "<redacted>") {
+        return 10
+    }
+    if (substr(s, pos, 7) == "<empty>") {
+        return 7
+    }
+    return 0
+}
+
+function anet_has_closing_gt(s,    i, n, ch, plen) {
     n = length(s)
     for (i = 1; i <= n; i++) {
         ch = substr(s, i, 1)
         if ((ch == "<" || ch == ">") && substr(s, i + 1, 1) == "=") {
             i++
             continue
+        }
+        if (ch == "<") {
+            plen = anet_placeholder_len(s, i)
+            if (plen > 0) {
+                i += plen - 1
+                continue
+            }
         }
         if (ch == ">") {
             return 1
@@ -284,12 +364,16 @@ function anet_has_closing_gt(s,    i, n, ch) {
     return 0
 }
 
-function anet_wifi_info_closed(rest) {
+function anet_wifi_info_closed(rest,    val) {
     if (rest ~ /^[ \t]*>([^=]|$)/) {
         return 1
     }
     if (match(rest, /^[ \t]*,[ \t]*[A-Za-z][A-Za-z0-9 _-]*:/)) {
-        return anet_has_closing_gt(substr(rest, RSTART + RLENGTH))
+        val = substr(rest, RSTART + RLENGTH)
+        if (val ~ /^[ \t]*(,|>|$|(TransportInfo|Specifier):[ \t]*<)/) {
+            return 0
+        }
+        return anet_has_closing_gt(val)
     }
     return 0
 }
@@ -347,7 +431,7 @@ function anet_valid_nested_tag(pre, post, ti_open, sp_open,
 # blocks can advance to the real nc{[, while real Passpoint fields without
 # a spoofable lp{{...}} cannot inflate ti_depth.
 function anet_suf_closes_delim(suf, mode, may_lp,
-    i, n, ti_depth, ch, prev, pre, post, ti_open, sp_open, q_end) {
+    i, n, ti_depth, ch, prev, pre, post, ti_open, sp_open, q_end, plen) {
     if (mode == 1) {
         n = length(suf)
         ti_depth = 1
@@ -374,11 +458,12 @@ function anet_suf_closes_delim(suf, mode, may_lp,
                 }
             }
             if (ch == "<") {
-                if (substr(suf, i, 14) == "<unknown ssid>") {
-                    i += 13
+                plen = anet_placeholder_len(suf, i)
+                if (plen > 0) {
+                    i += plen - 1
                     continue
                 }
-                if (!may_lp) {
+                if (!may_lp || ti_depth != 1) {
                     continue
                 }
                 pre = substr(suf, 1, i - 1)
