@@ -1349,6 +1349,7 @@ test_linear_scaling_and_awk_parity() {
     local scale_ti_ssid="" ti_scale_case="" ti_lbl="" ti_body=""
     local scale_ni_pad="" ni_ws="" ni_mid="" ni_lp="" ni_var_case=""
     local ni_lbl="" ni_rest="" ni_pre="" ni_post="" scale_emb_ti=""
+    local scale_pp_notc=""
 
     # 5d-xxxv) Large repeated spoof/delimiter inputs (b1, b2, b3 + trailing >)
     for ((scale_i = 0; scale_i < 400; scale_i++)); do
@@ -1563,6 +1564,25 @@ test_linear_scaling_and_awk_parity() {
             printf 'Capabilities: INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN '
             printf 'TransportInfo: <SSID: "> SSID:%s", ' "${scale_emb_ti}"
             printf 'BSSID: 00:11:22:33:44:55> ]}}\n'
+        )
+
+    # 5d-xlv) Linear scaling for trailing Passpoint candidates after last_tc
+    # (tc_ready > end_pos ti_dead_notc memoization in anet_ti_walk).
+    for ((scale_i = 0; scale_i < 1200; scale_i++)); do
+        scale_pp_notc+=' }} nc{[ TransportInfo: <SSID: "x  '
+    done
+    _assert_conn_spoof_blocked \
+        "linear trailing Passpoint no-TC suffix" "249" --bounded 2000 < <(
+            printf 'Active default network: 249\nCurrent Networks:\n'
+            printf '  NetworkAgentInfo{network{249} '
+            printf 'lp{{InterfaceName: wlan0 Domains: lan}} '
+            printf 'nc{[ Transports: WIFI Capabilities: '
+            printf 'INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN '
+            printf 'TransportInfo: <SSID: "TestNet", '
+            printf 'BSSID: 00:11:22:33:44:55, '
+            printf 'Provider friendly name: %s' "${scale_pp_notc}"
+            printf '> SignalStrength: -50", '
+            printf 'BSSID: 00:11:22:33:44:55, ]} }\n'
         )
 }
 
