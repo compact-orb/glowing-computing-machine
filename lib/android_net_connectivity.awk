@@ -303,9 +303,9 @@ function anet_seg_is_inet(seg,    head, caps) {
 }
 
 # Check whether the segment between a candidate nc{[ and the next nc{[
-# still looks like a spoofed LinkProperties fragment (missing Transports:
-# or Capabilities: before TransportInfo:/SSID:, containing trailing
-# LinkProperties fields, or having an unclosed/invalid TransportInfo:).
+# still looks like a spoofed LinkProperties fragment: missing Transports:
+# or Capabilities: in head, LinkProperties fields in head, or an invalid
+# TransportInfo: < opening header.
 function anet_seg_looks_spoofed(seg,
     head, tok, tpos, lt, tail, lp_re, ti_re) {
     head = seg
@@ -730,8 +730,9 @@ function anet_index_ssid_quotes(s, scan_start, end_pos, idx,
 # Locate the closing quote of SSID: "..." within [pos+1..end_pos] using
 # the lazily built quote terminator index in O(1)/O(log N). Prefers the
 # last valid ", BSSID: <tok>" quote before any subsequent
-# "TransportInfo: <" boundary; when allow_end is set, falls back to
-# trailing SSID terminators before end/]} or a field name, then bare ">".
+# "TransportInfo: <" boundary (falling back past tib if an embedded
+# "TransportInfo: <SSID:" inside an SSID creates a false boundary); when
+# allow_end is set, also checks trailing terminators, then bare ">".
 function anet_skip_ssid_quote_idx(s, scan_start, pos, end_pos,
     allow_end, idx,    qb_cnt, bi, tib_cnt, ti, lim) {
     if (!("qidx_ready" in idx)) {
@@ -756,6 +757,8 @@ function anet_skip_ssid_quote_idx(s, scan_start, pos, end_pos,
     if (idx["qgt_last"] > pos && idx["qgt_last"] < lim) {
         return idx["qgt_last"]
     }
+    # Embedded "TransportInfo: <SSID:" inside an SSID creates a false
+    # tib boundary before the real closing quote; search past tib.
     if (ti <= tib_cnt) {
         if (!allow_end && bi <= qb_cnt) {
             ti = anet_bsearch(idx, "tib", ti, tib_cnt, idx["qb", bi], 1)
@@ -911,6 +914,8 @@ function anet_wifi_close_gt(s, scan_start, pos, end_pos, idx,
     if (gi >= 1 && idx["g", gi] >= pos) {
         return idx["g", gi]
     }
+    # Embedded "TransportInfo: <SSID:" in an SSID or Passpoint name
+    # creates a false tib boundary before ">"; search past tib.
     if (ti <= tib_cnt) {
         gi = anet_bsearch(idx, "g", 1, idx["gt_cnt"], pos, 0)
         if (gi <= idx["gt_cnt"]) {
@@ -1461,6 +1466,8 @@ function anet_check_nc_break(s, out, ci, cand, cand_has_tc,
         meta["last_inet"] >= ci && lp_st["kind"] != "") {
         may_lp = 1
     }
+    # Prevent double "}} nc{[ }} nc{[" inside TransportInfo: after
+    # AFTER_RE fields from returning 0 and bypassing anet_suf_closes_delim.
     if (!(cand_has_tc[out["nc_ci"]] && lp_st["has_after"]) &&
         (may_lp || (mode == 2 && out["lp_pos"] > 0 &&
         lp_st["kind"] != "")) && ci < meta["last_tc"] &&
