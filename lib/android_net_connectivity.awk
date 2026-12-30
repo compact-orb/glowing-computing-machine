@@ -207,11 +207,26 @@ function anet_captive_portal_balanced(tail, after_re,
     return 0
 }
 
+function anet_captive_portal_url_balanced(tail,    s, rest, next_re) {
+    s = tail
+    sub(/\}\}[ \t]*$/, "", s)
+    if (!match(s, /^[ \t]*(null|https?:\/\/[^ \t\{\}]+)/)) {
+        return 0
+    }
+    rest = substr(s, RSTART + RLENGTH)
+    if (rest == "") {
+        return 1
+    }
+    next_re = "^[ \t]+(MTU|TcpBufferSizes|Routes|Stacked"
+    next_re = next_re "|Nat64Prefix|PcscfAddresses|UsePrivateDns):"
+    return (rest ~ next_re)
+}
+
 # Untrusted LinkProperties string fields (Domains:, HttpProxy:,
 # PrivateDnsServerName:, CaptivePortalApiUrl:, CaptivePortalData:) can
 # spoof "}} nc{[" ahead of the real nc{[ block. Keep may_lp enabled when
-# seg looks spoofed or CaptivePortalApiUrl: is trailing, while narrowing
-# balanced HttpProxy:/CaptivePortalData: entries and Domains:/
+# seg looks spoofed, while narrowing balanced HttpProxy:/
+# CaptivePortalData:/CaptivePortalApiUrl: entries and Domains:/
 # PrivateDnsServerName: followed by trusted LinkProperties fields.
 function anet_lp_may_spoof(s, lp_pos, nc_pos, seg,
     lp_seg, tail, found, kind, untrusted_re, after_re) {
@@ -251,6 +266,9 @@ function anet_lp_may_spoof(s, lp_pos, nc_pos, seg,
         return 1
     }
     if (kind == "CaptivePortalApiUrl:") {
+        if (anet_captive_portal_url_balanced(tail)) {
+            return 0
+        }
         return 1
     }
     if (tail ~ after_re) {
@@ -262,17 +280,24 @@ function anet_lp_may_spoof(s, lp_pos, nc_pos, seg,
 # Scan from the opening quote of SSID: "..." to its real closing quote.
 # Requires a valid BSSID token after ", BSSID:" and prefers the last valid
 # terminator within the current TransportInfo span so crafted SSIDs such as
-# "\">>", "\", BSSID:a,>>", or "\", BSSID: 00:11:22:33:44:55,>>" cannot
-# exit early; falls back to bare ">" only when no valid ", BSSID:" exists.
-function anet_skip_ssid_quote(s, pos,
-    j, n, ch, nxt, prev, tail, bssid_re, last_bssid, last_gt) {
+# "\">>", "\", BSSID:a,>>", "\", BSSID: 00:11:22:33:44:55,>>", or
+# "\"> TransportInfo: <" cannot exit early. When allow_end is set (outside
+# nested TransportInfo: <...>), also accepts trailing SSID terminators
+# before end/]} or a subsequent field name; falls back to bare ">" only
+# when no stronger terminator exists.
+function anet_skip_ssid_quote(s, pos, allow_end,
+    j, n, ch, nxt, prev, tail, bssid_re, gt_re, end_re,
+    last_bssid, last_end, last_gt) {
     n = length(s)
     bssid_re = "^,[ \t]*BSSID:[ \t]*" anet_bssid_tok_re()
+    gt_re = "^[ \t]*>([^=]|$)"
+    end_re = "^[ \t]*($|\\]\\}|[A-Za-z][A-Za-z0-9_]*:)"
     last_bssid = 0
+    last_end = 0
     last_gt = 0
     for (j = pos + 1; j <= n; j++) {
         ch = substr(s, j, 1)
-        if ((last_bssid > 0 || last_gt > 0) && ch == "T") {
+        if (last_bssid > 0 && ch == "T") {
             prev = (j > 1 ? substr(s, j - 1, 1) : "")
             if ((prev == " " || prev == "\t") &&
                 substr(s, j) ~ /^TransportInfo:[ \t]*</) {
@@ -287,7 +312,8 @@ function anet_skip_ssid_quote(s, pos,
             }
             if (nxt == "\"") {
                 tail = substr(s, j + 2)
-                if (tail !~ bssid_re && tail !~ /^[ \t]*>([^=]|$)/) {
+                if (tail !~ bssid_re && tail !~ gt_re &&
+                    (!allow_end || tail !~ end_re)) {
                     j++
                     continue
                 }
@@ -297,13 +323,19 @@ function anet_skip_ssid_quote(s, pos,
             tail = substr(s, j + 1)
             if (tail ~ bssid_re) {
                 last_bssid = j
-            } else if (last_bssid == 0 && tail ~ /^[ \t]*>([^=]|$)/) {
+            } else if (allow_end && last_bssid == 0 &&
+                tail ~ end_re) {
+                last_end = j
+            } else if (last_bssid == 0 && tail ~ gt_re) {
                 last_gt = j
             }
         }
     }
     if (last_bssid > 0) {
         return last_bssid
+    }
+    if (last_end > 0) {
+        return last_end
     }
     return last_gt
 }
@@ -386,7 +418,7 @@ function anet_valid_nested_tag(pre, post, ti_open, sp_open,
     q_end, tail, bssid_re, unk_re) {
     if (pre ~ ti_open) {
         if (match(post, /^SSID:[ \t]*"/)) {
-            q_end = anet_skip_ssid_quote(post, RLENGTH)
+            q_end = anet_skip_ssid_quote(post, RLENGTH, 0)
             if (q_end == 0) {
                 return 0
             }
@@ -444,13 +476,13 @@ function anet_suf_closes_delim(suf, mode, may_lp,
                 i++
                 continue
             }
-            if (ti_depth > 1 && ch == "S") {
+            if ((ti_depth > 1 || may_lp) && ch == "S") {
                 prev = (i > 1 ? substr(suf, i - 1, 1) : "")
                 if ((i == 1 || prev == "<" || prev == " " ||
                     prev == "\t") &&
                     match(substr(suf, i), /^SSID:[ \t]*"/)) {
                     q_end = anet_skip_ssid_quote(suf,
-                        i + RLENGTH - 1)
+                        i + RLENGTH - 1, ti_depth == 1)
                     if (q_end > 0) {
                         i = q_end
                         continue

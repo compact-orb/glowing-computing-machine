@@ -1150,6 +1150,169 @@ android_test_init_sandbox
     _assert_eq "101" "$(android_net_phys_internet_netids)" \
         "balanced CaptivePortalData + hostile Passpoint keeps netId 101"
 
+    # 5d-xxxiv) Delimiter-tracking bypass regressions:
+    # (1) Android 12+ crafted SSID '"> TransportInfo: <' + Domains:
+    # (2) Android 11 trailing SSID: ">" + Domains:
+    # (3) Passpoint Provider friendly name: + benign CaptivePortalApiUrl:
+    # (4) Edge cases: spoofed CaptivePortalApiUrl: with spaces/}} nc{[ and
+    #     escaped quotes/backslashes in SSID at ti_depth == 1
+    {
+        printf 'Active default network: 100\nCurrent Networks:\n'
+        printf 'NetworkAgentInfo{network{100} handle{432902426637} '
+        printf 'ni{WIFI/CONNECTED} lp{{InterfaceName: wlan0 '
+        printf 'LinkAddresses: [ 192.0.2.10/24 ] '
+        printf 'DnsAddresses: [ /192.0.2.1 ] Domains: }} nc{[ '
+        printf 'Transports: X Capabilities: X TransportInfo: <x}} '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN'
+        printf '&VALIDATED TransportInfo: <SSID: ""> TransportInfo: <", '
+        printf 'BSSID: 00:11:22:33:44:55, MAC: 02:00:00:00:00:00> ]} '
+        printf 'Score(60) }\n'
+    } >"${mock_state}/dumpsys_conn"
+    spoof_ims=()
+    android_net_ims_networks spoof_ims
+    _assert_eq "0" "${#spoof_ims[@]}" \
+        "crafted SSID > TransportInfo:< + Domains blocks ims"
+    _assert_eq "100" "$(android_net_phys_internet_netids)" \
+        "crafted SSID > TransportInfo:< + Domains keeps netId 100"
+    for awk_bin in awk mawk gawk; do
+        if command -v "${awk_bin}" >/dev/null 2>&1; then
+            awk_out="$("${awk_bin}" -f \
+                "${GCM_LIB_DIR}/android_net_connectivity.awk" \
+                "${mock_state}/dumpsys_conn")"
+            _assert_contains "${awk_out}" "INET 100" \
+                "${awk_bin} path 1 emits INET 100"
+            _assert_not_contains "${awk_out}" "IMS " \
+                "${awk_bin} path 1 emits no IMS"
+        fi
+    done
+
+    {
+        printf 'Active default network: 100\nCurrent Networks:\n'
+        printf 'NetworkAgentInfo{network{100} handle{432902426637} '
+        printf 'ni{WIFI/CONNECTED} lp{{InterfaceName: wlan0 '
+        printf 'LinkAddresses: [ 192.0.2.10/24 ] Domains: }} nc{[ '
+        printf 'Transports: X Capabilities: X TransportInfo: <x}} '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN'
+        printf '&VALIDATED TransportInfo: <SSID: ">", '
+        printf 'BSSID: 00:11:22:33:44:55> SSID: ">"]} Score(60) }\n'
+    } >"${mock_state}/dumpsys_conn"
+    spoof_ims=()
+    android_net_ims_networks spoof_ims
+    _assert_eq "0" "${#spoof_ims[@]}" \
+        "Android 11 trailing SSID: > + Domains blocks ims"
+    _assert_eq "100" "$(android_net_phys_internet_netids)" \
+        "Android 11 trailing SSID: > + Domains keeps netId 100"
+    for awk_bin in awk mawk gawk; do
+        if command -v "${awk_bin}" >/dev/null 2>&1; then
+            awk_out="$("${awk_bin}" -f \
+                "${GCM_LIB_DIR}/android_net_connectivity.awk" \
+                "${mock_state}/dumpsys_conn")"
+            _assert_contains "${awk_out}" "INET 100" \
+                "${awk_bin} path 2 emits INET 100"
+            _assert_not_contains "${awk_out}" "IMS " \
+                "${awk_bin} path 2 emits no IMS"
+        fi
+    done
+
+    {
+        printf 'Active default network: 100\nCurrent Networks:\n'
+        printf 'NetworkAgentInfo{network{100} handle{432902426637} '
+        printf 'ni{WIFI/CONNECTED} lp{{InterfaceName: wlan0 '
+        printf 'LinkAddresses: [ 192.0.2.10/24 ] '
+        printf 'CaptivePortalApiUrl: https://example.com/cp}} '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN'
+        printf '&VALIDATED TransportInfo: <SSID: "corp", '
+        printf 'BSSID: 00:11:22:33:44:55, '
+        printf 'Provider friendly name: }} nc{[ Transports: X '
+        printf 'Capabilities: X TransportInfo: <SSID: "a">", '
+        printf 'BSSID: 00:00:00:00:00:00, x: a> ]} Score(60) }\n'
+    } >"${mock_state}/dumpsys_conn"
+    spoof_ims=()
+    android_net_ims_networks spoof_ims
+    _assert_eq "0" "${#spoof_ims[@]}" \
+        "benign CaptivePortalApiUrl + Passpoint blocks ims"
+    _assert_eq "100" "$(android_net_phys_internet_netids)" \
+        "benign CaptivePortalApiUrl + Passpoint keeps netId 100"
+    for awk_bin in awk mawk gawk; do
+        if command -v "${awk_bin}" >/dev/null 2>&1; then
+            awk_out="$("${awk_bin}" -f \
+                "${GCM_LIB_DIR}/android_net_connectivity.awk" \
+                "${mock_state}/dumpsys_conn")"
+            _assert_contains "${awk_out}" "INET 100" \
+                "${awk_bin} path 3 emits INET 100"
+            _assert_not_contains "${awk_out}" "IMS " \
+                "${awk_bin} path 3 emits no IMS"
+        fi
+    done
+
+    # Spoofed CaptivePortalApiUrl with spaces and injected }} nc{[ still
+    # recovers to the real nc{[ block.
+    {
+        printf 'Active default network: 100\nCurrent Networks:\n'
+        printf 'NetworkAgentInfo{network{100} handle{432902426637} '
+        printf 'ni{WIFI/CONNECTED} lp{{InterfaceName: wlan0 '
+        printf 'LinkAddresses: [ 192.0.2.10/24 ] '
+        printf 'CaptivePortalApiUrl: https://portal.example/a b }} '
+        printf 'nc{[ Transports: CELLULAR Capabilities: NOT_VPN&IMS '
+        printf 'TransportInfo: <x}} nc{[ Transports: WIFI '
+        printf 'Capabilities: NOT_METERED&INTERNET&NOT_RESTRICTED'
+        printf '&TRUSTED&NOT_VPN&VALIDATED TransportInfo: '
+        printf '<SSID: "corp", BSSID: 00:11:22:33:44:55> ]} Score(60) }\n'
+    } >"${mock_state}/dumpsys_conn"
+    spoof_ims=()
+    android_net_ims_networks spoof_ims
+    _assert_eq "0" "${#spoof_ims[@]}" \
+        "spoofed CaptivePortalApiUrl with spaces blocks ims"
+    _assert_eq "100" "$(android_net_phys_internet_netids)" \
+        "spoofed CaptivePortalApiUrl with spaces keeps netId 100"
+    for awk_bin in awk mawk gawk; do
+        if command -v "${awk_bin}" >/dev/null 2>&1; then
+            awk_out="$("${awk_bin}" -f \
+                "${GCM_LIB_DIR}/android_net_connectivity.awk" \
+                "${mock_state}/dumpsys_conn")"
+            _assert_contains "${awk_out}" "INET 100" \
+                "${awk_bin} spoofed CaptivePortalApiUrl emits INET 100"
+            _assert_not_contains "${awk_out}" "IMS " \
+                "${awk_bin} spoofed CaptivePortalApiUrl emits no IMS"
+        fi
+    done
+
+    # Escaped quotes/backslashes inside SSID: "..." at ti_depth == 1 must
+    # not swallow a real TransportInfo: <...> closing '>'.
+    for ssid_esc in 'SSID: "a\"' 'SSID: "a\\"'; do
+        {
+            printf 'Active default network: 100\nCurrent Networks:\n'
+            printf 'NetworkAgentInfo{network{100} handle{432902426637} '
+            printf 'ni{WIFI/CONNECTED} lp{{InterfaceName: wlan0 '
+            printf 'Domains: lan}} nc{[ Transports: WIFI Capabilities: '
+            printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN'
+            printf '&VALIDATED TransportInfo: <SSID: "corp", '
+            printf 'BSSID: 00:11:22:33:44:55, Provider friendly name: '
+            printf '}} nc{[ Transports: CELLULAR Capabilities: '
+            printf 'NOT_VPN&IMS %s> ]} Score(60) }\n' "${ssid_esc}"
+        } >"${mock_state}/dumpsys_conn"
+        spoof_ims=()
+        android_net_ims_networks spoof_ims
+        _assert_eq "0" "${#spoof_ims[@]}" \
+            "ti_depth==1 ${ssid_esc} does not swallow closing > (ims)"
+        _assert_eq "100" "$(android_net_phys_internet_netids)" \
+            "ti_depth==1 ${ssid_esc} does not swallow closing > (inet)"
+        for awk_bin in awk mawk gawk; do
+            if command -v "${awk_bin}" >/dev/null 2>&1; then
+                awk_out="$("${awk_bin}" -f \
+                    "${GCM_LIB_DIR}/android_net_connectivity.awk" \
+                    "${mock_state}/dumpsys_conn")"
+                _assert_contains "${awk_out}" "INET 100" \
+                    "${awk_bin} ti_depth==1 ${ssid_esc} emits INET 100"
+                _assert_not_contains "${awk_out}" "IMS " \
+                    "${awk_bin} ti_depth==1 ${ssid_esc} emits no IMS"
+            fi
+        done
+    done
+
     # 5d-xxx) Missing/unreadable AWK parser warns and fails closed
     {
         printf 'Active default network: 249\n'
