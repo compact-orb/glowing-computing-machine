@@ -14,19 +14,20 @@
 #     cp_depth, cp_scan, cp_close, cp_nonws, cp_after, cp_post_scan
 #   CaptivePortalApiUrl: url_init, url_ok, url_end, url_kw_end
 #
-# State-key schema for idx[] (52 keys, lazy per-line suffix index):
+# State-key schema for idx[] (56 keys, lazy per-line suffix index):
+#   Anchor config: need_two
 #   Last-delim caches: last_gt, last_q
 #   ">" index (gt_ready): g[i], gt_cnt, gt_i
 #   Quote index (q_ready): q[i], q_cnt, q_i
 #   SSID quote terminators (qidx_ready): qb[i], qb_cnt, qend_last,
-#     qgt_last, tib[i], tib_cnt, ncb[i], ncb_cnt
+#     qgt_last, tib[i], tib_cnt, ncb[i], ncb_cnt, rb[i], rb_cnt
 #   Balanced closers (bm_ready, sm_ready): bm[open_pos], sm[open_pos]
 #   Keyword spans (tc_ready): ts[i], te[i], tr_cnt, tr_i, cs[i], ce[i],
 #     cap_cnt, cap_i, ss[i], sq[i], ssid_cnt, ssid_i, us[i], unk_cnt,
 #     unk_i
 #   Nested "<" tags (lt_ready): ls[i], lt[i], le[i], lt_cnt, lt_i
-#   Per-position memoization: wc[q_end], qe[si], qb_ok[q], qgt_ok,
-#     ti_dead[pos], ti_dead_notc[pos], ti_dead_tc[tc_ready,pos]
+#   Per-position memoization: wc[q_end], wc_clamp[gt], qe[si], qb_ok[q],
+#     qgt_ok, ti_dead[pos], ti_dead_notc[pos], ti_dead_tc[tc_ready,pos]
 
 function anet_valid_netid(nid,    nv) {
     if (nid == "") {
@@ -69,7 +70,7 @@ function anet_skip_digits(s, pos, len) {
 }
 
 function anet_find_offsets(s, start_pos, end_pos, pat, dlen, out,
-    n, k, pos, step, parts) {
+    n, k, pos, parts) {
     if (end_pos < start_pos) {
         return 0
     }
@@ -79,12 +80,7 @@ function anet_find_offsets(s, start_pos, end_pos, pat, dlen, out,
     for (k = 1; k < n; k++) {
         pos += length(parts[k])
         out[k] = pos
-        if (dlen > 0) {
-            step = dlen
-        } else {
-            step = (substr(s, pos, 14) == "TransportInfo:" ? 14 : 10)
-        }
-        pos += step
+        pos += dlen
     }
     return (n > 0 ? n - 1 : 0)
 }
@@ -724,7 +720,7 @@ function anet_is_ti_header(s, scan_start, pos, end_pos, idx,
     return 0
 }
 
-function anet_index_ti_bounds(s, scan_start, end_pos, idx,
+function anet_index_ti_bounds(s, scan_start, end_pos, need_two, idx,
     n, k, pos, j, cnt, offs) {
     cnt = 0
     n = anet_find_offsets(s, scan_start, end_pos, "TransportInfo:",
@@ -743,14 +739,19 @@ function anet_index_ti_bounds(s, scan_start, end_pos, idx,
     cnt = 0
     n = anet_find_offsets(s, scan_start, end_pos, "nc\\{\\[", 4, offs)
     for (k = 1; k <= n; k++) {
-        if (anet_has_nc_prefix(s, offs[k], scan_start, 0)) {
+        if (anet_has_nc_prefix(s, offs[k], scan_start, need_two)) {
             idx["ncb", ++cnt] = offs[k]
         }
     }
     idx["ncb_cnt"] = cnt
+    n = anet_find_offsets(s, scan_start, end_pos, "\\]\\}", 2, offs)
+    for (k = 1; k <= n; k++) {
+        idx["rb", k] = offs[k]
+    }
+    idx["rb_cnt"] = n
 }
 
-function anet_index_ssid_quotes(s, scan_start, end_pos, idx,
+function anet_index_ssid_quotes(s, scan_start, end_pos, need_two, idx,
     q_cnt, k, q, qb_cnt, qend_l, qgt_l) {
     anet_ensure_q_idx(s, scan_start, end_pos, idx)
     q_cnt = idx["q_cnt"]
@@ -770,7 +771,7 @@ function anet_index_ssid_quotes(s, scan_start, end_pos, idx,
     idx["qb_cnt"] = qb_cnt
     idx["qend_last"] = qend_l
     idx["qgt_last"] = qgt_l
-    anet_index_ti_bounds(s, scan_start, end_pos, idx)
+    anet_index_ti_bounds(s, scan_start, end_pos, need_two, idx)
 }
 
 # Locate the closing quote of SSID: "..." within [pos+1..end_pos] using
@@ -782,7 +783,8 @@ function anet_index_ssid_quotes(s, scan_start, end_pos, idx,
 function anet_skip_ssid_quote_idx(s, scan_start, pos, end_pos,
     allow_end, idx,    qb_cnt, bi, tib_cnt, ti, lim) {
     if (!("qidx_ready" in idx)) {
-        anet_index_ssid_quotes(s, scan_start, end_pos, idx)
+        anet_index_ssid_quotes(s, scan_start, end_pos,
+            ("need_two" in idx ? idx["need_two"] : 0), idx)
         idx["qidx_ready"] = 1
     }
     tib_cnt = idx["tib_cnt"]
@@ -943,52 +945,52 @@ function anet_is_nc_gt_end(s, gt_pos, end_pos,    p) {
     return (substr(s, p, 24) ~ NC_FIELD_RE)
 }
 
+function anet_ncb_next_tib(idx, lim, tib_cnt,    tsi, csi) {
+    if ("tc_ready" in idx) {
+        tsi = anet_bsearch(idx, "ts", 1, idx["tr_cnt"], lim, 1)
+        csi = anet_bsearch(idx, "cs", 1, idx["cap_cnt"], lim, 1)
+        if (tsi <= idx["tr_cnt"] && csi <= idx["cap_cnt"]) {
+            if (idx["te", tsi] > idx["ce", csi]) {
+                lim = idx["te", tsi]
+            } else {
+                lim = idx["ce", csi]
+            }
+            return anet_bsearch(idx, "tib", 1, tib_cnt, lim, 1)
+        }
+        return tib_cnt + 1
+    }
+    return anet_bsearch(idx, "tib", 1, tib_cnt, lim, 1)
+}
+
 function anet_wifi_close_gt(s, scan_start, pos, end_pos, idx,
-    tib_cnt, ti, lim, gi, tsi, csi, nci) {
+    tib_cnt, ti, lim, gi, nci, rbi) {
     if (!("qidx_ready" in idx)) {
-        anet_index_ssid_quotes(s, scan_start, end_pos, idx)
+        anet_index_ssid_quotes(s, scan_start, end_pos,
+            ("need_two" in idx ? idx["need_two"] : 0), idx)
         idx["qidx_ready"] = 1
     }
     tib_cnt = idx["tib_cnt"]
-    ti = tib_cnt + 1
     nci = anet_bsearch(idx, "ncb", 1, idx["ncb_cnt"], pos, 1)
     if (nci <= idx["ncb_cnt"]) {
         lim = idx["ncb", nci]
-        if ("tc_ready" in idx) {
-            tsi = anet_bsearch(idx, "ts", 1, idx["tr_cnt"], lim, 1)
-            csi = anet_bsearch(idx, "cs", 1, idx["cap_cnt"], lim, 1)
-            if (tsi <= idx["tr_cnt"] && csi <= idx["cap_cnt"]) {
-                if (idx["te", tsi] > idx["ce", csi]) {
-                    lim = idx["te", tsi]
-                } else {
-                    lim = idx["ce", csi]
+        ti = anet_ncb_next_tib(idx, lim, tib_cnt)
+        if (ti <= tib_cnt) {
+            gi = anet_bsearch(idx, "g", 1, idx["gt_cnt"],
+                lim - 1, 1) - 1
+            if (gi >= 1 && idx["g", gi] >= pos) {
+                rbi = anet_bsearch(idx, "rb", 1, idx["rb_cnt"],
+                    idx["g", gi] + 1, 0)
+                if (rbi <= idx["rb_cnt"] &&
+                    idx["rb", rbi] + 1 < lim) {
+                    idx["wc_clamp", idx["g", gi]] = 1
+                    return idx["g", gi]
                 }
-                ti = anet_bsearch(idx, "tib", 1, tib_cnt, lim, 1)
             }
-        } else {
-            ti = anet_bsearch(idx, "tib", 1, tib_cnt, lim, 1)
         }
     }
-    lim = end_pos
-    if (ti <= tib_cnt && idx["tib", ti] - 1 < lim) {
-        lim = idx["tib", ti] - 1
-    }
-    gi = anet_bsearch(idx, "g", 1, idx["gt_cnt"], lim, 1) - 1
+    gi = idx["gt_cnt"]
     if (gi >= 1 && idx["g", gi] >= pos) {
         return idx["g", gi]
-    }
-    # Embedded "TransportInfo: <SSID:" in an SSID or Passpoint name
-    # creates a false tib boundary before ">"; search past tib.
-    if (ti <= tib_cnt) {
-        gi = anet_bsearch(idx, "g", 1, idx["gt_cnt"], pos, 0)
-        if (gi <= idx["gt_cnt"]) {
-            ti = anet_bsearch(idx, "tib", ti, tib_cnt, idx["g", gi], 1)
-            lim = (ti <= tib_cnt ? idx["tib", ti] - 1 : end_pos)
-            gi = anet_bsearch(idx, "g", gi, idx["gt_cnt"], lim, 1) - 1
-            if (gi >= 1 && idx["g", gi] >= pos) {
-                return idx["g", gi]
-            }
-        }
     }
     return 0
 }
@@ -1175,40 +1177,52 @@ function anet_ensure_tc_idx(s, scan_start, end_pos, idx,
     idx["unk_i"] = 1
 }
 
+function anet_record_lt_tag(s, scan_start, pos, end_pos, mode, last_gt,
+    idx,    lt, tag_end, cnt) {
+    if (pos == scan_start || substr(s, pos - 1, 1) ~ /[ \t]/) {
+        lt = anet_tag_lt_pos(s, pos, end_pos, 1)
+        if (lt > 0 && (lt == end_pos ||
+            substr(s, lt + 1, 1) != "=") &&
+            anet_placeholder_len(s, lt) == 0) {
+            tag_end = anet_valid_nested_tag(s, scan_start, lt + 1,
+                end_pos, mode, last_gt, idx)
+            if (tag_end > 0) {
+                cnt = idx["lt_cnt"] + 1
+                idx["lt_cnt"] = cnt
+                idx["ls", cnt] = pos
+                idx["lt", cnt] = lt
+                idx["le", cnt] = tag_end
+            }
+        }
+    }
+}
+
 function anet_ensure_lt_idx(s, scan_start, end_pos, last_gt, idx,
-    n, k, pos, lt, tag_end, cnt, offs) {
+    nti, nsp, i, j, ti_offs, sp_offs) {
     if ("lt_ready" in idx) {
         return
     }
     idx["lt_ready"] = 1
-    cnt = 0
+    idx["lt_cnt"] = 0
+    idx["lt_i"] = 1
     if (last_gt <= 0) {
-        idx["lt_cnt"] = 0
-        idx["lt_i"] = 1
         return
     }
-    n = anet_find_offsets(s, scan_start, end_pos,
-        "(TransportInfo|Specifier):", 0, offs)
-    for (k = 1; k <= n; k++) {
-        pos = offs[k]
-        if (pos == scan_start || substr(s, pos - 1, 1) ~ /[ \t]/) {
-            lt = anet_tag_lt_pos(s, pos, end_pos, 1)
-            if (lt > 0 && (lt == end_pos ||
-                substr(s, lt + 1, 1) != "=") &&
-                anet_placeholder_len(s, lt) == 0) {
-                tag_end = anet_valid_nested_tag(s, scan_start, lt + 1,
-                    end_pos, (substr(s, pos, 1) == "T" ? 1 : 2),
-                    last_gt, idx)
-                if (tag_end > 0) {
-                    idx["ls", ++cnt] = pos
-                    idx["lt", cnt] = lt
-                    idx["le", cnt] = tag_end
-                }
-            }
+    nti = anet_find_offsets(s, scan_start, end_pos,
+        "TransportInfo:", 14, ti_offs)
+    nsp = anet_find_offsets(s, scan_start, end_pos,
+        "Specifier:", 10, sp_offs)
+    i = 1
+    j = 1
+    while (i <= nti || j <= nsp) {
+        if (j > nsp || (i <= nti && ti_offs[i] < sp_offs[j])) {
+            anet_record_lt_tag(s, scan_start, ti_offs[i++], end_pos,
+                1, last_gt, idx)
+        } else {
+            anet_record_lt_tag(s, scan_start, sp_offs[j++], end_pos,
+                2, last_gt, idx)
         }
     }
-    idx["lt_cnt"] = cnt
-    idx["lt_i"] = 1
 }
 
 function anet_advance_idx(idx, i_key, cnt_key, arr_key, cand,
@@ -1326,6 +1340,25 @@ function anet_ti_walk(s, scan_start, pos, end_pos, tc_ready, idx,
     return 0
 }
 
+function anet_cand_ti_reaches_end(tc_ready, end_pos, gt_i, f_ssid,
+    idx,    lt_i, lt) {
+    if (tc_ready > end_pos) {
+        return 0
+    }
+    lt_i = idx["lt_i"]
+    if (lt_i > idx["lt_cnt"]) {
+        return 0
+    }
+    lt = idx["lt", lt_i]
+    if (lt <= tc_ready || idx["g", gt_i] <= lt) {
+        return 0
+    }
+    if (f_ssid > 0 && f_ssid <= lt) {
+        return 0
+    }
+    return (("wc_clamp", idx["le", lt_i]) in idx)
+}
+
 function anet_suf_closes_ti(s, scan_start, cand, last_end, may_lp, idx,
     end_pos, gt_i, tc_ready, ssid_i, f_ssid, pos) {
     end_pos = last_end - 1
@@ -1352,6 +1385,10 @@ function anet_suf_closes_ti(s, scan_start, cand, last_end, may_lp, idx,
     if (idx["g", gt_i] <= tc_ready &&
         (f_ssid == 0 || f_ssid > idx["g", gt_i])) {
         return 1
+    }
+    if (anet_cand_ti_reaches_end(tc_ready, end_pos, gt_i, f_ssid,
+        idx)) {
+        return 0
     }
     pos = (f_ssid > 0 && f_ssid <= tc_ready ? f_ssid : tc_ready + 1)
     return anet_ti_walk(s, scan_start, pos, end_pos, tc_ready, idx)
@@ -1562,6 +1599,7 @@ function anet_anchor_blocks(s, cur, out,
     }
     anet_collect_nc_cands(s, out["scan_start"], out["last_end"],
         out["lp_pos"] > 0, cands, cand_has_tc, cand_is_inet, meta)
+    idx["need_two"] = (out["lp_pos"] > 0)
     out["nc_pos"] = 0
     out["nc_ci"] = 0
     for (ci = 1; ci <= meta["nc_cnt"]; ci++) {

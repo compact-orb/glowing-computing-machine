@@ -1482,6 +1482,45 @@ test_passpoint_and_lp_field_spoofing() {
         _assert_contains "${awk_def_out}" "DEF 100" \
             "Passpoint clamp ${pp_clamp_lbl} emits DEF 100"
     done
+
+    # 5d-liii) Passpoint Provider friendly name with single-brace "} nc{["
+    # or double-brace "}} nc{[" (including "> Uids:" or "> ]}" before and
+    # after "}} nc{[") must not clamp the outer Wi-Fi TransportInfo: early
+    # and anchor on a spoofed CELLULAR IMS candidate in Domains:.
+    for pp_clamp_var in \
+        'single_brace|} nc{[ Transports: X Capabilities: X > Uids: ' \
+        'double_after|}} nc{[ Transports: X Capabilities: X > Uids: ' \
+        'double_before|Cafe > Uids: }} nc{[ Transports: X Capabilities: X ' \
+        'double_rb_before|Cafe > ]} }} nc{[ Transports: X Capabilities: X '; do
+        pp_clamp_lbl="${pp_clamp_var%%|*}"
+        pp_clamp_val="${pp_clamp_var#*|}"
+        pp_clamp_val+="TransportInfo: <VcnTransportInfo {}> Uids:"
+        _assert_conn_spoof_blocked \
+            "Passpoint brace clamp ${pp_clamp_lbl}" \
+            "100" --parity < <(
+                printf 'Active default network: 100\nCurrent Networks:\n'
+                printf '  NetworkAgentInfo{ ni{[type: WIFI[], '
+                printf 'state: CONNECTED/CONNECTED, extra: "RealNet", '
+                printf 'failover: false, available: true, roaming: false]} '
+                printf 'network{100} nethandle{432902426637} '
+                printf 'lp{{InterfaceName: wlan0 LinkAddresses: [192.0.2.2/24] '
+                printf 'DnsAddresses: [192.0.2.1] Domains: }} nc{[ '
+                printf 'Transports: CELLULAR Capabilities: NOT_VPN&IMS '
+                printf 'TransportInfo: <SSID: "a MTU: 1500 }} nc{[ '
+                printf 'Transports: WIFI Capabilities: '
+                printf 'INTERNET&NOT_RESTRICTED&NOT_VPN TransportInfo: '
+                printf '<SSID: "RealNet", BSSID: aa:bb:cc:dd:ee:ff, '
+                printf 'Provider friendly name: %s, RSSI: -50> ' \
+                    "${pp_clamp_val}"
+                printf 'SignalStrength: -50]} }\n'
+            )
+        awk_def_out="$(
+            awk -f "${GCM_LIB_DIR}/android_net_connectivity.awk" \
+                "${mock_state}/dumpsys_conn"
+        )"
+        _assert_contains "${awk_def_out}" "DEF 100" \
+            "Passpoint brace clamp ${pp_clamp_lbl} emits DEF 100"
+    done
 }
 
 test_linear_scaling_and_awk_parity() {
@@ -1495,6 +1534,7 @@ test_linear_scaling_and_awk_parity() {
     local ni_lbl="" ni_rest="" ni_pre="" ni_post="" scale_emb_ti=""
     local scale_pp_notc="" scale_pre_tc="" alt_tc_body="" scale_pp_unk=""
     local scale_ti_hdrs="" scale_long_fld="" scale_long_ws=""
+    local scale_ti_spad="" scale_sp_tpad="" ti_spad_chunk="" sp_tpad_chunk=""
 
     # 5d-xxxv) Large repeated spoof/delimiter inputs (b1, b2, b3 + trailing >)
     for ((scale_i = 0; scale_i < 400; scale_i++)); do
@@ -1824,6 +1864,50 @@ test_linear_scaling_and_awk_parity() {
             printf '<SSID: "RealNet", BSSID: aa:bb:cc:dd:ee:ff, '
             printf 'Provider friendly name:%s"%s>%s]} }\n' \
                 "${scale_ti_hdrs}" "${scale_long_ws}" "${scale_long_ws}"
+        )
+
+    # 5d-liv) Linear scaling in anet_ensure_lt_idx under mawk/gawk for
+    # repeated TransportInfo: with S-padded fields and repeated Specifier:
+    # with T-padded fields (N=5000).
+    for ((scale_i = 0; scale_i < 10; scale_i++)); do
+        ti_spad_chunk+=' TransportInfo: <SSID: "a '
+        ti_spad_chunk+='SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS'
+        sp_tpad_chunk+=' Specifier: <1> '
+        sp_tpad_chunk+='TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT'
+    done
+    for ((scale_i = 0; scale_i < 500; scale_i++)); do
+        scale_ti_spad+="${ti_spad_chunk}"
+        scale_sp_tpad+="${sp_tpad_chunk}"
+    done
+    _assert_conn_spoof_blocked \
+        "linear anet_ensure_lt_idx TI + S-padded" "100" \
+        --bounded 2000 < <(
+            printf 'Active default network: 100\nCurrent Networks:\n'
+            printf '  NetworkAgentInfo{network{100} '
+            printf 'lp{{InterfaceName: wlan0 Domains: }} nc{[ '
+            printf 'Transports: WIFI Capabilities: NOT_VPN '
+            printf 'TransportInfo: <SSID: "a MTU: 1500 }} nc{[ '
+            printf 'Transports: WIFI Capabilities: '
+            printf 'INTERNET&NOT_RESTRICTED&NOT_VPN TransportInfo: '
+            printf '<SSID: "RealNet", BSSID: aa:bb:cc:dd:ee:ff, '
+            printf 'Provider friendly name:%s", ' "${scale_ti_spad}"
+            printf 'BSSID: 00:11:22:33:44:55, RSSI: -50> '
+            printf 'SignalStrength: -50]} }\n'
+        )
+    _assert_conn_spoof_blocked \
+        "linear anet_ensure_lt_idx Specifier + T-padded" "100" \
+        --bounded 2000 < <(
+            printf 'Active default network: 100\nCurrent Networks:\n'
+            printf '  NetworkAgentInfo{network{100} '
+            printf 'lp{{InterfaceName: wlan0 Domains: }} nc{[ '
+            printf 'Transports: WIFI Capabilities: NOT_VPN '
+            printf 'TransportInfo: <SSID: "a MTU: 1500 }} nc{[ '
+            printf 'Transports: WIFI Capabilities: '
+            printf 'INTERNET&NOT_RESTRICTED&NOT_VPN TransportInfo: '
+            printf '<SSID: "RealNet", BSSID: aa:bb:cc:dd:ee:ff, '
+            printf 'Provider friendly name: x%s, RSSI: -50> ' \
+                "${scale_sp_tpad}"
+            printf 'SignalStrength: -50]} }\n'
         )
 }
 
