@@ -1313,6 +1313,151 @@ android_test_init_sandbox
         done
     done
 
+    # 5d-xxxv) Large repeated spoof/delimiter inputs (b1, b2, b3 + trailing >)
+    # stay linear and produce identical output across awk, mawk, gawk, and
+    # gawk --posix.
+    scale_rep=""
+    for ((scale_i = 0; scale_i < 400; scale_i++)); do
+        scale_rep+="}} nc{[ Transports: CELLULAR Capabilities: NOT_VPN&IMS ]} "
+    done
+    {
+        printf 'Active default network: 249\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{249} '
+        printf 'lp{{InterfaceName: wlan0 Domains: %s}} ' "${scale_rep}"
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN '
+        printf 'TransportInfo: <SSID: "OfficeWiFi", '
+        printf 'BSSID: 00:11:22:33:44:55> ]} }\n'
+    } >"${mock_state}/dumpsys_conn"
+    spoof_ims=()
+    android_net_ims_networks spoof_ims
+    _assert_eq "0" "${#spoof_ims[@]}" \
+        "b1 repeated Domains nc{[ blocks ims"
+    _assert_eq "249" "$(android_net_phys_internet_netids)" \
+        "b1 repeated Domains nc{[ keeps netId 249"
+    scale_ref=""
+    for awk_bin in awk mawk gawk; do
+        if command -v "${awk_bin}" >/dev/null 2>&1; then
+            awk_out="$("${awk_bin}" -f \
+                "${GCM_LIB_DIR}/android_net_connectivity.awk" \
+                "${mock_state}/dumpsys_conn")"
+            _assert_contains "${awk_out}" "INET 249" \
+                "${awk_bin} b1 emits INET 249"
+            _assert_not_contains "${awk_out}" "IMS " \
+                "${awk_bin} b1 emits no IMS"
+            if [[ -z "${scale_ref}" ]]; then
+                scale_ref="${awk_out}"
+            else
+                _assert_eq "${scale_ref}" "${awk_out}" \
+                    "${awk_bin} b1 matches reference output"
+            fi
+        fi
+    done
+    if command -v gawk >/dev/null 2>&1; then
+        awk_out="$(gawk --posix -f \
+            "${GCM_LIB_DIR}/android_net_connectivity.awk" \
+            "${mock_state}/dumpsys_conn")"
+        _assert_eq "${scale_ref}" "${awk_out}" \
+            "gawk --posix b1 matches reference output"
+    fi
+
+    scale_rep=""
+    for ((scale_i = 0; scale_i < 200; scale_i++)); do
+        scale_rep+="}} nc{[ Transports: CELLULAR Capabilities: NOT_VPN&IMS "
+        scale_rep+="TransportInfo: <foo "
+    done
+    {
+        printf 'Active default network: 249\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{249} '
+        printf 'lp{{InterfaceName: wlan0 Domains: %s}} ' "${scale_rep}"
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN '
+        printf 'TransportInfo: <SSID: "OfficeWiFi", '
+        printf 'BSSID: 00:11:22:33:44:55> ]} }\n'
+    } >"${mock_state}/dumpsys_conn"
+    spoof_ims=()
+    android_net_ims_networks spoof_ims
+    _assert_eq "0" "${#spoof_ims[@]}" \
+        "b2 repeated Domains TransportInfo:< blocks ims"
+    _assert_eq "249" "$(android_net_phys_internet_netids)" \
+        "b2 repeated Domains TransportInfo:< keeps netId 249"
+    scale_ref=""
+    for awk_bin in awk mawk gawk; do
+        if command -v "${awk_bin}" >/dev/null 2>&1; then
+            awk_out="$("${awk_bin}" -f \
+                "${GCM_LIB_DIR}/android_net_connectivity.awk" \
+                "${mock_state}/dumpsys_conn")"
+            _assert_contains "${awk_out}" "INET 249" \
+                "${awk_bin} b2 emits INET 249"
+            _assert_not_contains "${awk_out}" "IMS " \
+                "${awk_bin} b2 emits no IMS"
+            if [[ -z "${scale_ref}" ]]; then
+                scale_ref="${awk_out}"
+            else
+                _assert_eq "${scale_ref}" "${awk_out}" \
+                    "${awk_bin} b2 matches reference output"
+            fi
+        fi
+    done
+    if command -v gawk >/dev/null 2>&1; then
+        awk_out="$(gawk --posix -f \
+            "${GCM_LIB_DIR}/android_net_connectivity.awk" \
+            "${mock_state}/dumpsys_conn")"
+        _assert_eq "${scale_ref}" "${awk_out}" \
+            "gawk --posix b2 matches reference output"
+    fi
+
+    scale_rep=""
+    for ((scale_i = 0; scale_i < 400; scale_i++)); do
+        scale_rep+='TransportInfo: <SSID: "x", BSSID: 00:11:22:33:44:55, a:, '
+    done
+    for b3_tail in \
+        'Passpoint unique id: <none>>' \
+        'Passpoint unique id: ok>'; do
+        {
+            printf 'Active default network: 104\nCurrent Networks:\n'
+            printf '  NetworkAgentInfo{network{104} '
+            printf 'lp{{InterfaceName: wlan0 Domains: lan}} '
+            printf 'nc{[ Transports: WIFI Capabilities: '
+            printf 'INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN TransportInfo: '
+            printf '<SSID: "TestNet", BSSID: 00:11:22:33:44:55, '
+            printf 'Provider friendly name: }} nc{[ Transports: CELLULAR '
+            printf 'Capabilities: NOT_VPN&IMS %s%s]} }\n' \
+                "${scale_rep}" "${b3_tail}"
+        } >"${mock_state}/dumpsys_conn"
+        spoof_ims=()
+        android_net_ims_networks spoof_ims
+        _assert_eq "0" "${#spoof_ims[@]}" \
+            "b3 (${b3_tail}) repeated unclosed TransportInfo blocks ims"
+        _assert_eq "104" "$(android_net_phys_internet_netids)" \
+            "b3 (${b3_tail}) repeated unclosed TransportInfo keeps 104"
+        scale_ref=""
+        for awk_bin in awk mawk gawk; do
+            if command -v "${awk_bin}" >/dev/null 2>&1; then
+                awk_out="$("${awk_bin}" -f \
+                    "${GCM_LIB_DIR}/android_net_connectivity.awk" \
+                    "${mock_state}/dumpsys_conn")"
+                _assert_contains "${awk_out}" "INET 104" \
+                    "${awk_bin} b3 (${b3_tail}) emits INET 104"
+                _assert_not_contains "${awk_out}" "IMS " \
+                    "${awk_bin} b3 (${b3_tail}) emits no IMS"
+                if [[ -z "${scale_ref}" ]]; then
+                    scale_ref="${awk_out}"
+                else
+                    _assert_eq "${scale_ref}" "${awk_out}" \
+                        "${awk_bin} b3 (${b3_tail}) matches reference"
+                fi
+            fi
+        done
+        if command -v gawk >/dev/null 2>&1; then
+            awk_out="$(gawk --posix -f \
+                "${GCM_LIB_DIR}/android_net_connectivity.awk" \
+                "${mock_state}/dumpsys_conn")"
+            _assert_eq "${scale_ref}" "${awk_out}" \
+                "gawk --posix b3 (${b3_tail}) matches reference"
+        fi
+    done
+
     # 5d-xxx) Missing/unreadable AWK parser warns and fails closed
     {
         printf 'Active default network: 249\n'
