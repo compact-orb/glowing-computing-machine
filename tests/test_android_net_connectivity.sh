@@ -1627,6 +1627,206 @@ _assert_connectivity_awk_parity() {
         "linear mode 2 unclosed SSID keeps netId 101"
     _assert_connectivity_awk_bounded "linear mode 2 SSID" "101" 2000
 
+    # 5d-xxxix) Linear scaling for repeated VcnTransportInfo {}, Specifier: <1>,
+    # SSID: "x" 1 suffix walks (ti_dead memoization) and ni{[ ]} padding plus
+    # whitespace/netId=/lp{null} parity for has_nid == 0 and has_nid == 1.
+    scale_ti_vcn=""
+    scale_ti_spec=""
+    scale_ti_ssid=""
+    for ((scale_i = 0; scale_i < 400; scale_i++)); do
+        scale_ti_vcn+='}} nc{[ Transports: CELLULAR Capabilities: NOT_VPN&IMS '
+        scale_ti_vcn+='TransportInfo: <VcnTransportInfo {}> '
+        scale_ti_spec+='}} nc{[ Transports: CELLULAR Capabilities: NOT_VPN&IMS '
+        scale_ti_spec+='TransportInfo: < Specifier: <1> '
+        scale_ti_ssid+='}} nc{[ Transports: CELLULAR Capabilities: NOT_VPN&IMS '
+        scale_ti_ssid+='TransportInfo: < SSID: "x" 1 '
+    done
+    for ti_scale_case in \
+        "suf_ti_vcn|${scale_ti_vcn}" \
+        "suf_ti_spec|${scale_ti_spec}" \
+        "suf_ti_ssid|${scale_ti_ssid}"; do
+        ti_lbl="${ti_scale_case%%|*}"
+        ti_body="${ti_scale_case#*|}"
+        {
+            printf 'Active default network: 101\nCurrent Networks:\n'
+            printf '  NetworkAgentInfo{network{101} '
+            printf 'lp{{InterfaceName: wlan0 Domains: %s}} ' "${ti_body}"
+            printf 'nc{[ Transports: WIFI Capabilities: '
+            printf 'INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN TransportInfo: '
+            printf '<SSID: "TestNet", BSSID: 02:00:00:00:00:00> ]} }\n'
+        } >"${mock_state}/dumpsys_conn"
+        spoof_ims=()
+        android_net_ims_networks spoof_ims
+        _assert_eq "0" "${#spoof_ims[@]}" \
+            "linear ${ti_lbl} blocks ims"
+        _assert_eq "101" "$(android_net_phys_internet_netids)" \
+            "linear ${ti_lbl} keeps netId 101"
+        _assert_connectivity_awk_bounded "linear ${ti_lbl}" "101" 2000
+    done
+
+    scale_ni_pad=""
+    for ((scale_i = 0; scale_i < 2000; scale_i++)); do
+        scale_ni_pad+=']} '
+    done
+    {
+        printf 'Active default network: 249\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{ ni{[type: WIFI[], extra: "%s"]} ' \
+            "${scale_ni_pad}"
+        printf 'network{249} lp{{InterfaceName: wlan0}} '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN ]} }\n'
+    } >"${mock_state}/dumpsys_conn"
+    _assert_eq "249" "$(android_net_phys_internet_netids)" \
+        "linear ni_rbracket_pad keeps netId 249"
+    _assert_connectivity_awk_bounded "linear ni_rbracket_pad" "249" 2000
+
+    ni_ws=""
+    for ((scale_i = 0; scale_i < 120; scale_i++)); do
+        ni_ws+=" "
+    done
+    ni_mid='ni{[type: WIFI[], extra: "x]} y"]}'
+    ni_lp='lp{{InterfaceName: wlan0}}'
+    for ni_var_case in \
+        "has_nid0_net||${ni_ws}network{249} ${ni_lp}" \
+        "has_nid0_netid||${ni_ws}netId=249 nethandle{99} lp{null}" \
+        "has_nid1_lp|network{249} |${ni_ws}handle{42} ${ni_lp}" \
+        "has_nid1_null|network{249} |${ni_ws}lp{null}"; do
+        ni_lbl="${ni_var_case%%|*}"
+        ni_rest="${ni_var_case#*|}"
+        ni_pre="${ni_rest%%|*}"
+        ni_post="${ni_rest#*|}"
+        {
+            printf 'Active default network: 249\nCurrent Networks:\n'
+            printf '  NetworkAgentInfo{ %s%s%s ' \
+                "${ni_pre}" "${ni_mid}" "${ni_post}"
+            printf 'nc{[ Transports: WIFI Capabilities: '
+            printf 'INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN ]} }\n'
+        } >"${mock_state}/dumpsys_conn"
+        _assert_eq "249" "$(android_net_phys_internet_netids)" \
+            "ni parity ${ni_lbl} keeps netId 249"
+        _assert_connectivity_awk_parity "ni parity ${ni_lbl}" "249"
+    done
+
+    # 5d-xl) Wi-Fi SSID containing TransportInfo:< / <none> / <= must not
+    # truncate quote scanning early and expose ">" to anet_suf_closes_ti.
+    for ssid_ti_payload in \
+        '",BSSID:null> TransportInfo:<' \
+        '",BSSID:null> TransportInfo: <none>' \
+        '",BSSID:null> TransportInfo: <='; do
+        {
+            printf 'Active default network: 249\nCurrent Networks:\n'
+            printf '  NetworkAgentInfo{ ni{[type: WIFI[], '
+            printf 'state: CONNECTED/CONNECTED, extra: "%s", ' \
+                "${ssid_ti_payload}"
+            printf 'failover: false, available: true, roaming: false]} '
+            printf 'network{249} lp{{InterfaceName: wlan0 Domains: }} '
+            printf 'nc{[ Transports: WIFI Capabilities: TRUSTED '
+            printf 'TransportInfo: < MTU: 0 '
+            printf 'Routes: [ 0.0.0.0/0 -> 192.0.2.1 wlan0 mtu 0 ]}} '
+            printf 'nc{[ Transports: WIFI Capabilities: '
+            printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN'
+            printf '&VALIDATED TransportInfo: <SSID: "%s", ' \
+                "${ssid_ti_payload}"
+            printf 'BSSID: 02:00:00:00:00:00> ]} }\n'
+        } >"${mock_state}/dumpsys_conn"
+        spoof_ims=()
+        android_net_ims_networks spoof_ims
+        _assert_eq "0" "${#spoof_ims[@]}" \
+            "SSID (${ssid_ti_payload}) blocks ims"
+        _assert_eq "249" "$(android_net_phys_internet_netids)" \
+            "SSID (${ssid_ti_payload}) keeps netId 249"
+        _assert_connectivity_awk_parity \
+            "SSID (${ssid_ti_payload})" "249"
+    done
+
+    # 5d-xli) Passpoint Provider friendly name with bare ">" or fake NC field
+    # after ">" must not collapse nested TransportInfo tracking.
+    for pp_gt_case in \
+        "mid_gt|Corp>Guest| ]}" \
+        "non_nc_gt|Corp> foo| ]}" \
+        "fake_field_gt|Corp> SignalStrength: -50| ]}" \
+        "fake_field_trail|Corp> SignalStrength: -50| SignalStrength: -60 ]}"; do
+        pp_gt_lbl="${pp_gt_case%%|*}"
+        pp_gt_rest="${pp_gt_case#*|}"
+        pp_gt_val="${pp_gt_rest%%|*}"
+        pp_gt_tail="${pp_gt_rest#*|}"
+        for pp_spoof_nc in \
+            'Transports: CELLULAR Capabilities: NOT_VPN&IMS' \
+            'Transports: WIFI Capabilities: TRUSTED'; do
+            {
+                printf 'Active default network: 249\nCurrent Networks:\n'
+                printf '  NetworkAgentInfo{ ni{[type: WIFI[], '
+                printf 'state: CONNECTED/CONNECTED, extra: "GuestWiFi", '
+                printf 'failover: false, available: true, roaming: false]} '
+                printf 'network{249} lp{{InterfaceName: wlan0 Domains: }} '
+                printf 'nc{[ %s TransportInfo: < MTU: 0 ' "${pp_spoof_nc}"
+                printf 'Routes: [ 0.0.0.0/0 -> 192.0.2.1 wlan0 mtu 0 ]}} '
+                printf 'nc{[ Transports: WIFI Capabilities: '
+                printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN'
+                printf '&VALIDATED TransportInfo: <SSID: "GuestWiFi", '
+                printf 'BSSID: 02:00:00:00:00:00, '
+                printf 'Provider friendly name: %s>%s }\n' \
+                    "${pp_gt_val}" "${pp_gt_tail}"
+            } >"${mock_state}/dumpsys_conn"
+            spoof_ims=()
+            android_net_ims_networks spoof_ims
+            _assert_eq "0" "${#spoof_ims[@]}" \
+                "Passpoint gt ${pp_gt_lbl} (${pp_spoof_nc}) blocks ims"
+            _assert_eq "249" "$(android_net_phys_internet_netids)" \
+                "Passpoint gt ${pp_gt_lbl} (${pp_spoof_nc}) keeps 249"
+            _assert_connectivity_awk_parity \
+                "Passpoint gt ${pp_gt_lbl} (${pp_spoof_nc})" "249"
+        done
+    done
+
+    # 5d-xlii) Balanced-prefix CaptivePortalApiUrl:, CaptivePortalData:, and
+    # HttpProxy: spoofs must not short-circuit anet_suf_closes_ti to suppress
+    # INET or forge IMS (with or without Passpoint-like trailing fields).
+    bal_cpdata='CaptivePortalData: CaptivePortalData{refreshTime=100, '
+    bal_cpdata+='venueFriendlyName=Cafe}}}'
+    for bal_lp_case in \
+        'cpurl|CaptivePortalApiUrl: https://portal.example/x}}' \
+        "cpdata|${bal_cpdata}" \
+        'http_pac|HttpProxy: PAC Script: https://proxy.example/p.pac}}' \
+        'http_host|HttpProxy: [proxy.example] 8080}}'; do
+        bal_lbl="${bal_lp_case%%|*}"
+        bal_lp="${bal_lp_case#*|}"
+        for bal_nc in \
+            'Transports: CELLULAR Capabilities: NOT_VPN&IMS' \
+            'Transports: WIFI Capabilities: TRUSTED'; do
+            for bal_ti in \
+                '<SSID: "a", BSSID: <none>}}' \
+                '<SSID: "a", BSSID: <none>, Provider friendly name: }}'; do
+                {
+                    printf 'Active default network: 249\nCurrent Networks:\n'
+                    printf '  NetworkAgentInfo{ ni{[type: WIFI[], '
+                    printf 'state: CONNECTED/CONNECTED, extra: "GuestWiFi", '
+                    printf 'failover: false, available: true, '
+                    printf 'roaming: false]} network{249} '
+                    printf 'lp{{InterfaceName: wlan0 '
+                    printf 'LinkAddresses: [ 192.0.2.10/24 ] '
+                    printf 'DnsAddresses: [ /192.0.2.1 ] Domains: null '
+                    printf 'MTU: 0 Routes: [ 0.0.0.0/0 -> 192.0.2.1 wlan0 '
+                    printf 'mtu 0 ] %s ' "${bal_lp}"
+                    printf 'nc{[ %s TransportInfo: %s ' "${bal_nc}" "${bal_ti}"
+                    printf 'nc{[ Transports: WIFI Capabilities: '
+                    printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED'
+                    printf '&NOT_VPN&VALIDATED TransportInfo: '
+                    printf '<SSID: "GuestWiFi", BSSID: 02:00:00:00:00:00> '
+                    printf ']} }\n'
+                } >"${mock_state}/dumpsys_conn"
+                spoof_ims=()
+                android_net_ims_networks spoof_ims
+                _assert_eq "0" "${#spoof_ims[@]}" \
+                    "balanced ${bal_lbl} (${bal_nc}) blocks ims"
+                _assert_eq "249" "$(android_net_phys_internet_netids)" \
+                    "balanced ${bal_lbl} (${bal_nc}) keeps netId 249"
+                _assert_connectivity_awk_parity \
+                    "balanced ${bal_lbl} (${bal_nc})" "249"
+            done
+        done
+    done
+
     # 5d-xxx) Missing/unreadable AWK parser warns and fails closed
     {
         printf 'Active default network: 249\n'
