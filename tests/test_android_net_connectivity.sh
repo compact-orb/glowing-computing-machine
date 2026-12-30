@@ -10,6 +10,37 @@ source "$(
 tmp_dir="" mock_state=""
 android_test_init_sandbox
 
+_assert_connectivity_awk_parity() {
+    local label="$1"
+    local expect_inet="$2"
+    local awk_bin="" awk_out="" ref_out=""
+
+    for awk_bin in awk mawk gawk; do
+        if command -v "${awk_bin}" >/dev/null 2>&1; then
+            awk_out="$("${awk_bin}" -f \
+                "${GCM_LIB_DIR}/android_net_connectivity.awk" \
+                "${mock_state}/dumpsys_conn")"
+            _assert_contains "${awk_out}" "INET ${expect_inet}" \
+                "${awk_bin} ${label} emits INET ${expect_inet}"
+            _assert_not_contains "${awk_out}" "IMS " \
+                "${awk_bin} ${label} emits no IMS"
+            if [[ -z "${ref_out}" ]]; then
+                ref_out="${awk_out}"
+            else
+                _assert_eq "${ref_out}" "${awk_out}" \
+                    "${awk_bin} ${label} matches reference output"
+            fi
+        fi
+    done
+    if command -v gawk >/dev/null 2>&1; then
+        awk_out="$(gawk --posix -f \
+            "${GCM_LIB_DIR}/android_net_connectivity.awk" \
+            "${mock_state}/dumpsys_conn")"
+        _assert_eq "${ref_out}" "${awk_out}" \
+            "gawk --posix ${label} matches reference output"
+    fi
+}
+
 (
     export GCM_DRY_RUN=0
     export P2P_SUBNET="198.19.240.0/24"
@@ -1048,17 +1079,7 @@ android_test_init_sandbox
                 "placeholder TransportInfo (${ph_ti}) blocks ims"
             _assert_eq "100" "$(android_net_phys_internet_netids)" \
                 "placeholder TransportInfo (${ph_ti}) keeps netId 100"
-            for awk_bin in awk mawk gawk; do
-                if command -v "${awk_bin}" >/dev/null 2>&1; then
-                    awk_out="$("${awk_bin}" -f \
-                        "${GCM_LIB_DIR}/android_net_connectivity.awk" \
-                        "${mock_state}/dumpsys_conn")"
-                    _assert_contains "${awk_out}" "INET 100" \
-                        "${awk_bin} placeholder test emits INET 100"
-                    _assert_not_contains "${awk_out}" "IMS " \
-                        "${awk_bin} placeholder test emits no IMS"
-                fi
-            done
+            _assert_connectivity_awk_parity "placeholder test" "100"
         done
     done
 
@@ -1175,17 +1196,7 @@ android_test_init_sandbox
         "crafted SSID > TransportInfo:< + Domains blocks ims"
     _assert_eq "100" "$(android_net_phys_internet_netids)" \
         "crafted SSID > TransportInfo:< + Domains keeps netId 100"
-    for awk_bin in awk mawk gawk; do
-        if command -v "${awk_bin}" >/dev/null 2>&1; then
-            awk_out="$("${awk_bin}" -f \
-                "${GCM_LIB_DIR}/android_net_connectivity.awk" \
-                "${mock_state}/dumpsys_conn")"
-            _assert_contains "${awk_out}" "INET 100" \
-                "${awk_bin} path 1 emits INET 100"
-            _assert_not_contains "${awk_out}" "IMS " \
-                "${awk_bin} path 1 emits no IMS"
-        fi
-    done
+    _assert_connectivity_awk_parity "path 1" "100"
 
     {
         printf 'Active default network: 100\nCurrent Networks:\n'
@@ -1204,17 +1215,7 @@ android_test_init_sandbox
         "Android 11 trailing SSID: > + Domains blocks ims"
     _assert_eq "100" "$(android_net_phys_internet_netids)" \
         "Android 11 trailing SSID: > + Domains keeps netId 100"
-    for awk_bin in awk mawk gawk; do
-        if command -v "${awk_bin}" >/dev/null 2>&1; then
-            awk_out="$("${awk_bin}" -f \
-                "${GCM_LIB_DIR}/android_net_connectivity.awk" \
-                "${mock_state}/dumpsys_conn")"
-            _assert_contains "${awk_out}" "INET 100" \
-                "${awk_bin} path 2 emits INET 100"
-            _assert_not_contains "${awk_out}" "IMS " \
-                "${awk_bin} path 2 emits no IMS"
-        fi
-    done
+    _assert_connectivity_awk_parity "path 2" "100"
 
     {
         printf 'Active default network: 100\nCurrent Networks:\n'
@@ -1236,17 +1237,31 @@ android_test_init_sandbox
         "benign CaptivePortalApiUrl + Passpoint blocks ims"
     _assert_eq "100" "$(android_net_phys_internet_netids)" \
         "benign CaptivePortalApiUrl + Passpoint keeps netId 100"
-    for awk_bin in awk mawk gawk; do
-        if command -v "${awk_bin}" >/dev/null 2>&1; then
-            awk_out="$("${awk_bin}" -f \
-                "${GCM_LIB_DIR}/android_net_connectivity.awk" \
-                "${mock_state}/dumpsys_conn")"
-            _assert_contains "${awk_out}" "INET 100" \
-                "${awk_bin} path 3 emits INET 100"
-            _assert_not_contains "${awk_out}" "IMS " \
-                "${awk_bin} path 3 emits no IMS"
-        fi
-    done
+    _assert_connectivity_awk_parity "path 3" "100"
+
+    # Benign CaptivePortalApiUrl with space before }} + Passpoint spoof.
+    {
+        printf 'Active default network: 100\nCurrent Networks:\n'
+        printf 'NetworkAgentInfo{network{100} handle{432902426637} '
+        printf 'ni{WIFI/CONNECTED} lp{{InterfaceName: wlan0 '
+        printf 'LinkAddresses: [ 192.0.2.10/24 ] '
+        printf 'CaptivePortalApiUrl: https://example.com/cp }} '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN'
+        printf '&VALIDATED TransportInfo: <SSID: "corp", '
+        printf 'BSSID: 00:11:22:33:44:55, '
+        printf 'Provider friendly name: }} nc{[ Transports: CELLULAR '
+        printf 'Capabilities: NOT_VPN&IMS TransportInfo: <SSID: "a">", '
+        printf 'BSSID: 00:00:00:00:00:00, x: a> ]} Score(60) }\n'
+    } >"${mock_state}/dumpsys_conn"
+    spoof_ims=()
+    android_net_ims_networks spoof_ims
+    _assert_eq "0" "${#spoof_ims[@]}" \
+        "CaptivePortalApiUrl trailing space + Passpoint blocks ims"
+    _assert_eq "100" "$(android_net_phys_internet_netids)" \
+        "CaptivePortalApiUrl trailing space + Passpoint keeps netId 100"
+    _assert_connectivity_awk_parity \
+        "CaptivePortalApiUrl trailing space" "100"
 
     # Spoofed CaptivePortalApiUrl with spaces and injected }} nc{[ still
     # recovers to the real nc{[ block.
@@ -1268,17 +1283,7 @@ android_test_init_sandbox
         "spoofed CaptivePortalApiUrl with spaces blocks ims"
     _assert_eq "100" "$(android_net_phys_internet_netids)" \
         "spoofed CaptivePortalApiUrl with spaces keeps netId 100"
-    for awk_bin in awk mawk gawk; do
-        if command -v "${awk_bin}" >/dev/null 2>&1; then
-            awk_out="$("${awk_bin}" -f \
-                "${GCM_LIB_DIR}/android_net_connectivity.awk" \
-                "${mock_state}/dumpsys_conn")"
-            _assert_contains "${awk_out}" "INET 100" \
-                "${awk_bin} spoofed CaptivePortalApiUrl emits INET 100"
-            _assert_not_contains "${awk_out}" "IMS " \
-                "${awk_bin} spoofed CaptivePortalApiUrl emits no IMS"
-        fi
-    done
+    _assert_connectivity_awk_parity "spoofed CaptivePortalApiUrl" "100"
 
     # Escaped quotes/backslashes inside SSID: "..." at ti_depth == 1 must
     # not swallow a real TransportInfo: <...> closing '>'.
@@ -1300,17 +1305,7 @@ android_test_init_sandbox
             "ti_depth==1 ${ssid_esc} does not swallow closing > (ims)"
         _assert_eq "100" "$(android_net_phys_internet_netids)" \
             "ti_depth==1 ${ssid_esc} does not swallow closing > (inet)"
-        for awk_bin in awk mawk gawk; do
-            if command -v "${awk_bin}" >/dev/null 2>&1; then
-                awk_out="$("${awk_bin}" -f \
-                    "${GCM_LIB_DIR}/android_net_connectivity.awk" \
-                    "${mock_state}/dumpsys_conn")"
-                _assert_contains "${awk_out}" "INET 100" \
-                    "${awk_bin} ti_depth==1 ${ssid_esc} emits INET 100"
-                _assert_not_contains "${awk_out}" "IMS " \
-                    "${awk_bin} ti_depth==1 ${ssid_esc} emits no IMS"
-            fi
-        done
+        _assert_connectivity_awk_parity "ti_depth==1 ${ssid_esc}" "100"
     done
 
     # 5d-xxxv) Large repeated spoof/delimiter inputs (b1, b2, b3 + trailing >)
@@ -1335,31 +1330,7 @@ android_test_init_sandbox
         "b1 repeated Domains nc{[ blocks ims"
     _assert_eq "249" "$(android_net_phys_internet_netids)" \
         "b1 repeated Domains nc{[ keeps netId 249"
-    scale_ref=""
-    for awk_bin in awk mawk gawk; do
-        if command -v "${awk_bin}" >/dev/null 2>&1; then
-            awk_out="$("${awk_bin}" -f \
-                "${GCM_LIB_DIR}/android_net_connectivity.awk" \
-                "${mock_state}/dumpsys_conn")"
-            _assert_contains "${awk_out}" "INET 249" \
-                "${awk_bin} b1 emits INET 249"
-            _assert_not_contains "${awk_out}" "IMS " \
-                "${awk_bin} b1 emits no IMS"
-            if [[ -z "${scale_ref}" ]]; then
-                scale_ref="${awk_out}"
-            else
-                _assert_eq "${scale_ref}" "${awk_out}" \
-                    "${awk_bin} b1 matches reference output"
-            fi
-        fi
-    done
-    if command -v gawk >/dev/null 2>&1; then
-        awk_out="$(gawk --posix -f \
-            "${GCM_LIB_DIR}/android_net_connectivity.awk" \
-            "${mock_state}/dumpsys_conn")"
-        _assert_eq "${scale_ref}" "${awk_out}" \
-            "gawk --posix b1 matches reference output"
-    fi
+    _assert_connectivity_awk_parity "b1" "249"
 
     scale_rep=""
     for ((scale_i = 0; scale_i < 200; scale_i++)); do
@@ -1381,31 +1352,7 @@ android_test_init_sandbox
         "b2 repeated Domains TransportInfo:< blocks ims"
     _assert_eq "249" "$(android_net_phys_internet_netids)" \
         "b2 repeated Domains TransportInfo:< keeps netId 249"
-    scale_ref=""
-    for awk_bin in awk mawk gawk; do
-        if command -v "${awk_bin}" >/dev/null 2>&1; then
-            awk_out="$("${awk_bin}" -f \
-                "${GCM_LIB_DIR}/android_net_connectivity.awk" \
-                "${mock_state}/dumpsys_conn")"
-            _assert_contains "${awk_out}" "INET 249" \
-                "${awk_bin} b2 emits INET 249"
-            _assert_not_contains "${awk_out}" "IMS " \
-                "${awk_bin} b2 emits no IMS"
-            if [[ -z "${scale_ref}" ]]; then
-                scale_ref="${awk_out}"
-            else
-                _assert_eq "${scale_ref}" "${awk_out}" \
-                    "${awk_bin} b2 matches reference output"
-            fi
-        fi
-    done
-    if command -v gawk >/dev/null 2>&1; then
-        awk_out="$(gawk --posix -f \
-            "${GCM_LIB_DIR}/android_net_connectivity.awk" \
-            "${mock_state}/dumpsys_conn")"
-        _assert_eq "${scale_ref}" "${awk_out}" \
-            "gawk --posix b2 matches reference output"
-    fi
+    _assert_connectivity_awk_parity "b2" "249"
 
     scale_rep=""
     for ((scale_i = 0; scale_i < 400; scale_i++)); do
@@ -1431,31 +1378,119 @@ android_test_init_sandbox
             "b3 (${b3_tail}) repeated unclosed TransportInfo blocks ims"
         _assert_eq "104" "$(android_net_phys_internet_netids)" \
             "b3 (${b3_tail}) repeated unclosed TransportInfo keeps 104"
-        scale_ref=""
-        for awk_bin in awk mawk gawk; do
-            if command -v "${awk_bin}" >/dev/null 2>&1; then
-                awk_out="$("${awk_bin}" -f \
-                    "${GCM_LIB_DIR}/android_net_connectivity.awk" \
-                    "${mock_state}/dumpsys_conn")"
-                _assert_contains "${awk_out}" "INET 104" \
-                    "${awk_bin} b3 (${b3_tail}) emits INET 104"
-                _assert_not_contains "${awk_out}" "IMS " \
-                    "${awk_bin} b3 (${b3_tail}) emits no IMS"
-                if [[ -z "${scale_ref}" ]]; then
-                    scale_ref="${awk_out}"
-                else
-                    _assert_eq "${scale_ref}" "${awk_out}" \
-                        "${awk_bin} b3 (${b3_tail}) matches reference"
-                fi
-            fi
+        _assert_connectivity_awk_parity "b3 (${b3_tail})" "104"
+    done
+
+    # 5d-xxxvi) Untrusted LinkProperties fields injecting MTU:/balanced
+    # prefixes + TransportInfo: <SSID: "x" before real nc{[ (all 5 fields),
+    # plus HttpProxy without trailing LP keywords and benign Domains + rogue
+    # SSID containing MTU: 1500 }} nc{[.
+    for lp_field in \
+        'Domains: corp.example MTU: 1500' \
+        'PrivateDnsServerName: dns.example MTU: 1500' \
+        'CaptivePortalApiUrl: https://a.test/ MTU: 1500' \
+        'CaptivePortalData: CaptivePortalData{x=1} MTU: 1500' \
+        'HttpProxy: [a.test] 8080'; do
+        {
+            printf 'Active default network: 101\nCurrent Networks:\n'
+            printf '  NetworkAgentInfo{network{101}  handle{433791696909}  '
+            printf 'ni{WIFI CONNECTED}  lp{{InterfaceName: wlan0 '
+            printf 'LinkAddresses: [ 192.0.2.10/24 ] '
+            printf 'DnsAddresses: [ /192.0.2.1 ] %s }} nc{[ ' "${lp_field}"
+            printf 'Transports: WIFI Capabilities: FOO '
+            printf 'TransportInfo: <SSID: "x" MTU: 1500 '
+            printf 'Routes: [ 0.0.0.0/0 -> 192.0.2.1 wlan0 ]}}  '
+            printf 'nc{[ Transports: WIFI Capabilities: '
+            printf 'INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN&VALIDATED '
+            printf 'TransportInfo: <SSID: "TestAP", '
+            printf 'BSSID: 02:00:00:00:00:00> ]}  Score(100)}\n'
+        } >"${mock_state}/dumpsys_conn"
+        spoof_ims=()
+        android_net_ims_networks spoof_ims
+        _assert_eq "0" "${#spoof_ims[@]}" \
+            "LP spoof (${lp_field}) blocks ims"
+        _assert_eq "101" "$(android_net_phys_internet_netids)" \
+            "LP spoof (${lp_field}) keeps netId 101"
+        _assert_connectivity_awk_parity "LP spoof (${lp_field})" "101"
+    done
+    {
+        printf 'Active default network: 101\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{101}  handle{433791696909}  '
+        printf 'ni{WIFI CONNECTED}  lp{{InterfaceName: wlan0 '
+        printf 'LinkAddresses: [ 192.0.2.10/24 ] '
+        printf 'DnsAddresses: [ /192.0.2.1 ] HttpProxy: [a.test] 8080 }} '
+        printf 'nc{[ Transports: WIFI Capabilities: FOO '
+        printf 'TransportInfo: <SSID: "x" ] 8080}}  '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN&VALIDATED '
+        printf 'TransportInfo: <SSID: "TestAP", '
+        printf 'BSSID: 02:00:00:00:00:00> ]}  Score(100)}\n'
+    } >"${mock_state}/dumpsys_conn"
+    spoof_ims=()
+    android_net_ims_networks spoof_ims
+    _assert_eq "0" "${#spoof_ims[@]}" \
+        "HttpProxy balanced prefix + <SSID: \"x\" ] 8080 blocks ims"
+    _assert_eq "101" "$(android_net_phys_internet_netids)" \
+        "HttpProxy balanced prefix + <SSID: \"x\" ] 8080 keeps netId 101"
+    _assert_connectivity_awk_parity "HttpProxy <SSID: x ] 8080" "101"
+    {
+        printf 'Active default network: 101\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{101}  handle{433791696909}  '
+        printf 'ni{WIFI CONNECTED}  lp{{InterfaceName: wlan0 '
+        printf 'Domains: corp.example }}  '
+        printf 'nc{[ Transports: WIFI Capabilities: '
+        printf 'INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN&VALIDATED '
+        printf 'TransportInfo: <SSID: "MTU: 1500 }} nc{[", '
+        printf 'BSSID: 02:00:00:00:00:00> ]}  Score(100)}\n'
+    } >"${mock_state}/dumpsys_conn"
+    spoof_ims=()
+    android_net_ims_networks spoof_ims
+    _assert_eq "0" "${#spoof_ims[@]}" \
+        "benign Domains + rogue SSID MTU: 1500 }} nc{[ blocks ims"
+    _assert_eq "101" "$(android_net_phys_internet_netids)" \
+        "benign Domains + rogue SSID MTU: 1500 }} nc{[ keeps netId 101"
+    _assert_connectivity_awk_parity "benign Domains + rogue SSID" "101"
+
+    # 5d-xxxvii) Double-spoofed }} nc{[ payloads in all 5 untrusted
+    # LinkProperties fields (mode 1 explicit >, mode 1 Routes ->, mode 2
+    # SSID: "), checking both INET preservation and zero forged IMS.
+    for lp_dbl in \
+        'Domains: corp.example' \
+        'HttpProxy: [proxy.example' \
+        'PrivateDnsServerName: dns.example' \
+        'CaptivePortalApiUrl: https://a.test/' \
+        'CaptivePortalData: CaptivePortalData{x=1'; do
+        for dbl_hdr in \
+            'Transports: WIFI Capabilities: FOO' \
+            'Transports: CELLULAR Capabilities: NOT_VPN&IMS'; do
+            for dbl_tail in \
+                'TransportInfo: < }} nc{[ >' \
+                'TransportInfo: < }} nc{[' \
+                'SSID: " }} nc{[ "'; do
+                {
+                    printf 'Active default network: 101\nCurrent Networks:\n'
+                    printf '  NetworkAgentInfo{network{101}  '
+                    printf 'handle{433791696909}  ni{WIFI CONNECTED}  '
+                    printf 'lp{{InterfaceName: wlan0 '
+                    printf 'LinkAddresses: [ 192.0.2.10/24 ] '
+                    printf 'DnsAddresses: [ /192.0.2.1 ] %s }} nc{[ ' \
+                        "${lp_dbl}"
+                    printf '%s %s MTU: 1500 ' "${dbl_hdr}" "${dbl_tail}"
+                    printf 'Routes: [ 0.0.0.0/0 -> 192.0.2.1 wlan0 ]}}  '
+                    printf 'nc{[ Transports: WIFI Capabilities: '
+                    printf 'INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN'
+                    printf '&VALIDATED ]}  Score(100)}\n'
+                } >"${mock_state}/dumpsys_conn"
+                spoof_ims=()
+                android_net_ims_networks spoof_ims
+                _assert_eq "0" "${#spoof_ims[@]}" \
+                    "double nc{[ (${lp_dbl} | ${dbl_tail}) blocks ims"
+                _assert_eq "101" "$(android_net_phys_internet_netids)" \
+                    "double nc{[ (${lp_dbl} | ${dbl_tail}) keeps netId 101"
+                _assert_connectivity_awk_parity \
+                    "double nc{[ (${lp_dbl} | ${dbl_tail})" "101"
+            done
         done
-        if command -v gawk >/dev/null 2>&1; then
-            awk_out="$(gawk --posix -f \
-                "${GCM_LIB_DIR}/android_net_connectivity.awk" \
-                "${mock_state}/dumpsys_conn")"
-            _assert_eq "${scale_ref}" "${awk_out}" \
-                "gawk --posix b3 (${b3_tail}) matches reference"
-        fi
     done
 
     # 5d-xxx) Missing/unreadable AWK parser warns and fails closed
