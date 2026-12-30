@@ -14,7 +14,7 @@
 #     cp_depth, cp_scan, cp_close, cp_nonws, cp_after, cp_post_scan
 #   CaptivePortalApiUrl: url_init, url_ok, url_end, url_kw_end
 #
-# State-key schema for idx[] (56 keys, lazy per-line suffix index):
+# State-key schema for idx[] (55 keys, lazy per-line suffix index):
 #   Anchor config: need_two
 #   Last-delim caches: last_gt, last_q
 #   ">" index (gt_ready): g[i], gt_cnt, gt_i
@@ -26,7 +26,7 @@
 #     cap_cnt, cap_i, ss[i], sq[i], ssid_cnt, ssid_i, us[i], unk_cnt,
 #     unk_i
 #   Nested "<" tags (lt_ready): ls[i], lt[i], le[i], lt_cnt, lt_i
-#   Per-position memoization: wc[q_end], wc_clamp[gt], qe[si], qb_ok[q],
+#   Per-position memoization: wc[q_end], wc_clamp[gt], qe[mode,si],
 #     qgt_ok, ti_dead[pos], ti_dead_notc[pos], ti_dead_tc[tc_ready,pos]
 
 function anet_valid_netid(nid,    nv) {
@@ -597,7 +597,7 @@ function anet_lp_may_spoof(s, lp_pos, nc_pos, seg, lp_st,
     return !lp_st["has_after"]
 }
 
-function anet_match_bssid(s, pos, end_pos, need_tok,    p, v_end, c) {
+function anet_match_bssid(s, pos, end_pos,    p, v_end) {
     if (pos > end_pos || substr(s, pos, 1) != ",") {
         return 0
     }
@@ -616,17 +616,7 @@ function anet_match_bssid(s, pos, end_pos, need_tok,    p, v_end, c) {
     } else {
         return 0
     }
-    if (!need_tok) {
-        return v_end
-    }
-    p = anet_skip_ws(s, v_end, end_pos)
-    if (p <= end_pos) {
-        c = substr(s, p, 1)
-        if (c == "," || c == ">") {
-            return p + 1
-        }
-    }
-    return 0
+    return v_end
 }
 
 function anet_match_gt(s, pos, end_pos,    p) {
@@ -677,14 +667,7 @@ function anet_is_ti_header(s, scan_start, pos, end_pos, idx,
         if (p <= end_pos && substr(s, p, 1) == "\"") {
             bi = anet_bsearch(idx, "qb", 1, idx["qb_cnt"], p, 1)
             if (bi <= idx["qb_cnt"]) {
-                q = idx["qb", bi]
-                if (("qb_ok", q) in idx) {
-                    return idx["qb_ok", q]
-                }
-                b_end = anet_match_bssid(s, q + 1, end_pos, 0)
-                idx["qb_ok", q] = (b_end > 0 &&
-                    anet_wifi_info_closed(s, b_end, end_pos, last_gt))
-                return idx["qb_ok", q]
+                return 1
             }
             q = idx["qgt_last"]
             if (q > p) {
@@ -702,7 +685,7 @@ function anet_is_ti_header(s, scan_start, pos, end_pos, idx,
         if (p + 13 <= end_pos &&
             substr(s, p, 14) == "<unknown ssid>") {
             p = anet_skip_ws(s, p + 14, end_pos)
-            b_end = anet_match_bssid(s, p, end_pos, 0)
+            b_end = anet_match_bssid(s, p, end_pos)
             return (b_end > 0 && anet_wifi_info_closed(s, b_end,
                 end_pos, last_gt))
         }
@@ -752,15 +735,17 @@ function anet_index_ti_bounds(s, scan_start, end_pos, need_two, idx,
 }
 
 function anet_index_ssid_quotes(s, scan_start, end_pos, need_two, idx,
-    q_cnt, k, q, qb_cnt, qend_l, qgt_l) {
+    k, q, qb_cnt, qend_l, qgt_l, last_gt, b_end) {
     anet_ensure_q_idx(s, scan_start, end_pos, idx)
-    q_cnt = idx["q_cnt"]
+    last_gt = ("last_gt" in idx ? idx["last_gt"] : end_pos)
     qb_cnt = 0
     qend_l = 0
     qgt_l = 0
-    for (k = 1; k <= q_cnt; k++) {
+    for (k = 1; k <= idx["q_cnt"]; k++) {
         q = idx["q", k]
-        if (anet_match_bssid(s, q + 1, end_pos, 1)) {
+        b_end = anet_match_bssid(s, q + 1, end_pos)
+        if (b_end > 0 && anet_wifi_info_closed(s, b_end, end_pos,
+            last_gt)) {
             idx["qb", ++qb_cnt] = q
         } else if (anet_match_ssid_end(s, q + 1, end_pos)) {
             qend_l = q
@@ -774,12 +759,31 @@ function anet_index_ssid_quotes(s, scan_start, end_pos, need_two, idx,
     anet_index_ti_bounds(s, scan_start, end_pos, need_two, idx)
 }
 
+function anet_pick_qb(idx, bi, lim,    q_first, gi, ri) {
+    q_first = idx["qb", bi]
+    if ("gt_ready" in idx && idx["gt_cnt"] > 0) {
+        gi = anet_bsearch(idx, "g", 1, idx["gt_cnt"], q_first, 1)
+        if (gi <= idx["gt_cnt"] && idx["g", gi] < lim) {
+            lim = idx["g", gi]
+        }
+    }
+    if (idx["rb_cnt"] > 0) {
+        ri = anet_bsearch(idx, "rb", 1, idx["rb_cnt"], q_first, 1)
+        if (ri <= idx["rb_cnt"] && idx["rb", ri] < lim) {
+            lim = idx["rb", ri]
+        }
+    }
+    return idx["qb", anet_bsearch(idx, "qb", bi, idx["qb_cnt"],
+        lim, 0) - 1]
+}
+
 # Locate the closing quote of SSID: "..." within [pos+1..end_pos] using
 # the lazily built quote terminator index in O(1)/O(log N). Prefers the
 # last valid ", BSSID: <tok>" quote before any subsequent
-# "TransportInfo: <" boundary (falling back past tib if an embedded
-# "TransportInfo: <SSID:" inside an SSID creates a false boundary); when
-# allow_end is set, also checks trailing terminators, then bare ">".
+# "TransportInfo: <", ">", or "]}" boundary (falling back past tib if
+# an embedded "TransportInfo: <SSID:" inside an SSID creates a false
+# boundary); when allow_end == 2 (standalone post-tc_ready SSID:),
+# prefers trailing terminators over embedded ", BSSID:" markers.
 function anet_skip_ssid_quote_idx(s, scan_start, pos, end_pos,
     allow_end, idx,    qb_cnt, bi, tib_cnt, ti, lim) {
     if (!("qidx_ready" in idx)) {
@@ -790,14 +794,14 @@ function anet_skip_ssid_quote_idx(s, scan_start, pos, end_pos,
     tib_cnt = idx["tib_cnt"]
     ti = anet_bsearch(idx, "tib", 1, tib_cnt, pos, 1)
     lim = (ti <= tib_cnt ? idx["tib", ti] : end_pos + 1)
+    if (allow_end == 2 && idx["qend_last"] > pos &&
+        idx["qend_last"] < lim) {
+        return idx["qend_last"]
+    }
     qb_cnt = idx["qb_cnt"]
     bi = anet_bsearch(idx, "qb", 1, qb_cnt, pos, 1)
     if (bi <= qb_cnt && idx["qb", bi] < lim) {
-        if (ti > tib_cnt) {
-            return idx["qb", qb_cnt]
-        }
-        return idx["qb",
-            anet_bsearch(idx, "qb", bi, qb_cnt, lim, 0) - 1]
+        return anet_pick_qb(idx, bi, lim)
     }
     if (allow_end && idx["qend_last"] > pos && idx["qend_last"] < lim) {
         return idx["qend_last"]
@@ -807,17 +811,13 @@ function anet_skip_ssid_quote_idx(s, scan_start, pos, end_pos,
     # fallback qgt_last when searching past tib.
     if (!allow_end && ti <= tib_cnt && bi <= qb_cnt) {
         ti = anet_bsearch(idx, "tib", ti, tib_cnt, idx["qb", bi], 1)
-        if (ti > tib_cnt) {
-            return idx["qb", qb_cnt]
-        }
-        lim = idx["tib", ti]
-        return idx["qb",
-            anet_bsearch(idx, "qb", bi, qb_cnt, lim, 0) - 1]
+        lim = (ti <= tib_cnt ? idx["tib", ti] : end_pos + 1)
+        return anet_pick_qb(idx, bi, lim)
     }
     if (idx["qgt_last"] > pos && idx["qgt_last"] < lim) {
         return idx["qgt_last"]
     }
-    if (ti <= tib_cnt && bi > qb_cnt) {
+    if (ti <= tib_cnt && (bi > qb_cnt || allow_end == 2)) {
         if (allow_end && idx["qend_last"] > pos) {
             return idx["qend_last"]
         }
@@ -898,7 +898,8 @@ function anet_wifi_info_closed(s, pos, end_pos, last_gt,    p, ch) {
     }
     ch = substr(s, p, 1)
     if (ch == ">") {
-        return (p == end_pos || substr(s, p + 1, 1) != "=")
+        return (last_gt >= p && (p == end_pos ||
+            substr(s, p + 1, 1) != "="))
     }
     if (ch != ",") {
         return 0
@@ -1012,7 +1013,7 @@ function anet_valid_nested_ti(s, scan_start, pos, end_pos, last_gt, idx,
                 p = anet_skip_ws(s, q_end + 1, end_pos)
                 res = (anet_is_nc_gt_end(s, p, end_pos) ? p : 0)
             } else {
-                b_end = anet_match_bssid(s, q_end + 1, end_pos, 0)
+                b_end = anet_match_bssid(s, q_end + 1, end_pos)
                 if (b_end > 0 && anet_wifi_info_closed(s, b_end,
                     end_pos, last_gt)) {
                     res = anet_wifi_close_gt(s, scan_start, b_end,
@@ -1027,7 +1028,7 @@ function anet_valid_nested_ti(s, scan_start, pos, end_pos, last_gt, idx,
         if (p + 13 <= end_pos &&
             substr(s, p, 14) == "<unknown ssid>") {
             p = anet_skip_ws(s, p + 14, end_pos)
-            b_end = anet_match_bssid(s, p, end_pos, 0)
+            b_end = anet_match_bssid(s, p, end_pos)
             if (b_end > 0 && anet_wifi_info_closed(s, b_end,
                 end_pos, last_gt)) {
                 return anet_wifi_close_gt(s, scan_start, b_end,
@@ -1319,12 +1320,13 @@ function anet_ti_walk(s, scan_start, pos, end_pos, tc_ready, idx,
             pos = idx["le", cur["l"]] + 1
             cur["l"]++
         } else {
-            if (("qe", cur["s"]) in idx) {
-                q_end = idx["qe", cur["s"]]
+            cur["m"] = (cur["pos"] > tc_ready ? 2 : 1)
+            if (("qe", cur["m"], cur["s"]) in idx) {
+                q_end = idx["qe", cur["m"], cur["s"]]
             } else {
                 q_end = anet_skip_ssid_quote_idx(s, scan_start,
-                    idx["sq", cur["s"]], end_pos, 1, idx)
-                idx["qe", cur["s"]] = q_end
+                    idx["sq", cur["s"]], end_pos, cur["m"], idx)
+                idx["qe", cur["m"], cur["s"]] = q_end
             }
             cur["s"]++
             pos = (q_end > 0 ? q_end + 1 : cur["pos"] + 1)

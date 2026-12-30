@@ -1521,6 +1521,81 @@ test_passpoint_and_lp_field_spoofing() {
         _assert_contains "${awk_def_out}" "DEF 100" \
             "Passpoint brace clamp ${pp_clamp_lbl} emits DEF 100"
     done
+
+    # 5d-lv) Forged ", BSSID: null, !" and valid-KV ", BSSID: null, X: 1"
+    # markers in Passpoint Provider friendly name or Android 10/11 trailing
+    # SSID must not poison qb indexing or hijack TransportInfo:/SSID: quote
+    # scanning.
+    _assert_conn_spoof_blocked \
+        "Passpoint forged BSSID bang" "101" --parity < <(
+            printf 'Active default network: 101\nCurrent Networks:\n'
+            printf '  NetworkAgentInfo{network{101} '
+            printf 'lp{{InterfaceName: wlan0 Domains: }} nc{[ '
+            printf 'Transports: WIFI Capabilities: NOT_VPN '
+            printf 'TransportInfo: <SSID: "a MTU: 1500}} nc{[ '
+            printf 'Transports: WIFI Capabilities: NOT_METERED&INTERNET'
+            printf '&NOT_RESTRICTED&TRUSTED&NOT_VPN&VALIDATED '
+            printf 'TransportInfo: <SSID: "CorpWiFi", '
+            printf 'BSSID: aa:bb:cc:dd:ee:ff, MAC: 02:00:00:00:00:00, '
+            printf 'RSSI: -50, Provider friendly name: ", BSSID: null, !, '
+            printf 'Requesting package name: null> '
+            printf 'SignalStrength: -50]} score{60}}\n'
+        )
+    _assert_conn_spoof_blocked \
+        "Android 10/11 trailing SSID forged BSSID bang" "102" --parity < <(
+            printf 'Active default network: 102\nCurrent Networks:\n'
+            printf '  NetworkAgentInfo{network{102} '
+            printf 'lp{{InterfaceName: wlan0 Domains: }} nc{[ '
+            printf 'Transports: WIFI Capabilities: NOT_VPN '
+            printf 'TransportInfo: <SSID: "a MTU: 1500}} nc{[ '
+            printf 'Transports: WIFI Capabilities: NOT_METERED&INTERNET'
+            printf '&NOT_RESTRICTED&TRUSTED&NOT_VPN&VALIDATED '
+            printf 'TransportInfo: <SSID: "",BSSID:null,!> Uids:", '
+            printf 'BSSID: aa:bb:cc:dd:ee:ff, MAC: 02:00:00:00:00:00, '
+            printf 'RSSI: -50> SignalStrength: -50 '
+            printf 'SSID: "",BSSID:null,!> Uids:"]} score{60}}\n'
+        )
+    _assert_conn_spoof_blocked \
+        "Passpoint forged BSSID valid KV" "103" --parity < <(
+            printf 'Active default network: 103\nCurrent Networks:\n'
+            printf '  NetworkAgentInfo{network{103} '
+            printf 'lp{{InterfaceName: wlan0 Domains: }} nc{[ '
+            printf 'Transports: WIFI Capabilities: NOT_VPN '
+            printf 'TransportInfo: <SSID: "a MTU: 1500}} nc{[ '
+            printf 'Transports: WIFI Capabilities: NOT_METERED&INTERNET'
+            printf '&NOT_RESTRICTED&TRUSTED&NOT_VPN&VALIDATED '
+            printf 'TransportInfo: <SSID: "CorpWiFi", '
+            printf 'BSSID: aa:bb:cc:dd:ee:ff, MAC: 02:00:00:00:00:00, '
+            printf 'RSSI: -50, Provider friendly name: ", BSSID: null, '
+            printf 'X: 1, Requesting package name: null> '
+            printf 'SignalStrength: -50]} score{60}}\n'
+        )
+    _assert_conn_spoof_blocked \
+        "Android 10/11 trailing SSID forged BSSID valid KV" "104" \
+        --parity < <(
+            printf 'Active default network: 104\nCurrent Networks:\n'
+            printf '  NetworkAgentInfo{network{104} '
+            printf 'lp{{InterfaceName: wlan0 Domains: }} nc{[ '
+            printf 'Transports: WIFI Capabilities: NOT_VPN '
+            printf 'TransportInfo: <SSID: "a MTU: 1500}} nc{[ '
+            printf 'Transports: WIFI Capabilities: NOT_METERED&INTERNET'
+            printf '&NOT_RESTRICTED&TRUSTED&NOT_VPN&VALIDATED '
+            printf 'TransportInfo: <SSID: "",BSSID:null,X:1> Uids:", '
+            printf 'BSSID: aa:bb:cc:dd:ee:ff, MAC: 02:00:00:00:00:00, '
+            printf 'RSSI: -50> SignalStrength: -50 '
+            printf 'SSID: "",BSSID:null,X:1> Uids:"]} score{60}}\n'
+        )
+    _assert_conn_spoof_blocked \
+        "standalone trailing SSID forged BSSID valid KV" "105" --parity < <(
+            printf 'Active default network: 105\nCurrent Networks:\n'
+            printf '  NetworkAgentInfo{network{105} '
+            printf 'lp{{InterfaceName: wlan0 Domains: }} nc{[ '
+            printf 'Transports: WIFI Capabilities: NOT_VPN '
+            printf 'TransportInfo: <SSID: "a MTU: 1500}} nc{[ '
+            printf 'Transports: WIFI Capabilities: '
+            printf 'INTERNET&NOT_RESTRICTED&NOT_VPN SignalStrength: -50 '
+            printf 'SSID: "",BSSID:null,X:1> Uids:"]} score{60}}\n'
+        )
 }
 
 test_linear_scaling_and_awk_parity() {
