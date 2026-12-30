@@ -589,7 +589,7 @@ test_passpoint_and_lp_field_spoofing() {
     local dbl_tail="" ssid_ti_payload="" pp_gt_case="" pp_gt_lbl=""
     local pp_gt_rest="" pp_gt_val="" pp_gt_tail="" pp_spoof_nc=""
     local bal_cpdata="" bal_lp_case="" bal_lbl="" bal_lp="" bal_nc=""
-    local bal_ti=""
+    local bal_ti="" ssid_emb="" pp_fp_nc=""
     local -a ph_lp_cases=() ph_lp_tails=() ph_lp_tails2=()
     local -a ph_ti_cases=() ph_ti_tails=()
 
@@ -1256,6 +1256,88 @@ test_passpoint_and_lp_field_spoofing() {
             done
         done
     done
+
+    # 5d-xliii) Embedded TransportInfo:<SSID: inside Wi-Fi SSID (28-byte,
+    # 29-byte embedded quote, 30-byte quote+char, trailing Android 11 SSID)
+    # and Passpoint Provider friendly name must not truncate quote/gt lookup.
+    for ssid_emb in \
+        '> SSID: TransportInfo:<SSID:' \
+        '> SSID: TransportInfo:<SSID:""' \
+        '> SSID: TransportInfo:<SSID:"a'; do
+        _assert_conn_spoof_blocked \
+            "embedded SSID (${ssid_emb})" "101" --parity < <(
+                printf 'Active default network: 101\nCurrent Networks:\n'
+                printf '  NetworkAgentInfo{network{101} '
+                printf 'handle{433791696909} ni{[type: WIFI[], '
+                printf 'state: CONNECTED/CONNECTED, extra: "%s"]} ' \
+                    "${ssid_emb}"
+                printf 'lp{{InterfaceName: wlan0 '
+                printf 'LinkAddresses: [ 192.0.2.10/24 ] '
+                printf 'DnsAddresses: [ /192.0.2.1 ] Domains: a }} '
+                printf 'nc{[ Transports: WIFI Capabilities: NOT_VPN '
+                printf 'TransportInfo: < MTU: 1500}} nc{[ Transports: WIFI '
+                printf 'Capabilities: INTERNET&NOT_RESTRICTED&TRUSTED'
+                printf '&NOT_VPN&VALIDATED TransportInfo: <SSID: "%s", ' \
+                    "${ssid_emb}"
+                printf 'BSSID: 00:11:22:33:44:55, '
+                printf 'MAC: 02:00:00:00:00:00> SSID: "%s" ]}}\n' "${ssid_emb}"
+            )
+    done
+    _assert_conn_spoof_blocked \
+        "Passpoint Provider embedded TransportInfo:<SSID:" "101" --parity < <(
+            printf 'Active default network: 101\nCurrent Networks:\n'
+            printf '  NetworkAgentInfo{network{101} handle{433791696909} '
+            printf 'ni{[type: WIFI[], state: CONNECTED/CONNECTED, '
+            printf 'extra: "corp"]} lp{{InterfaceName: wlan0 '
+            printf 'LinkAddresses: [ 192.0.2.10/24 ] '
+            printf 'DnsAddresses: [ /192.0.2.1 ] Domains: a }} '
+            printf 'nc{[ Transports: WIFI Capabilities: NOT_VPN '
+            printf 'TransportInfo: < MTU: 1500}} nc{[ Transports: WIFI '
+            printf 'Capabilities: INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN'
+            printf '&VALIDATED TransportInfo: <SSID: "corp", '
+            printf 'BSSID: 00:11:22:33:44:55, '
+            printf 'Provider friendly name: TransportInfo: <SSID: "x"> ]}}\n'
+        )
+
+    # 5d-xliv) Untrusted Passpoint MTU: and quoted SSID text inside a real
+    # TransportInfo: must not trigger false-positive spoof detection or skip
+    # anet_suf_closes_delim on double }} nc{[ }} nc{[ markers.
+    for pp_fp_nc in \
+        'Transports: WIFI Capabilities: NOT_VPN' \
+        'Transports: CELLULAR Capabilities: NOT_VPN&IMS'; do
+        _assert_conn_spoof_blocked \
+            "Passpoint MTU double nc{[ (${pp_fp_nc})" "101" --parity < <(
+                printf 'Active default network: 101\nCurrent Networks:\n'
+                printf '  NetworkAgentInfo{network{101} '
+                printf 'handle{433791696909} ni{[type: WIFI[], '
+                printf 'state: CONNECTED/CONNECTED, extra: "corp"]} '
+                printf 'lp{{InterfaceName: wlan0 '
+                printf 'LinkAddresses: [ 192.0.2.10/24 ] '
+                printf 'DnsAddresses: [ /192.0.2.1 ] '
+                printf 'Domains: example.com MTU: 1500}} nc{[ '
+                printf 'Transports: WIFI Capabilities: '
+                printf 'INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN&VALIDATED '
+                printf 'TransportInfo: <SSID: "corp", '
+                printf 'BSSID: 00:11:22:33:44:55, '
+                printf 'Passpoint Provider Friendly Name: MTU: }} nc{[ '
+                printf '}} nc{[ %s ]}> ]}}\n' "${pp_fp_nc}"
+            )
+    done
+    _assert_conn_spoof_blocked \
+        "quoted SSID + Passpoint double nc{[" "101" --parity < <(
+            printf 'Active default network: 101\nCurrent Networks:\n'
+            printf '  NetworkAgentInfo{network{101} handle{433791696909} '
+            printf 'ni{[type: WIFI[], state: CONNECTED/CONNECTED, '
+            printf 'extra: "a\\"b"]} lp{{InterfaceName: wlan0 '
+            printf 'LinkAddresses: [ 192.0.2.10/24 ] '
+            printf 'DnsAddresses: [ /192.0.2.1 ] '
+            printf 'Domains: example.com MTU: 1500}} nc{[ Transports: WIFI '
+            printf 'Capabilities: INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN'
+            printf '&VALIDATED TransportInfo: <SSID: "a"b", '
+            printf 'BSSID: 00:11:22:33:44:55, '
+            printf 'Passpoint Provider Friendly Name: }} nc{[ }} nc{[ '
+            printf 'Transports: WIFI Capabilities: NOT_VPN ]}> ]}}\n'
+        )
 }
 
 test_linear_scaling_and_awk_parity() {
@@ -1266,7 +1348,7 @@ test_linear_scaling_and_awk_parity() {
     local lp_pre="" lp_suf="" scale_ti_vcn="" scale_ti_spec=""
     local scale_ti_ssid="" ti_scale_case="" ti_lbl="" ti_body=""
     local scale_ni_pad="" ni_ws="" ni_mid="" ni_lp="" ni_var_case=""
-    local ni_lbl="" ni_rest="" ni_pre="" ni_post=""
+    local ni_lbl="" ni_rest="" ni_pre="" ni_post="" scale_emb_ti=""
 
     # 5d-xxxv) Large repeated spoof/delimiter inputs (b1, b2, b3 + trailing >)
     for ((scale_i = 0; scale_i < 400; scale_i++)); do
@@ -1466,6 +1548,22 @@ test_linear_scaling_and_awk_parity() {
             "ni parity ${ni_lbl} keeps netId 249"
         _assert_connectivity_awk_parity "ni parity ${ni_lbl}" "249"
     done
+
+    for ((scale_i = 0; scale_i < 400; scale_i++)); do
+        scale_emb_ti+=' TransportInfo:<SSID:"x'
+    done
+    _assert_conn_spoof_blocked \
+        "linear embedded SSID TransportInfo:<SSID:" "101" --bounded 2000 < <(
+            printf 'Active default network: 101\nCurrent Networks:\n'
+            printf '  NetworkAgentInfo{network{101} handle{433791696909} '
+            printf 'ni{[type: WIFI[], state: CONNECTED/CONNECTED]} '
+            printf 'lp{{InterfaceName: wlan0 Domains: a }} nc{[ '
+            printf 'Transports: WIFI Capabilities: NOT_VPN '
+            printf 'TransportInfo: < MTU: 1500}} nc{[ Transports: WIFI '
+            printf 'Capabilities: INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN '
+            printf 'TransportInfo: <SSID: "> SSID:%s", ' "${scale_emb_ti}"
+            printf 'BSSID: 00:11:22:33:44:55> ]}}\n'
+        )
 }
 
 test_missing_parser_fail_closed() {
