@@ -795,7 +795,145 @@ android_test_init_sandbox
     _assert_eq "249" "$(android_net_phys_internet_netids)" \
         "combined forged Domains + unclosed Passpoint keeps netId 249"
 
-    # 5d-xxviii) Missing/unreadable AWK parser warns and fails closed
+    # 5d-xxviii) Domains:/HttpProxy: payloads injecting LinkProperties
+    # keywords (MTU:, Routes:, TcpBufferSizes:, Stacked:, Nat64Prefix:)
+    # before "}} nc{[" (with and without Transports: WIFI and Active default
+    # network:), plus Capabilities-only nc{[ preserving Active default fallback
+    for lp_kw in \
+        'MTU: 1500' \
+        'Routes: [ 0.0.0.0/0 -> 192.0.2.1 wlan0 ]' \
+        'TcpBufferSizes: 524288,1048576' \
+        'Stacked: [ wlan0 ]' \
+        'Nat64Prefix: 64:ff9b::/96'; do
+        for nc_hdr in \
+            'Capabilities: FOO' \
+            'Transports: WIFI Capabilities: FOO'; do
+            for def_hdr in '' 'Active default network: 100'; do
+                {
+                    if [[ -n "${def_hdr}" ]]; then
+                        printf '%s\n' "${def_hdr}"
+                    fi
+                    printf 'Current Networks:\n'
+                    printf '  NetworkAgentInfo{network{100} '
+                    printf 'handle{429496729613} '
+                    printf 'ni{[type: WIFI[], state: CONNECTED/CONNECTED]} '
+                    printf 'lp{{InterfaceName: wlan0 '
+                    printf 'LinkAddresses: [ 192.0.2.10/24 ] '
+                    printf 'Domains: corp.example %s }} nc{[ %s ' \
+                        "${lp_kw}" "${nc_hdr}"
+                    printf 'TransportInfo: < '
+                    printf 'DnsAddresses: [ /192.0.2.1 ] MTU: 1500 '
+                    printf 'Routes: [ 0.0.0.0/0 -> 192.0.2.1 wlan0 ]}} '
+                    printf 'nc{[ Transports: WIFI Capabilities: '
+                    printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED'
+                    printf '&NOT_VPN&VALIDATED TransportInfo: '
+                    printf '<SSID: "TestNet", BSSID: 11:22:33:44:55:66> '
+                    printf ']}}\n'
+                } >"${mock_state}/dumpsys_conn"
+                spoof_ims=()
+                android_net_ims_networks spoof_ims
+                _assert_eq "0" "${#spoof_ims[@]}" \
+                    "Domains ${lp_kw} (${nc_hdr}) blocks ims"
+                _assert_eq "100" "$(android_net_phys_internet_netids)" \
+                    "Domains ${lp_kw} (${nc_hdr}) keeps netId 100"
+
+                {
+                    if [[ -n "${def_hdr}" ]]; then
+                        printf '%s\n' "${def_hdr}"
+                    fi
+                    printf 'Current Networks:\n'
+                    printf '  NetworkAgentInfo{network{100} '
+                    printf 'handle{429496729613} '
+                    printf 'ni{[type: WIFI[], state: CONNECTED/CONNECTED]} '
+                    printf 'lp{{InterfaceName: wlan0 '
+                    printf 'LinkAddresses: [ 192.0.2.10/24 ] '
+                    printf 'DnsAddresses: [ /192.0.2.1 ] MTU: 1500 '
+                    printf 'Routes: [ 0.0.0.0/0 -> 192.0.2.1 wlan0 ] '
+                    printf 'HttpProxy: [proxy.example %s }} nc{[ %s ' \
+                        "${lp_kw}" "${nc_hdr}"
+                    printf 'TransportInfo: < ] 8080}} '
+                    printf 'nc{[ Transports: WIFI Capabilities: '
+                    printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED'
+                    printf '&NOT_VPN&VALIDATED TransportInfo: '
+                    printf '<SSID: "TestNet", BSSID: 11:22:33:44:55:66> '
+                    printf ']}}\n'
+                } >"${mock_state}/dumpsys_conn"
+                spoof_ims=()
+                android_net_ims_networks spoof_ims
+                _assert_eq "0" "${#spoof_ims[@]}" \
+                    "HttpProxy ${lp_kw} (${nc_hdr}) blocks ims"
+                _assert_eq "100" "$(android_net_phys_internet_netids)" \
+                    "HttpProxy ${lp_kw} (${nc_hdr}) keeps netId 100"
+            done
+        done
+    done
+    {
+        printf 'Active default network: 100\nCurrent Networks:\n'
+        printf '  NetworkAgentInfo{network{100} lp{{InterfaceName: wlan0}} '
+        printf 'nc{[ Capabilities: FOO ]} }\n'
+    } >"${mock_state}/dumpsys_conn"
+    _assert_eq "100" "$(android_net_phys_internet_netids)" \
+        "Capabilities-only nc{[ without Transports: keeps Active default 100"
+
+    # 5d-xxix) Balanced HttpProxy: [host] port / PAC URI and Passpoint
+    # unclosed comma-terminated nested TransportInfo tags
+    for proxy_val in \
+        '[proxy.example] 8080' \
+        'PAC: http://proxy.example/wpad.dat'; do
+        for pp_tag in \
+            'TransportInfo: <SSID: <unknown ssid>, BSSID: null,' \
+            'TransportInfo: <SSID: "x", BSSID: 00:11:22:33:44:55,' \
+            'TransportInfo: <VcnTransportInfo { mSubId: 1 }>'; do
+            {
+                printf 'Current Networks:\n'
+                printf '  NetworkAgentInfo{network{100} '
+                printf 'handle{429496729613} '
+                printf 'ni{[type: WIFI[], state: CONNECTED/CONNECTED]} '
+                printf 'lp{{InterfaceName: wlan0 '
+                printf 'LinkAddresses: [ 192.0.2.10/24 ] '
+                printf 'DnsAddresses: [ /192.0.2.1 ] MTU: 1500 '
+                printf 'Routes: [ 0.0.0.0/0 -> 192.0.2.1 wlan0 ] '
+                printf 'HttpProxy: %s}} ' "${proxy_val}"
+                printf 'nc{[ Transports: WIFI Capabilities: '
+                printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED'
+                printf '&NOT_VPN&VALIDATED TransportInfo: '
+                printf '<SSID: "TestNet", BSSID: 11:22:33:44:55:66, '
+                printf 'Passpoint Provider friendly name: }} nc{[ '
+                printf 'Transports: CELLULAR Capabilities: NOT_VPN&IMS '
+                printf '%s> ]} }\n' "${pp_tag}"
+            } >"${mock_state}/dumpsys_conn"
+            spoof_ims=()
+            android_net_ims_networks spoof_ims
+            _assert_eq "0" "${#spoof_ims[@]}" \
+                "HttpProxy ${proxy_val} + ${pp_tag} blocks ims"
+            _assert_eq "100" "$(android_net_phys_internet_netids)" \
+                "HttpProxy ${proxy_val} + ${pp_tag} keeps netId 100"
+        done
+    done
+    for pp_unclosed in \
+        'TransportInfo: <SSID: <unknown ssid>, BSSID: null,' \
+        'TransportInfo: <SSID: "x", BSSID: 00:11:22:33:44:55,'; do
+        {
+            printf 'Current Networks:\n'
+            printf '  NetworkAgentInfo{network{100} '
+            printf 'lp{{InterfaceName: wlan0 Domains: lan}} '
+            printf 'nc{[ Transports: WIFI Capabilities: '
+            printf 'NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED'
+            printf '&NOT_VPN&VALIDATED TransportInfo: '
+            printf '<SSID: "TestNet", BSSID: 11:22:33:44:55:66, '
+            printf 'Passpoint Provider friendly name: }} nc{[ '
+            printf 'Transports: CELLULAR Capabilities: NOT_VPN&IMS '
+            printf '%s> ]} }\n' "${pp_unclosed}"
+        } >"${mock_state}/dumpsys_conn"
+        spoof_ims=()
+        android_net_ims_networks spoof_ims
+        _assert_eq "0" "${#spoof_ims[@]}" \
+            "Domains: lan + unclosed ${pp_unclosed} blocks ims"
+        _assert_eq "100" "$(android_net_phys_internet_netids)" \
+            "Domains: lan + unclosed ${pp_unclosed} keeps netId 100"
+    done
+
+    # 5d-xxx) Missing/unreadable AWK parser warns and fails closed
     {
         printf 'Active default network: 249\n'
     } >"${mock_state}/dumpsys_conn"
