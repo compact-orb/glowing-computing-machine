@@ -1349,7 +1349,7 @@ test_linear_scaling_and_awk_parity() {
     local scale_ti_ssid="" ti_scale_case="" ti_lbl="" ti_body=""
     local scale_ni_pad="" ni_ws="" ni_mid="" ni_lp="" ni_var_case=""
     local ni_lbl="" ni_rest="" ni_pre="" ni_post="" scale_emb_ti=""
-    local scale_pp_notc=""
+    local scale_pp_notc="" scale_pre_tc="" alt_tc_body=""
 
     # 5d-xxxv) Large repeated spoof/delimiter inputs (b1, b2, b3 + trailing >)
     for ((scale_i = 0; scale_i < 400; scale_i++)); do
@@ -1582,6 +1582,43 @@ test_linear_scaling_and_awk_parity() {
             printf 'BSSID: 00:11:22:33:44:55, '
             printf 'Provider friendly name: %s' "${scale_pp_notc}"
             printf '> SignalStrength: -50", '
+            printf 'BSSID: 00:11:22:33:44:55, ]} }\n'
+        )
+
+    # 5d-xlvi) Linear scaling for pre-readiness candidates before split
+    # Transports:/Capabilities: blocks (pos <= tc_ready <= end_pos
+    # ti_dead_tc memoization in anet_ti_walk).
+    for ((scale_i = 0; scale_i < 1200; scale_i++)); do
+        scale_pre_tc+=' }} nc{[ TransportInfo: <SSID: "x  '
+    done
+    _assert_conn_spoof_blocked \
+        "linear pre-tc_ready split TC suffix" "249" --bounded 2000 < <(
+            printf 'Active default network: 249\nCurrent Networks:\n'
+            printf '  NetworkAgentInfo{network{249} '
+            printf 'lp{{InterfaceName: wlan0 Domains: lan%s' "${scale_pre_tc}"
+            printf '}} nc{[ Transports: WIFI }} nc{[ Capabilities: '
+            printf 'INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN '
+            printf '> SignalStrength: -50", '
+            printf 'BSSID: 00:11:22:33:44:55, ]} }\n'
+        )
+
+    # 5d-xlvii) Parity for alternating Transports:/Capabilities: blocks
+    # with nested < tags across distinct tc_ready boundaries.
+    for ((scale_i = 0; scale_i < 4; scale_i++)); do
+        alt_tc_body+=' }} nc{[ TransportInfo: <SSID: "x '
+        alt_tc_body+='TransportInfo: <VcnTransportInfo {}> '
+        alt_tc_body+=' }} nc{[ Transports: WIFI '
+        alt_tc_body+='TransportInfo: <SSID: "y Specifier: <1> '
+        alt_tc_body+=' }} nc{[ Capabilities: '
+        alt_tc_body+='INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN '
+    done
+    _assert_conn_spoof_blocked \
+        "alternating TC blocks with nested tags" "249" --parity < <(
+            printf 'Active default network: 249\nCurrent Networks:\n'
+            printf '  NetworkAgentInfo{network{249} '
+            printf 'lp{{InterfaceName: wlan0 Domains: lan%s' "${alt_tc_body}"
+            printf ' }} nc{[ TransportInfo: <VcnTransportInfo {}> '
+            printf 'Specifier: <1> > SignalStrength: -50", '
             printf 'BSSID: 00:11:22:33:44:55, ]} }\n'
         )
 }
