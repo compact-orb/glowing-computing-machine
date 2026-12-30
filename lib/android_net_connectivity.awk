@@ -306,7 +306,7 @@ function anet_seg_is_inet(seg,    head, caps) {
 # or Capabilities: before TransportInfo:/SSID:, containing trailing
 # LinkProperties fields, or having an unclosed/invalid TransportInfo:).
 function anet_seg_looks_spoofed(seg,
-    head, tok, tpos, lt, tail, lp_re, ti_re, b_rest) {
+    head, tok, tpos, lt, tail, lp_re, ti_re) {
     head = seg
     tok = ""
     tpos = 0
@@ -337,18 +337,8 @@ function anet_seg_looks_spoofed(seg,
             return 1
         }
         tail = substr(seg, lt)
-        if (tail !~ ti_re || tail ~ lp_re) {
+        if (tail !~ ti_re) {
             return 1
-        }
-        if (tail ~ /^<[ \t]*SSID:[ \t]*"[^"]*"[ \t]*[^,]/) {
-            return 1
-        }
-        if (match(tail, BSSID_TOK_RE)) {
-            b_rest = substr(tail, RSTART + RLENGTH)
-            sub(/^[ \t]+/, "", b_rest)
-            if (substr(b_rest, 1, 1) != ",") {
-                return 1
-            }
         }
     }
     return 0
@@ -765,6 +755,25 @@ function anet_skip_ssid_quote_idx(s, scan_start, pos, end_pos,
     if (idx["qgt_last"] > pos && idx["qgt_last"] < lim) {
         return idx["qgt_last"]
     }
+    if (ti <= tib_cnt) {
+        if (!allow_end && bi <= qb_cnt) {
+            ti = anet_bsearch(idx, "tib", ti, tib_cnt, idx["qb", bi], 1)
+            if (ti > tib_cnt) {
+                return idx["qb", qb_cnt]
+            }
+            lim = idx["tib", ti]
+            return idx["qb",
+                anet_bsearch(idx, "qb", bi, qb_cnt, lim, 0) - 1]
+        }
+        if (bi > qb_cnt) {
+            if (allow_end && idx["qend_last"] > pos) {
+                return idx["qend_last"]
+            }
+            if (!allow_end && idx["qgt_last"] > pos) {
+                return idx["qgt_last"]
+            }
+        }
+    }
     return 0
 }
 
@@ -900,6 +909,17 @@ function anet_wifi_close_gt(s, scan_start, pos, end_pos, idx,
     gi = anet_bsearch(idx, "g", 1, idx["gt_cnt"], lim, 1) - 1
     if (gi >= 1 && idx["g", gi] >= pos) {
         return idx["g", gi]
+    }
+    if (ti <= tib_cnt) {
+        gi = anet_bsearch(idx, "g", 1, idx["gt_cnt"], pos, 0)
+        if (gi <= idx["gt_cnt"]) {
+            ti = anet_bsearch(idx, "tib", ti, tib_cnt, idx["g", gi], 1)
+            lim = (ti <= tib_cnt ? idx["tib", ti] - 1 : end_pos)
+            gi = anet_bsearch(idx, "g", gi, idx["gt_cnt"], lim, 1) - 1
+            if (gi >= 1 && idx["g", gi] >= pos) {
+                return idx["g", gi]
+            }
+        }
     }
     return 0
 }
@@ -1196,6 +1216,8 @@ function anet_ti_walk(s, scan_start, pos, end_pos, tc_ready, idx,
     cur["s"] = idx["ssid_i"]
     v_cnt = 0
     while (pos <= end_pos) {
+        # Only pos > tc_ready has a candidate-independent transition graph,
+        # so cross-candidate ti_dead memoization is sound only past it.
         if (pos > tc_ready) {
             if (("ti_dead", pos) in idx) {
                 break
@@ -1308,9 +1330,10 @@ function anet_suf_closes_ssid(s, scan_start, cand, last_end, may_lp,
 
 # Determine whether s[cand..last_end-1] closes an open TransportInfo: <
 # (mode 1) or SSID: " (mode 2) delimiter from seg. Nested TransportInfo:/
-# Specifier: and <unknown ssid> checks gate on may_lp so spoofed
-# lp{{Domains:...}} blocks can advance to the real nc{[, while real
-# Passpoint fields without a spoofable lp{{...}} cannot inflate ti_depth.
+# Specifier: (skipped atomically via idx["le", ...]) and <unknown ssid>
+# checks gate on may_lp so spoofed lp{{Domains:...}} blocks advance to
+# the real nc{[, while real Passpoint fields without a spoofable
+# lp{{...}} cannot consume the closing ">" via nested tags.
 function anet_suf_closes_delim(s, scan_start, cand, last_end, mode,
     may_lp, idx) {
     if (mode == 1) {
@@ -1426,13 +1449,14 @@ function anet_check_nc_break(s, out, ci, cand, cand_has_tc,
     }
     may_lp = anet_lp_may_spoof(s, out["lp_pos"], out["nc_pos"],
         seg, lp_st)
+    # Re-enable may_lp for balanced-prefix HttpProxy:/CaptivePortalData:/
+    # CaptivePortalApiUrl: or Domains:/PrivateDns* before a later INET nc{[.
     if (!may_lp && out["lp_pos"] > 0 && !cand_is_inet[out["nc_ci"]] &&
-        meta["last_inet"] >= ci && (lp_st["kind"] == "HttpProxy:" ||
-        lp_st["kind"] == "CaptivePortalData:" ||
-        lp_st["kind"] == "CaptivePortalApiUrl:")) {
+        meta["last_inet"] >= ci && lp_st["kind"] != "") {
         may_lp = 1
     }
-    if ((may_lp || (mode == 2 && out["lp_pos"] > 0 &&
+    if (!(cand_has_tc[out["nc_ci"]] && lp_st["has_after"]) &&
+        (may_lp || (mode == 2 && out["lp_pos"] > 0 &&
         lp_st["kind"] != "")) && ci < meta["last_tc"] &&
         (ci < meta["last_after"] || !cand_has_tc[ci])) {
         return 0
@@ -1570,8 +1594,6 @@ BEGIN {
     }
     hx = "[0-9A-Fa-f][0-9A-Fa-f]"
     MAC_RE = "^" hx ":" hx ":" hx ":" hx ":" hx ":" hx "$"
-    BSSID_TOK_RE = ",[ \t]*BSSID:[ \t]*(<none>|null|" hx ":" hx ":"
-    BSSID_TOK_RE = BSSID_TOK_RE hx ":" hx ":" hx ":" hx ")"
     nc_list = "SignalStrength: AdministratorUids: RequestorUid:"
     nc_list = nc_list " RequestorPackageName: UnderlyingNetworks:"
     nc_list = nc_list " Specifier: TransportInfo: Uids: AllowedUids:"
