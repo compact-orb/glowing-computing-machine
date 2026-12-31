@@ -735,6 +735,20 @@ gcm_lock_is_held() {
     [[ -n "${_GCM_HELD_LOCKS[${_glih_lock}]:-}" ]]
 }
 
+# Close all tracked lock FDs in a child subshell before exec'ing a long-lived
+# daemon. Never calls flock -u so the parent's open file description stays
+# locked until the parent releases it or exits.
+gcm_close_held_lock_fds() {
+    ((${#_GCM_HELD_LOCKS[@]} == 0)) && return 0
+    local _gchl_fd
+    for _gchl_fd in "${_GCM_HELD_LOCKS[@]}"; do
+        if [[ "${_gchl_fd}" =~ ^[0-9]+$ ]] && ((_gchl_fd > 2)); then
+            { exec {_gchl_fd}>&-; } 2>/dev/null || true
+        fi
+    done
+    _GCM_HELD_LOCKS=()
+}
+
 with_flock() {
     local _wf_nonblock=0 _wf_busy_msg=""
     while (($# > 0)); do
@@ -800,7 +814,7 @@ with_flock() {
     fi
     local _wf_lock_q _wf_trap=""
     printf -v _wf_lock_q '%q' "${_wf_lock_file}"
-    _GCM_HELD_LOCKS["${_wf_lock_file}"]=1
+    _GCM_HELD_LOCKS["${_wf_lock_file}"]="${_wf_fd}"
     gcm_push_trap "_gcm_flock_release ${_wf_lock_q} ${_wf_fd}" _wf_trap
     "$@"
     local _wf_rc=$?

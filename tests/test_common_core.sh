@@ -501,4 +501,86 @@ EOF
 )
 printf 'PASS: /proc/*/stat comm with spaces/parens and 1x scan count.\n'
 
+# 31. with_flock tracks open lock FDs and gcm_close_held_lock_fds closes them
+#     in child subshells without unlocking the parent's flock.
+(
+    # Empty / non-numeric / repeated calls are safe under set -euo pipefail.
+    gcm_close_held_lock_fds
+    _GCM_HELD_LOCKS["${tmp_dir}/bogus.lock"]="not_an_fd"
+    _GCM_HELD_LOCKS["${tmp_dir}/already_closed.lock"]="99"
+    gcm_close_held_lock_fds
+    ((${#_GCM_HELD_LOCKS[@]} == 0)) ||
+        die "gcm_close_held_lock_fds did not clear _GCM_HELD_LOCKS"
+    gcm_close_held_lock_fds
+
+    lk_a="${tmp_dir}/fd_track_a.lock"
+    lk_b="${tmp_dir}/fd_track_b.lock"
+    lk_ready="${tmp_dir}/fd_track.ready"
+    lk_daemon_pid_f="${tmp_dir}/fd_track.daemon.pid"
+
+    _inner_hold() {
+        local fd_a="${_GCM_HELD_LOCKS[${lk_a}]:-}"
+        local fd_b="${_GCM_HELD_LOCKS[${lk_b}]:-}"
+        if [[ ! "${fd_a}" =~ ^[0-9]+$ ]] || ((fd_a <= 2)); then
+            die "Expected numeric FD for outer lock, got: ${fd_a}"
+        fi
+        if [[ ! "${fd_b}" =~ ^[0-9]+$ ]] || ((fd_b <= 2)); then
+            die "Expected numeric FD for nested lock, got: ${fd_b}"
+        fi
+        [[ "${fd_a}" != "${fd_b}" ]] ||
+            die "Expected distinct FDs for nested locks: ${fd_a}"
+
+        # Spawn a detached long-lived child after closing held lock FDs.
+        (
+            gcm_close_held_lock_fds
+            ((${#_GCM_HELD_LOCKS[@]} == 0)) || exit 91
+            [[ ! -e "/proc/${BASHPID}/fd/${fd_a}" ]] || exit 92
+            [[ ! -e "/proc/${BASHPID}/fd/${fd_b}" ]] || exit 93
+            gcm_close_held_lock_fds
+            printf '%s\n' "${BASHPID}" >"${lk_daemon_pid_f}"
+            : >"${lk_ready}"
+            exec sleep 30
+        ) </dev/null >/dev/null 2>&1 &
+        exec sleep 30
+    }
+
+    (
+        with_flock "${lk_a}" with_flock "${lk_b}" _inner_hold
+    ) &
+    p_holder="$!"
+
+    for ((i = 0; i < 80; i++)); do
+        [[ -e "${lk_ready}" && -s "${lk_daemon_pid_f}" ]] && break
+        sleep 0.05
+    done
+    [[ -e "${lk_ready}" && -s "${lk_daemon_pid_f}" ]] ||
+        die "Lock holder subshell did not become ready"
+    daemon_pid="$(<"${lk_daemon_pid_f}")"
+    gcm_push_trap "kill -KILL ${p_holder} ${daemon_pid} 2>/dev/null || true"
+
+    # Both locks must still be held by the parent while it is alive.
+    if flock --nonblock "${lk_a}" true; then
+        die "gcm_close_held_lock_fds unlocked parent outer lock ${lk_a}"
+    fi
+    if flock --nonblock "${lk_b}" true; then
+        die "gcm_close_held_lock_fds unlocked parent nested lock ${lk_b}"
+    fi
+
+    # SIGKILL the parent so _gcm_flock_release cannot run; daemon stays alive.
+    kill -KILL "${p_holder}" 2>/dev/null || true
+    wait "${p_holder}" 2>/dev/null || true
+    kill -0 "${daemon_pid}" 2>/dev/null ||
+        die "Detached child daemon exited unexpectedly"
+
+    # Both locks must now be immediately acquirable despite live daemon.
+    flock --nonblock "${lk_a}" true ||
+        die "Outer lock ${lk_a} remained held by child daemon after SIGKILL"
+    flock --nonblock "${lk_b}" true ||
+        die "Nested lock ${lk_b} remained held by child daemon after SIGKILL"
+
+    kill -KILL "${daemon_pid}" 2>/dev/null || true
+    wait "${daemon_pid}" 2>/dev/null || true
+)
+printf 'PASS: with_flock FD tracking and gcm_close_held_lock_fds.\n'
+
 printf 'All test_common_core.sh tests passed.\n'
