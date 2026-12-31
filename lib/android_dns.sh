@@ -169,7 +169,12 @@ _adns_unbound_start_or_reload() {
     fi
 
     force_remove "${pidfile}"
-    unbound -c "${GCM_UNBOUND_CONF}" || return 1
+    # Close held lock FDs in a child subshell so daemonized unbound never
+    # inherits reconcile.lock (or other parent locks).
+    (
+        gcm_close_held_lock_fds
+        exec unbound -c "${GCM_UNBOUND_CONF}"
+    ) || return 1
     if ! unbound_wait_listen; then
         log_error "unbound failed to bind ${GCM_UNBOUND_ADDR}:53."
         android_unbound_stop

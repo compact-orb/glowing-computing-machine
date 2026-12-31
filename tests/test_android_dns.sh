@@ -993,4 +993,50 @@ EOF
     rm -f "${mock_state}/dumpsys_conn" "${mock_state}/dumpsys_dns"
 )
 
+# === Reconcile lock FD is not inherited by daemonized unbound ===
+(
+    export GCM_DRY_RUN=0
+    rec_lock="${run_dir}/reconcile.lock"
+    rec_ready="${tmp_dir}/unbound_lock.ready"
+    : >"${GCM_UNBOUND_CONF}"
+    rm -f "${GCM_UNBOUND_PIDFILE}" "${rec_ready}"
+
+    _adns_start_and_wait() {
+        _adns_unbound_start_or_reload 1 1
+        : >"${rec_ready}"
+        exec sleep 30
+    }
+
+    (
+        with_flock "${rec_lock}" _adns_start_and_wait
+    ) &
+    p_rec="$!"
+    for ((i = 0; i < 80; i++)); do
+        [[ -e "${rec_ready}" && -s "${GCM_UNBOUND_PIDFILE}" ]] && break
+        sleep 0.05
+    done
+    [[ -e "${rec_ready}" && -s "${GCM_UNBOUND_PIDFILE}" ]] ||
+        die "Reconcile subshell did not start unbound"
+    ub_pid="$(<"${GCM_UNBOUND_PIDFILE}")"
+    gcm_push_trap "kill -KILL ${p_rec} ${ub_pid} 2>/dev/null || true"
+
+    # Reconcile lock must remain held while reconcile subshell is alive.
+    if flock --nonblock "${rec_lock}" true; then
+        die "reconcile.lock was unlocked before reconcile subshell exited"
+    fi
+
+    # SIGKILL reconcile subshell so _gcm_flock_release cannot run.
+    kill -KILL "${p_rec}" 2>/dev/null || true
+    wait "${p_rec}" 2>/dev/null || true
+    kill -0 "${ub_pid}" 2>/dev/null ||
+        die "Daemonized unbound exited after reconcile SIGKILL"
+
+    # reconcile.lock must be acquirable while daemonized unbound stays alive.
+    flock --nonblock "${rec_lock}" true ||
+        die "Daemonized unbound inherited reconcile.lock FD"
+
+    android_unbound_stop
+)
+printf 'PASS: daemonized unbound does not inherit reconcile.lock FD.\n'
+
 printf 'All test_android_dns.sh tests passed.\n'
