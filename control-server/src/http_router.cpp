@@ -394,6 +394,8 @@ void HttpRouter::handle_snapshot(const http::request<http::string_body> &req,
             if (!self) {
                 return out;
             }
+            // Fast path: match ETag against auth revision to skip a full
+            // SQLite peer scan when nothing has changed.
             if (auth.revision.has_value() &&
                 etag_matches_revision(if_none_match, *auth.revision)) {
                 out.not_modified = true;
@@ -406,6 +408,8 @@ void HttpRouter::handle_snapshot(const http::request<http::string_body> &req,
                 return out;
             }
             out.revision = out.snap->revision;
+            // Recheck after reading the snapshot in case a concurrent write
+            // advanced the revision between auth and get_snapshot().
             if (etag_matches_revision(if_none_match, out.revision)) {
                 out.not_modified = true;
                 out.snap.reset();

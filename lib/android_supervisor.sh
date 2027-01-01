@@ -362,6 +362,9 @@ _asup_sync_reconcile_poll() {
             { exec {lock_fd}>&-; } 2>/dev/null || true
         fi
         local child_rc=0
+        # Suppress child SIGUSR1 to parent; otherwise a poll update would set
+        # _ASUP_SYNC_NEXT_TS=0 / _ASUP_POLL_ROAM_PENDING=1 and re-poll right
+        # away instead of letting _asup_poll_reap set _ASUP_SYNC_UPDATED=1.
         GCM_P2P_NO_NOTIFY=1 "${gcm_bin}" -c "${cfg_dir}" \
             -s "${state_dir}" p2p sync --once \
             >>"${run_dir}/gcm-sync.log" 2>&1 || child_rc=$?
@@ -664,6 +667,8 @@ _asup_delta_loop() {
         [[ -e "${cfg_dir}/enabled" ]] || break
 
         local force_flag=0
+        # Keep _ASUP_SYNC_UPDATED separate from _GCM_SIGUSR1_DIRTY so a
+        # completed poll runs --delta without forcing an immediate re-poll.
         if ((_GCM_SIGUSR1_DIRTY == 1)); then
             _GCM_SIGUSR1_DIRTY=0
             force_flag=1

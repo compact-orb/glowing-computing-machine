@@ -117,6 +117,9 @@ _afw_emit_mangle() {
         printf -- '-j TCPMSS --clamp-mss-to-pmtu\n'
     fi
     if [[ -n "${fcm_uid}" ]]; then
+        # Mark GMS FCM push sockets in mangle/OUTPUT so the kernel reroutes
+        # them past pref 600 (excluding loopback, P2P, link-local, and ULA);
+        # paired with matching mark + UID checks in gcm_output (v4 and v6).
         printf '%s\n' '-A gcm_mangle_out -o lo -j RETURN'
         if [[ "${fam}" == "v4" && -n "${P2P_SUBNET:-}" ]]; then
             printf -- '-A gcm_mangle_out -d %s -j RETURN\n' "${P2P_SUBNET}"
@@ -336,6 +339,7 @@ _afw_emit_output_v4() {
     printf -- '-A gcm_output -p udp -m mark --mark %s/%s -j ACCEPT\n' \
         "${GCM_ANDROID_FWMARK_DOMAIN}" "${GCM_ANDROID_FWMARK_MASK}"
     if [[ -n "${fcm_uid}" ]]; then
+        # Paired with gcm_mangle_out: require both FCM mark and GMS UID.
         printf -- '-A gcm_output -m mark --mark %s ' "${GCM_ANDROID_FCM_SPEC}"
         printf -- '-m owner --uid-owner %s ' "${fcm_uid}"
         printf -- '-p tcp -m tcp --dport 5228:5230 -j ACCEPT\n'
@@ -465,6 +469,7 @@ _afw_emit_output_v6() {
     printf -- '-A gcm_output -p udp -m mark --mark %s/%s -j ACCEPT\n' \
         "${GCM_ANDROID_FWMARK_DOMAIN}" "${GCM_ANDROID_FWMARK_MASK}"
     if [[ -n "${fcm_uid}" ]]; then
+        # Paired with gcm_mangle_out: require both FCM mark and GMS UID.
         printf -- '-A gcm_output -m mark --mark %s ' "${GCM_ANDROID_FCM_SPEC}"
         printf -- '-m owner --uid-owner %s ' "${fcm_uid}"
         printf -- '-p tcp -m tcp --dport 5228:5230 -j ACCEPT\n'
