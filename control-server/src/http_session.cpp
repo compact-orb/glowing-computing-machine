@@ -207,6 +207,8 @@ void HttpSession::send_json(http::status status, const nlohmann::json &body,
         res->set(http::field::etag, etag);
     }
     res->keep_alive(keep_alive);
+    // RFC 9110 forbids a message body on 304 Not Modified responses, and
+    // calling prepare_payload() would emit Content-Length: 0.
     if (status != http::status::not_modified) {
         res->set(http::field::content_type, "application/json");
         res->body() = body.dump();

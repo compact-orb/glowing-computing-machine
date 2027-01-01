@@ -181,6 +181,8 @@ sed -e 's|/etc/gcm/config.env|/data/adb/gcm/etc/config.env|g' \
     -e 's|0x51800/0xfff00|0x05020000/0x0f020000|g' \
     -e 's|^MARK_INET=.*|MARK_INET=0x05220000|' \
     -e 's|^MARK_P2P=.*|MARK_P2P=0x05420000|' \
+    -e 's|^WS_KEEPALIVE_SEC=.*|WS_KEEPALIVE_SEC=0|' \
+    -e 's|^P2P_SYNC_MODE=.*|P2P_SYNC_MODE=poll|' \
     "${REPO_ROOT}/examples/config.env.example" \
     >"${MOD_DIR}/share/gcm/config.env.example"
 chmod 0644 "${MOD_DIR}/share/gcm/config.env.example"

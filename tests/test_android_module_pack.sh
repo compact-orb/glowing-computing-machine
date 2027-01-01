@@ -107,6 +107,21 @@ with zipfile.ZipFile(zip_path, "r") as zf:
         f"unexpected symlinks.arm64-v8a: {sym_arm!r}"
     )
 
+    cfg_text = zf.read("share/gcm/config.env.example").decode("utf-8")
+    cfg_lines = cfg_text.splitlines()
+    assert "WS_KEEPALIVE_SEC=0" in cfg_lines, (
+        "packaged config.env.example missing WS_KEEPALIVE_SEC=0"
+    )
+    assert "P2P_SYNC_MODE=poll" in cfg_lines, (
+        "packaged config.env.example missing P2P_SYNC_MODE=poll"
+    )
+    assert "WS_KEEPALIVE_SEC=25" not in cfg_lines, (
+        "packaged config.env.example kept Linux WS_KEEPALIVE_SEC=25"
+    )
+    assert "P2P_SYNC_MODE=sse" not in cfg_lines, (
+        "packaged config.env.example kept Linux P2P_SYNC_MODE=sse"
+    )
+
     apps_files = [n for n in names if "/apps_" in n]
     assert not apps_files, f"forbidden apps_*.sh packaged: {apps_files}"
 PY
@@ -451,6 +466,11 @@ _assert_contains "$(<"${mod_x64}/bin/tool_x86_64")" "abi=x86_64" \
 [[ ! -e "${mod_x64}/bin/tool_arm64-v8a" &&
     ! -e "${mod_x64}/bin/x86_64" ]] ||
     die "x64 customize left wrong ABI files"
+x64_cfg="$(<"${tmp_dir}/data_x64/etc/config.env")"
+_assert_contains "${x64_cfg}" "WS_KEEPALIVE_SEC=0" \
+    "fresh customize install sets Android WS_KEEPALIVE_SEC=0"
+_assert_contains "${x64_cfg}" "P2P_SYNC_MODE=poll" \
+    "fresh customize install sets Android P2P_SYNC_MODE=poll"
 
 # === 3. android/module/system/bin/gcm wrapper ===
 sys_mod="${tmp_dir}/sys_mod"

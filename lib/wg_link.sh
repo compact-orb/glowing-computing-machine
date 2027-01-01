@@ -723,6 +723,8 @@ _wg_peer_tx_stalled() {
         IFS=$'\t' read -r prev_pub prev_ts prev_rx prev_tx <"${state_file}" ||
             true
     fi
+    # With WS_KEEPALIVE_SEC=0, treat an aged handshake as stalled only when
+    # tx grows while rx stays frozen across checks for the same handshake.
     if [[ "${prev_pub}" == "${target_pub}" && "${prev_ts}" == "${hs_ts}" &&
         "${prev_rx}" =~ ^[0-9]+$ && "${prev_tx}" =~ ^[0-9]+$ ]]; then
         if ((10#${tx} > 10#${prev_tx} && 10#${rx} == 10#${prev_rx})); then
@@ -763,11 +765,14 @@ wg_has_stale_handshake() {
             continue
         [[ "${ts}" =~ ^[0-9]+$ ]] || continue
         seen_peer=1
+        # Never completed a handshake: fail immediately regardless of keepalive.
         if ((ts == 0)); then
             return 0
         fi
         if ((now - ts >= stale_sec)); then
             if ((10#${ws_ka} == 0)); then
+                # Gate aged handshakes on tx stall when keepalive is disabled;
+                # age-only checks falsely tear down healthy idle/Doze tunnels.
                 if _wg_peer_tx_stalled "${iface}" "${netns_name}" \
                     "${link_kind}" "${pub}" "${ts}"; then
                     return 0

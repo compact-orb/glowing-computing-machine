@@ -339,6 +339,8 @@ android_fw_resolve_fcm_uid() {
             uid="${BASH_REMATCH[1]}"
         fi
     fi
+    # Enforce Android FIRST_APPLICATION_UID (10000) so root and system UIDs
+    # can never inherit the FCM TCP 5228:5230 kill-switch bypass.
     if [[ "${uid}" =~ ^[0-9]+$ ]] && ((10#${uid} >= 10000)); then
         printf '%s\n' "${uid}"
         return 0

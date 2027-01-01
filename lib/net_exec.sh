@@ -99,6 +99,9 @@ _gcm_ul_spec="${GCM_ANDROID_MARK_WGP2P_UL}/${GCM_ANDROID_FWMARK_WGP2P_UL_MASK}"
 # shellcheck disable=SC2034
 readonly GCM_ANDROID_WGP2P_UL_SPEC="${_gcm_ul_spec}"
 unset _gcm_ul_spec
+# FCM bypass mark (0x05820000/0x0fe20000): disjoint from tunnel marks
+# (0x0522/0x0542/0x0562) while preserving AOSP low-16-bit netId and
+# permission bits (bits 0..15, 18..19) and keeping protectedFromVpn set.
 # shellcheck disable=SC2034
 readonly GCM_ANDROID_MARK_FCM="0x05820000"
 # shellcheck disable=SC2034
