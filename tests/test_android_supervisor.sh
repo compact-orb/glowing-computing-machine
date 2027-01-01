@@ -215,6 +215,9 @@ EOF
     _assert_eq "1" "${_ASUP_SYNC_AUTH_ERR}" "exit 78 sets _ASUP_SYNC_AUTH_ERR=1"
     _assert_contains "$(<"${sync_err}")" "exit 78 auth_error" \
         "exit 78 logs auth_error"
+    _assert_contains "$(<"${sync_err}")" \
+        "gcm p2p sync rejected (exit 78 auth_error)" \
+        "SSE exit 78 logs gcm p2p sync label"
     android_sup_sync_reconcile "${cfg_dir}" "${run_dir}"
     _assert_eq "" "${_ASUP_SYNC_PID}" "auth_error halts further sync spawns"
 
@@ -341,6 +344,9 @@ EOF
     wait "${_ASUP_POLL_PID}" || true
     android_sup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
     _assert_eq "1" "${_ASUP_SYNC_AUTH_ERR}" "poll exit 78 sets auth_err=1"
+    _assert_contains "$(<"${poll_err}")" \
+        "gcm p2p sync --once rejected (exit 78 auth_error)" \
+        "poll exit 78 logs gcm p2p sync --once label"
     android_sup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
     _assert_eq "" "${_ASUP_POLL_PID}" "auth_err halts further poll spawns"
 
@@ -1321,6 +1327,55 @@ EOF
         "invalid config.env falls back to default sync mode"
     _assert_eq "300" "${pref_poll}" \
         "invalid config.env falls back to default poll interval"
+
+    # 11a-env) Parse failure with active env overrides reports environment or
+    # default fallback wording and preserves env overrides.
+    pref_env_err="${tmp_dir}/pref_env.err"
+    : >"${pref_env_err}"
+    P2P_SYNC_MODE="sse" P2P_POLL_SEC="45" \
+        _asup_read_sync_prefs "${pref_cfg}" pref_mode pref_poll \
+        2>"${pref_env_err}"
+    _assert_eq "sse" "${pref_mode}" \
+        "invalid config.env preserves env P2P_SYNC_MODE override"
+    _assert_eq "45" "${pref_poll}" \
+        "invalid config.env preserves env P2P_POLL_SEC override"
+    _assert_contains "$(<"${pref_env_err}")" \
+        "Failed to parse ${pref_cfg}/config.env" \
+        "env fallback parse error keeps Failed to parse prefix"
+    _assert_contains "$(<"${pref_env_err}")" "BOGUS_SYNC_KEY" \
+        "env fallback parse error keeps sanitized details"
+    _assert_contains "$(<"${pref_env_err}")" \
+        "using environment or default sync preferences." \
+        "env fallback parse error mentions environment or default preferences"
+
+    # 11a-val) Invalid P2P_SYNC_MODE and P2P_POLL_SEC emit sanitized log_warn
+    # once per config/env change (cached via _ASUP_PREFS_CACHE_KEY).
+    : >"${pref_cfg}/config.env"
+    pref_val_err="${tmp_dir}/pref_val.err"
+    : >"${pref_val_err}"
+    bad_mode=$'bogus\nFAKE_MODE'
+    bad_poll=$'10\x1b[31m\nFAKE_POLL'
+    P2P_SYNC_MODE="${bad_mode}" P2P_POLL_SEC="${bad_poll}" \
+        _asup_read_sync_prefs "${pref_cfg}" pref_mode pref_poll \
+        2>"${pref_val_err}"
+    _assert_eq "poll" "${pref_mode}" \
+        "invalid env P2P_SYNC_MODE defaults to poll"
+    _assert_eq "300" "${pref_poll}" \
+        "invalid env P2P_POLL_SEC defaults to 300"
+    _assert_contains "$(<"${pref_val_err}")" \
+        "Invalid P2P_SYNC_MODE 'bogus FAKE_MODE'; defaulting to poll." \
+        "invalid P2P_SYNC_MODE logs sanitized warning"
+    _assert_contains "$(<"${pref_val_err}")" \
+        "Invalid P2P_POLL_SEC '10 FAKE_POLL'; defaulting to 300." \
+        "invalid P2P_POLL_SEC logs sanitized warning"
+    _assert_eq "2" "$(wc -l <"${pref_val_err}")" \
+        "sanitized warnings emit exactly two lines without newline injection"
+    : >"${pref_val_err}"
+    P2P_SYNC_MODE="${bad_mode}" P2P_POLL_SEC="${bad_poll}" \
+        _asup_read_sync_prefs "${pref_cfg}" pref_mode pref_poll \
+        2>"${pref_val_err}"
+    _assert_eq "" "$(<"${pref_val_err}")" \
+        "cached invalid prefs do not re-warn on unchanged config/env"
 
     # 11b) Deprecated MARK_API warning on stderr does not corrupt stdout values.
     cat >"${pref_cfg}/config.env" <<'EOF'

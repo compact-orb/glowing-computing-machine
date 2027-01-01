@@ -144,6 +144,8 @@ android_sup_sync_arm_trap() {
 }
 
 android_sup_sync_disarm_trap() {
+    # Stop and reap the poll child before clearing the USR2 trap so a late
+    # SIGUSR2 from an exiting poll child cannot terminate the supervisor.
     android_sup_sync_stop_poll
     _ASUP_POLL_TRAP_ARMED=0
     _ASUP_POLL_NOTIFY=0
@@ -266,14 +268,24 @@ _asup_read_sync_prefs() {
             fi
             _rsp_err="$(sanitize_log_value "${_rsp_err}" 200)"
             log_warn "Failed to parse ${_rsp_cfg_f}" \
-                "(${_rsp_err}); using default sync preferences."
+                "(${_rsp_err}); using environment or default sync preferences."
         fi
         gcm_cleanup_tmp "${_rsp_tmp}" "${_rsp_trap}"
     fi
-    validate_p2p_sync_mode "${_rsp_mode}" || _rsp_mode="poll"
+    if ! validate_p2p_sync_mode "${_rsp_mode}"; then
+        local _rsp_bad_mode=""
+        _rsp_bad_mode="$(sanitize_log_value "${_rsp_mode}")"
+        log_warn "Invalid P2P_SYNC_MODE '${_rsp_bad_mode}';" \
+            "defaulting to poll."
+        _rsp_mode="poll"
+    fi
     if validate_p2p_poll_sec "${_rsp_poll_sec}"; then
         _rsp_poll_sec="$((10#${_rsp_poll_sec}))"
     else
+        local _rsp_bad_poll=""
+        _rsp_bad_poll="$(sanitize_log_value "${_rsp_poll_sec}")"
+        log_warn "Invalid P2P_POLL_SEC '${_rsp_bad_poll}';" \
+            "defaulting to 300."
         _rsp_poll_sec="300"
     fi
     if [[ -n "${_rsp_key}" ]]; then
@@ -290,7 +302,7 @@ _asup_sync_record_failure() {
     local sync_rc="${2:?missing rc}"
     local max_cap="${3:-60}"
     if ((sync_rc == 78)); then
-        log_error "gcm p2p sync rejected (exit 78 auth_error);" \
+        log_error "${label} rejected (exit 78 auth_error);" \
             "run 'gcm p2p register' to recover."
         _ASUP_SYNC_AUTH_ERR=1
         _ASUP_SYNC_NEXT_TS=0
