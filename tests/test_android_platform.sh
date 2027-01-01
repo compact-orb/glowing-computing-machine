@@ -922,7 +922,9 @@ EOF
         "MARK_INET=0x05220001|low 16 bits" \
         "MARK_P2P=0x05420001|low 16 bits" \
         "MARK_INET=0x05620000|underlay mark" \
-        "MARK_P2P=0x05620000|underlay mark"; do
+        "MARK_P2P=0x05620000|underlay mark" \
+        "MARK_INET=0x05820000|FCM bypass mark" \
+        "MARK_P2P=0x05820000|FCM bypass mark"; do
         fw_line="${fw_case%%|*}"
         fw_exp="${fw_case#*|}"
         printf '%s\n' "${fw_line}" >"${cfg_fw}/config.env"

@@ -132,6 +132,16 @@ readonly -a GCM_ANDROID_RULE_PREFS=(
     50 100 101 200 300 301 490 491 500 501 550 600
 )
 
+gcm_default_ws_keepalive() {
+    local _gnx_val="25"
+    gcm_is_android && _gnx_val="0"
+    if [[ -n "${1:-}" ]]; then
+        printf -v "$1" '%s' "${_gnx_val}"
+    else
+        printf '%s\n' "${_gnx_val}"
+    fi
+}
+
 gcm_mark_inet() {
     local _gnx_val="${GCM_FWMARK_INET_DEFAULT}"
     gcm_is_android && _gnx_val="${GCM_ANDROID_MARK_INET}"

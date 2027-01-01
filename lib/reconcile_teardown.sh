@@ -46,6 +46,7 @@ reconcile_teardown_ws_inet() {
         dns_revert "${GCM_IF_INET}" || true
     fi
     run_ip link del "${GCM_IF_INET}" 2>/dev/null || true
+    wg_transfer_state_clear "${GCM_IF_INET}" || true
 }
 
 reconcile_teardown_ws_p2p() {
@@ -55,8 +56,11 @@ reconcile_teardown_ws_p2p() {
         ns_ip "${p2p_ns}" link del "${GCM_IF_WSP2P}" 2>/dev/null || true
         run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
         run_ip netns del "${p2p_ns}" 2>/dev/null || true
+        wg_transfer_state_clear "${GCM_IF_WSP2P}" "${p2p_ns}" || true
+        wg_transfer_state_clear "${GCM_IF_WSP2P}" || true
     else
         run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
+        wg_transfer_state_clear "${GCM_IF_WSP2P}" || true
     fi
 }
 
@@ -98,6 +102,7 @@ teardown_system_impl() {
     fw_teardown || failed=1
     run_ip link del "${GCM_IF_P2P}" 2>/dev/null || true
     reconcile_teardown_ws_links 0
+    wg_transfer_state_clear || failed=1
     if gcm_is_android; then
         if [[ -z "${_GCM_ANDROID_NET_LOADED:-}" ]]; then
             # shellcheck source=../lib/android_net.sh

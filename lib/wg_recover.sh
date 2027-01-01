@@ -87,6 +87,8 @@ _recover_restore_ws_inet() {
                     gcm_run_rollback_step \
                         "remove stale peer on ${GCM_IF_INET}" \
                         run_wg set "${GCM_IF_INET}" peer "${_old_p}" remove
+                    wg_transfer_state_clear "${GCM_IF_INET}" "" "${_old_p}" ||
+                        true
                 fi
             done < <(run_wg show "${GCM_IF_INET}" peers 2>/dev/null || true)
         fi

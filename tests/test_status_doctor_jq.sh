@@ -483,4 +483,67 @@ _assert_contains "${dns_active_err}" \
     "${custom_rc} does not use 127.0.0.53 stub while" \
     "doctor DNS error uses GCM_RESOLV_CONF override"
 
+# === Test 9: Android sync.pid warning gated on P2P_SYNC_MODE=sse ===
+(
+    export GCM_PLATFORM="android"
+    and_cfg="${tmp_dir}/and_doc_cfg"
+    and_run="${tmp_dir}/and_doc_run"
+    create_directory "${and_cfg}" "${and_run}"
+    export GCM_CONFIG_DIR="${and_cfg}"
+    export GCM_RUN_DIR="${and_run}"
+    printf 'tok-android\n' >"${and_cfg}/p2p.token"
+    rm -f "${and_run}/sync.pid"
+
+    # _collect_status_json exposes .sync.mode (poll default on Android, sse
+    # when configured).
+    # shellcheck disable=SC2034
+    config_load() {
+        WS_P2P_ENABLED=0
+        WS_INET_ENABLED=1
+        WS_PROTOCOL="wireguard"
+        P2P_SYNC_MODE="poll"
+    }
+    and_status_poll="$(_orig_collect_status_json)"
+    _assert_eq "poll" \
+        "$("${real_jq}" -r '.sync.mode' <<<"${and_status_poll}")" \
+        "android _collect_status_json exposes sync.mode=poll"
+    # shellcheck disable=SC2034
+    config_load() {
+        WS_P2P_ENABLED=0
+        WS_INET_ENABLED=1
+        WS_PROTOCOL="wireguard"
+        P2P_SYNC_MODE="sse"
+    }
+    and_status_sse="$(_orig_collect_status_json)"
+    _assert_eq "sse" \
+        "$("${real_jq}" -r '.sync.mode' <<<"${and_status_sse}")" \
+        "android _collect_status_json exposes sync.mode=sse"
+
+    # Direct _doctor_check_sync_and_dns tests: poll (explicit or omitted)
+    # does NOT warn about missing sync.pid; sse DOES warn.
+    # shellcheck disable=SC2034
+    declare -A st_and=(
+        [ws_inet_enabled]="false"
+        [wg_p2p_up]="false"
+        [sync_status]="ok"
+        [sync_http_code]="200"
+        [sync_mode]="poll"
+    )
+    poll_err="$(_doctor_check_sync_and_dns st_and 2>&1)"
+    _assert_not_contains "${poll_err}" "gcm p2p sync daemon is not running." \
+        "android doctor poll mode does not warn on missing sync.pid"
+
+    unset 'st_and[sync_mode]'
+    unset P2P_SYNC_MODE
+    omit_err="$(_doctor_check_sync_and_dns st_and 2>&1)"
+    _assert_not_contains "${omit_err}" "gcm p2p sync daemon is not running." \
+        "android doctor defaults to poll when sync_mode omitted"
+
+    # shellcheck disable=SC2034
+    st_and[sync_mode]="sse"
+    sse_err="$(_doctor_check_sync_and_dns st_and 2>&1)"
+    _assert_contains "${sse_err}" "gcm p2p sync daemon is not running." \
+        "android doctor sse mode warns on missing sync.pid"
+)
+
 printf 'PASS: status_doctor.sh jq consolidation tests verified.\n'
