@@ -281,22 +281,21 @@ _p2p_sync_apply_snapshot() {
             GCM_SYNC_STATE_DIR="${_as_state_dir}" \
                 GCM_SYNC_RUN_DIR="${_as_run_dir}" \
                 p2p_seed_sync_dirs "${_as_clean}" "${_as_new_rev}"
-            _p2p_write_sync_state "${_as_run_dir}" "${_as_new_rev}" \
-                "ok" 200 "${_as_req_id}"
             if ((${GCM_P2P_NO_NOTIFY:-0} == 0)); then
                 p2p_notify_android_supervisor
             fi
-            if [[ -n "${_as_delay_var}" ]]; then
-                printf -v "${_as_delay_var}" '%s' "2"
-            fi
-            if [[ -n "${_as_prev_var}" ]]; then
-                printf -v "${_as_prev_var}" '%s' "2"
-            fi
             log_debug "Applied snapshot rev=${_as_new_rev}"
+        fi
+        _p2p_write_sync_state "${_as_run_dir}" "${_as_new_rev}" \
+            "ok" 200 "${_as_req_id}"
+        if [[ -n "${_as_delay_var}" ]]; then
+            printf -v "${_as_delay_var}" '%s' "2"
+        fi
+        if [[ -n "${_as_prev_var}" ]]; then
+            printf -v "${_as_prev_var}" '%s' "2"
         fi
         return 0
     fi
-    log_warn "Rejected invalid snapshot payload"
     return 1
 }
 
@@ -470,10 +469,13 @@ _p2p_sync_consume_stream() {
                 if [[ -r "${_cs_ev_file}" ]]; then
                     _cs_ev_data="$(<"${_cs_ev_file}")"
                     rm -f -- "${_cs_ev_file}"
-                    _p2p_sync_apply_snapshot "${_cs_ev_data}" "${_cs_pub}" \
-                        "${_cs_subnet}" "${_cs_state_dir}" "${_cs_run_dir}" \
-                        "${_cs_srv_rid}" _cs_last_rev _cs_delay_sec \
-                        _cs_prev_delay || true
+                    if ! _p2p_sync_apply_snapshot "${_cs_ev_data}" \
+                        "${_cs_pub}" "${_cs_subnet}" "${_cs_state_dir}" \
+                        "${_cs_run_dir}" "${_cs_srv_rid}" _cs_last_rev \
+                        _cs_delay_sec _cs_prev_delay; then
+                        log_warn "Rejected invalid snapshot payload" \
+                            "(id=${_cs_srv_rid})"
+                    fi
                     _cs_ev_data=""
                 fi
             fi

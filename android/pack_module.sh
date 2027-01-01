@@ -196,13 +196,17 @@ for _req_line in \
     _cnt="$(grep --count --fixed-strings --line-regexp -- \
         "${_req_line}" "${_cfg_ex}" || true)"
     if [[ "${_cnt}" != "1" ]]; then
-        die "expected 1 '${_req_line}' in Android config.env.example," \
-            "got ${_cnt}"
+        printf 'ERROR: expected 1 %s in Android config.env.example, ' \
+            "'${_req_line}'" >&2
+        printf 'got %s\n' "${_cnt}" >&2
+        exit 1
     fi
 done
 if grep --extended-regexp --quiet \
     '/etc/gcm/config\.env|0x51800/0xfff00' "${_cfg_ex}"; then
-    die "stale Linux default remained in Android config.env.example"
+    printf 'ERROR: stale Linux default remained in ' >&2
+    printf 'Android config.env.example\n' >&2
+    exit 1
 fi
 chmod 0644 "${_cfg_ex}"
 install -m 0644 "${REPO_ROOT}/examples/excludes.cidr.example" \

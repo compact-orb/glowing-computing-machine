@@ -663,17 +663,79 @@ EOF
     _assert_eq "backoff" "$(jq -r '.status' "${po_run}/state.json")" \
         "p2p_sync_once records backoff on non-revoked 403"
 
-    # 7. Corrupt HTTP 200 payload exits 1 and records backoff
+    # 7. Corrupt HTTP 200 payload exits 1, records backoff, logs one warning
     printf '200' >"${mock_http_f}"
     printf '{not-valid-json\n' >"${mock_body_f}"
+    bad_err="${po_dir}/bad_200.err"
     rc_bad200=0
-    p2p_sync_once "${po_cfg}" 2>/dev/null || rc_bad200=$?
+    p2p_sync_once "${po_cfg}" 2>"${bad_err}" || rc_bad200=$?
     _assert_eq "1" "${rc_bad200}" \
         "p2p_sync_once returns 1 on corrupt HTTP 200 payload"
     _assert_eq "backoff" "$(jq -r '.status' "${po_run}/state.json")" \
         "p2p_sync_once records backoff on corrupt HTTP 200"
     _assert_eq "7" "$(<"${po_state}/last_event_id")" \
         "corrupt HTTP 200 preserves previous last_event_id"
+    _assert_eq "1" "$(grep -c 'WARN' "${bad_err}")" \
+        "corrupt HTTP 200 emits exactly one log_warn"
+
+    # 7b. Unchanged HTTP 200 snapshot after backoff clears state.json to ok
+    #     without rewriting peers.json.
+    touch -r "${po_run}/peers.json" "${po_state}/peers.json"
+    inode_before="$(stat -c '%i' "${po_run}/peers.json")"
+    peers_wfa_calls=0
+    cat >"${mock_body_f}" <<EOF
+{
+  "schema_version": 1,
+  "revision": 7,
+  "p2p_port": 51820,
+  "dns": {"mode": "robert", "domain": null, "upstreams": []},
+  "peers": [
+    {
+      "device_id": "peer-2",
+      "wg_p2p_pubkey": "${peer_pub}",
+      "assigned_ip": "198.19.240.3",
+      "endpoint_ip": "203.0.113.3",
+      "endpoint_port": 51820
+    }
+  ]
+}
+EOF
+    p2p_sync_once "${po_cfg}"
+    inode_after="$(stat -c '%i' "${po_run}/peers.json")"
+    _assert_eq "ok" "$(jq -r '.status' "${po_run}/state.json")" \
+        "unchanged HTTP 200 clears backoff status to ok"
+    _assert_eq "200" "$(jq -r '.http_code' "${po_run}/state.json")" \
+        "unchanged HTTP 200 records http_code 200 in state.json"
+    _assert_eq "${inode_before}" "${inode_after}" \
+        "unchanged HTTP 200 preserves run peers.json inode"
+    _assert_eq "0" "${peers_wfa_calls}" \
+        "unchanged HTTP 200 does not rewrite peers.json"
+
+    # 7c. SSE consumer emits one warning on invalid snapshot payload.
+    sse_tmp="${po_dir}/sse_invalid"
+    mkdir -p "${sse_tmp}"
+    printf '{bad-sse-json\n' >"${sse_tmp}/ev.1.json"
+    sse_err="${po_dir}/sse_invalid.err"
+    sse_rev=7
+    sse_delay=4
+    sse_ebody=""
+    sse_fd=""
+    exec {sse_fd}< <(printf 'EVENT 1\n')
+    _p2p_sync_consume_stream "${sse_fd}" "${sse_tmp}/hdr" \
+        "req-sse-1" "0" "${own_pub}" "198.19.240.0/24" "${po_state}" \
+        "${po_run}" 262144 "${sse_tmp}" sse_rev sse_delay sse_ebody \
+        2>"${sse_err}"
+    { exec {sse_fd}<&-; } 2>/dev/null || true
+    _assert_eq "1" "$(grep -c 'WARN' "${sse_err}")" \
+        "SSE invalid snapshot emits exactly one log_warn"
+    _assert_contains "$(<"${sse_err}")" "Rejected invalid snapshot payload" \
+        "SSE invalid snapshot logs rejection warning"
+    _assert_eq "7" "${sse_rev}" \
+        "SSE invalid snapshot preserves last revision"
+    _assert_eq "4" "${sse_delay}" \
+        "SSE invalid snapshot preserves backoff delay"
+    _assert_eq "" "${sse_ebody}" \
+        "SSE invalid snapshot leaves error body empty"
 
     # 8. Oversized HTTP 200 payload (>262144 bytes) exits 1 and records backoff
     printf '200' >"${mock_http_f}"

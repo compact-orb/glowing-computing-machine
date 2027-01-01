@@ -215,6 +215,12 @@ run_ip link set ${GCM_IF_INET} mtu 1420 up"
     MOCK_LIVE_KIND="amneziawg"
     awg_conf="${tmp_dir}/saved_awg.conf"
     printf '[Interface]\nPrivateKey = dummy\n' >"${awg_conf}"
+    st_inet="${GCM_RUN_DIR}/wg_transfer_${GCM_IF_INET}_awgpeer.state"
+    st_p2p="${GCM_RUN_DIR}/wg_transfer_${GCM_IF_WSP2P}_peer.state"
+    st_p2p_ns="${GCM_RUN_DIR}/wg_transfer_${GCM_P2P_NS}_${GCM_IF_WSP2P}_p.state"
+    printf '1 2 3\n' >"${st_inet}"
+    printf '1 2 3\n' >"${st_p2p}"
+    printf '1 2 3\n' >"${st_p2p_ns}"
     _GCM_RECOVER_CTX['prev_key']="awg-peer-2"
     _GCM_RECOVER_CTX['prev_ep']="198.51.100.23"
     _GCM_RECOVER_CTX['prev_port']="443"
@@ -230,6 +236,11 @@ run_ip -4 addr add 100.64.10.5/32 dev ${GCM_IF_INET}
 run_ip link set ${GCM_IF_INET} mtu 1420 up"
     _assert_eq "${expected_awg_conf}" "$(<"${call_log}")" \
         "amneziawg setconf fallback skips recreate/prune and restores link"
+    [[ ! -e "${st_inet}" ]] ||
+        die "prev_awg_conf rollback did not clear ${GCM_IF_INET} transfer state"
+    [[ -e "${st_p2p}" && -e "${st_p2p_ns}" ]] ||
+        die "prev_awg_conf rollback removed unrelated transfer state files"
+    rm -f "${st_p2p}" "${st_p2p_ns}"
 
     # 2e) amneziawg with missing preset and showconf logs error
     _reset_log

@@ -116,7 +116,7 @@ _assert_eq "0" "$(_asup_next_sleep_sec 150 145 0)" \
     _ASUP_SYNC_NEXT_TS=0
 
     sync_step=0
-    _asup_sync_reconcile() {
+    android_sup_sync_reconcile() {
         sync_step=$((sync_step + 1))
         printf 'sync=%d ts=%d\n' "${sync_step}" "${SECONDS}" >>"${sync_log}"
         if ((sync_step == 1)); then
@@ -155,7 +155,7 @@ _assert_eq "0" "$(_asup_next_sleep_sec 150 145 0)" \
         "$(<"${delta_log}")" \
         "delta_loop skips early delta on sync wake and honors SIGUSR1 force"
     _assert_eq "3" "${sync_step}" \
-        "delta_loop called _asup_sync_reconcile on retry wake and polls"
+        "delta_loop called android_sup_sync_reconcile on retry wake and polls"
 )
 printf 'PASS: _asup_delta_loop sync retry wakeup, polling, and SIGUSR1.\n'
 
@@ -184,10 +184,10 @@ EOF
     _ASUP_SYNC_FAILS=0
     _ASUP_SYNC_NEXT_TS=0
 
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}"
     [[ -n "${_ASUP_SYNC_PID}" ]] || die "sync did not start"
     wait "${_ASUP_SYNC_PID}" || true
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${sync_err}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${sync_err}"
     _assert_eq "1" "${_ASUP_SYNC_FAILS}" "non-78 increments _ASUP_SYNC_FAILS"
     _assert_eq "0" "${_ASUP_SYNC_AUTH_ERR}" "non-78 leaves auth_err=0"
     _assert_contains "$(<"${sync_err}")" "retrying in 2s" \
@@ -197,10 +197,10 @@ EOF
 
     # Advance past backoff, fail again -> 4s backoff.
     SECONDS=$((_ASUP_SYNC_NEXT_TS + 1))
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}"
     wait "${_ASUP_SYNC_PID}" || true
     : >"${sync_err}"
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${sync_err}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${sync_err}"
     _assert_eq "2" "${_ASUP_SYNC_FAILS}" "second non-78 increments fails to 2"
     _assert_contains "$(<"${sync_err}")" "retrying in 4s" \
         "second non-78 backoff is 4s"
@@ -208,14 +208,14 @@ EOF
     # Exit 78 sets _ASUP_SYNC_AUTH_ERR=1 and halts restarts.
     SECONDS=$((_ASUP_SYNC_NEXT_TS + 1))
     printf '78\n' >"${sync_rc_f}"
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}"
     wait "${_ASUP_SYNC_PID}" || true
     : >"${sync_err}"
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${sync_err}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${sync_err}"
     _assert_eq "1" "${_ASUP_SYNC_AUTH_ERR}" "exit 78 sets _ASUP_SYNC_AUTH_ERR=1"
     _assert_contains "$(<"${sync_err}")" "exit 78 auth_error" \
         "exit 78 logs auth_error"
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}"
     _assert_eq "" "${_ASUP_SYNC_PID}" "auth_error halts further sync spawns"
 
     # Removing p2p.token stops live sync child and resets state.
@@ -228,12 +228,12 @@ done
 EOF
     chmod 0755 "${sync_stub}"
     printf 'tok-live\n' >"${cfg_dir}/p2p.token"
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}"
     live_spid="${_ASUP_SYNC_PID}"
     [[ -n "${live_spid}" ]] || die "live sync did not start after token change"
     gcm_push_trap "gcm_terminate_pids ${live_spid}"
     rm -f "${cfg_dir}/p2p.token"
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}"
     if kill -0 "${live_spid}" 2>/dev/null; then
         die "p2p.token removal left sync child alive"
     fi
@@ -289,14 +289,14 @@ EOF
     _ASUP_SYNC_UPDATED=0
 
     # Async launch sets _ASUP_POLL_PID without setting _ASUP_SYNC_PID.
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
     _assert_eq "" "${_ASUP_SYNC_PID}" \
         "poll mode does not leave a persistent sync child PID"
     [[ -n "${_ASUP_POLL_PID}" ]] || die "poll mode did not launch poll child"
     wait "${_ASUP_POLL_PID}" || true
 
     # Reap finished poll child: sets _ASUP_SYNC_UPDATED=1 on rev change.
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
     _assert_eq "" "${_ASUP_POLL_PID}" "reap clears _ASUP_POLL_PID"
     _assert_contains "$(<"${poll_args}")" "p2p sync --once" \
         "poll mode invokes gcm p2p sync --once"
@@ -308,7 +308,7 @@ EOF
 
     # Calling again before deadline is a no-op.
     : >"${poll_args}"
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
     _assert_eq "" "${_ASUP_POLL_PID}" \
         "poll mode skips launch before _ASUP_SYNC_NEXT_TS"
     _assert_eq "" "$(<"${poll_args}")" \
@@ -317,18 +317,18 @@ EOF
     # Non-78 errors trigger 2s then 4s exponential backoff.
     SECONDS=$((_ASUP_SYNC_NEXT_TS + 1))
     printf '1\n' >"${poll_rc_f}"
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
     wait "${_ASUP_POLL_PID}" || true
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
     _assert_eq "1" "${_ASUP_SYNC_FAILS}" "poll non-78 increments fails to 1"
     _assert_contains "$(<"${poll_err}")" "retrying in 2s" \
         "poll first non-78 logs 2s backoff"
 
     SECONDS=$((_ASUP_SYNC_NEXT_TS + 1))
     : >"${poll_err}"
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
     wait "${_ASUP_POLL_PID}" || true
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
     _assert_eq "2" "${_ASUP_SYNC_FAILS}" "poll non-78 increments fails to 2"
     _assert_contains "$(<"${poll_err}")" "retrying in 4s" \
         "poll second non-78 logs 4s backoff"
@@ -337,11 +337,11 @@ EOF
     SECONDS=$((_ASUP_SYNC_NEXT_TS + 1))
     printf '78\n' >"${poll_rc_f}"
     : >"${poll_err}"
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
     wait "${_ASUP_POLL_PID}" || true
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
     _assert_eq "1" "${_ASUP_SYNC_AUTH_ERR}" "poll exit 78 sets auth_err=1"
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
     _assert_eq "" "${_ASUP_POLL_PID}" "auth_err halts further poll spawns"
 
     # Roam restart stops stale in-flight poll and launches a fresh one.
@@ -354,13 +354,13 @@ EOF
     chmod 0755 "${slow_stub}"
     export GCM_BIN="${slow_stub}"
     printf 'tok-roam\n' >"${cfg_dir}/p2p.token"
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}"
     first_poll_pid="${_ASUP_POLL_PID}"
     [[ -n "${first_poll_pid}" ]] || die "roam test did not start poll child"
     gcm_push_trap "gcm_terminate_pids ${first_poll_pid}"
 
     _ASUP_POLL_ROAM_PENDING=1
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}"
     second_poll_pid="${_ASUP_POLL_PID}"
     [[ -n "${second_poll_pid}" &&
         "${second_poll_pid}" != "${first_poll_pid}" ]] ||
@@ -372,7 +372,7 @@ EOF
 
     # Runtime mode switch: poll -> sse stops poll child and starts SSE child.
     export P2P_SYNC_MODE="sse"
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}"
     _assert_eq "" "${_ASUP_POLL_PID}" "mode switch to sse clears poll pid"
     if kill -0 "${second_poll_pid}" 2>/dev/null; then
         die "mode switch to sse left poll child alive"
@@ -384,7 +384,7 @@ EOF
     # Runtime mode switch: sse -> poll stops SSE child and starts poll child.
     export P2P_SYNC_MODE="poll"
     _ASUP_SYNC_NEXT_TS=0
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}"
     _assert_eq "" "${_ASUP_SYNC_PID}" "mode switch to poll clears sync pid"
     if kill -0 "${sse_pid}" 2>/dev/null; then
         die "mode switch to poll left sse child alive"
@@ -393,7 +393,7 @@ EOF
         die "mode switch to poll did not start poll child"
     gcm_push_trap "gcm_terminate_pids ${_ASUP_POLL_PID}"
     rm -f "${cfg_dir}/p2p.token"
-    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    android_sup_sync_reconcile "${cfg_dir}" "${run_dir}"
     _assert_eq "" "${_ASUP_POLL_PID}" "token removal clears _ASUP_POLL_PID"
 )
 printf 'PASS: _asup_sync_reconcile Android async poll and mode switching.\n'
@@ -523,14 +523,16 @@ EOF
             return 0
         }
         _asup_delta_loop "${cfg_dir}" "${run_dir}" 9
-        _asup_stop_poll_child
     ) &
     loop_pid="$!"
     gcm_push_trap "rm -f ${cfg_dir}/enabled; gcm_terminate_pids ${loop_pid}"
 
     _asup_wait_file_ready "${slow_ready}" "${loop_pid}" "slow poll stub"
     kill -USR1 "${loop_pid}"
-    wait "${loop_pid}" || true
+    loop_rc=0
+    wait "${loop_pid}" || loop_rc=$?
+    _assert_eq "0" "${loop_rc}" \
+        "SIGUSR1 delta loop exits cleanly with status 0"
     _assert_eq "force=1 args=--delta done=0" "$(<"${delta_ev}")" \
         "SIGUSR1 ran reconcile --delta before slow poll stub exited"
 
@@ -567,11 +569,13 @@ EOF
             return 0
         }
         _asup_delta_loop "${cfg_dir}" "${run_dir}" 9
-        _asup_stop_poll_child
     ) &
     wake_pid="$!"
     gcm_push_trap "rm -f ${cfg_dir}/enabled; gcm_terminate_pids ${wake_pid}"
-    wait "${wake_pid}" || true
+    wake_rc=0
+    wait "${wake_pid}" || wake_rc=$?
+    _assert_eq "0" "${wake_rc}" \
+        "SIGUSR2 wakeup delta loop exits cleanly with status 0"
     _assert_eq "force=0 args=--delta" "$(<"${delta_ev}")" \
         "poll rev change wakes delta loop with force=0 via SIGUSR2"
     rm -f "${cfg_dir}/p2p.token"
@@ -589,7 +593,7 @@ EOF
         _ASUP_SYNC_NEXT_TS=0
         _ASUP_SYNC_UPDATED=0
         cap_step=0
-        _asup_sync_reconcile() {
+        android_sup_sync_reconcile() {
             cap_step=$((cap_step + 1))
             if ((cap_step == 1)); then
                 _ASUP_POLL_PID="99998"
@@ -937,9 +941,9 @@ printf 'PASS: concurrent connect/disconnect lock serialization.\n'
     }
 
     # Invalid/empty PIDs return 0 with zero scans.
-    _asup_stop_pid_tree "" "0" "abc"
+    android_sup_stop_pid_tree "" "0" "abc"
     _assert_eq "0" "${gcd_calls}" \
-        "_asup_stop_pid_tree skips scan on invalid/empty PIDs"
+        "android_sup_stop_pid_tree skips scan on invalid/empty PIDs"
 
     # _asup_cleanup batches netmon + sync + poll trees into a single scan.
     nm_child_f="${tmp_dir}/asup_nm_child.pid"
@@ -1169,45 +1173,45 @@ printf 'PASS: scoped start.lock fg handoff, already-running, and teardown.\n'
         )
     }
 
-    # 10a) Missing or empty _asup_gcm_bin rolls back immediately without spawn.
+    # 10a) Missing or empty android_sup_gcm_bin rolls back without spawn.
     wait_called="${tmp_dir}/asup_wait_called"
     rm -f "${wait_called}" "${cfg_dir}/enabled" "${run_dir}/supervisor.pid"
     (
-        _asup_gcm_bin() { return 1; }
+        android_sup_gcm_bin() { return 1; }
         _asup_wait_supervisor_ready() {
             : >"${wait_called}"
             return 1
         }
         if android_cmd_connect 0 >/dev/null 2>&1; then
-            die "connect returned 0 when _asup_gcm_bin failed"
+            die "connect returned 0 when android_sup_gcm_bin failed"
         fi
     )
     [[ ! -e "${wait_called}" ]] ||
-        die "connect waited for readiness after _asup_gcm_bin failure"
+        die "connect waited for readiness after android_sup_gcm_bin failure"
     [[ ! -e "${cfg_dir}/enabled" ]] ||
-        die "failing _asup_gcm_bin left newly created enabled marker"
+        die "failing android_sup_gcm_bin left newly created enabled marker"
     _lock_is_free "${run_dir}/supervisor.start.lock" ||
-        die "failing _asup_gcm_bin left supervisor.start.lock held"
+        die "failing android_sup_gcm_bin left supervisor.start.lock held"
 
-    # Empty _asup_gcm_bin output preserves pre-existing enabled marker.
+    # Empty android_sup_gcm_bin output preserves pre-existing enabled marker.
     printf '1\n' >"${cfg_dir}/enabled"
     rm -f "${wait_called}"
     (
-        _asup_gcm_bin() { return 0; }
+        android_sup_gcm_bin() { return 0; }
         _asup_wait_supervisor_ready() {
             : >"${wait_called}"
             return 1
         }
         if android_cmd_connect 0 >/dev/null 2>&1; then
-            die "connect returned 0 when _asup_gcm_bin returned empty"
+            die "connect returned 0 when android_sup_gcm_bin returned empty"
         fi
     )
     [[ ! -e "${wait_called}" ]] ||
-        die "connect waited for readiness after empty _asup_gcm_bin"
+        die "connect waited for readiness after empty android_sup_gcm_bin"
     [[ -e "${cfg_dir}/enabled" ]] ||
-        die "empty _asup_gcm_bin removed pre-existing enabled marker"
+        die "empty android_sup_gcm_bin removed pre-existing enabled marker"
     _lock_is_free "${run_dir}/supervisor.start.lock" ||
-        die "empty _asup_gcm_bin left supervisor.start.lock held"
+        die "empty android_sup_gcm_bin left supervisor.start.lock held"
     rm -f "${cfg_dir}/enabled"
 
     # 10b) Early write_file_atomic failures release supervisor.lock & traps.
@@ -1339,5 +1343,186 @@ EOF
         die "_asup_cleanup left wg_transfer_*.state behind"
 )
 printf 'PASS: _asup_read_sync_prefs error logging, MARK_API, and cleanup.\n'
+
+# === 12. SIGUSR2 teardown race during android_supervisor_run shutdown ===
+(
+    td_cfg="${tmp_dir}/td_race_cfg"
+    td_run="${tmp_dir}/td_race_run"
+    td_sync_st="${tmp_dir}/td_race_sync_st"
+    create_directory "${td_cfg}" "${td_run}" "${td_sync_st}"
+    printf '1\n' >"${td_cfg}/enabled"
+    printf 'tok-td-race\n' >"${td_cfg}/p2p.token"
+    printf 'P2P_SYNC_MODE=poll\nP2P_POLL_SEC=120\n' >"${td_cfg}/config.env"
+
+    poll_started="${tmp_dir}/td_race_poll.started"
+    rm -f "${poll_started}"
+    td_gcm_stub="${tmp_dir}/gcm_td_race_poll"
+    cat >"${td_gcm_stub}" <<EOF
+#!/usr/bin/env bash
+: >"${poll_started}"
+# Sleep briefly so SIGTERM arrives during teardown and triggers subshell
+# exit + kill -USR2 while supervisor exits _asup_delta_loop.
+trap 'exit 0' TERM
+sleep 5 &
+wait "\$!" || true
+exit 0
+EOF
+    chmod 0755 "${td_gcm_stub}"
+
+    td_sup_script="${tmp_dir}/td_race_sup.sh"
+    cat >"${td_sup_script}" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+export GCM_PLATFORM="android"
+export GCM_ANDROID_HAS_NETNS=1
+export GCM_CONFIG_DIR="${td_cfg}"
+export GCM_RUN_DIR="${td_run}"
+export GCM_SYNC_STATE_DIR="${td_sync_st}"
+export GCM_BIN="${td_gcm_stub}"
+export GCM_SUPERVISOR_POLL_SEC=60
+source "${REPO_ROOT}/lib/android_supervisor.sh"
+config_set_defaults
+gcm_init_traps
+_GCM_RECONCILE_DELTA_LOADED=1
+gcm_find_wg_bin() { return 0; }
+gcm_cmd_reconcile() { return 0; }
+ip() {
+    if [[ "\${1:-}" == "monitor" ]]; then
+        while true; do
+            sleep 5 &
+            wait "\$!" || true
+        done
+    fi
+    return 0
+}
+android_supervisor_run 0
+EOF
+    chmod 0755 "${td_sup_script}"
+
+    bash "${td_sup_script}" >/dev/null 2>&1 &
+    td_sup_pid="$!"
+    gcm_push_trap "rm -f ${td_cfg}/enabled; gcm_terminate_pids ${td_sup_pid}"
+
+    _asup_wait_file_ready "${poll_started}" "${td_sup_pid}" "td race poll"
+    _asup_wait_file_ready "${td_run}/netmon.pid" "${td_sup_pid}" \
+        "td race netmon.pid"
+    td_nm_pid="$(<"${td_run}/netmon.pid")"
+    [[ -n "${td_nm_pid}" ]] || die "td race missing netmon pid"
+    gcm_push_trap "gcm_terminate_pids ${td_nm_pid}"
+
+    # Remove enabled while poll child is active, then wake sleep via SIGUSR1.
+    rm -f "${td_cfg}/enabled"
+    kill -USR1 "${td_sup_pid}" 2>/dev/null || true
+
+    td_rc=0
+    wait "${td_sup_pid}" || td_rc=$?
+    _assert_eq "0" "${td_rc}" \
+        "android_supervisor_run exits 0 without SIGUSR2 kill during teardown"
+    for ((i = 0; i < 40; i++)); do
+        kill -0 "${td_nm_pid}" 2>/dev/null || break
+        sleep 0.05
+    done
+    if kill -0 "${td_nm_pid}" 2>/dev/null; then
+        kill -KILL "${td_nm_pid}" 2>/dev/null || true
+        die "SIGUSR2 teardown race leaked netmon PID ${td_nm_pid}"
+    fi
+    [[ ! -e "${td_run}/netmon.pid" ]] ||
+        die "teardown left netmon.pid behind"
+    [[ ! -e "${td_run}/supervisor.pid" ]] ||
+        die "teardown left supervisor.pid behind"
+)
+printf 'PASS: SIGUSR2 teardown race regression test.\n'
+
+# === 13. Mode transition, P2P_POLL_SEC clamping, and signal-safe SSE reap ===
+(
+    tr_cfg="${tmp_dir}/tr_cfg"
+    tr_run="${tmp_dir}/tr_run"
+    tr_sync_st="${tmp_dir}/tr_sync_st"
+    create_directory "${tr_cfg}" "${tr_run}" "${tr_sync_st}"
+    export GCM_SYNC_STATE_DIR="${tr_sync_st}"
+    unset P2P_SYNC_MODE P2P_POLL_SEC
+
+    tr_stub="${tmp_dir}/gcm_tr_stub"
+    cat >"${tr_stub}" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == *"--once"* ]]; then
+    exit 0
+fi
+while true; do
+    sleep 5 &
+    wait "$!" || true
+done
+EOF
+    chmod 0755 "${tr_stub}"
+    export GCM_BIN="${tr_stub}"
+
+    # 13a) poll -> sse transition resets far-future poll deadline immediately.
+    printf 'tok-tr\n' >"${tr_cfg}/p2p.token"
+    printf 'P2P_SYNC_MODE=poll\nP2P_POLL_SEC=3600\n' >"${tr_cfg}/config.env"
+    android_sup_sync_reset_state
+    android_sup_sync_reconcile "${tr_cfg}" "${tr_run}"
+    [[ -n "${_ASUP_POLL_PID}" ]] || die "13a did not start initial poll"
+    wait "${_ASUP_POLL_PID}" || true
+    android_sup_sync_reconcile "${tr_cfg}" "${tr_run}"
+    ((_ASUP_SYNC_NEXT_TS >= SECONDS + 3500)) ||
+        die "13a expected far-future _ASUP_SYNC_NEXT_TS"
+
+    printf 'P2P_SYNC_MODE=sse\nP2P_POLL_SEC=3600\n' >"${tr_cfg}/config.env"
+    android_sup_sync_reconcile "${tr_cfg}" "${tr_run}"
+    [[ -n "${_ASUP_SYNC_PID}" ]] ||
+        die "poll -> sse transition must launch SSE immediately"
+    _assert_eq "0" "${_ASUP_SYNC_NEXT_TS}" \
+        "poll -> sse transition resets _ASUP_SYNC_NEXT_TS"
+    gcm_push_trap "gcm_terminate_pids ${_ASUP_SYNC_PID}"
+    android_sup_sync_stop_children
+    rm -f "${tr_run}/sync.pid"
+
+    # 13b) Lowering P2P_POLL_SEC clamps _ASUP_SYNC_NEXT_TS promptly.
+    printf 'P2P_SYNC_MODE=poll\nP2P_POLL_SEC=3600\n' >"${tr_cfg}/config.env"
+    android_sup_sync_reset_state
+    android_sup_sync_reconcile "${tr_cfg}" "${tr_run}"
+    wait "${_ASUP_POLL_PID}" || true
+    android_sup_sync_reconcile "${tr_cfg}" "${tr_run}"
+    ((_ASUP_SYNC_NEXT_TS >= SECONDS + 3500)) ||
+        die "13b expected ~3600s deadline before clamping"
+
+    printf 'P2P_SYNC_MODE=poll\nP2P_POLL_SEC=60\n' >"${tr_cfg}/config.env"
+    android_sup_sync_reconcile "${tr_cfg}" "${tr_run}"
+    ((_ASUP_SYNC_NEXT_TS <= SECONDS + 60)) ||
+        die "lowering P2P_POLL_SEC to 60 must clamp _ASUP_SYNC_NEXT_TS"
+
+    # 13c) Signal-safe SSE reaping uses android_sup_wait_child.
+    sse_reap_stub="${tmp_dir}/gcm_sse_reap"
+    cat >"${sse_reap_stub}" <<'EOF'
+#!/usr/bin/env bash
+exit 78
+EOF
+    chmod 0755 "${sse_reap_stub}"
+    export GCM_BIN="${sse_reap_stub}"
+    printf 'P2P_SYNC_MODE=sse\n' >"${tr_cfg}/config.env"
+    android_sup_sync_reset_state
+    android_sup_sync_reconcile "${tr_cfg}" "${tr_run}"
+    [[ -n "${_ASUP_SYNC_PID}" ]] || die "13c did not start SSE child"
+    wait_calls=0
+    _real_awc_def="$(declare -f android_sup_wait_child)"
+    eval "_real_${_real_awc_def}"
+    android_sup_wait_child() {
+        wait_calls=$((wait_calls + 1))
+        _real_android_sup_wait_child "$@"
+    }
+    # Let child become a zombie so _asup_pid_is_alive returns 1.
+    for ((i = 0; i < 40; i++)); do
+        _asup_pid_is_alive "${_ASUP_SYNC_PID}" || break
+        sleep 0.02
+    done
+    android_sup_sync_reconcile "${tr_cfg}" "${tr_run}" 2>/dev/null
+    _assert_eq "1" "${wait_calls}" \
+        "SSE reaping invokes signal-safe android_sup_wait_child"
+    _assert_eq "1" "${_ASUP_SYNC_AUTH_ERR}" \
+        "signal-safe SSE reap preserves exit 78 auth_error"
+    _assert_eq "" "${_ASUP_SYNC_PID}" \
+        "signal-safe SSE reap clears _ASUP_SYNC_PID"
+)
+printf 'PASS: mode transition, poll clamping, and signal-safe SSE reaping.\n'
 
 printf 'All test_android_supervisor.sh tests passed.\n'

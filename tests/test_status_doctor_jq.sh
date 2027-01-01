@@ -501,6 +501,17 @@ _assert_contains "${dns_active_err}" \
         WS_P2P_ENABLED=0
         WS_INET_ENABLED=1
         WS_PROTOCOL="wireguard"
+        P2P_SYNC_MODE=""
+    }
+    and_status_def="$(_orig_collect_status_json)"
+    _assert_eq "poll" \
+        "$("${real_jq}" -r '.sync.mode' <<<"${and_status_def}")" \
+        "android _collect_status_json defaults sync.mode=poll when empty"
+    # shellcheck disable=SC2034
+    config_load() {
+        WS_P2P_ENABLED=0
+        WS_INET_ENABLED=1
+        WS_PROTOCOL="wireguard"
         P2P_SYNC_MODE="poll"
     }
     and_status_poll="$(_orig_collect_status_json)"
@@ -518,6 +529,22 @@ _assert_contains "${dns_active_err}" \
     _assert_eq "sse" \
         "$("${real_jq}" -r '.sync.mode' <<<"${and_status_sse}")" \
         "android _collect_status_json exposes sync.mode=sse"
+
+    # Linux always reports sync.mode=sse even when P2P_SYNC_MODE=poll.
+    (
+        export GCM_PLATFORM="linux"
+        # shellcheck disable=SC2034
+        config_load() {
+            WS_P2P_ENABLED=0
+            WS_INET_ENABLED=1
+            WS_PROTOCOL="wireguard"
+            P2P_SYNC_MODE="poll"
+        }
+        lin_status="$(_orig_collect_status_json)"
+        _assert_eq "sse" \
+            "$("${real_jq}" -r '.sync.mode' <<<"${lin_status}")" \
+            "linux _collect_status_json forces sync.mode=sse"
+    )
 
     # Direct _doctor_check_sync_and_dns tests: poll (explicit or omitted)
     # does NOT warn about missing sync.pid; sse DOES warn.

@@ -281,9 +281,9 @@ EOF
         }
 
         # Invalid/empty PIDs return 0 with zero scans.
-        _asup_stop_pid_tree "" "0" "abc"
+        android_sup_stop_pid_tree "" "0" "abc"
         _assert_eq "0" "${gcd_calls}" \
-            "_asup_stop_pid_tree skips scan on invalid/empty PIDs"
+            "android_sup_stop_pid_tree skips scan on invalid/empty PIDs"
 
         # _asup_cleanup batches netmon + sync trees into a single scan.
         nm_child_f="${tmp_dir}/asup_nm_child.pid"
@@ -437,7 +437,7 @@ EOF
         _ASUP_SYNC_FAILS=4
         _ASUP_SYNC_NEXT_TS=$((SECONDS + 60))
         _ASUP_SYNC_PID=""
-        _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+        android_sup_sync_reconcile "${cfg_dir}" "${run_dir}"
         _assert_eq "0" "${_ASUP_SYNC_AUTH_ERR}" \
             "token rotation clears _ASUP_SYNC_AUTH_ERR"
         _assert_eq "0" "${_ASUP_SYNC_FAILS}" \
@@ -455,7 +455,7 @@ EOF
         old_sync_pid="${_ASUP_SYNC_PID}"
         rm -f "${sync_started}"
         printf 'token-rotated-2\n' >"${cfg_dir}/p2p.token"
-        _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+        android_sup_sync_reconcile "${cfg_dir}" "${run_dir}"
         if kill -0 "${old_sync_pid}" 2>/dev/null; then
             die "token rotation left old sync PID ${old_sync_pid} alive"
         fi
