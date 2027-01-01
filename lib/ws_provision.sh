@@ -384,6 +384,7 @@ _configure_ws_p2p_dev() {
         ns_ip "${_cwp_p2p_ns}" link set lo up
 
         ns_ip "${_cwp_p2p_ns}" link del "${GCM_IF_WSP2P}" 2>/dev/null || true
+        wg_transfer_state_clear "${GCM_IF_WSP2P}" "${_cwp_p2p_ns}" || true
         run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
         run_ip link add "${GCM_IF_WSP2P}" type "${_cwp_proto}"
         apply_outer_wg_link "${GCM_IF_WSP2P}" "${_cwp_proto}" "${MARK_P2P}" \

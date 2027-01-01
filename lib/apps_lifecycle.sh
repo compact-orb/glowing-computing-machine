@@ -171,6 +171,7 @@ _app_teardown_ns() {
     [[ -n "${tmp_if}" ]] && run_ip link del "${tmp_if}" 2>/dev/null || true
     [[ -n "${vp_if}" ]] && run_ip link del "${vp_if}" 2>/dev/null || true
     [[ -n "${ns}" ]] && run_ip netns del "${ns}" 2>/dev/null || true
+    [[ -n "${ns}" ]] && wg_transfer_state_clear ws-pf "${ns}" || true
     ((keep_json == 0)) && [[ -n "${name}" && -n "${ns}" ]] &&
         force_remove "${GCM_APPS_RUN_DIR}/${name}.json"
     [[ -n "${name}" ]] && force_remove "${GCM_APPS_RUN_DIR}/${name}.resolv.conf"
@@ -226,6 +227,7 @@ _app_up_cleanup_restart() {
     [[ -n "${slot}" ]] && run_ip link del "app_tmp_${slot}" 2>/dev/null || true
     if [[ -n "${name}" && -r "${GCM_APPS_RUN_DIR}/${name}.json" ]]; then
         [[ -n "${ns}" ]] && ns_ip "${ns}" link del ws-pf 2>/dev/null || true
+        [[ -n "${ns}" ]] && wg_transfer_state_clear ws-pf "${ns}" || true
         [[ -n "${pending}" ]] && force_remove "${pending}"
         return 0
     fi
@@ -342,6 +344,7 @@ _app_up_configure_net() {
     fi
     ns_ip "${ns}" link set lo up
     ns_ip "${ns}" link del ws-pf 2>/dev/null || true
+    [[ -n "${ns}" ]] && wg_transfer_state_clear ws-pf "${ns}" || true
     run_ip link del "app_tmp_${slot}" 2>/dev/null || true
     run_ip link add "app_tmp_${slot}" type "${proto}"
     apply_outer_wg_link "app_tmp_${slot}" "${proto}" "${_an[app_mark]}" \

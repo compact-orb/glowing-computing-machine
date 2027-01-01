@@ -386,13 +386,9 @@ _collect_status_json() {
     dns_j="$(_status_collect_dns_json)"
     meta_j="$(_status_collect_meta_json "${state_dir}")"
 
-    local rt_mode mod_loaded=0 mod_ver="" sync_mode="${P2P_SYNC_MODE:-}"
-    if [[ -z "${sync_mode}" ]]; then
-        if gcm_is_android; then
-            sync_mode="poll"
-        else
-            sync_mode="sse"
-        fi
+    local rt_mode mod_loaded=0 mod_ver="" sync_mode="sse"
+    if gcm_is_android; then
+        sync_mode="${P2P_SYNC_MODE:-poll}"
     fi
     rt_mode="$(gcm_runtime_mode)"
     _status_collect_awg_mod_info mod_loaded mod_ver

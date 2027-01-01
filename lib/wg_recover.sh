@@ -106,6 +106,7 @@ _recover_restore_ws_inet() {
         -n "${prev_awg_conf}" && -r "${prev_awg_conf}" ]]; then
         gcm_run_rollback_step "restore ${GCM_IF_INET} (awg setconf)" \
             run_wg_kind amneziawg setconf "${GCM_IF_INET}" "${prev_awg_conf}"
+        wg_transfer_state_clear "${GCM_IF_INET}" || true
     elif [[ "${prev_kind}" == "wireguard" ]]; then
         gcm_run_rollback_step "restore ${GCM_IF_INET} (wireguard)" \
             apply_outer_wg_link "${GCM_IF_INET}" wireguard "${MARK_INET}" \

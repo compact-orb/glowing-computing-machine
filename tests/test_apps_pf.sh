@@ -1147,4 +1147,42 @@ rm -f "${j_file}"
         "_app_up_commit restart abort removes ns_app_torrent"
 )
 
+# === Test 20: Namespaced ws-pf transfer state cleanup ===
+printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n' \
+    >"${app_dir}/wg_inet.key"
+st_pf="${run_dir}/wg_transfer_ns_app_torrent_ws-pf_peer1.state"
+st_other_app="${run_dir}/wg_transfer_ns_app_other_ws-pf_peer1.state"
+st_inet="${run_dir}/wg_transfer_ws-inet_peer1.state"
+printf '1 2 3\n' >"${st_other_app}"
+printf '1 2 3\n' >"${st_inet}"
+
+# 20a) app_up (_app_up_configure_net) clears stale ws-pf state for target ns.
+MOCK_HS_FAIL=0
+MOCK_REMOVE_JSON_ON_HS=0
+printf '1 2 3\n' >"${st_pf}"
+app_up "torrent"
+[[ ! -e "${st_pf}" ]] ||
+    die "app_up did not clear stale namespaced ws-pf transfer state"
+[[ -e "${st_other_app}" && -e "${st_inet}" ]] ||
+    die "app_up removed unrelated transfer state files"
+
+# 20b) _app_up_cleanup_restart (active .json) clears ws-pf state for target ns.
+printf '1 2 3\n' >"${st_pf}"
+printf '{"name":"torrent","token":"tok-st"}\n' >"${p_file}"
+_app_up_cleanup_restart "torrent" "ns_app_torrent" "2" "vp_2" \
+    "${p_file}" "${cfg_dir}" "tok-st"
+[[ ! -e "${st_pf}" ]] ||
+    die "_app_up_cleanup_restart did not clear namespaced ws-pf transfer state"
+[[ -e "${st_other_app}" && -e "${st_inet}" ]] ||
+    die "_app_up_cleanup_restart removed unrelated transfer state files"
+
+# 20c) app_down (_app_teardown_ns) clears ws-pf state for target ns.
+printf '1 2 3\n' >"${st_pf}"
+app_down "torrent"
+[[ ! -e "${st_pf}" ]] ||
+    die "app_down did not clear namespaced ws-pf transfer state"
+[[ -e "${st_other_app}" && -e "${st_inet}" ]] ||
+    die "app_down removed unrelated transfer state files"
+rm -f "${st_other_app}" "${st_inet}"
+
 printf 'PASS: apps_pf.sh unit tests verified.\n'

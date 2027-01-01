@@ -96,7 +96,9 @@ if [ -r "${_cfg_dist_new}" ]; then
         _cfg_btmp="${GCM_DATA_DIR}/etc/.config.env.bak.$$"
         _cfg_dtmp="${GCM_DATA_DIR}/var/.config.env.dist.$$"
         _cfg_rem="${GCM_DATA_DIR}/var/.config.env.removed.$$"
-        rm -f "${_cfg_tmp}" "${_cfg_btmp}" "${_cfg_dtmp}" "${_cfg_rem}"
+        _cfg_err="${GCM_DATA_DIR}/var/.config.env.err.$$"
+        rm -f "${_cfg_tmp}" "${_cfg_btmp}" "${_cfg_dtmp}" \
+            "${_cfg_rem}" "${_cfg_err}"
         _old_dist_arg=""
         if [ -r "${_cfg_dist_old}" ]; then
             _old_dist_arg="${_cfg_dist_old}"
@@ -105,11 +107,19 @@ if [ -r "${_cfg_dist_new}" ]; then
             GCM_MERGE_OLD_DIST="${_old_dist_arg}" \
             GCM_MERGE_NEW_DIST="${_cfg_dist_new}" \
             GCM_MERGE_REMOVED="${_cfg_rem}" \
-            awk -f "${_cfg_merge_awk}" </dev/null >"${_cfg_tmp}" ||
+            awk -f "${_cfg_merge_awk}" </dev/null \
+            >"${_cfg_tmp}" 2>"${_cfg_err}" ||
             [ ! -s "${_cfg_tmp}" ]; then
-            rm -f "${_cfg_tmp}" "${_cfg_rem}"
+            if [ -s "${_cfg_err}" ]; then
+                while IFS= read -r _el || [ -n "${_el}" ]; do
+                    [ -n "${_el}" ] || continue
+                    ui_print "! ${_el}"
+                done <"${_cfg_err}"
+            fi
+            rm -f "${_cfg_tmp}" "${_cfg_rem}" "${_cfg_err}"
             abort "! Failed to merge config.env; existing config untouched."
         fi
+        rm -f "${_cfg_err}"
         cp -f "${_cfg_dist_new}" "${_cfg_dtmp}" || {
             rm -f "${_cfg_tmp}" "${_cfg_dtmp}" "${_cfg_rem}"
             abort "! Failed to stage config.env.dist baseline."
