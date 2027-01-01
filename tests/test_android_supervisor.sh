@@ -1288,4 +1288,56 @@ printf 'PASS: scoped start.lock fg handoff, already-running, and teardown.\n'
 )
 printf 'PASS: spawn rollback, early write cleanup, and set -e start.lock.\n'
 
+# === 11. _asup_read_sync_prefs error logging, MARK_API, and _asup_cleanup ===
+(
+    pref_cfg="${tmp_dir}/pref_cfg"
+    pref_run="${tmp_dir}/pref_run"
+    create_directory "${pref_cfg}" "${pref_run}"
+
+    # 11a) Invalid config.env logs sanitized stderr with file/line/key details
+    # and falls back to defaults.
+    cat >"${pref_cfg}/config.env" <<'EOF'
+P2P_SYNC_MODE=sse
+BOGUS_SYNC_KEY=1
+EOF
+    pref_mode=""
+    pref_poll=""
+    pref_err=""
+    pref_err="$(
+        _asup_read_sync_prefs "${pref_cfg}" pref_mode pref_poll 2>&1
+    )"
+    _assert_contains "${pref_err}" "Failed to parse ${pref_cfg}/config.env" \
+        "invalid config.env logs parse failure warning"
+    _assert_contains "${pref_err}" "config.env:2: disallowed key" \
+        "invalid config.env warning includes line number and key error"
+    _assert_contains "${pref_err}" "BOGUS_SYNC_KEY" \
+        "invalid config.env warning includes offending key name"
+    _asup_read_sync_prefs "${pref_cfg}" pref_mode pref_poll 2>/dev/null
+    _assert_eq "poll" "${pref_mode}" \
+        "invalid config.env falls back to default sync mode"
+    _assert_eq "300" "${pref_poll}" \
+        "invalid config.env falls back to default poll interval"
+
+    # 11b) Deprecated MARK_API warning on stderr does not corrupt stdout values.
+    cat >"${pref_cfg}/config.env" <<'EOF'
+MARK_API=0x51804
+P2P_SYNC_MODE=sse
+P2P_POLL_SEC=600
+EOF
+    pref_mode=""
+    pref_poll=""
+    _asup_read_sync_prefs "${pref_cfg}" pref_mode pref_poll
+    _assert_eq "sse" "${pref_mode}" \
+        "deprecated MARK_API does not corrupt parsed P2P_SYNC_MODE"
+    _assert_eq "600" "${pref_poll}" \
+        "deprecated MARK_API does not corrupt parsed P2P_POLL_SEC"
+
+    # 11c) _asup_cleanup removes wg_transfer_*.state files in run_dir.
+    printf 'peer\t1\t2\t3\n' >"${pref_run}/wg_transfer_ws-inet_abc.state"
+    _asup_cleanup "${pref_run}"
+    [[ ! -e "${pref_run}/wg_transfer_ws-inet_abc.state" ]] ||
+        die "_asup_cleanup left wg_transfer_*.state behind"
+)
+printf 'PASS: _asup_read_sync_prefs error logging, MARK_API, and cleanup.\n'
+
 printf 'All test_android_supervisor.sh tests passed.\n'

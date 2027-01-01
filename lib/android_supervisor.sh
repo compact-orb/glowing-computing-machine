@@ -182,13 +182,18 @@ _asup_read_sync_prefs() {
     local _rsp_mode="${_rsp_env_m:-poll}"
     local _rsp_poll_sec="${_rsp_env_p:-300}"
     if [[ -r "${_rsp_cfg_f}" ]]; then
-        local _rsp_vals="" _rsp_m="" _rsp_p=""
-        if _rsp_vals="$(
+        local _rsp_vals="" _rsp_m="" _rsp_p="" _rsp_err=""
+        local _rsp_tmp="" _rsp_trap="" _rsp_err_f="" _rsp_rc=0
+        gcm_mktemp_dir _rsp_tmp _rsp_trap
+        _rsp_err_f="${_rsp_tmp}/parse.err"
+        _rsp_vals="$(
             local -A _rsp_cfg=()
-            config_parse_file "${_rsp_cfg_f}" _rsp_cfg 2>/dev/null
+            config_parse_file "${_rsp_cfg_f}" _rsp_cfg \
+                2>"${_rsp_err_f}" || exit $?
             printf '%s\n%s\n' "${_rsp_cfg[P2P_SYNC_MODE]:-}" \
                 "${_rsp_cfg[P2P_POLL_SEC]:-}"
-        )"; then
+        )" || _rsp_rc=$?
+        if ((_rsp_rc == 0)); then
             {
                 IFS= read -r _rsp_m || true
                 IFS= read -r _rsp_p || true
@@ -196,9 +201,14 @@ _asup_read_sync_prefs() {
             [[ -n "${_rsp_m}" ]] && _rsp_mode="${_rsp_m}"
             [[ -n "${_rsp_p}" ]] && _rsp_poll_sec="${_rsp_p}"
         else
-            log_warn "Failed to parse ${_rsp_cfg_f};" \
-                "using default sync preferences."
+            if [[ -r "${_rsp_err_f}" ]]; then
+                IFS= read -r -d '' _rsp_err <"${_rsp_err_f}" || true
+            fi
+            _rsp_err="$(sanitize_log_value "${_rsp_err}" 200)"
+            log_warn "Failed to parse ${_rsp_cfg_f}" \
+                "(${_rsp_err}); using default sync preferences."
         fi
+        gcm_cleanup_tmp "${_rsp_tmp}" "${_rsp_trap}"
     fi
     validate_p2p_sync_mode "${_rsp_mode}" || _rsp_mode="poll"
     if validate_p2p_poll_sec "${_rsp_poll_sec}"; then
@@ -509,6 +519,11 @@ _asup_cleanup() {
     fi
     force_remove "${run_dir}/netmon.pid" "${run_dir}/sync.pid" \
         "${run_dir}/supervisor.pid"
+    if [[ -z "${_GCM_WG_LINK_LOADED:-}" ]]; then
+        # shellcheck source=../lib/wg_link.sh
+        source "${GCM_LIB_DIR}/wg_link.sh"
+    fi
+    wg_transfer_state_clear "" "" "" "${run_dir}" || true
     if [[ -n "${lock_fd}" ]]; then
         flock -u "${lock_fd}" 2>/dev/null || true
         { exec {lock_fd}>&-; } 2>/dev/null || true

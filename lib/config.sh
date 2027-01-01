@@ -91,13 +91,7 @@ config_set_defaults() {
                     _csd_v="sse"
                 fi
                 ;;
-            WS_KEEPALIVE_SEC)
-                if gcm_is_android; then
-                    _csd_v="0"
-                else
-                    _csd_v="25"
-                fi
-                ;;
+            WS_KEEPALIVE_SEC) gcm_default_ws_keepalive _csd_v ;;
             *) _csd_v="${_GCM_CONFIG_DEFAULTS[${_csd_k}]}" ;;
             esac
             printf -v "${_csd_k}" '%s' "${_csd_v}"
@@ -316,72 +310,29 @@ config_validate_awg_params() {
     done
 }
 
-config_validate() {
-    [[ "${WS_PROTOCOL}" == "wireguard" || "${WS_PROTOCOL}" == "amneziawg" ]] ||
-        die "Unsupported WS_PROTOCOL '${WS_PROTOCOL}';" \
-            "must be 'wireguard' or 'amneziawg'."
-    [[ "${WS_INET_ENABLED}" =~ ^[01]$ ]] ||
-        die "Invalid WS_INET_ENABLED '${WS_INET_ENABLED}'; must be 0 or 1."
-    if [[ -n "${WS_PORT}" ]] && ! is_valid_port "${WS_PORT}"; then
-        die "Invalid WS_PORT '${WS_PORT}'; must be an integer in 1..65535."
-    fi
-    [[ "${WS_P2P_ENABLED}" =~ ^[01]$ ]] ||
-        die "Invalid WS_P2P_ENABLED '${WS_P2P_ENABLED}'; must be 0 or 1."
-    [[ "${P2P_DIRECT_WAN}" =~ ^[01]$ ]] ||
-        die "Invalid P2P_DIRECT_WAN '${P2P_DIRECT_WAN}'; must be 0 or 1."
-    if ((P2P_DIRECT_WAN == 1 && (\
-        WS_INET_ENABLED != 0 || WS_P2P_ENABLED != 0))); then
-        die "P2P_DIRECT_WAN=1 requires WS_INET_ENABLED=0 and WS_P2P_ENABLED=0."
-    fi
-    if ((WS_INET_ENABLED == 0 && WS_P2P_ENABLED == 0 && \
-        P2P_DIRECT_WAN == 0)); then
-        die "WS_INET_ENABLED=0 and WS_P2P_ENABLED=0 require explicit" \
-            "P2P_DIRECT_WAN=1 (non-NAT servers only)."
-    fi
-    if [[ -n "${WS_AWG_PRESET}" ]] &&
-        ! is_printable_single_line_ascii "${WS_AWG_PRESET}" 128; then
-        die "Invalid WS_AWG_PRESET; must be printable single-line ASCII."
-    fi
-    config_validate_awg_params 0 "WS_AWG_" \
-        "${WS_AWG_JC}" "${WS_AWG_JMIN}" "${WS_AWG_JMAX}" \
-        "${WS_AWG_I1}" "${WS_AWG_I2}" "${WS_AWG_I3}" \
-        "${WS_AWG_I4}" "${WS_AWG_I5}"
-    [[ "${ALLOW_LAN_BYPASS}" =~ ^[01]$ ]] ||
-        die "Invalid ALLOW_LAN_BYPASS '${ALLOW_LAN_BYPASS}'; must be 0 or 1."
-    [[ "${ANDROID_FCM_BYPASS}" =~ ^[01]$ ]] ||
-        die "Invalid ANDROID_FCM_BYPASS '${ANDROID_FCM_BYPASS}';" \
-            "must be 0 or 1."
-    [[ "${WS_KEEPALIVE_SEC}" =~ ^[0-9]+$ ]] &&
-        ((10#${WS_KEEPALIVE_SEC} <= 65535)) ||
-        die "Invalid WS_KEEPALIVE_SEC '${WS_KEEPALIVE_SEC}';" \
-            "must be in 0..65535."
-    [[ "${P2P_KEEPALIVE_SEC}" =~ ^[0-9]+$ ]] &&
-        ((10#${P2P_KEEPALIVE_SEC} <= 65535)) ||
-        die "Invalid P2P_KEEPALIVE_SEC '${P2P_KEEPALIVE_SEC}';" \
-            "must be in 0..65535."
-    validate_p2p_sync_mode "${P2P_SYNC_MODE}" ||
-        die "Invalid P2P_SYNC_MODE '${P2P_SYNC_MODE}';" \
-            "must be sse or poll."
-    validate_p2p_poll_sec "${P2P_POLL_SEC}" ||
-        die "Invalid P2P_POLL_SEC '${P2P_POLL_SEC}';" \
-            "must be in 30..86400."
-    [[ "${P2P_SSE_IDLE_TIMEOUT_SEC}" =~ ^[0-9]+$ ]] &&
-        ((10#${P2P_SSE_IDLE_TIMEOUT_SEC} >= 15 && \
-        10#${P2P_SSE_IDLE_TIMEOUT_SEC} <= 3600)) ||
-        die "Invalid P2P_SSE_IDLE_TIMEOUT_SEC" \
-            "'${P2P_SSE_IDLE_TIMEOUT_SEC}'; must be in 15..3600."
-    validate_p2p_subnet "${P2P_SUBNET}" ||
-        die "Invalid P2P_SUBNET '${P2P_SUBNET}'; must sit in" \
-            "198.18.0.0/15 with prefix /15../29."
-    [[ "${HANDSHAKE_STALE_SEC}" =~ ^[0-9]+$ ]] &&
-        ((10#${HANDSHAKE_STALE_SEC} == 0 || \
-        10#${HANDSHAKE_STALE_SEC} >= 10)) ||
-        die "Invalid HANDSHAKE_STALE_SEC '${HANDSHAKE_STALE_SEC}';" \
-            "must be 0 or >= 10."
-    [[ "${HANDSHAKE_WAIT_SEC}" =~ ^[0-9]+$ ]] &&
-        ((10#${HANDSHAKE_WAIT_SEC} >= 1)) ||
-        die "Invalid HANDSHAKE_WAIT_SEC '${HANDSHAKE_WAIT_SEC}'; must be >= 1."
+_config_validate_bool() {
+    local key="${1:?missing key}"
+    local val="${2-}"
+    [[ "${val}" =~ ^[01]$ ]] ||
+        die "Invalid ${key} '${val}'; must be 0 or 1."
+}
 
+_config_validate_int_range() {
+    local key="${1:?missing key}"
+    local val="${2-}"
+    local min="${3:?missing min}"
+    local max="${4:-}"
+    if [[ -n "${max}" ]]; then
+        [[ "${val}" =~ ^[0-9]+$ ]] &&
+            ((10#${val} >= min && 10#${val} <= max)) ||
+            die "Invalid ${key} '${val}'; must be in ${min}..${max}."
+    else
+        [[ "${val}" =~ ^[0-9]+$ ]] && ((10#${val} >= min)) ||
+            die "Invalid ${key} '${val}'; must be >= ${min}."
+    fi
+}
+
+_config_validate_fwmarks() {
     local m_inet m_p2p
     _parse_mark_u32 "${MARK_INET}" m_inet ||
         die "Invalid MARK_INET '${MARK_INET}'; must be a valid uint32."
@@ -427,13 +378,59 @@ config_validate() {
     if ((m_inet == m_p2p)); then
         die "MARK_INET and MARK_P2P must be distinct."
     fi
+}
 
-    [[ "${TABLE_INET}" =~ ^[0-9]+$ ]] &&
-        ((10#${TABLE_INET} >= 1 && 10#${TABLE_INET} <= 2147483647)) ||
-        die "Invalid TABLE_INET '${TABLE_INET}'; must be in 1..2147483647."
-    [[ "${TABLE_P2P}" =~ ^[0-9]+$ ]] &&
-        ((10#${TABLE_P2P} >= 1 && 10#${TABLE_P2P} <= 2147483647)) ||
-        die "Invalid TABLE_P2P '${TABLE_P2P}'; must be in 1..2147483647."
+config_validate() {
+    [[ "${WS_PROTOCOL}" == "wireguard" || "${WS_PROTOCOL}" == "amneziawg" ]] ||
+        die "Unsupported WS_PROTOCOL '${WS_PROTOCOL}';" \
+            "must be 'wireguard' or 'amneziawg'."
+    _config_validate_bool WS_INET_ENABLED "${WS_INET_ENABLED}"
+    if [[ -n "${WS_PORT}" ]] && ! is_valid_port "${WS_PORT}"; then
+        die "Invalid WS_PORT '${WS_PORT}'; must be an integer in 1..65535."
+    fi
+    _config_validate_bool WS_P2P_ENABLED "${WS_P2P_ENABLED}"
+    _config_validate_bool P2P_DIRECT_WAN "${P2P_DIRECT_WAN}"
+    if ((P2P_DIRECT_WAN == 1 && (\
+        WS_INET_ENABLED != 0 || WS_P2P_ENABLED != 0))); then
+        die "P2P_DIRECT_WAN=1 requires WS_INET_ENABLED=0 and WS_P2P_ENABLED=0."
+    fi
+    if ((WS_INET_ENABLED == 0 && WS_P2P_ENABLED == 0 && \
+        P2P_DIRECT_WAN == 0)); then
+        die "WS_INET_ENABLED=0 and WS_P2P_ENABLED=0 require explicit" \
+            "P2P_DIRECT_WAN=1 (non-NAT servers only)."
+    fi
+    if [[ -n "${WS_AWG_PRESET}" ]] &&
+        ! is_printable_single_line_ascii "${WS_AWG_PRESET}" 128; then
+        die "Invalid WS_AWG_PRESET; must be printable single-line ASCII."
+    fi
+    config_validate_awg_params 0 "WS_AWG_" \
+        "${WS_AWG_JC}" "${WS_AWG_JMIN}" "${WS_AWG_JMAX}" \
+        "${WS_AWG_I1}" "${WS_AWG_I2}" "${WS_AWG_I3}" \
+        "${WS_AWG_I4}" "${WS_AWG_I5}"
+    _config_validate_bool ALLOW_LAN_BYPASS "${ALLOW_LAN_BYPASS}"
+    _config_validate_bool ANDROID_FCM_BYPASS "${ANDROID_FCM_BYPASS}"
+    _config_validate_int_range WS_KEEPALIVE_SEC "${WS_KEEPALIVE_SEC}" 0 65535
+    _config_validate_int_range P2P_KEEPALIVE_SEC "${P2P_KEEPALIVE_SEC}" 0 65535
+    validate_p2p_sync_mode "${P2P_SYNC_MODE}" ||
+        die "Invalid P2P_SYNC_MODE '${P2P_SYNC_MODE}';" \
+            "must be sse or poll."
+    validate_p2p_poll_sec "${P2P_POLL_SEC}" ||
+        die "Invalid P2P_POLL_SEC '${P2P_POLL_SEC}';" \
+            "must be in 30..86400."
+    _config_validate_int_range P2P_SSE_IDLE_TIMEOUT_SEC \
+        "${P2P_SSE_IDLE_TIMEOUT_SEC}" 15 3600
+    validate_p2p_subnet "${P2P_SUBNET}" ||
+        die "Invalid P2P_SUBNET '${P2P_SUBNET}'; must sit in" \
+            "198.18.0.0/15 with prefix /15../29."
+    [[ "${HANDSHAKE_STALE_SEC}" =~ ^[0-9]+$ ]] &&
+        ((10#${HANDSHAKE_STALE_SEC} == 0 || \
+        10#${HANDSHAKE_STALE_SEC} >= 10)) ||
+        die "Invalid HANDSHAKE_STALE_SEC '${HANDSHAKE_STALE_SEC}';" \
+            "must be 0 or >= 10."
+    _config_validate_int_range HANDSHAKE_WAIT_SEC "${HANDSHAKE_WAIT_SEC}" 1
+    _config_validate_fwmarks
+    _config_validate_int_range TABLE_INET "${TABLE_INET}" 1 2147483647
+    _config_validate_int_range TABLE_P2P "${TABLE_P2P}" 1 2147483647
     if ((10#${TABLE_INET} == 10#${TABLE_P2P})); then
         die "TABLE_INET and TABLE_P2P must be distinct."
     fi

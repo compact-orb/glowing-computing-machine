@@ -192,7 +192,7 @@ make android-zip     # outputs dist/gcm-android-<version>.zip
 
 ### Install & Usage (Root Shell + Manager Action)
 
-1. Flash `gcm-android-<version>.zip` in Magisk, KernelSU, or APatch Manager and reboot. Persistent config and keys live in `/data/adb/gcm/etc` and `/data/adb/gcm/var` (preserved across upgrades and uninstalls).
+1. Flash `gcm-android-<version>.zip` in Magisk, KernelSU, or APatch Manager and reboot. Persistent config and keys live in `/data/adb/gcm/etc` and `/data/adb/gcm/var` (preserved across upgrades and uninstalls). On upgrade, `/data/adb/gcm/etc/config.env` is 3-way merged against the previous baseline to keep user edits, advance untouched defaults, add new keys, and drop obsolete keys, backing up the previous file to `/data/adb/gcm/etc/config.env.bak` when changes are applied.
 2. Escalate to root (`su`, `su -c 'gcm ...'`, or `tsudo gcm ...` from Termux or ADB) and run `gcm` via the systemless `/system/bin/gcm` wrapper (which strips `LD_PRELOAD`/`LD_LIBRARY_PATH` and unsafe shell env vars; nothing is written into Termux app data):
 
 ```bash

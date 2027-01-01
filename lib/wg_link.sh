@@ -331,10 +331,8 @@ _awg_load_and_validate_params() {
 _wg_effective_ws_keepalive() {
     if [[ -n "${WS_KEEPALIVE_SEC:-}" ]]; then
         printf '%s\n' "${WS_KEEPALIVE_SEC}"
-    elif gcm_is_android; then
-        printf '0\n'
     else
-        printf '25\n'
+        gcm_default_ws_keepalive
     fi
 }
 
@@ -405,6 +403,7 @@ apply_outer_wg_link() {
     keepalive="$(_wg_effective_ws_keepalive)"
 
     if [[ "${kind}" == "wireguard" ]]; then
+        local wg_rc=0
         run_wg set "${iface}" \
             fwmark "${fwmark}" \
             private-key "${priv_key_file}" \
@@ -412,8 +411,9 @@ apply_outer_wg_link() {
             preshared-key "${psk_file}" \
             endpoint "${ep_ip}:${ep_port}" \
             allowed-ips "${allowed_ips}" \
-            persistent-keepalive "${keepalive}"
-        return $?
+            persistent-keepalive "${keepalive}" || wg_rc=$?
+        ((wg_rc == 0)) && wg_transfer_state_clear "${iface}"
+        return "${wg_rc}"
     fi
 
     # Validate & extract all fields BEFORE creating temp dir so early
@@ -433,6 +433,7 @@ apply_outer_wg_link() {
     if ((rc == 0)); then
         run_wg_kind amneziawg setconf "${iface}" "${conf_f}" || rc=$?
     fi
+    ((rc == 0)) && wg_transfer_state_clear "${iface}"
     gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
     return "${rc}"
 }
@@ -641,20 +642,25 @@ wg_apply_peers() {
     gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
 }
 
-wg_latest_handshakes() {
-    local iface="$1"
-    local netns_name="${2:-}"
-    local kind="${3:-}"
+_wg_show_field() {
+    local field="$1"
+    local iface="$2"
+    local netns_name="${3:-}"
+    local kind="${4:-}"
     if [[ -z "${kind}" ]]; then
         kind="$(wg_link_kind "${iface}" "${netns_name}")"
     fi
     if [[ -n "${netns_name}" ]]; then
         ns_wg_kind "${netns_name}" "${kind:-wireguard}" \
-            show "${iface}" latest-handshakes 2>/dev/null || true
+            show "${iface}" "${field}" 2>/dev/null || true
     else
         run_wg_kind "${kind:-wireguard}" \
-            show "${iface}" latest-handshakes 2>/dev/null || true
+            show "${iface}" "${field}" 2>/dev/null || true
     fi
+}
+
+wg_latest_handshakes() {
+    _wg_show_field latest-handshakes "$1" "${2:-}" "${3:-}"
 }
 
 _monotonic_sec() {
@@ -669,26 +675,14 @@ _monotonic_sec() {
 }
 
 wg_transfer_stats() {
-    local iface="$1"
-    local netns_name="${2:-}"
-    local kind="${3:-}"
-    if [[ -z "${kind}" ]]; then
-        kind="$(wg_link_kind "${iface}" "${netns_name}")"
-    fi
-    if [[ -n "${netns_name}" ]]; then
-        ns_wg_kind "${netns_name}" "${kind:-wireguard}" \
-            show "${iface}" transfer 2>/dev/null || true
-    else
-        run_wg_kind "${kind:-wireguard}" \
-            show "${iface}" transfer 2>/dev/null || true
-    fi
+    _wg_show_field transfer "$1" "${2:-}" "${3:-}"
 }
 
 _wg_transfer_state_path() {
     local iface="$1"
     local netns_name="${2:-}"
     local peer_pub="${3:-}"
-    local run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+    local run_dir="${4:-${GCM_RUN_DIR:-$(gcm_default_run_dir)}}"
     local safe_id="${iface}"
     [[ -n "${netns_name}" ]] && safe_id="${netns_name}_${iface}"
     if [[ -n "${peer_pub}" ]]; then
@@ -697,6 +691,40 @@ _wg_transfer_state_path() {
     fi
     safe_id="${safe_id//[^A-Za-z0-9._-]/_}"
     printf '%s/wg_transfer_%s.state\n' "${run_dir}" "${safe_id}"
+}
+
+wg_transfer_state_clear() {
+    local iface="${1:-}"
+    local netns_name="${2:-}"
+    local peer_pub="${3:-}"
+    local run_dir="${4:-${GCM_RUN_DIR:-$(gcm_default_run_dir)}}"
+    [[ -d "${run_dir}" ]] || return 0
+    if [[ -n "${iface}" && -n "${peer_pub}" ]]; then
+        local state_f=""
+        state_f="$(_wg_transfer_state_path "${iface}" "${netns_name}" \
+            "${peer_pub}" "${run_dir}")"
+        force_remove "${state_f}"
+        return 0
+    fi
+    local had_nullglob=0
+    shopt -q nullglob && had_nullglob=1
+    shopt -s nullglob
+    local -a matches=()
+    if [[ -z "${iface}" ]]; then
+        matches=("${run_dir}"/wg_transfer_*.state)
+    else
+        local safe_id="${iface}"
+        [[ -n "${netns_name}" ]] && safe_id="${netns_name}_${iface}"
+        safe_id="${safe_id//[^A-Za-z0-9._-]/_}"
+        matches=(
+            "${run_dir}/wg_transfer_${safe_id}.state"
+            "${run_dir}/wg_transfer_${safe_id}"_*.state
+        )
+    fi
+    ((had_nullglob == 0)) && shopt -u nullglob
+    if ((${#matches[@]} > 0)); then
+        force_remove "${matches[@]}"
+    fi
 }
 
 _wg_peer_tx_stalled() {
@@ -729,10 +757,16 @@ _wg_peer_tx_stalled() {
             return 0
         fi
     fi
-    local payload
+    local payload write_err=""
     printf -v payload '%s\t%s\t%s\t%s\n' \
         "${target_pub}" "${hs_ts}" "${rx}" "${tx}"
-    write_file_atomic "${state_file}" "0600" "${payload}" 2>/dev/null || true
+    if ! write_err="$(
+        write_file_atomic "${state_file}" "0600" "${payload}" 2>&1
+    )"; then
+        write_err="$(sanitize_log_value "${write_err}" 200)"
+        log_warn "Failed to write transfer state ${state_file}:" \
+            "${write_err}"
+    fi
     return 1
 }
 
