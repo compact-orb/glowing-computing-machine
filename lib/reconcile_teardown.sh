@@ -56,6 +56,8 @@ reconcile_teardown_ws_p2p() {
         ns_ip "${p2p_ns}" link del "${GCM_IF_WSP2P}" 2>/dev/null || true
         run_ip link del "${GCM_IF_WSP2P}" 2>/dev/null || true
         run_ip netns del "${p2p_ns}" 2>/dev/null || true
+        # Clear transfer state in both ${p2p_ns} and root netns to cover
+        # normal netns mode as well as pre-move or fallback root state.
         wg_transfer_state_clear "${GCM_IF_WSP2P}" "${p2p_ns}" || true
         wg_transfer_state_clear "${GCM_IF_WSP2P}" || true
     else
