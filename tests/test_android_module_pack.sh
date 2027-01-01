@@ -107,6 +107,21 @@ with zipfile.ZipFile(zip_path, "r") as zf:
         f"unexpected symlinks.arm64-v8a: {sym_arm!r}"
     )
 
+    cfg_text = zf.read("share/gcm/config.env.example").decode("utf-8")
+    cfg_lines = cfg_text.splitlines()
+    assert "WS_KEEPALIVE_SEC=0" in cfg_lines, (
+        "packaged config.env.example missing WS_KEEPALIVE_SEC=0"
+    )
+    assert "P2P_SYNC_MODE=poll" in cfg_lines, (
+        "packaged config.env.example missing P2P_SYNC_MODE=poll"
+    )
+    assert "WS_KEEPALIVE_SEC=25" not in cfg_lines, (
+        "packaged config.env.example kept Linux WS_KEEPALIVE_SEC=25"
+    )
+    assert "P2P_SYNC_MODE=sse" not in cfg_lines, (
+        "packaged config.env.example kept Linux P2P_SYNC_MODE=sse"
+    )
+
     apps_files = [n for n in names if "/apps_" in n]
     assert not apps_files, f"forbidden apps_*.sh packaged: {apps_files}"
 PY
