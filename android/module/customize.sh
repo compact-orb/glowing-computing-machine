@@ -57,13 +57,101 @@ for _d in "" "/etc" "/var" "/var/sync" "/run" "/run/sync" "/run/netns"; do
     chown 0:0 "${GCM_DATA_DIR}${_d}" 2>/dev/null || true
 done
 
-if [ ! -e "${GCM_DATA_DIR}/etc/config.env" ] &&
-    [ -r "${MODPATH}/share/gcm/config.env.example" ]; then
-    cp -f "${MODPATH}/share/gcm/config.env.example" \
-        "${GCM_DATA_DIR}/etc/config.env" ||
-        abort "! Failed to install default config.env."
-    chmod 0640 "${GCM_DATA_DIR}/etc/config.env" 2>/dev/null || true
-    chown 0:0 "${GCM_DATA_DIR}/etc/config.env" 2>/dev/null || true
+_cfg_file="${GCM_DATA_DIR}/etc/config.env"
+_cfg_bak="${GCM_DATA_DIR}/etc/config.env.bak"
+_cfg_dist_old="${GCM_DATA_DIR}/var/config.env.dist"
+_cfg_dist_new="${MODPATH}/share/gcm/config.env.example"
+_cfg_merge_awk="${MODPATH}/lib/gcm/config_merge.awk"
+
+if [ -r "${_cfg_dist_new}" ]; then
+    if [ -L "${_cfg_file}" ]; then
+        abort "! Refusing to overwrite symlink ${_cfg_file}."
+    fi
+    _old_umask="$(umask)"
+    umask 077
+    if [ ! -e "${_cfg_file}" ]; then
+        _cfg_tmp="${GCM_DATA_DIR}/etc/.config.env.new.$$"
+        _cfg_dtmp="${GCM_DATA_DIR}/var/.config.env.dist.$$"
+        cp -f "${_cfg_dist_new}" "${_cfg_tmp}" || {
+            rm -f "${_cfg_tmp}" "${_cfg_dtmp}"
+            abort "! Failed to stage default config.env."
+        }
+        cp -f "${_cfg_dist_new}" "${_cfg_dtmp}" || {
+            rm -f "${_cfg_tmp}" "${_cfg_dtmp}"
+            abort "! Failed to stage config.env.dist baseline."
+        }
+        chown 0:0 "${_cfg_tmp}" "${_cfg_dtmp}" 2>/dev/null || true
+        chmod 0640 "${_cfg_tmp}" 2>/dev/null || true
+        chmod 0600 "${_cfg_dtmp}" 2>/dev/null || true
+        mv -f "${_cfg_dtmp}" "${_cfg_dist_old}" || {
+            rm -f "${_cfg_tmp}" "${_cfg_dtmp}"
+            abort "! Failed to save config.env.dist baseline."
+        }
+        mv -f "${_cfg_tmp}" "${_cfg_file}" || {
+            rm -f "${_cfg_tmp}"
+            abort "! Failed to install default config.env."
+        }
+    elif [ -r "${_cfg_merge_awk}" ] && command -v awk >/dev/null 2>&1; then
+        _cfg_tmp="${GCM_DATA_DIR}/etc/.config.env.merge.$$"
+        _cfg_btmp="${GCM_DATA_DIR}/etc/.config.env.bak.$$"
+        _cfg_dtmp="${GCM_DATA_DIR}/var/.config.env.dist.$$"
+        _cfg_rem="${GCM_DATA_DIR}/var/.config.env.removed.$$"
+        rm -f "${_cfg_tmp}" "${_cfg_btmp}" "${_cfg_dtmp}" "${_cfg_rem}"
+        _old_dist_arg=""
+        if [ -r "${_cfg_dist_old}" ]; then
+            _old_dist_arg="${_cfg_dist_old}"
+        fi
+        if ! GCM_MERGE_USER="${_cfg_file}" \
+            GCM_MERGE_OLD_DIST="${_old_dist_arg}" \
+            GCM_MERGE_NEW_DIST="${_cfg_dist_new}" \
+            GCM_MERGE_REMOVED="${_cfg_rem}" \
+            awk -f "${_cfg_merge_awk}" </dev/null >"${_cfg_tmp}" ||
+            [ ! -s "${_cfg_tmp}" ]; then
+            rm -f "${_cfg_tmp}" "${_cfg_rem}"
+            abort "! Failed to merge config.env; existing config untouched."
+        fi
+        cp -f "${_cfg_dist_new}" "${_cfg_dtmp}" || {
+            rm -f "${_cfg_tmp}" "${_cfg_dtmp}" "${_cfg_rem}"
+            abort "! Failed to stage config.env.dist baseline."
+        }
+        chown 0:0 "${_cfg_dtmp}" 2>/dev/null || true
+        chmod 0600 "${_cfg_dtmp}" 2>/dev/null || true
+        if command -v cmp >/dev/null 2>&1 &&
+            cmp -s "${_cfg_file}" "${_cfg_tmp}"; then
+            rm -f "${_cfg_tmp}"
+            ui_print "- config.env is already up to date."
+        else
+            cp -f "${_cfg_file}" "${_cfg_btmp}" || {
+                rm -f "${_cfg_tmp}" "${_cfg_btmp}" "${_cfg_dtmp}" "${_cfg_rem}"
+                abort "! Failed to back up config.env."
+            }
+            chown 0:0 "${_cfg_btmp}" "${_cfg_tmp}" 2>/dev/null || true
+            chmod 0640 "${_cfg_btmp}" "${_cfg_tmp}" 2>/dev/null || true
+            mv -f "${_cfg_btmp}" "${_cfg_bak}" || {
+                rm -f "${_cfg_tmp}" "${_cfg_btmp}" "${_cfg_dtmp}" "${_cfg_rem}"
+                abort "! Failed to commit config.env.bak."
+            }
+            mv -f "${_cfg_tmp}" "${_cfg_file}" || {
+                rm -f "${_cfg_tmp}" "${_cfg_dtmp}" "${_cfg_rem}"
+                abort "! Failed to update config.env."
+            }
+            ui_print "- Updated config.env (backup saved to config.env.bak)."
+        fi
+        if [ -s "${_cfg_rem}" ]; then
+            while IFS= read -r _rk || [ -n "${_rk}" ]; do
+                [ -n "${_rk}" ] || continue
+                ui_print "! Dropped obsolete config.env key: ${_rk} (in .bak)"
+            done <"${_cfg_rem}"
+        fi
+        rm -f "${_cfg_rem}"
+        mv -f "${_cfg_dtmp}" "${_cfg_dist_old}" || {
+            rm -f "${_cfg_dtmp}"
+            abort "! Failed to update config.env.dist baseline."
+        }
+    else
+        ui_print "! Notice: config merger unavailable; keeping config.env."
+    fi
+    umask "${_old_umask}"
 fi
 
 if [ ! -e "${GCM_DATA_DIR}/etc/excludes.cidr" ] &&
