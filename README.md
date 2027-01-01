@@ -127,8 +127,11 @@ BindsTo=gcm-app@qbittorrent.service
 
 [Service]
 BindReadOnlyPaths=/run/gcm/apps/qbittorrent.resolv.conf:/etc/resolv.conf
+InaccessiblePaths=-/run/systemd/resolve/io.systemd.Resolve
 NetworkNamespacePath=/run/netns/ns_app_qbittorrent
 ```
+
+`InaccessiblePaths=-/run/systemd/resolve/io.systemd.Resolve` forces `nss-resolve` to fall back to `/etc/resolv.conf` inside the namespace instead of querying host `systemd-resolved` over `AF_UNIX`, while keeping `/run/systemd/resolve/stub-resolv.conf` traversable for `BindReadOnlyPaths=`.
 
 Exposed `APP_LOCAL_PORTS` are reachable via `127.0.0.1:<port>` locally and `<P2P_ASSIGNED_IP>:<port>` over `wg-p2p`. Running `gcm-app@*` namespaces maintain an independent lifecycle from the host tunnel (`sudo gcm disconnect --system` leaves active apps running; stop each with `sudo systemctl stop gcm-app@<name>` or `sudo gcm app down <name>`).
 
