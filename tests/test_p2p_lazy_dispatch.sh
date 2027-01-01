@@ -60,7 +60,7 @@ test_init_sandbox
         "gcm help does not eagerly load windscribe_api"
     for and_mod in android_net_discover.sh android_net.sh \
         android_fw_rules.sh android_fw.sh android_dns_phys.sh \
-        android_dns.sh android_supervisor.sh; do
+        android_dns.sh android_supervisor_sync.sh android_supervisor.sh; do
         _assert_not_contains "${sync_sources}" "${and_mod}" \
             "gcm p2p sync skips ${and_mod} on linux"
         _assert_not_contains "${help_sources}" "${and_mod}" \
