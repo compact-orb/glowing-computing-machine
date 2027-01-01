@@ -782,4 +782,73 @@ EOF
         die "_afw_sync_fingerprinted left stale fp on apply failure"
 )
 
+# ANDROID_FCM_BYPASS: strict UID + TCP 5228:5230 bypass & fail-closed behavior.
+(
+    fcm_dir="${tmp_dir}/fcm_bypass"
+    mkdir -p "${fcm_dir}"
+    plist="${fcm_dir}/packages.list"
+    cat >"${plist}" <<'EOF'
+com.android.systemui 1000 0 /data/user/0/com.android.systemui default
+com.google.android.gms 10142 0 /data/user/0/com.google.android.gms default
+EOF
+
+    uid="$(ANDROID_FCM_BYPASS=1 GCM_ANDROID_PACKAGES_LIST="${plist}" \
+        android_fw_resolve_fcm_uid)"
+    _assert_eq "10142" "${uid}" \
+        "android_fw_resolve_fcm_uid resolves com.google.android.gms UID"
+
+    uid_off="$(ANDROID_FCM_BYPASS=0 GCM_ANDROID_PACKAGES_LIST="${plist}" \
+        android_fw_resolve_fcm_uid)"
+    _assert_eq "" "${uid_off}" \
+        "ANDROID_FCM_BYPASS=0 disables FCM UID resolution"
+
+    empty_plist="${fcm_dir}/empty_packages.list"
+    printf 'com.example.app 10200 0 /data/user/0/com.example.app default\n' \
+        >"${empty_plist}"
+    uid_missing="$(ANDROID_FCM_BYPASS=1 \
+        GCM_ANDROID_PACKAGES_LIST="${empty_plist}" \
+        PATH="/nonexistent" android_fw_resolve_fcm_uid)"
+    _assert_eq "" "${uid_missing}" \
+        "missing com.google.android.gms fails closed"
+
+    m_v4="$(P2P_SUBNET="198.19.240.0/24" android_fw_emit_mangle v4 \
+        "100.64.0.2/32" "" "198.19.240.2/32" 1 "10142")"
+    _assert_contains "${m_v4}" ":gcm_mangle_out - [0:0]" \
+        "mangle v4 declares gcm_mangle_out"
+    _assert_contains "${m_v4}" "-A gcm_mangle_out -o lo -j RETURN" \
+        "mangle v4 skips loopback in gcm_mangle_out"
+    _assert_contains "${m_v4}" \
+        "-A gcm_mangle_out -d 198.19.240.0/24 -j RETURN" \
+        "mangle v4 excludes P2P_SUBNET from FCM bypass"
+    exp_fcm_mark="-A gcm_mangle_out -m owner --uid-owner 10142"
+    exp_fcm_mark+=" -p tcp -m tcp --dport 5228:5230"
+    exp_fcm_mark+=" -j MARK --set-xmark 0x05820000/0x0fe20000"
+    _assert_contains "${m_v4}" "${exp_fcm_mark}" \
+        "mangle v4 marks strictly GMS TCP 5228:5230 with FCM fwmark"
+
+    m_v4_off="$(P2P_SUBNET="198.19.240.0/24" android_fw_emit_mangle v4 \
+        "100.64.0.2/32" "" "198.19.240.2/32" 1 "")"
+    _assert_not_contains "${m_v4_off}" "0x05820000" \
+        "mangle v4 omits FCM mark rule when disabled/missing"
+
+    # shellcheck disable=SC2034
+    ims_empty=()
+    f_v4="$(P2P_SUBNET="198.19.240.0/24" android_fw_emit_filter_v4 \
+        "robert" 0 0 443 ims_empty 0 0 "10142")"
+    exp_fcm_acc="-A gcm_output -m mark --mark 0x05820000/0x0fe20000"
+    exp_fcm_acc+=" -m owner --uid-owner 10142"
+    exp_fcm_acc+=" -p tcp -m tcp --dport 5228:5230 -j ACCEPT"
+    _assert_contains "${f_v4}" "${exp_fcm_acc}" \
+        "filter v4 accepts strictly marked GMS TCP 5228:5230"
+
+    f_v6="$(android_fw_emit_filter_v6 "robert" 1 ims_empty "10142")"
+    _assert_contains "${f_v6}" "${exp_fcm_acc}" \
+        "filter v6 accepts strictly marked GMS TCP 5228:5230"
+
+    f_v4_off="$(P2P_SUBNET="198.19.240.0/24" android_fw_emit_filter_v4 \
+        "robert" 0 0 443 ims_empty 0 0 "")"
+    _assert_not_contains "${f_v4_off}" "0x05820000" \
+        "filter v4 omits FCM accept rule when disabled/missing"
+)
+
 printf 'All test_android_fw.sh tests passed.\n'

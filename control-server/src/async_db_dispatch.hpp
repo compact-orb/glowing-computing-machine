@@ -23,7 +23,7 @@ namespace gcm {
 using CancelCheck = std::function<bool()>;
 using HttpResponseSink = std::function<void(
     http::status status, const nlohmann::json &body, const std::string &req_id,
-    bool keep_alive, bool cleanse_body)>;
+    bool keep_alive, bool cleanse_body, std::string etag)>;
 
 inline HttpError make_db_error(std::string_view message) {
     return HttpError{http::status::internal_server_error, "db_error",
@@ -82,7 +82,7 @@ inline void emit_http_error(const HttpResponseSink &respond,
                             std::string_view msg, const std::string &req_id,
                             bool keep_alive) {
     nlohmann::json err = format_http_error_json(status, code, msg, req_id);
-    respond(status, err, req_id, keep_alive, false);
+    respond(status, err, req_id, keep_alive, false, {});
 }
 
 inline void emit_http_error(const HttpResponseSink &respond,

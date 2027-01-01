@@ -326,13 +326,11 @@ ListenPort = 51820
 PublicKey = ${k1}
 AllowedIPs = 198.19.240.2/32
 Endpoint = 203.0.113.2:51820
-PersistentKeepalive = 25
 
 [Peer]
 PublicKey = ${k2}
 AllowedIPs = 198.19.240.3/32
 Endpoint = 203.0.113.3:51821
-PersistentKeepalive = 25
 
 [Peer]
 PublicKey = ${k3}
@@ -483,8 +481,17 @@ EOF
         "200-peer snapshot uses syncconf"
     _assert_eq "200" "$(grep -c '^\[Peer\]$' "${cap_conf}")" \
         "200-peer snapshot renders all 200 peers"
-    _assert_eq "200" "$(grep -c '^PersistentKeepalive = 25$' "${cap_conf}")" \
+    _assert_eq "200" "$(grep -c '^Endpoint = ' "${cap_conf}")" \
         "200-peer snapshot renders all 200 endpoints"
+    _assert_eq "0" "$(grep -c '^PersistentKeepalive' "${cap_conf}" || true)" \
+        "default P2P_KEEPALIVE_SEC=0 omits PersistentKeepalive"
+    : >"${wg_log}"
+    P2P_KEEPALIVE_SEC=25 wg_apply_peers "wg-p2p" "${wg_priv}" "51820" \
+        "${peers_200}"
+    _assert_eq "wg syncconf wg-p2p" "$(<"${wg_log}")" \
+        "changing P2P_KEEPALIVE_SEC invalidates wg_peers fingerprint"
+    _assert_eq "200" "$(grep -c '^PersistentKeepalive = 25$' "${cap_conf}")" \
+        "P2P_KEEPALIVE_SEC=25 renders PersistentKeepalive for all 200 peers"
 
     # Test F: Non-unicast endpoints dropped; numeric/exponent ports normalized
     export P2P_SUBNET="198.19.240.0/24"
@@ -691,6 +698,95 @@ EOF
     printf '%s\t0\n' "${peer_a}" >"${hs_out}"
     if ! wg_has_stale_handshake 180 "ws-inet" "" "${peer_a}" "wireguard"; then
         die "zero handshake timestamp should be stale"
+    fi
+)
+
+# apply_outer_wg_link: WS_KEEPALIVE_SEC parameterizes persistent-keepalive
+# (Linux default 25, Android default 0, explicit override honored).
+(
+    # shellcheck source=../lib/wg_link.sh
+    source "${REPO_ROOT}/lib/wg_link.sh"
+    ka_dir="${tmp_dir}/outer_ka"
+    mkdir -p "${ka_dir}"
+    ka_log="${ka_dir}/wg.log"
+    priv_f="${ka_dir}/priv.key"
+    psk_f="${ka_dir}/psk.key"
+    printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n' >"${priv_f}"
+    printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\n' >"${psk_f}"
+    run_wg() {
+        printf '%s ' "$@" >"${ka_log}"
+        printf '\n' >>"${ka_log}"
+    }
+    GCM_PLATFORM=linux WS_KEEPALIVE_SEC="" apply_outer_wg_link \
+        "ws-inet" "wireguard" "0x51801" "${priv_f}" "${psk_f}" \
+        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=" \
+        "203.0.113.10" "443" "0.0.0.0/0"
+    grep -q 'persistent-keepalive 25' "${ka_log}" ||
+        die "Linux default WS_KEEPALIVE_SEC should be 25"
+    GCM_PLATFORM=android WS_KEEPALIVE_SEC="" apply_outer_wg_link \
+        "ws-inet" "wireguard" "0x05220000" "${priv_f}" "${psk_f}" \
+        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=" \
+        "203.0.113.10" "443" "0.0.0.0/0"
+    grep -q 'persistent-keepalive 0' "${ka_log}" ||
+        die "Android default WS_KEEPALIVE_SEC should be 0"
+    GCM_PLATFORM=android WS_KEEPALIVE_SEC=30 apply_outer_wg_link \
+        "ws-inet" "wireguard" "0x05220000" "${priv_f}" "${psk_f}" \
+        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=" \
+        "203.0.113.10" "443" "0.0.0.0/0"
+    grep -q 'persistent-keepalive 30' "${ka_log}" ||
+        die "explicit WS_KEEPALIVE_SEC=30 should override Android default"
+)
+
+# wg_has_stale_handshake: HANDSHAKE_STALE_SEC=0 disables check, and
+# WS_KEEPALIVE_SEC=0 gates staleness on tx_bytes growth without rx/handshake.
+(
+    # shellcheck source=../lib/wg_link.sh
+    source "${REPO_ROOT}/lib/wg_link.sh"
+    tx_dir="${tmp_dir}/tx_stale"
+    mkdir -p "${tx_dir}"
+    export GCM_RUN_DIR="${tx_dir}"
+    hs_out="${tx_dir}/hs"
+    tx_out="${tx_dir}/tx"
+    peer_a="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    now="$(printf '%(%s)T' -1)"
+    stale_ts=$((now - 600))
+
+    wg_latest_handshakes() { cat "${hs_out}"; }
+    wg_transfer_stats() { cat "${tx_out}"; }
+
+    printf '%s\t%s\n' "${peer_a}" "${stale_ts}" >"${hs_out}"
+    if wg_has_stale_handshake 0 "ws-inet" "" "${peer_a}" "wireguard"; then
+        die "stale_sec=0 must disable stale handshake detection"
+    fi
+
+    # WS_KEEPALIVE_SEC=0: first observation records baseline, not stale (idle)
+    export WS_KEEPALIVE_SEC=0
+    printf '%s\t1000\t500\n' "${peer_a}" >"${tx_out}"
+    if wg_has_stale_handshake 180 "ws-inet" "" "${peer_a}" "wireguard"; then
+        die "idle tunnel on first check with WS_KEEPALIVE_SEC=0 must not stale"
+    fi
+
+    # Still idle (same tx/rx): not stale
+    if wg_has_stale_handshake 180 "ws-inet" "" "${peer_a}" "wireguard"; then
+        die "unchanged tx/rx with WS_KEEPALIVE_SEC=0 must not stale"
+    fi
+
+    # Traffic flowing in both directions: not stale
+    printf '%s\t2000\t1200\n' "${peer_a}" >"${tx_out}"
+    if wg_has_stale_handshake 180 "ws-inet" "" "${peer_a}" "wireguard"; then
+        die "growing rx+tx with WS_KEEPALIVE_SEC=0 must not stale"
+    fi
+
+    # Outbound tx grows while rx and handshake stay frozen: stale!
+    printf '%s\t2000\t1900\n' "${peer_a}" >"${tx_out}"
+    if ! wg_has_stale_handshake 180 "ws-inet" "" "${peer_a}" "wireguard"; then
+        die "tx growth with frozen rx and old handshake must be stale"
+    fi
+
+    # Never handshaken (ts=0) is always stale even with WS_KEEPALIVE_SEC=0
+    printf '%s\t0\n' "${peer_a}" >"${hs_out}"
+    if ! wg_has_stale_handshake 180 "ws-inet" "" "${peer_a}" "wireguard"; then
+        die "ts=0 must still be stale when WS_KEEPALIVE_SEC=0"
     fi
 )
 

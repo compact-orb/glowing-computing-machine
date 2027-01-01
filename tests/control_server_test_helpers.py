@@ -284,7 +284,8 @@ class DaemonFixture:
             resp = conn.getresponse()
             resp_headers = {k.lower(): v for k, v in resp.getheaders()}
             payload = resp.read().decode("utf-8")
-            return resp.status, resp_headers, json.loads(payload)
+            data = json.loads(payload) if payload else {}
+            return resp.status, resp_headers, data
         finally:
             conn.close()
 

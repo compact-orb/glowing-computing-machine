@@ -22,12 +22,17 @@ fi
 
 readonly -A _GCM_CONFIG_DEFAULTS=(
     [ALLOW_LAN_BYPASS]="1"
+    [ANDROID_FCM_BYPASS]="1"
     [HANDSHAKE_STALE_SEC]="180"
     [HANDSHAKE_WAIT_SEC]="15"
     [MARK_INET]="${GCM_FWMARK_INET_DEFAULT}"
     [MARK_P2P]="${GCM_FWMARK_P2P_DEFAULT}"
     [P2P_DIRECT_WAN]="0"
+    [P2P_KEEPALIVE_SEC]="0"
+    [P2P_POLL_SEC]="300"
+    [P2P_SSE_IDLE_TIMEOUT_SEC]="75"
     [P2P_SUBNET]="198.19.240.0/24"
+    [P2P_SYNC_MODE]=""
     [TABLE_INET]="51801"
     [TABLE_P2P]="51802"
     [WS_AWG_I1]=""
@@ -40,6 +45,7 @@ readonly -A _GCM_CONFIG_DEFAULTS=(
     [WS_AWG_JMIN]=""
     [WS_AWG_PRESET]=""
     [WS_INET_ENABLED]="1"
+    [WS_KEEPALIVE_SEC]=""
     [WS_LOCATION]=""
     [WS_P2P_ENABLED]="0"
     [WS_P2P_LOCATION]=""
@@ -78,6 +84,20 @@ config_set_defaults() {
             case "${_csd_k}" in
             MARK_INET) gcm_mark_inet _csd_v ;;
             MARK_P2P) gcm_mark_p2p _csd_v ;;
+            P2P_SYNC_MODE)
+                if gcm_is_android; then
+                    _csd_v="poll"
+                else
+                    _csd_v="sse"
+                fi
+                ;;
+            WS_KEEPALIVE_SEC)
+                if gcm_is_android; then
+                    _csd_v="0"
+                else
+                    _csd_v="25"
+                fi
+                ;;
             *) _csd_v="${_GCM_CONFIG_DEFAULTS[${_csd_k}]}" ;;
             esac
             printf -v "${_csd_k}" '%s' "${_csd_v}"
@@ -318,13 +338,37 @@ config_validate() {
         "${WS_AWG_I4}" "${WS_AWG_I5}"
     [[ "${ALLOW_LAN_BYPASS}" =~ ^[01]$ ]] ||
         die "Invalid ALLOW_LAN_BYPASS '${ALLOW_LAN_BYPASS}'; must be 0 or 1."
+    [[ "${ANDROID_FCM_BYPASS}" =~ ^[01]$ ]] ||
+        die "Invalid ANDROID_FCM_BYPASS '${ANDROID_FCM_BYPASS}';" \
+            "must be 0 or 1."
+    [[ "${WS_KEEPALIVE_SEC}" =~ ^[0-9]+$ ]] &&
+        ((10#${WS_KEEPALIVE_SEC} <= 65535)) ||
+        die "Invalid WS_KEEPALIVE_SEC '${WS_KEEPALIVE_SEC}';" \
+            "must be in 0..65535."
+    [[ "${P2P_KEEPALIVE_SEC}" =~ ^[0-9]+$ ]] &&
+        ((10#${P2P_KEEPALIVE_SEC} <= 65535)) ||
+        die "Invalid P2P_KEEPALIVE_SEC '${P2P_KEEPALIVE_SEC}';" \
+            "must be in 0..65535."
+    [[ "${P2P_SYNC_MODE}" == "sse" || "${P2P_SYNC_MODE}" == "poll" ]] ||
+        die "Invalid P2P_SYNC_MODE '${P2P_SYNC_MODE}';" \
+            "must be sse or poll."
+    [[ "${P2P_POLL_SEC}" =~ ^[0-9]+$ ]] &&
+        ((10#${P2P_POLL_SEC} >= 30 && 10#${P2P_POLL_SEC} <= 86400)) ||
+        die "Invalid P2P_POLL_SEC '${P2P_POLL_SEC}';" \
+            "must be in 30..86400."
+    [[ "${P2P_SSE_IDLE_TIMEOUT_SEC}" =~ ^[0-9]+$ ]] &&
+        ((10#${P2P_SSE_IDLE_TIMEOUT_SEC} >= 15 && \
+        10#${P2P_SSE_IDLE_TIMEOUT_SEC} <= 3600)) ||
+        die "Invalid P2P_SSE_IDLE_TIMEOUT_SEC" \
+            "'${P2P_SSE_IDLE_TIMEOUT_SEC}'; must be in 15..3600."
     validate_p2p_subnet "${P2P_SUBNET}" ||
         die "Invalid P2P_SUBNET '${P2P_SUBNET}'; must sit in" \
             "198.18.0.0/15 with prefix /15../29."
     [[ "${HANDSHAKE_STALE_SEC}" =~ ^[0-9]+$ ]] &&
-        ((10#${HANDSHAKE_STALE_SEC} >= 10)) ||
+        ((10#${HANDSHAKE_STALE_SEC} == 0 || \
+        10#${HANDSHAKE_STALE_SEC} >= 10)) ||
         die "Invalid HANDSHAKE_STALE_SEC '${HANDSHAKE_STALE_SEC}';" \
-            "must be >= 10."
+            "must be 0 or >= 10."
     [[ "${HANDSHAKE_WAIT_SEC}" =~ ^[0-9]+$ ]] &&
         ((10#${HANDSHAKE_WAIT_SEC} >= 1)) ||
         die "Invalid HANDSHAKE_WAIT_SEC '${HANDSHAKE_WAIT_SEC}'; must be >= 1."
@@ -355,6 +399,13 @@ config_validate() {
             (((m_p2p & ul_mask) == ul_mark)); then
             die "MARK_INET and MARK_P2P cannot overlap Android P2P" \
                 "underlay mark ${GCM_ANDROID_WGP2P_UL_SPEC}."
+        fi
+        local fcm_mark="${GCM_ANDROID_MARK_FCM}"
+        local fcm_mask="${GCM_ANDROID_FWMARK_FCM_MASK}"
+        if (((m_inet & fcm_mask) == fcm_mark)) ||
+            (((m_p2p & fcm_mask) == fcm_mark)); then
+            die "MARK_INET and MARK_P2P cannot overlap Android FCM" \
+                "bypass mark ${GCM_ANDROID_FCM_SPEC}."
         fi
     else
         local app_min="${GCM_APP_FWMARK_MIN}" app_max="${GCM_APP_FWMARK_MAX}"
@@ -468,6 +519,12 @@ config_load() {
     parse_env_allowlist "${config_dir}/config.env" "${_GCM_CONFIG_KEYS_RE}"
     config_validate
     config_load_excludes "${config_dir}/excludes.cidr"
+}
+
+config_parse_file() {
+    local file="${1:?missing config file}"
+    local out_var="${2:?missing output map}"
+    parse_env_allowlist "${file}" "${_GCM_CONFIG_KEYS_RE}" "${out_var}"
 }
 
 config_load_app() {

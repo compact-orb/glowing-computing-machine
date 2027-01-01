@@ -64,6 +64,11 @@ private:
                          asio::any_io_executor io_exec,
                          CancelCheck is_cancelled,
                          HttpResponseSink respond) const;
+    void handle_snapshot(const http::request<http::string_body> &req,
+                         const std::string &req_id, bool keep_alive,
+                         asio::any_io_executor io_exec,
+                         CancelCheck is_cancelled,
+                         HttpResponseSink respond) const;
     void handle_unregister(const http::request<http::string_body> &req,
                            const std::string &req_id, bool keep_alive,
                            asio::any_io_executor io_exec,

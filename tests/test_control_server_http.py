@@ -302,5 +302,76 @@ class TestControlServerHttp(ControlServerTestCase):
         self.assertIn("database is locked", stderr)
 
 
+    def test_snapshot_etag_and_not_modified(self) -> None:
+        self.fix = DaemonFixture()
+        self.fix.start()
+        st, _, r1 = self.fix.request(
+            "POST",
+            "/v1/register",
+            body={
+                "device_id": "snap-dev-1",
+                "wg_p2p_pubkey": make_pubkey(41),
+                "endpoint_ip": "198.51.100.41",
+                "endpoint_port": 51820,
+            },
+            bearer=self.fix.boot_secret,
+        )
+        self.assertEqual(st, 200)
+        tok = r1["bearer_token"]
+        rev = r1["revision"]
+        expected_etag = f'"{rev}"'
+
+        st_unauth, _, _ = self.fix.request("GET", "/v1/snapshot")
+        self.assertEqual(st_unauth, 401)
+
+        st_ok, hdrs_ok, body_ok = self.fix.request(
+            "GET", "/v1/snapshot", bearer=tok
+        )
+        self.assertEqual(st_ok, 200)
+        self.assertEqual(hdrs_ok.get("etag"), expected_etag)
+        self.assertEqual(hdrs_ok.get("cache-control"), "no-store")
+        self.assertEqual(body_ok["revision"], rev)
+        self.assertEqual(len(body_ok["peers"]), 1)
+
+        st_304, hdrs_304, body_304 = self.fix.request(
+            "GET",
+            "/v1/snapshot",
+            bearer=tok,
+            headers={"If-None-Match": expected_etag},
+        )
+        self.assertEqual(st_304, 304)
+        self.assertEqual(hdrs_304.get("etag"), expected_etag)
+        self.assertEqual(body_304, {})
+        self.assertNotIn("content-length", hdrs_304)
+        self.assertNotIn("content-type", hdrs_304)
+
+        st_uq, _, _ = self.fix.request(
+            "GET",
+            "/v1/snapshot",
+            bearer=tok,
+            headers={"If-None-Match": str(rev)},
+        )
+        self.assertEqual(st_uq, 200)
+
+        st_wc, _, body_wc = self.fix.request(
+            "GET",
+            "/v1/snapshot",
+            bearer=tok,
+            headers={"If-None-Match": "*"},
+        )
+        self.assertEqual(st_wc, 304)
+        self.assertEqual(body_wc, {})
+
+        st_stale, hdrs_stale, body_stale = self.fix.request(
+            "GET",
+            "/v1/snapshot",
+            bearer=tok,
+            headers={"If-None-Match": '"0"'},
+        )
+        self.assertEqual(st_stale, 200)
+        self.assertEqual(hdrs_stale.get("etag"), expected_etag)
+        self.assertEqual(body_stale["revision"], rev)
+
+
 if __name__ == "__main__":
     unittest.main()

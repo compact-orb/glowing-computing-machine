@@ -25,6 +25,49 @@ std::optional<HttpError> check_pre_device_or_mismatch(
     return std::nullopt;
 }
 
+std::string_view trim_ows(std::string_view sv) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
+bool etag_matches_revision(std::string_view if_none_match, std::int64_t rev) {
+    if (if_none_match.empty() || rev < 0) {
+        return false;
+    }
+    if (trim_ows(if_none_match) == "*") {
+        return true;
+    }
+    const std::string target = std::to_string(rev);
+    std::size_t pos = 0;
+    while (pos <= if_none_match.size()) {
+        const std::size_t comma = if_none_match.find(',', pos);
+        const std::size_t len = (comma == std::string_view::npos)
+                                    ? (if_none_match.size() - pos)
+                                    : (comma - pos);
+        std::string_view token = trim_ows(if_none_match.substr(pos, len));
+        if (token.size() >= 2 && token[0] == 'W' && token[1] == '/') {
+            token.remove_prefix(2);
+        }
+        if (token.size() >= 2 && token.front() == '"' && token.back() == '"') {
+            token.remove_prefix(1);
+            token.remove_suffix(1);
+            if (token == target) {
+                return true;
+            }
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+    return false;
+}
+
 } // namespace
 
 std::shared_ptr<HttpRouter> HttpRouter::create(asio::any_io_executor db_exec,
@@ -77,6 +120,9 @@ void HttpRouter::handle_request(const http::request<http::string_body> &req,
             req, req_id, keep_alive, std::move(io_exec),
             std::move(is_cancelled), std::move(respond),
             std::move(sse_handoff));
+    } else if (path == "/v1/snapshot") {
+        handle_snapshot(req, req_id, keep_alive, std::move(io_exec),
+                        std::move(is_cancelled), std::move(respond));
     } else if (path == "/v1/unregister") {
         handle_unregister(req, req_id, keep_alive, std::move(io_exec),
                           std::move(is_cancelled), std::move(respond));
@@ -201,7 +247,7 @@ void HttpRouter::handle_register(const http::request<http::string_body> &req,
             };
             StringCleanseGuard tok_guard(
                 &resp["bearer_token"].get_ref<std::string &>());
-            respond(http::status::ok, resp, req_id, keep_alive, true);
+            respond(http::status::ok, resp, req_id, keep_alive, true, {});
         });
 }
 
@@ -303,7 +349,93 @@ void HttpRouter::handle_endpoint(const http::request<http::string_body> &req,
                      ? nlohmann::json(*outcome.res.resolved_port)
                      : nlohmann::json(nullptr)},
             };
-            respond(http::status::ok, resp, req_id, keep_alive, false);
+            respond(http::status::ok, resp, req_id, keep_alive, false, {});
+        });
+}
+
+void HttpRouter::handle_snapshot(const http::request<http::string_body> &req,
+                                 const std::string &req_id, bool keep_alive,
+                                 asio::any_io_executor io_exec,
+                                 CancelCheck is_cancelled,
+                                 HttpResponseSink respond) const {
+    if (!require_method(req, http::verb::get, req_id, keep_alive, respond)) {
+        return;
+    }
+
+    std::string if_none_match;
+    for (auto [it, end] = req.equal_range(http::field::if_none_match);
+         it != end; ++it) {
+        if (!if_none_match.empty()) {
+            if_none_match.push_back(',');
+        }
+        if_none_match.append(it->value().data(), it->value().size());
+    }
+
+    struct SnapshotDbOutcome {
+        bool not_modified = false;
+        std::int64_t revision = 0;
+        std::optional<Snapshot> snap;
+    };
+
+    dispatch_authenticated_db(
+        db_exec_, std::move(io_exec), store_, hub_, limiter_, req, req_id,
+        keep_alive, /*check_hub_stopped=*/false, std::move(is_cancelled),
+        respond,
+        [](Store &store, std::string_view token) {
+            return store.authenticate_token_with_revision(token);
+        },
+        [weak_self = weak_from_this(),
+         if_none_match = std::move(if_none_match)](
+            AuthResult &auth, std::optional<HttpError> &err,
+            bool &err_keep_alive) mutable -> SnapshotDbOutcome {
+            (void)err_keep_alive;
+            SnapshotDbOutcome out;
+            auto self = weak_self.lock();
+            if (!self) {
+                return out;
+            }
+            if (auth.revision.has_value() &&
+                etag_matches_revision(if_none_match, *auth.revision)) {
+                out.not_modified = true;
+                out.revision = *auth.revision;
+                return out;
+            }
+            out.snap = self->store_.get_snapshot(false);
+            if (!out.snap.has_value()) {
+                err = make_db_error(kInternalDbErrorMessage);
+                return out;
+            }
+            out.revision = out.snap->revision;
+            if (etag_matches_revision(if_none_match, out.revision)) {
+                out.not_modified = true;
+                out.snap.reset();
+            }
+            return out;
+        },
+        [weak_self = weak_from_this(), req_id, keep_alive,
+         respond](AuthResult auth, SnapshotDbOutcome outcome) mutable {
+            (void)auth;
+            auto self = weak_self.lock();
+            if (!self) {
+                return;
+            }
+            std::string etag =
+                "\"" + std::to_string(outcome.revision) + "\"";
+            if (outcome.not_modified) {
+                respond(http::status::not_modified, nlohmann::json{}, req_id,
+                        keep_alive, false, std::move(etag));
+                return;
+            }
+            if (!outcome.snap.has_value()) {
+                emit_http_error(respond, http::status::internal_server_error,
+                                "db_error", kInternalDbErrorMessage, req_id,
+                                keep_alive);
+                return;
+            }
+            nlohmann::json resp = snapshot_to_json(
+                *outcome.snap, &self->cfg_.dns, self->cfg_.p2p_port);
+            respond(http::status::ok, resp, req_id, keep_alive, false,
+                    std::move(etag));
         });
 }
 
@@ -378,7 +510,7 @@ void HttpRouter::handle_unregister(const http::request<http::string_body> &req,
                 {"removed", auth.device_id},
                 {"revision", outcome.res.revision},
             };
-            respond(http::status::ok, resp, req_id, keep_alive, false);
+            respond(http::status::ok, resp, req_id, keep_alive, false, {});
         });
 }
 

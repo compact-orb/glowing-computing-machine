@@ -173,6 +173,7 @@ exit "\${rc}"
 EOF
     chmod 0755 "${sync_stub}"
     export GCM_BIN="${sync_stub}"
+    export P2P_SYNC_MODE="sse"
 
     # Non-78 exit triggers exponential backoff (2s, 4s).
     printf 'tok-a\n' >"${cfg_dir}/p2p.token"
@@ -242,6 +243,67 @@ EOF
     [[ ! -e "${run_dir}/sync.pid" ]] || die "p2p.token removal left sync.pid"
 )
 printf 'PASS: _asup_sync_reconcile exit-78, backoff, and token removal.\n'
+
+# === 3b. _asup_sync_reconcile: Android poll mode (default) ===
+(
+    poll_err="${tmp_dir}/poll_err.log"
+    poll_args="${tmp_dir}/poll_args.log"
+    poll_stub="${tmp_dir}/gcm_poll_stub"
+    poll_rc_f="${mock_state}/poll_exit_rc"
+    : >"${poll_err}"
+    : >"${poll_args}"
+
+    cat >"${poll_stub}" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${poll_args}"
+rc="\$(<"${poll_rc_f}")"
+exit "\${rc}"
+EOF
+    chmod 0755 "${poll_stub}"
+    export GCM_BIN="${poll_stub}"
+    export P2P_SYNC_MODE="poll"
+    export P2P_POLL_SEC="120"
+
+    printf 'tok-poll\n' >"${cfg_dir}/p2p.token"
+    printf '0\n' >"${poll_rc_f}"
+    _ASUP_SYNC_PID=""
+    _ASUP_SYNC_AUTH_ERR=0
+    _ASUP_SYNC_TOK_SUM=""
+    _ASUP_SYNC_FAILS=0
+    _ASUP_SYNC_NEXT_TS=0
+    _ASUP_SYNC_UPDATED=0
+
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    _assert_eq "" "${_ASUP_SYNC_PID}" \
+        "poll mode does not leave a persistent sync child PID"
+    _assert_contains "$(<"${poll_args}")" "p2p sync --once" \
+        "poll mode invokes gcm p2p sync --once"
+    ((_ASUP_SYNC_NEXT_TS >= SECONDS + 115)) ||
+        die "poll mode should schedule next poll ~P2P_POLL_SEC ahead"
+
+    # Calling again before deadline is a no-op
+    : >"${poll_args}"
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    _assert_eq "" "$(<"${poll_args}")" \
+        "poll mode skips sync before _ASUP_SYNC_NEXT_TS"
+
+    # Non-78 error triggers backoff
+    SECONDS=$((_ASUP_SYNC_NEXT_TS + 1))
+    printf '1\n' >"${poll_rc_f}"
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    _assert_eq "1" "${_ASUP_SYNC_FAILS}" "poll non-78 increments fails"
+    _assert_contains "$(<"${poll_err}")" "retrying in 2s" \
+        "poll non-78 logs 2s backoff"
+
+    # Exit 78 halts further polls
+    SECONDS=$((_ASUP_SYNC_NEXT_TS + 1))
+    printf '78\n' >"${poll_rc_f}"
+    : >"${poll_err}"
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    _assert_eq "1" "${_ASUP_SYNC_AUTH_ERR}" "poll exit 78 sets auth_err=1"
+    rm -f "${cfg_dir}/p2p.token"
+)
+printf 'PASS: _asup_sync_reconcile Android poll mode.\n'
 
 # === 4. Netmon pref-600 and GCM_UNBOUND_ADDR filtering ===
 (
