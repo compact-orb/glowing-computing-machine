@@ -32,6 +32,8 @@ function unquote(s, n, first, last, inner) {
         if ((first == "\"" && last == "\"") ||
             (first == "'" && last == "'")) {
             inner = substr(s, 2, n - 2)
+            # Guard against stripping quotes from multi-token values that
+            # contain internal quotes (e.g. "a" "b").
             if (index(inner, first) == 0) {
                 return inner
             }

@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Standalone P2P SSE peer sync client.
+# Standalone P2P SSE peer sync and p2p_sync_once snapshot polling client.
 
 [[ -n "${_GCM_P2P_SYNC_LOADED:-}" ]] && return 0
 readonly _GCM_P2P_SYNC_LOADED=1
@@ -137,6 +137,9 @@ _p2p_sync_bootstrap_cache() {
 
     local _bc_run_p="${_bc_run_dir}/peers.json"
     local _bc_st_p="${_bc_state_dir}/peers.json"
+    # Warm-cache fast path: reuse ${run_dir}/peers.json when state is not
+    # newer; safe because p2p_seed_sync_dirs validates and writes it
+    # atomically and tmpfs wipes reset it across reboots.
     if ((_bc_has_file_rev == 1)) &&
         [[ -r "${_bc_run_p}" && -s "${_bc_run_p}" ]] &&
         { [[ ! -r "${_bc_st_p}" ]] ||

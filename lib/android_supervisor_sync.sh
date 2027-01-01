@@ -98,6 +98,8 @@ _asup_pid_is_alive() {
     local pid="${1:-}"
     [[ -n "${pid}" ]] || return 1
     kill -0 "${pid}" 2>/dev/null || return 1
+    # kill -0 succeeds on un-reaped zombies, so check /proc/<pid>/stat state.
+    # Strip through the last ') ' because comm may contain spaces or parens.
     local stat_line=""
     if [[ -r "/proc/${pid}/stat" ]] &&
         { IFS= read -r stat_line <"/proc/${pid}/stat"; } 2>/dev/null; then
@@ -134,6 +136,8 @@ android_sup_sync_stop_children() {
 }
 
 android_sup_sync_arm_trap() {
+    # Keep SIGUSR2 separate from SIGUSR1 so async poll completion wakes the
+    # loop to reap without setting _GCM_SIGUSR1_DIRTY and triggering a roam.
     _ASUP_POLL_NOTIFY=0
     _ASUP_POLL_TRAP_ARMED=1
     trap '_ASUP_POLL_NOTIFY=1' USR2
@@ -194,6 +198,8 @@ android_sup_sync_sleep_hint() {
         _asup_next_sleep_sec "${_sh_now}" "${_sh_poll_deadline}" \
             "${_sh_sync_due}"
     )"
+    # Cap sleep at 5s while a poll child runs to bound the race if
+    # SIGUSR2 arrives before gcm_interruptible_sleep starts.
     if [[ -n "${_ASUP_POLL_PID}" ]] && ((_sh_sleep > 5)); then
         _sh_sleep=5
     fi

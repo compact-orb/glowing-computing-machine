@@ -338,6 +338,8 @@ android_fw_resolve_fcm_uid() {
             done <"${plist}"
         fi
     elif command -v pm >/dev/null 2>&1; then
+        # Guarded by elif so non-empty packages.list without GMS (e.g.
+        # de-Googled ROMs) skips slow Binder pm fallback calls.
         local pm_out=""
         local pm_re='package:com\.google\.android\.gms[[:space:]]+uid:([0-9]+)'
         pm_out="$(pm list packages -U --user 0 "${pkg}" 2>/dev/null || true)"
