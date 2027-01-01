@@ -430,6 +430,7 @@ done
 EOF
         chmod 0755 "${sync_bin}"
         export GCM_BIN="${sync_bin}"
+        export P2P_SYNC_MODE="sse"
         printf 'token-rotated-1\n' >"${cfg_dir}/p2p.token"
         _ASUP_SYNC_AUTH_ERR=1
         _ASUP_SYNC_TOK_SUM="old-sum"

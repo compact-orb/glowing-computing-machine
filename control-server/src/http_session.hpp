@@ -41,7 +41,7 @@ private:
                           const std::string &req_id);
     void send_json(http::status status, const nlohmann::json &body,
                    const std::string &req_id, bool keep_alive,
-                   bool cleanse_body = false);
+                   bool cleanse_body = false, const std::string &etag = {});
     void send_payload_too_large(const std::string &req_id);
     void send_error(http::status status, std::string_view code,
                     std::string_view msg, const std::string &req_id,

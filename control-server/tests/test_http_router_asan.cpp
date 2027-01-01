@@ -23,6 +23,7 @@ struct CapturedResponse {
     std::string req_id;
     bool keep_alive = false;
     bool cleanse_body = false;
+    std::string etag;
 };
 
 struct RouterResult {
@@ -69,10 +70,11 @@ dispatch_sync(gcm::asio::io_context &ioc, const gcm::HttpRouter &router,
         req, req_id, ioc.get_executor(),
         [cancelled]() { return cancelled != nullptr && *cancelled; },
         [&out](gcm::http::status status, const nlohmann::json &body,
-               const std::string &rid, bool keep_alive, bool cleanse_body) {
+               const std::string &rid, bool keep_alive, bool cleanse_body,
+               std::string etag) {
             CHECK(!out.response.has_value());
             out.response = CapturedResponse{status, body, rid, keep_alive,
-                                            cleanse_body};
+                                            cleanse_body, std::move(etag)};
         },
         [&out](gcm::SseUpgradeHandoff handoff) {
             CHECK(!out.sse_handoff.has_value());
@@ -415,8 +417,10 @@ void test_sse_upgrader_decisions() {
             req, "req-sse-miss-ok", false, ioc.get_executor(),
             []() { return false; },
             [&res](gcm::http::status status, const nlohmann::json &body,
-                   const std::string &rid, bool ka, bool cleanse) {
-                res.response = CapturedResponse{status, body, rid, ka, cleanse};
+                   const std::string &rid, bool ka, bool cleanse,
+                   std::string etag) {
+                res.response = CapturedResponse{status, body, rid, ka, cleanse,
+                                                std::move(etag)};
             },
             [&res](gcm::SseUpgradeHandoff handoff) {
                 res.sse_handoff = std::move(handoff);
@@ -455,8 +459,10 @@ void test_sse_upgrader_decisions() {
             req, "req-sse-cap", false, ioc.get_executor(),
             []() { return false; },
             [&res](gcm::http::status status, const nlohmann::json &body,
-                   const std::string &rid, bool ka, bool cleanse) {
-                res.response = CapturedResponse{status, body, rid, ka, cleanse};
+                   const std::string &rid, bool ka, bool cleanse,
+                   std::string etag) {
+                res.response = CapturedResponse{status, body, rid, ka, cleanse,
+                                                std::move(etag)};
             },
             [&res](gcm::SseUpgradeHandoff handoff) {
                 res.sse_handoff = std::move(handoff);
@@ -508,9 +514,10 @@ void test_router_and_upgrader_destroyed_before_async_drain() {
         router.handle_request(
             req, req_id, ioc.get_executor(), []() { return false; },
             [out](gcm::http::status status, const nlohmann::json &body,
-                  const std::string &rid, bool keep_alive, bool cleanse_body) {
+                  const std::string &rid, bool keep_alive, bool cleanse_body,
+                  std::string etag) {
                 out->response = CapturedResponse{status, body, rid, keep_alive,
-                                                 cleanse_body};
+                                                 cleanse_body, std::move(etag)};
             },
             [out](gcm::SseUpgradeHandoff handoff) {
                 out->sse_handoff = std::move(handoff);
@@ -616,8 +623,10 @@ void test_router_and_upgrader_destroyed_before_async_drain() {
             req, "req-drop-sse", false, ioc.get_executor(),
             []() { return false; },
             [&res](gcm::http::status status, const nlohmann::json &body,
-                   const std::string &rid, bool ka, bool cleanse) {
-                res.response = CapturedResponse{status, body, rid, ka, cleanse};
+                   const std::string &rid, bool ka, bool cleanse,
+                   std::string etag) {
+                res.response = CapturedResponse{status, body, rid, ka, cleanse,
+                                                std::move(etag)};
             },
             [&res](gcm::SseUpgradeHandoff handoff) {
                 res.sse_handoff = std::move(handoff);
@@ -650,8 +659,10 @@ void test_router_and_upgrader_destroyed_before_async_drain() {
             req, "req-drop-sse-retry", false, ioc.get_executor(),
             []() { return false; },
             [&res](gcm::http::status status, const nlohmann::json &body,
-                   const std::string &rid, bool ka, bool cleanse) {
-                res.response = CapturedResponse{status, body, rid, ka, cleanse};
+                   const std::string &rid, bool ka, bool cleanse,
+                   std::string etag) {
+                res.response = CapturedResponse{status, body, rid, ka, cleanse,
+                                                std::move(etag)};
             },
             [&res](gcm::SseUpgradeHandoff handoff) {
                 res.sse_handoff = std::move(handoff);
@@ -674,6 +685,89 @@ void test_router_and_upgrader_destroyed_before_async_drain() {
     hub.stop_all();
 }
 
+void test_snapshot_endpoint_and_etag() {
+    TempDb tmp("gcm-router-snap");
+    gcm::SubnetRange subnet{};
+    std::string err;
+    CHECK(gcm::parse_rfc2544_subnet("198.19.240.0/24", &subnet, &err));
+
+    gcm::Store store;
+    CHECK(store.open(tmp.db_path, subnet, &err));
+
+    gcm::ServerConfig cfg = make_cfg();
+    cfg.p2p_port = 51820;
+
+    gcm::asio::io_context ioc(1);
+    auto hub_ptr = gcm::SseHub::create(ioc, ioc.get_executor(), store, cfg);
+    auto &hub = *hub_ptr;
+    gcm::KeyedRateLimiter limiter(0.0, 100.0);
+    auto router =
+        gcm::HttpRouter::create(ioc.get_executor(), store, hub, cfg, limiter);
+
+    auto reg = store.register_device("dev-snap-1", make_wg_pubkey(21),
+                                     std::string("203.0.113.21"), 51820,
+                                     gcm::EndpointMode::kDirect);
+    CHECK(reg.ok);
+    const std::string tok(reg.bearer_token.view());
+
+    // Wrong method -> 405
+    {
+        auto req = make_req(gcm::http::verb::post, "/v1/snapshot");
+        req.set(gcm::http::field::authorization, "Bearer " + tok);
+        auto res = dispatch_sync(ioc, *router, req, "req-snap-405");
+        CHECK(res.response.has_value());
+        CHECK(res.response->status == gcm::http::status::method_not_allowed);
+    }
+
+    // Missing/invalid auth -> 401
+    {
+        auto req = make_req(gcm::http::verb::get, "/v1/snapshot");
+        auto res = dispatch_sync(ioc, *router, req, "req-snap-401");
+        CHECK(res.response.has_value());
+        CHECK(res.response->status == gcm::http::status::unauthorized);
+    }
+
+    // Fresh GET /v1/snapshot -> 200 with ETag "<rev>" and full snapshot JSON
+    std::string expected_etag = "\"" + std::to_string(reg.revision) + "\"";
+    {
+        auto req = make_req(gcm::http::verb::get, "/v1/snapshot");
+        req.set(gcm::http::field::authorization, "Bearer " + tok);
+        auto res = dispatch_sync(ioc, *router, req, "req-snap-200");
+        CHECK(res.response.has_value());
+        CHECK(res.response->status == gcm::http::status::ok);
+        CHECK(res.response->etag == expected_etag);
+        CHECK(res.response->body["revision"] == reg.revision);
+        CHECK(res.response->body["p2p_port"] == 51820);
+        CHECK(res.response->body["peers"].size() == 1);
+    }
+
+    // Conditional GET with matching If-None-Match -> 304 without get_snapshot()
+    {
+        const std::uint64_t calls_before = store.get_snapshot_calls();
+        auto req = make_req(gcm::http::verb::get, "/v1/snapshot");
+        req.set(gcm::http::field::authorization, "Bearer " + tok);
+        req.set(gcm::http::field::if_none_match, expected_etag);
+        auto res = dispatch_sync(ioc, *router, req, "req-snap-304");
+        CHECK(res.response.has_value());
+        CHECK(res.response->status == gcm::http::status::not_modified);
+        CHECK(res.response->etag == expected_etag);
+        CHECK(store.get_snapshot_calls() == calls_before);
+    }
+
+    // Conditional GET with stale If-None-Match -> 200
+    {
+        auto req = make_req(gcm::http::verb::get, "/v1/snapshot");
+        req.set(gcm::http::field::authorization, "Bearer " + tok);
+        req.set(gcm::http::field::if_none_match, "\"0\"");
+        auto res = dispatch_sync(ioc, *router, req, "req-snap-stale");
+        CHECK(res.response.has_value());
+        CHECK(res.response->status == gcm::http::status::ok);
+        CHECK(res.response->etag == expected_etag);
+    }
+
+    hub.stop_all();
+}
+
 } // namespace
 
 int main() {
@@ -682,6 +776,7 @@ int main() {
     test_register_endpoint_and_unregister();
     test_sse_upgrader_decisions();
     test_router_and_upgrader_destroyed_before_async_drain();
+    test_snapshot_endpoint_and_etag();
     std::cout << "All test_http_router_asan checks passed.\n";
     return 0;
 }

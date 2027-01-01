@@ -328,6 +328,16 @@ _awg_load_and_validate_params() {
     done
 }
 
+_wg_effective_ws_keepalive() {
+    if [[ -n "${WS_KEEPALIVE_SEC:-}" ]]; then
+        printf '%s\n' "${WS_KEEPALIVE_SEC}"
+    elif gcm_is_android; then
+        printf '0\n'
+    else
+        printf '25\n'
+    fi
+}
+
 _awg_write_conf_file() {
     local _awc_conf="${1:?missing conf file}"
     local _awc_priv="${2:?missing priv key}"
@@ -338,6 +348,7 @@ _awg_write_conf_file() {
     local _awc_port="${7:?missing ep port}"
     local _awc_allowed="${8:?missing allowed ips}"
     local -n _awc_awg="${9:?missing awg map}"
+    local _awc_ka="${10:-0}"
 
     local _awc_rc=0
     # Isolate umask 077 for secret files in a subshell; use `&` and
@@ -370,7 +381,9 @@ _awg_write_conf_file() {
             printf 'PresharedKey = %s\n' "${_awc_psk}"
             printf 'Endpoint = %s:%s\n' "${_awc_ip}" "${_awc_port}"
             printf 'AllowedIPs = %s\n' "${_awc_allowed}"
-            printf 'PersistentKeepalive = 25\n'
+            if ((10#${_awc_ka} > 0)); then
+                printf 'PersistentKeepalive = %s\n' "${_awc_ka}"
+            fi
         } >"${_awc_conf}"
     ) &
     wait "$!" || _awc_rc=$?
@@ -388,6 +401,8 @@ apply_outer_wg_link() {
     local ep_port="${8:?missing ep port}"
     local allowed_ips="${9:?missing allowed ips}"
     local awg_json="${10:-}"
+    local keepalive
+    keepalive="$(_wg_effective_ws_keepalive)"
 
     if [[ "${kind}" == "wireguard" ]]; then
         run_wg set "${iface}" \
@@ -397,7 +412,7 @@ apply_outer_wg_link() {
             preshared-key "${psk_file}" \
             endpoint "${ep_ip}:${ep_port}" \
             allowed-ips "${allowed_ips}" \
-            persistent-keepalive 25
+            persistent-keepalive "${keepalive}"
         return $?
     fi
 
@@ -413,7 +428,8 @@ apply_outer_wg_link() {
     gcm_mktemp_dir tmp_dir tmp_trap || return 1
     conf_f="${tmp_dir}/${iface}.awg.conf"
     _awg_write_conf_file "${conf_f}" "${priv_key}" "${fwmark}" "${peer_key}" \
-        "${psk_val}" "${ep_ip}" "${ep_port}" "${allowed_ips}" awg || rc=$?
+        "${psk_val}" "${ep_ip}" "${ep_port}" "${allowed_ips}" awg \
+        "${keepalive}" || rc=$?
     if ((rc == 0)); then
         run_wg_kind amneziawg setconf "${iface}" "${conf_f}" || rc=$?
     fi
@@ -540,7 +556,9 @@ select($aip_o != null and
     else
         ($ep_port_val | sub("\\A0+"; "") | tonumber)
     end) as $ep_port_norm |
-    "\nEndpoint = \($ep_ip):\($ep_port_norm)\nPersistentKeepalive = 25"
+    "\nEndpoint = \($ep_ip):\($ep_port_norm)" +
+    (if $keepalive > 0 then "\nPersistentKeepalive = \($keepalive)"
+    else "" end)
 else "" end)
 '
 
@@ -569,8 +587,9 @@ wg_apply_peers() {
         peers_hash="$(openssl dgst -sha256 -r "${peers_json_file}")"
         peers_hash="${peers_hash%% *}"
     fi
+    local p2p_ka="${P2P_KEEPALIVE_SEC:-0}"
     fp="$(gcm_fp_hash "${iface}" "${own_pub}" "${norm_port}" \
-        "${P2P_SUBNET:-}" "${peers_hash}" "${fwmark}")"
+        "${P2P_SUBNET:-}" "${peers_hash}" "${fwmark}" "${p2p_ka}")"
     if ((cur_count > 0)) && gcm_fp_matches "wg_peers" "${fp}"; then
         log_debug "wg_peers fingerprint unchanged; skipping wg syncconf."
         return 0
@@ -601,6 +620,7 @@ wg_apply_peers() {
         if jq -r -e \
             --arg own_pub "${own_pub}" \
             --arg subnet "${P2P_SUBNET:-}" \
+            --argjson keepalive "$((10#${p2p_ka}))" \
             "${_GCM_JQ_VALIDATE_DEFS}${_WG_JQ_RENDER_PEERS}" \
             "${peers_json_file}" >>"${cfg_file}" 2>/dev/null; then
             target_has_peers=1
@@ -648,12 +668,86 @@ _monotonic_sec() {
     fi
 }
 
+wg_transfer_stats() {
+    local iface="$1"
+    local netns_name="${2:-}"
+    local kind="${3:-}"
+    if [[ -z "${kind}" ]]; then
+        kind="$(wg_link_kind "${iface}" "${netns_name}")"
+    fi
+    if [[ -n "${netns_name}" ]]; then
+        ns_wg_kind "${netns_name}" "${kind:-wireguard}" \
+            show "${iface}" transfer 2>/dev/null || true
+    else
+        run_wg_kind "${kind:-wireguard}" \
+            show "${iface}" transfer 2>/dev/null || true
+    fi
+}
+
+_wg_transfer_state_path() {
+    local iface="$1"
+    local netns_name="${2:-}"
+    local peer_pub="${3:-}"
+    local run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+    local safe_id="${iface}"
+    [[ -n "${netns_name}" ]] && safe_id="${netns_name}_${iface}"
+    if [[ -n "${peer_pub}" ]]; then
+        local safe_pub="${peer_pub//[^A-Za-z0-9]/}"
+        safe_id="${safe_id}_${safe_pub:0:16}"
+    fi
+    safe_id="${safe_id//[^A-Za-z0-9._-]/_}"
+    printf '%s/wg_transfer_%s.state\n' "${run_dir}" "${safe_id}"
+}
+
+_wg_peer_tx_stalled() {
+    local iface="$1"
+    local netns_name="$2"
+    local link_kind="$3"
+    local target_pub="$4"
+    local hs_ts="$5"
+    local t_pub rx="" tx="" found=0
+    while IFS=$'\t' read -r t_pub rx tx; do
+        [[ "${t_pub}" == "${target_pub}" ]] || continue
+        if [[ "${rx}" =~ ^[0-9]+$ && "${tx}" =~ ^[0-9]+$ ]]; then
+            found=1
+        fi
+        break
+    done < <(wg_transfer_stats "${iface}" "${netns_name}" "${link_kind}")
+    # Fail closed if transfer counters cannot be read for this peer.
+    ((found == 1)) || return 0
+
+    local state_file prev_pub="" prev_ts="" prev_rx="" prev_tx=""
+    state_file="$(_wg_transfer_state_path "${iface}" "${netns_name}" \
+        "${target_pub}")"
+    if [[ -r "${state_file}" ]]; then
+        IFS=$'\t' read -r prev_pub prev_ts prev_rx prev_tx <"${state_file}" ||
+            true
+    fi
+    if [[ "${prev_pub}" == "${target_pub}" && "${prev_ts}" == "${hs_ts}" &&
+        "${prev_rx}" =~ ^[0-9]+$ && "${prev_tx}" =~ ^[0-9]+$ ]]; then
+        if ((10#${tx} > 10#${prev_tx} && 10#${rx} == 10#${prev_rx})); then
+            return 0
+        fi
+    fi
+    local payload
+    printf -v payload '%s\t%s\t%s\t%s\n' \
+        "${target_pub}" "${hs_ts}" "${rx}" "${tx}"
+    write_file_atomic "${state_file}" "0600" "${payload}" 2>/dev/null || true
+    return 1
+}
+
 wg_has_stale_handshake() {
     local stale_sec="${1:?missing stale sec}"
     local iface="${2:?missing iface}"
     local netns_name="${3:-}"
     local expected_peer="${4:-}"
     local link_kind="${5:-}"
+    if ((10#${stale_sec} == 0)); then
+        return 1
+    fi
+    local ws_ka
+    ws_ka="$(_wg_effective_ws_keepalive)"
+    [[ "${ws_ka}" =~ ^[0-9]+$ ]] || ws_ka=0
     local now
     printf -v now '%(%s)T' -1
     if gcm_is_android || ((EUID == 0)); then
@@ -669,8 +763,18 @@ wg_has_stale_handshake() {
             continue
         [[ "${ts}" =~ ^[0-9]+$ ]] || continue
         seen_peer=1
-        if ((ts == 0 || now - ts >= stale_sec)); then
+        if ((ts == 0)); then
             return 0
+        fi
+        if ((now - ts >= stale_sec)); then
+            if ((10#${ws_ka} == 0)); then
+                if _wg_peer_tx_stalled "${iface}" "${netns_name}" \
+                    "${link_kind}" "${pub}" "${ts}"; then
+                    return 0
+                fi
+            else
+                return 0
+            fi
         fi
     done < <(wg_latest_handshakes "${iface}" "${netns_name}" "${link_kind}")
     # Fail closed: treat missing peers or wg show errors as stale.

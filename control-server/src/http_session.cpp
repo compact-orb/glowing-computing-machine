@@ -176,8 +176,9 @@ void HttpSession::dispatch_request(const http::request<http::string_body> &req,
         req, req_id, socket_.get_executor(),
         [self]() { return self->closed_; },
         [self](http::status status, const nlohmann::json &body,
-               const std::string &rid, bool keep_alive, bool cleanse_body) {
-            self->send_json(status, body, rid, keep_alive, cleanse_body);
+               const std::string &rid, bool keep_alive, bool cleanse_body,
+               std::string etag) {
+            self->send_json(status, body, rid, keep_alive, cleanse_body, etag);
         },
         [self](SseUpgradeHandoff handoff) {
             if (self->closed_) {
@@ -195,17 +196,22 @@ void HttpSession::dispatch_request(const http::request<http::string_body> &req,
 
 void HttpSession::send_json(http::status status, const nlohmann::json &body,
                             const std::string &req_id, bool keep_alive,
-                            bool cleanse_body) {
+                            bool cleanse_body, const std::string &etag) {
     if (closed_) {
         return;
     }
     auto res = std::make_shared<http::response<http::string_body>>(status, 11);
-    res->set(http::field::content_type, "application/json");
     res->set(http::field::cache_control, "no-store");
     res->set("X-Request-Id", req_id);
+    if (!etag.empty()) {
+        res->set(http::field::etag, etag);
+    }
     res->keep_alive(keep_alive);
-    res->body() = body.dump();
-    res->prepare_payload();
+    if (status != http::status::not_modified) {
+        res->set(http::field::content_type, "application/json");
+        res->body() = body.dump();
+        res->prepare_payload();
+    }
 
     std::shared_ptr<StringCleanseGuard> body_guard;
     if (cleanse_body) {

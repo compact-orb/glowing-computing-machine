@@ -190,7 +190,9 @@ _p2p_sync_apply_snapshot() {
                 p2p_seed_sync_dirs "${_as_clean}" "${_as_new_rev}"
             _p2p_write_sync_state "${_as_run_dir}" "${_as_new_rev}" \
                 "ok" 200 "${_as_req_id}"
-            p2p_notify_android_supervisor
+            if ((${GCM_P2P_NO_NOTIFY:-0} == 0)); then
+                p2p_notify_android_supervisor
+            fi
             _as_delay_sec=2
             _as_prev_delay=2
             log_debug "Applied snapshot rev=${_as_new_rev}"
@@ -611,7 +613,7 @@ p2p_sync_loop() {
                 --show-error \
                 --silent \
                 --speed-limit 1 \
-                --speed-time 45
+                --speed-time "${P2P_SSE_IDLE_TIMEOUT_SEC:-75}"
         }
         local pipe_pid=""
         _p2p_sse_run_pipeline "${tmp_dir}" "${hdr_file}" "${max_sse_bytes}" \
@@ -643,10 +645,118 @@ p2p_sync_loop() {
     done
 }
 
+p2p_sync_once() {
+    local LC_ALL=C
+    local cfg_dir="${1:?missing config dir}"
+    if ((${GCM_DRY_RUN:-0} == 1)); then
+        log_info "Dry-run: would fetch single P2P snapshot for ${cfg_dir}"
+        return 0
+    fi
+    local def_state_d def_run_d
+    def_state_d="$(gcm_default_sync_state_dir)"
+    def_run_d="$(gcm_default_sync_run_dir)"
+    local def_state="${STATE_DIRECTORY:-${def_state_d}}"
+    local state_dir="${GCM_SYNC_STATE_DIR:-${def_state}}"
+    local run_dir="${GCM_SYNC_RUN_DIR:-${RUNTIME_DIRECTORY:-${def_run_d}}}"
+
+    local control_secret="" bearer_tok="" own_pub="" events_url=""
+    _p2p_sync_load_config "${cfg_dir}" control_secret bearer_tok own_pub \
+        events_url
+    create_directory "${state_dir}" "${run_dir}"
+
+    local last_rev=0
+    _p2p_sync_bootstrap_cache "${state_dir}" "${run_dir}" "${own_pub}" \
+        "${P2P_SUBNET}" last_rev
+
+    local snap_url="${events_url%/v1/events}/v1/snapshot"
+    local req_id=""
+    generate_uuid req_id
+
+    local -a curl_cfg=()
+    curl_append_config_entry curl_cfg url "${snap_url}"
+    curl_append_config_entry curl_cfg header \
+        "X-Control-Secret: ${control_secret}"
+    curl_append_config_entry curl_cfg header \
+        "Authorization: Bearer ${bearer_tok}"
+    curl_append_config_entry curl_cfg header "Accept: application/json"
+    curl_append_config_entry curl_cfg header "X-Request-Id: ${req_id}"
+    if [[ "${last_rev}" =~ ^[0-9]+$ ]] && ((last_rev > 0)); then
+        curl_append_config_entry curl_cfg header \
+            "If-None-Match: \"${last_rev}\""
+    fi
+    local -a extra_args=()
+    curl_common_args extra_args "${snap_url}"
+
+    local tmp_dir="" tmp_trap="" body_file="" http_code="000" curl_rc=0
+    gcm_mktemp_dir tmp_dir tmp_trap
+    body_file="${tmp_dir}/snapshot.json"
+    http_code="$(
+        curl \
+            --config <(printf '%s\n' "${curl_cfg[@]}") \
+            "${extra_args[@]}" \
+            --connect-timeout 15 \
+            --max-filesize 262144 \
+            --max-time 30 \
+            --output "${body_file}" \
+            --show-error \
+            --silent \
+            --write-out '%{http_code}'
+    )" || curl_rc=$?
+
+    local rc=0
+    if ((curl_rc != 0)); then
+        _p2p_write_sync_state "${run_dir}" "${last_rev}" \
+            "backoff" "${http_code:-0}" "${req_id}"
+        log_warn "Snapshot sync failed (HTTP ${http_code:-000}," \
+            "curl=${curl_rc}, id=${req_id})."
+        rc=1
+    elif [[ "${http_code}" == "304" ]]; then
+        _p2p_write_sync_state "${run_dir}" "${last_rev}" "ok" 304 "${req_id}"
+        log_debug "Snapshot rev=${last_rev} not modified (304 id=${req_id})"
+    elif [[ "${http_code}" == "200" ]]; then
+        local body_bytes=0 payload="" _d1=2 _d2=2
+        body_bytes="$(wc -c <"${body_file}")"
+        body_bytes="${body_bytes//[^0-9]/}"
+        if ((${body_bytes:-0} > 262144)); then
+            log_warn "Snapshot payload exceeded 262144 bytes (id=${req_id})"
+            _p2p_write_sync_state "${run_dir}" "${last_rev}" \
+                "backoff" 200 "${req_id}"
+            rc=1
+        else
+            payload="$(<"${body_file}")"
+            _p2p_sync_apply_snapshot "${payload}" "${own_pub}" \
+                "${P2P_SUBNET}" "${state_dir}" "${run_dir}" "${req_id}" \
+                last_rev _d1 _d2 || rc=$?
+        fi
+    elif [[ "${http_code}" == "401" ]]; then
+        _p2p_write_sync_state "${run_dir}" "${last_rev}" \
+            "auth_error" 401 "${req_id}"
+        log_error "Snapshot sync unauthorized (HTTP 401 id=${req_id});" \
+            "run 'gcm p2p register' to re-authenticate."
+        rc=78
+    else
+        _p2p_write_sync_state "${run_dir}" "${last_rev}" \
+            "backoff" "${http_code:-0}" "${req_id}"
+        log_warn "Snapshot sync failed (HTTP ${http_code:-000}," \
+            "curl=${curl_rc}, id=${req_id})."
+        rc=1
+    fi
+    gcm_cleanup_tmp "${tmp_dir}" "${tmp_trap}"
+    return "${rc}"
+}
+
 p2p_cmd_sync() {
+    local once=0
     cli_reset
     cli_set_help "Usage: gcm p2p sync [options]"
+    cli_define_flag "once" "--once" \
+        "Fetch a single /v1/snapshot and exit" 0
     cli_parse "$@"
+    if ((once == 1)); then
+        require_commands curl jq
+        p2p_sync_once "${GCM_CONFIG_DIR}"
+        return $?
+    fi
     require_commands awk curl fold jq openssl stdbuf
     p2p_sync_loop "${GCM_CONFIG_DIR}"
 }

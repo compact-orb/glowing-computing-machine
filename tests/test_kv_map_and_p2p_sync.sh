@@ -456,4 +456,99 @@ test_init_sandbox
     fi
 )
 
+# === p2p_sync_once: 200 snapshot, 304 If-None-Match, and 401 auth_error ===
+(
+    # shellcheck source=../lib/p2p_sync.sh
+    source "${REPO_ROOT}/lib/p2p_sync.sh"
+
+    po_dir="${tmp_dir}/p2p_once"
+    po_cfg="${po_dir}/cfg"
+    po_state="${po_dir}/state"
+    po_run="${po_dir}/run"
+    mkdir -p "${po_cfg}" "${po_state}" "${po_run}"
+
+    own_pub="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    peer_pub="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA="
+    printf 'ctrl-secret-1\n' >"${po_cfg}/control.secret"
+    printf 'bearer-tok-1\n' >"${po_cfg}/p2p.token"
+    printf '%s\n' "${own_pub}" >"${po_cfg}/wg_p2p.pub"
+    printf 'P2P_SUBNET="198.19.240.0/24"\n' >"${po_cfg}/config.env"
+    cat >"${po_cfg}/p2p.env" <<'EOF'
+CONTROL_URL="https://ctrl.example.test"
+P2P_DEVICE_ID="dev-1"
+P2P_ASSIGNED_IP="198.19.240.2"
+EOF
+    chmod 0600 "${po_cfg}/control.secret" "${po_cfg}/p2p.token"
+
+    export GCM_SYNC_STATE_DIR="${po_state}"
+    export GCM_SYNC_RUN_DIR="${po_run}"
+    export GCM_P2P_NO_NOTIFY=1
+
+    mock_http_f="${po_dir}/mock_http"
+    mock_body_f="${po_dir}/mock_body"
+    mock_cfg_cap="${po_dir}/mock_cfg_cap"
+
+    curl() {
+        local out_f="" cfg_f=""
+        while (($# > 0)); do
+            case "$1" in
+            --config)
+                cfg_f="$2"
+                shift 2
+                ;;
+            --output)
+                out_f="$2"
+                shift 2
+                ;;
+            *) shift ;;
+            esac
+        done
+        [[ -n "${cfg_f}" ]] && cat "${cfg_f}" >"${mock_cfg_cap}"
+        [[ -n "${out_f}" ]] && cat "${mock_body_f}" >"${out_f}"
+        cat "${mock_http_f}"
+    }
+
+    # 1. HTTP 200 applies snapshot and persists revision 7
+    printf '200' >"${mock_http_f}"
+    cat >"${mock_body_f}" <<EOF
+{
+  "schema_version": 1,
+  "revision": 7,
+  "p2p_port": 51820,
+  "dns": {"mode": "robert", "domain": null, "upstreams": []},
+  "peers": [
+    {
+      "device_id": "peer-2",
+      "wg_p2p_pubkey": "${peer_pub}",
+      "assigned_ip": "198.19.240.3",
+      "endpoint_ip": "203.0.113.3",
+      "endpoint_port": 51820
+    }
+  ]
+}
+EOF
+    p2p_sync_once "${po_cfg}"
+    _assert_contains "$(<"${mock_cfg_cap}")" "/v1/snapshot" \
+        "p2p_sync_once targets /v1/snapshot"
+    _assert_eq "7" "$(<"${po_state}/last_event_id")" \
+        "p2p_sync_once persists snapshot revision"
+
+    # 2. HTTP 304 sends If-None-Match: "7" and exits 0
+    printf '304' >"${mock_http_f}"
+    : >"${mock_body_f}"
+    p2p_sync_once "${po_cfg}"
+    _assert_contains "$(<"${mock_cfg_cap}")" 'If-None-Match: \"7\"' \
+        "p2p_sync_once sends If-None-Match with last revision"
+    _assert_eq "304" "$(jq -r '.http_code' "${po_run}/state.json")" \
+        "p2p_sync_once records 304 in state.json"
+
+    # 3. HTTP 401 exits 78 and records auth_error
+    printf '401' >"${mock_http_f}"
+    rc_401=0
+    p2p_sync_once "${po_cfg}" 2>/dev/null || rc_401=$?
+    _assert_eq "78" "${rc_401}" "p2p_sync_once returns 78 on HTTP 401"
+    _assert_eq "auth_error" "$(jq -r '.status' "${po_run}/state.json")" \
+        "p2p_sync_once records auth_error on 401"
+)
+
 printf 'PASS: jq_read_kv_map and _p2p_sync_endpoint unit tests verified.\n'

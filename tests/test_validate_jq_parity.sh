@@ -408,6 +408,7 @@ for bad_ep in 0.1.2.3 127.0.0.1 169.254.1.1 224.0.0.1 255.255.255.255; do
     fi
     wg_out="$(
         jq -r --arg own_pub "${own_k}" --arg subnet "198.19.240.0/24" \
+            --argjson keepalive 0 \
             "${_GCM_JQ_VALIDATE_DEFS}${_WG_JQ_RENDER_PEERS}" <<<"${snap}"
     )"
     _assert_not_contains "${wg_out}" "Endpoint =" \
@@ -436,6 +437,7 @@ for port_spec in "51820:true:51820" "51820.0:true:51820" "1e4:true:10000" \
         "p2p_sync port agreement for ${raw_p}"
     wg_out="$(
         jq -r --arg own_pub "${own_k}" --arg subnet "198.19.240.0/24" \
+            --argjson keepalive 0 \
             "${_GCM_JQ_VALIDATE_DEFS}${_WG_JQ_RENDER_PEERS}" <<<"${snap}"
     )"
     if [[ "${want_ok}" == "true" ]]; then
@@ -467,6 +469,7 @@ for aip_spec in "198.19.240.3:true" "198.19.240.3/32:true" \
 
     wg_out="$(
         jq -r --arg own_pub "${own_k}" --arg subnet "198.19.240.0/24" \
+            --argjson keepalive 0 \
             "${_GCM_JQ_VALIDATE_DEFS}${_WG_JQ_RENDER_PEERS}" <<<"${snap}"
     )"
     peers_f="${tmp_dir}/peers_aip.json"

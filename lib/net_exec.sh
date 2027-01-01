@@ -99,6 +99,14 @@ _gcm_ul_spec="${GCM_ANDROID_MARK_WGP2P_UL}/${GCM_ANDROID_FWMARK_WGP2P_UL_MASK}"
 # shellcheck disable=SC2034
 readonly GCM_ANDROID_WGP2P_UL_SPEC="${_gcm_ul_spec}"
 unset _gcm_ul_spec
+# shellcheck disable=SC2034
+readonly GCM_ANDROID_MARK_FCM="0x05820000"
+# shellcheck disable=SC2034
+readonly GCM_ANDROID_FWMARK_FCM_MASK="0x0fe20000"
+_gcm_fcm_spec="${GCM_ANDROID_MARK_FCM}/${GCM_ANDROID_FWMARK_FCM_MASK}"
+# shellcheck disable=SC2034
+readonly GCM_ANDROID_FCM_SPEC="${_gcm_fcm_spec}"
+unset _gcm_fcm_spec
 # AOSP RouteController / Fwmark.h permission and explicit-netId bits:
 # 0xc0000 = PERMISSION_SYSTEM (bit 19) | PERMISSION_NETWORK (bit 18);
 # 0xd0000 = explicitlySelected (bit 16) | 0xc0000; 0xdffff masks those

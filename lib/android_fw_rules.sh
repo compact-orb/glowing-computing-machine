@@ -86,10 +86,12 @@ android_fw_emit_boot_dns_output_rule() {
 }
 
 _afw_emit_mangle() {
-    local fam="$1" ws_v4="$2" ws_v6="$3" wg_p2p_v4="$4" with_tcpmss="${5:-1}"
+    local fam="$1" ws_v4="$2" ws_v6="$3" wg_p2p_v4="$4"
+    local with_tcpmss="${5:-1}" fcm_uid="${6:-}"
     printf '*mangle\n'
     printf ':gcm_mangle_pre - [0:0]\n'
     printf ':gcm_mangle_fwd - [0:0]\n'
+    printf ':gcm_mangle_out - [0:0]\n'
     if [[ "${fam}" == "v4" ]]; then
         if [[ -n "${ws_v4}" || -n "${wg_p2p_v4}" ]]; then
             printf '%s\n' '-A gcm_mangle_pre -i lo -j RETURN'
@@ -113,6 +115,19 @@ _afw_emit_mangle() {
     if ((with_tcpmss == 1)); then
         printf -- '-A gcm_mangle_fwd -p tcp -m tcp --tcp-flags SYN,RST SYN '
         printf -- '-j TCPMSS --clamp-mss-to-pmtu\n'
+    fi
+    if [[ -n "${fcm_uid}" ]]; then
+        printf '%s\n' '-A gcm_mangle_out -o lo -j RETURN'
+        if [[ "${fam}" == "v4" && -n "${P2P_SUBNET:-}" ]]; then
+            printf -- '-A gcm_mangle_out -d %s -j RETURN\n' "${P2P_SUBNET}"
+        elif [[ "${fam}" == "v6" ]]; then
+            printf '%s\n' \
+                '-A gcm_mangle_out -d fe80::/10 -j RETURN' \
+                '-A gcm_mangle_out -d fc00::/7 -j RETURN'
+        fi
+        printf -- '-A gcm_mangle_out -m owner --uid-owner %s ' "${fcm_uid}"
+        printf -- '-p tcp -m tcp --dport 5228:5230 '
+        printf -- '-j MARK --set-xmark %s\n' "${GCM_ANDROID_FCM_SPEC}"
     fi
     printf 'COMMIT\n'
 }
@@ -294,6 +309,7 @@ _afw_emit_input_v4() {
 _afw_emit_output_v4() {
     local api_port="${1:?missing api port}"
     local need_p2p_api="${2:-0}"
+    local fcm_uid="${3:-}"
     printf ':gcm_output - [0:0]\n'
     printf '%s\n' \
         '-A gcm_output -j gcm_ims_out' \
@@ -319,6 +335,11 @@ _afw_emit_output_v4() {
     printf '%s\n' '-A gcm_output -p udp -m udp --sport 68 --dport 67 -j ACCEPT'
     printf -- '-A gcm_output -p udp -m mark --mark %s/%s -j ACCEPT\n' \
         "${GCM_ANDROID_FWMARK_DOMAIN}" "${GCM_ANDROID_FWMARK_MASK}"
+    if [[ -n "${fcm_uid}" ]]; then
+        printf -- '-A gcm_output -m mark --mark %s ' "${GCM_ANDROID_FCM_SPEC}"
+        printf -- '-m owner --uid-owner %s ' "${fcm_uid}"
+        printf -- '-p tcp -m tcp --dport 5228:5230 -j ACCEPT\n'
+    fi
     printf -- '-A gcm_output -m owner --uid-owner 0 -p tcp -m tcp '
     printf -- '--dport %s -j gcm_api_ips\n' "${api_port}"
     if ((need_p2p_api == 1)); then
@@ -336,8 +357,8 @@ _afw_emit_output_v4() {
 
 _afw_emit_filter_v4() {
     local dns_mode="$1" has_v6="$2" has_d6="$3" api_port="$4"
-    local ims_var="$5" d4_count="$6" api_count="$7"
-    shift 7
+    local ims_var="$5" d4_count="$6" api_count="$7" fcm_uid="$8"
+    shift 8
     local -a dns4=("${@:1:d4_count}")
     shift "${d4_count}"
     local -a api_ips=("${@:1:api_count}")
@@ -366,7 +387,7 @@ _afw_emit_filter_v4() {
 
     _afw_emit_excludes_chains GCM_EXCLUDES_V4
     _afw_emit_input_v4 "${need_p2p_api}"
-    _afw_emit_output_v4 "${api_port}" "${need_p2p_api}"
+    _afw_emit_output_v4 "${api_port}" "${need_p2p_api}" "${fcm_uid}"
     _afw_emit_forward_chain
     printf 'COMMIT\n'
 }
@@ -415,6 +436,7 @@ _afw_emit_input_v6() {
 
 _afw_emit_output_v6() {
     local has_v6="${1:-0}"
+    local fcm_uid="${2:-}"
     printf ':gcm_output - [0:0]\n'
     printf '%s\n' \
         '-A gcm_output -j gcm_ims_out' \
@@ -442,6 +464,11 @@ _afw_emit_output_v6() {
     done
     printf -- '-A gcm_output -p udp -m mark --mark %s/%s -j ACCEPT\n' \
         "${GCM_ANDROID_FWMARK_DOMAIN}" "${GCM_ANDROID_FWMARK_MASK}"
+    if [[ -n "${fcm_uid}" ]]; then
+        printf -- '-A gcm_output -m mark --mark %s ' "${GCM_ANDROID_FCM_SPEC}"
+        printf -- '-m owner --uid-owner %s ' "${fcm_uid}"
+        printf -- '-p tcp -m tcp --dport 5228:5230 -j ACCEPT\n'
+    fi
     printf -- '-A gcm_output ! -o %s -j gcm_excludes_out\n' "${GCM_IF_INET}"
     if ((${ALLOW_LAN_BYPASS:-1} == 1)); then
         _afw_emit_lan_bypass gcm_output -o -d "ff02::fb/128" _AFW_LAN_V6
@@ -450,8 +477,8 @@ _afw_emit_output_v6() {
 }
 
 _afw_emit_filter_v6() {
-    local dns_mode="$1" has_v6="$2" ims_var="$3"
-    shift 3
+    local dns_mode="$1" has_v6="$2" ims_var="$3" fcm_uid="$4"
+    shift 4
     local -a dns6=("$@")
 
     printf '*filter\n'
@@ -459,7 +486,7 @@ _afw_emit_filter_v6() {
     _afw_emit_ims_chains v6 "${ims_var}"
     _afw_emit_excludes_chains GCM_EXCLUDES_V6
     _afw_emit_input_v6 "${has_v6}"
-    _afw_emit_output_v6 "${has_v6}"
+    _afw_emit_output_v6 "${has_v6}" "${fcm_uid}"
     _afw_emit_forward_chain
     printf 'COMMIT\n'
 }

@@ -55,10 +55,12 @@ readonly -a _AFW_FILTER_CHAINS=(
 readonly -a _AFW_MANGLE_CHAINS=(
     gcm_mangle_pre
     gcm_mangle_fwd
+    gcm_mangle_out
 )
 readonly -a _AFW_HOOK_SPECS=(
     "mangle:PREROUTING:gcm_mangle_pre"
     "mangle:FORWARD:gcm_mangle_fwd"
+    "mangle:OUTPUT:gcm_mangle_out"
     "filter:INPUT:gcm_input"
     "filter:OUTPUT:gcm_output"
     "filter:FORWARD:gcm_forward"
@@ -314,8 +316,39 @@ android_fw_ensure_hooks() {
     done
 }
 
+android_fw_resolve_fcm_uid() {
+    [[ "${ANDROID_FCM_BYPASS:-1}" == "1" ]] || return 0
+    local pkg="com.google.android.gms"
+    local plist="${GCM_ANDROID_PACKAGES_LIST:-/data/system/packages.list}"
+    local uid="" name="" p_uid="" _rest=""
+    if [[ -r "${plist}" ]]; then
+        while IFS=' ' read -r name p_uid _rest; do
+            if [[ "${name}" == "${pkg}" && "${p_uid}" =~ ^[0-9]+$ ]]; then
+                uid="${p_uid}"
+                break
+            fi
+        done <"${plist}"
+    fi
+    if [[ -z "${uid}" ]] && command -v pm >/dev/null 2>&1; then
+        local pm_out=""
+        local pm_re='package:com\.google\.android\.gms[[:space:]]+uid:([0-9]+)'
+        pm_out="$(pm list packages -U --user 0 "${pkg}" 2>/dev/null || true)"
+        [[ -n "${pm_out}" ]] ||
+            pm_out="$(pm list packages -U "${pkg}" 2>/dev/null || true)"
+        if [[ "${pm_out}" =~ ${pm_re} ]]; then
+            uid="${BASH_REMATCH[1]}"
+        fi
+    fi
+    if [[ "${uid}" =~ ^[0-9]+$ ]] && ((10#${uid} >= 10000)); then
+        printf '%s\n' "${uid}"
+        return 0
+    fi
+    log_debug "ANDROID_FCM_BYPASS=1 but ${pkg} UID not found; failing closed."
+    return 0
+}
+
 _afw_apply_mangle_with_fallback() {
-    local ws_v4="${1:-}" ws_v6="${2:-}" wg_p2p_v4="${3:-}"
+    local ws_v4="${1:-}" ws_v6="${2:-}" wg_p2p_v4="${3:-}" fcm_uid="${4:-}"
     local fam="" rest_bin="" body="" err="" err_lc=""
     for fam in v4 v6; do
         if [[ "${fam}" == "v4" ]]; then
@@ -324,7 +357,7 @@ _afw_apply_mangle_with_fallback() {
             rest_bin="ip6tables-restore"
         fi
         body="$(android_fw_emit_mangle "${fam}" "${ws_v4}" "${ws_v6}" \
-            "${wg_p2p_v4}" 1)"
+            "${wg_p2p_v4}" 1 "${fcm_uid}")"
         if ! err="$(
             _afw_ipt_restore "${rest_bin}" <<<"${body}" 2>&1 >/dev/null
         )"; then
@@ -345,7 +378,7 @@ _afw_apply_mangle_with_fallback() {
             log_warn "${rest_bin} mangle restore with TCPMSS failed" \
                 "(${fam}${err:+: ${err}}); retrying without TCPMSS."
             body="$(android_fw_emit_mangle "${fam}" "${ws_v4}" "${ws_v6}" \
-                "${wg_p2p_v4}" 0)"
+                "${wg_p2p_v4}" 0 "${fcm_uid}")"
             _afw_ipt_restore "${rest_bin}" <<<"${body}" || return 1
         fi
     done
@@ -472,17 +505,20 @@ android_fw_apply_ruleset() {
 
     local has_v6=0
     [[ -n "${ws_inet_v6}" ]] && has_v6=1
+    local fcm_uid=""
+    fcm_uid="$(android_fw_resolve_fcm_uid)"
 
     gcm_fp_clear dns_guard wg_raw_pre ims_fw
     _afw_apply_mangle_with_fallback "${ws_inet_v4}" "${ws_inet_v6}" \
-        "${wg_p2p_v4}" || return 1
+        "${wg_p2p_v4}" "${fcm_uid}" || return 1
 
     android_fw_emit_filter_v4 "${dns_mode}" "${has_v6}" "${#dns6[@]}" \
-        "${api_port}" ims_nets "${#dns4[@]}" "${#api_ips[@]}" \
+        "${api_port}" ims_nets "${#dns4[@]}" "${#api_ips[@]}" "${fcm_uid}" \
         "${dns4[@]}" "${api_ips[@]}" |
         _afw_ipt_restore iptables-restore || return 1
 
-    android_fw_emit_filter_v6 "${dns_mode}" "${has_v6}" ims_nets "${dns6[@]}" |
+    android_fw_emit_filter_v6 "${dns_mode}" "${has_v6}" ims_nets \
+        "${fcm_uid}" "${dns6[@]}" |
         _afw_ipt_restore ip6tables-restore || return 1
 
     android_fw_ensure_hooks || return 1
@@ -533,11 +569,13 @@ android_fw_sync_wg_raw_pre() {
     [[ -z "${wg_p2p_v4}" ]] || is_valid_cidr "${wg_p2p_v4}" ||
         die "Invalid wg_p2p_v4 '${wg_p2p_v4}'."
 
-    local fp=""
-    fp="$(gcm_fp_hash "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}")"
+    local fcm_uid="" fp=""
+    fcm_uid="$(android_fw_resolve_fcm_uid)"
+    fp="$(gcm_fp_hash "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}" \
+        "${ANDROID_FCM_BYPASS:-1}" "${fcm_uid}")"
     _afw_sync_fingerprinted "wg_raw_pre" "mangle" "gcm_mangle_pre" \
         "${skip_hooks}" "${fp}" _afw_apply_mangle_with_fallback \
-        "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}"
+        "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}" "${fcm_uid}"
 }
 
 _afw_has_boot_dns_rule() {
