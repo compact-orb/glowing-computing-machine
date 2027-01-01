@@ -193,6 +193,16 @@ _parse_mark_u32() {
     return 1
 }
 
+validate_p2p_sync_mode() {
+    local mode="${1:-}"
+    [[ "${mode}" == "sse" || "${mode}" == "poll" ]]
+}
+
+validate_p2p_poll_sec() {
+    local sec="${1:-}"
+    [[ "${sec}" =~ ^[0-9]+$ ]] && ((10#${sec} >= 30 && 10#${sec} <= 86400))
+}
+
 validate_p2p_subnet() {
     local subnet="${1:-}"
     is_valid_cidr "${subnet}" || return 1
@@ -401,10 +411,12 @@ config_validate() {
     _config_validate_bool ANDROID_FCM_BYPASS "${ANDROID_FCM_BYPASS}"
     _config_validate_int_range WS_KEEPALIVE_SEC "${WS_KEEPALIVE_SEC}" 0 65535
     _config_validate_int_range P2P_KEEPALIVE_SEC "${P2P_KEEPALIVE_SEC}" 0 65535
-    [[ "${P2P_SYNC_MODE}" == "sse" || "${P2P_SYNC_MODE}" == "poll" ]] ||
+    validate_p2p_sync_mode "${P2P_SYNC_MODE}" ||
         die "Invalid P2P_SYNC_MODE '${P2P_SYNC_MODE}';" \
             "must be sse or poll."
-    _config_validate_int_range P2P_POLL_SEC "${P2P_POLL_SEC}" 30 86400
+    validate_p2p_poll_sec "${P2P_POLL_SEC}" ||
+        die "Invalid P2P_POLL_SEC '${P2P_POLL_SEC}';" \
+            "must be in 30..86400."
     _config_validate_int_range P2P_SSE_IDLE_TIMEOUT_SEC \
         "${P2P_SSE_IDLE_TIMEOUT_SEC}" 15 3600
     validate_p2p_subnet "${P2P_SUBNET}" ||

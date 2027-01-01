@@ -486,7 +486,9 @@ EOF
 
     mock_http_f="${po_dir}/mock_http"
     mock_body_f="${po_dir}/mock_body"
+    mock_rc_f="${po_dir}/mock_rc"
     mock_cfg_cap="${po_dir}/mock_cfg_cap"
+    printf '0\n' >"${mock_rc_f}"
 
     curl() {
         local out_f="" cfg_f=""
@@ -506,6 +508,7 @@ EOF
         [[ -n "${cfg_f}" ]] && cat "${cfg_f}" >"${mock_cfg_cap}"
         [[ -n "${out_f}" ]] && cat "${mock_body_f}" >"${out_f}"
         cat "${mock_http_f}"
+        return "$(<"${mock_rc_f}")"
     }
 
     # 1. HTTP 200 applies snapshot and persists revision 7
@@ -533,22 +536,177 @@ EOF
     _assert_eq "7" "$(<"${po_state}/last_event_id")" \
         "p2p_sync_once persists snapshot revision"
 
-    # 2. HTTP 304 sends If-None-Match: "7" and exits 0
+    # 2. Warm HTTP 304 preserves peers.json inode, skips validation/write,
+    #    and sends If-None-Match: "7"
+    _real_val_def="$(declare -f p2p_validate_and_filter_snapshot)"
+    eval "_real_${_real_val_def}"
+    val_calls=0
+    p2p_validate_and_filter_snapshot() {
+        val_calls=$((val_calls + 1))
+        _real_p2p_validate_and_filter_snapshot "$@"
+    }
+    _real_wfa_def="$(declare -f write_file_atomic)"
+    eval "_real_${_real_wfa_def}"
+    peers_wfa_calls=0
+    write_file_atomic() {
+        if [[ "${1:-}" == "${po_run}/peers.json" ]]; then
+            peers_wfa_calls=$((peers_wfa_calls + 1))
+        fi
+        _real_write_file_atomic "$@"
+    }
+    jq_log="${po_dir}/jq_calls.log"
+    : >"${jq_log}"
+    jq() {
+        printf '1\n' >>"${jq_log}"
+        command jq "$@"
+    }
+
+    inode_before="$(stat -c '%i' "${po_run}/peers.json")"
     printf '304' >"${mock_http_f}"
     : >"${mock_body_f}"
     p2p_sync_once "${po_cfg}"
+    inode_after="$(stat -c '%i' "${po_run}/peers.json")"
+    _assert_eq "${inode_before}" "${inode_after}" \
+        "warm 304 poll preserves run peers.json inode"
+    _assert_eq "0" "${val_calls}" \
+        "warm 304 poll skips p2p_validate_and_filter_snapshot"
+    _assert_eq "0" "${peers_wfa_calls}" \
+        "warm 304 poll skips write_file_atomic for peers.json"
+    _assert_eq "0" "$(wc -l <"${jq_log}")" \
+        "warm 304 poll invokes zero jq processes"
     _assert_contains "$(<"${mock_cfg_cap}")" 'If-None-Match: \"7\"' \
         "p2p_sync_once sends If-None-Match with last revision"
-    _assert_eq "304" "$(jq -r '.http_code' "${po_run}/state.json")" \
+    _assert_eq "304" "$(command jq -r '.http_code' "${po_run}/state.json")" \
         "p2p_sync_once records 304 in state.json"
 
-    # 3. HTTP 401 exits 78 and records auth_error
+    # 3. _p2p_sync_bootstrap_cache cold fallbacks & skipping second jq
+    # 3a) Missing run peers.json -> validates once, skips second jq
+    rm -f "${po_run}/peers.json"
+    val_calls=0
+    peers_wfa_calls=0
+    : >"${jq_log}"
+    boot_rev=0
+    _p2p_sync_bootstrap_cache "${po_state}" "${po_run}" "${own_pub}" \
+        "198.19.240.0/24" boot_rev
+    _assert_eq "7" "${boot_rev}" "cold missing run peers returns rev 7"
+    _assert_eq "1" "${val_calls}" "cold missing run peers runs validation"
+    _assert_eq "1" "${peers_wfa_calls}" "cold missing run peers writes file"
+    _assert_eq "1" "$(wc -l <"${jq_log}")" \
+        "cold bootstrap with valid last_event_id skips second jq call"
+
+    # 3b) Empty run peers.json -> cold fallback
+    : >"${po_run}/peers.json"
+    val_calls=0
+    boot_rev=0
+    _p2p_sync_bootstrap_cache "${po_state}" "${po_run}" "${own_pub}" \
+        "198.19.240.0/24" boot_rev
+    _assert_eq "7" "${boot_rev}" "cold empty run peers returns rev 7"
+    _assert_eq "1" "${val_calls}" "cold empty run peers runs validation"
+
+    # 3c) Newer state peers.json -> cold fallback
+    touch -d '+2 seconds' "${po_state}/peers.json"
+    val_calls=0
+    boot_rev=0
+    _p2p_sync_bootstrap_cache "${po_state}" "${po_run}" "${own_pub}" \
+        "198.19.240.0/24" boot_rev
+    _assert_eq "7" "${boot_rev}" "newer state peers returns rev 7"
+    _assert_eq "1" "${val_calls}" "newer state peers triggers validation"
+
+    # 3d) Non-numeric or missing last_event_id -> cold fallback + jq rev
+    printf 'not-a-num\n' >"${po_state}/last_event_id"
+    val_calls=0
+    : >"${jq_log}"
+    boot_rev=0
+    _p2p_sync_bootstrap_cache "${po_state}" "${po_run}" "${own_pub}" \
+        "198.19.240.0/24" boot_rev
+    _assert_eq "7" "${boot_rev}" "non-numeric last_event_id reads rev via jq"
+    _assert_eq "1" "${val_calls}" "non-numeric last_event_id runs validation"
+    _assert_eq "2" "$(wc -l <"${jq_log}")" \
+        "non-numeric last_event_id runs second jq for revision"
+    rm -f "${po_state}/last_event_id"
+    val_calls=0
+    boot_rev=0
+    _p2p_sync_bootstrap_cache "${po_state}" "${po_run}" "${own_pub}" \
+        "198.19.240.0/24" boot_rev
+    _assert_eq "7" "${boot_rev}" "missing last_event_id reads rev via jq"
+    _assert_eq "1" "${val_calls}" "missing last_event_id runs validation"
+    printf '7\n' >"${po_state}/last_event_id"
+    unset -f jq
+
+    # 4. HTTP 401 exits 78 and records auth_error
     printf '401' >"${mock_http_f}"
+    : >"${mock_body_f}"
     rc_401=0
     p2p_sync_once "${po_cfg}" 2>/dev/null || rc_401=$?
     _assert_eq "78" "${rc_401}" "p2p_sync_once returns 78 on HTTP 401"
     _assert_eq "auth_error" "$(jq -r '.status' "${po_run}/state.json")" \
         "p2p_sync_once records auth_error on 401"
+
+    # 5. HTTP 403 device_revoked exits 78 and records auth_error
+    printf '403' >"${mock_http_f}"
+    printf '{"error":"device_revoked"}\n' >"${mock_body_f}"
+    rc_403_rev=0
+    p2p_sync_once "${po_cfg}" 2>/dev/null || rc_403_rev=$?
+    _assert_eq "78" "${rc_403_rev}" \
+        "p2p_sync_once returns 78 on HTTP 403 device_revoked"
+    _assert_eq "auth_error" "$(jq -r '.status' "${po_run}/state.json")" \
+        "p2p_sync_once records auth_error on 403 device_revoked"
+    _assert_eq "403" "$(jq -r '.http_code' "${po_run}/state.json")" \
+        "p2p_sync_once records http_code 403 on device_revoked"
+
+    # 6. HTTP 403 without device_revoked exits 1 and records backoff
+    printf '{"error":"forbidden"}\n' >"${mock_body_f}"
+    rc_403=0
+    p2p_sync_once "${po_cfg}" 2>/dev/null || rc_403=$?
+    _assert_eq "1" "${rc_403}" \
+        "p2p_sync_once returns 1 on non-revoked HTTP 403"
+    _assert_eq "backoff" "$(jq -r '.status' "${po_run}/state.json")" \
+        "p2p_sync_once records backoff on non-revoked 403"
+
+    # 7. Corrupt HTTP 200 payload exits 1 and records backoff
+    printf '200' >"${mock_http_f}"
+    printf '{not-valid-json\n' >"${mock_body_f}"
+    rc_bad200=0
+    p2p_sync_once "${po_cfg}" 2>/dev/null || rc_bad200=$?
+    _assert_eq "1" "${rc_bad200}" \
+        "p2p_sync_once returns 1 on corrupt HTTP 200 payload"
+    _assert_eq "backoff" "$(jq -r '.status' "${po_run}/state.json")" \
+        "p2p_sync_once records backoff on corrupt HTTP 200"
+    _assert_eq "7" "$(<"${po_state}/last_event_id")" \
+        "corrupt HTTP 200 preserves previous last_event_id"
+
+    # 8. Oversized HTTP 200 payload (>262144 bytes) exits 1 and records backoff
+    printf '200' >"${mock_http_f}"
+    dd if=/dev/zero bs=1024 count=257 2>/dev/null | tr '\0' 'a' \
+        >"${mock_body_f}"
+    rc_big=0
+    p2p_sync_once "${po_cfg}" 2>/dev/null || rc_big=$?
+    _assert_eq "1" "${rc_big}" \
+        "p2p_sync_once returns 1 on oversized HTTP 200 payload"
+    _assert_eq "backoff" "$(jq -r '.status' "${po_run}/state.json")" \
+        "p2p_sync_once records backoff on oversized payload"
+
+    # 9. HTTP 500 error exits 1 and records backoff
+    printf '500' >"${mock_http_f}"
+    printf 'server error\n' >"${mock_body_f}"
+    rc_500=0
+    p2p_sync_once "${po_cfg}" 2>/dev/null || rc_500=$?
+    _assert_eq "1" "${rc_500}" "p2p_sync_once returns 1 on HTTP 500"
+    _assert_eq "backoff" "$(jq -r '.status' "${po_run}/state.json")" \
+        "p2p_sync_once records backoff on HTTP 500"
+    _assert_eq "500" "$(jq -r '.http_code' "${po_run}/state.json")" \
+        "p2p_sync_once records http_code 500"
+
+    # 10. curl failure exits 1 and records backoff
+    printf '000' >"${mock_http_f}"
+    printf '28\n' >"${mock_rc_f}"
+    : >"${mock_body_f}"
+    rc_curl=0
+    p2p_sync_once "${po_cfg}" 2>/dev/null || rc_curl=$?
+    _assert_eq "1" "${rc_curl}" "p2p_sync_once returns 1 on curl error"
+    _assert_eq "backoff" "$(jq -r '.status' "${po_run}/state.json")" \
+        "p2p_sync_once records backoff on curl error"
+    printf '0\n' >"${mock_rc_f}"
 )
 
 printf 'PASS: jq_read_kv_map and _p2p_sync_endpoint unit tests verified.\n'
