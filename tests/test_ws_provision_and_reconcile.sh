@@ -1167,4 +1167,61 @@ EOF
             "${ops_log}")" "preserve_p2p checks both CIDRs"
 )
 
+# === Test 12: _configure_ws_p2p_dev clears namespaced transfer state ===
+(
+    # shellcheck source=../lib/common.sh
+    source "${REPO_ROOT}/lib/common.sh"
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    # shellcheck source=../lib/windscribe_api.sh
+    source "${REPO_ROOT}/lib/windscribe_api.sh"
+    # shellcheck source=../lib/ws_provision.sh
+    source "${REPO_ROOT}/lib/ws_provision.sh"
+
+    gcm_init_traps
+    t12_dir=""
+    gcm_mktemp_dir t12_dir
+    export GCM_RUN_DIR="${t12_dir}/run"
+    export GCM_NETNS_RUN_DIR="${t12_dir}/netns"
+    t12_cfg="${t12_dir}/cfg"
+    create_directory "${GCM_RUN_DIR}" "${GCM_NETNS_RUN_DIR}" "${t12_cfg}"
+
+    # shellcheck disable=SC2034
+    MARK_P2P="0x51802"
+    WS_PROTOCOL="wireguard"
+    gcm_p2p_netns() { printf -v "$1" '%s' "${GCM_P2P_NS}"; }
+    nsenter() { return 0; }
+    ns_ip() { return 0; }
+    run_ip() { return 0; }
+    apply_outer_wg_link() { return 0; }
+    ws_provision_parse_tunnel() {
+        # shellcheck disable=SC2034
+        local -n _out="$1"
+        _out['psk']="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA="
+        _out['peer_key']="CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA="
+        _out['ep_ip']="198.51.100.10"
+        _out['ep_port']="443"
+        _out['ip_v4']="100.64.0.2/32"
+        _out['outer_mtu']="1420"
+    }
+
+    ns_st="${GCM_RUN_DIR}/wg_transfer_${GCM_P2P_NS}_${GCM_IF_WSP2P}_p1.state"
+    ns_base="${GCM_RUN_DIR}/wg_transfer_${GCM_P2P_NS}_${GCM_IF_WSP2P}.state"
+    inet_st="${GCM_RUN_DIR}/wg_transfer_${GCM_IF_INET}_p1.state"
+    other_st="${GCM_RUN_DIR}/wg_transfer_otherns_${GCM_IF_WSP2P}_p1.state"
+    printf '1 2 3\n' >"${ns_st}"
+    printf '1 2 3\n' >"${ns_base}"
+    printf '1 2 3\n' >"${inet_st}"
+    printf '1 2 3\n' >"${other_st}"
+
+    # shellcheck disable=SC2034
+    declare -A cwp_out=()
+    _configure_ws_p2p_dev cwp_out "${t12_cfg}" "" "" ""
+
+    [[ ! -e "${ns_st}" && ! -e "${ns_base}" ]] ||
+        die "_configure_ws_p2p_dev did not clear namespaced ws-p2p state"
+    [[ -e "${inet_st}" && -e "${other_st}" ]] ||
+        die "_configure_ws_p2p_dev removed unrelated transfer state files"
+)
+
 printf 'PASS: ws_provision and reconciler helper unit tests verified.\n'

@@ -186,6 +186,72 @@ _assert_eq "1" "${rc}" "pack_module fails outside git repo without --version"
 _assert_contains "$(<"${nongit_err}")" "unable to determine version from git" \
     "pack_module non-git version error message"
 
+# Config drift guards: missing key, duplicated key, and stale Linux default.
+drift_miss_repo="${tmp_dir}/drift_miss_repo"
+_setup_fake_repo "${drift_miss_repo}"
+grep -v '^WS_KEEPALIVE_SEC=' "${drift_miss_repo}/examples/config.env.example" \
+    >"${drift_miss_repo}/examples/config.env.example.tmp"
+mv -f "${drift_miss_repo}/examples/config.env.example.tmp" \
+    "${drift_miss_repo}/examples/config.env.example"
+drift_miss_err="${tmp_dir}/drift_miss.err"
+rc=0
+GCM_ANDROID_STAGING_ROOT="${stage_root}" \
+    "${drift_miss_repo}/android/pack_module.sh" \
+    --output "${tmp_dir}/drift_miss.zip" --version v1.2.3 \
+    >/dev/null 2>"${drift_miss_err}" || rc=$?
+_assert_eq "1" "${rc}" "pack_module fails with exit 1 on missing required key"
+exp_miss_msg="ERROR: expected 1 'WS_KEEPALIVE_SEC=0' in Android "
+exp_miss_msg+="config.env.example, got 0"
+_assert_contains "$(<"${drift_miss_err}")" "${exp_miss_msg}" \
+    "pack_module reports missing required key drift"
+_assert_not_contains "$(<"${drift_miss_err}")" "command not found" \
+    "pack_module missing-key drift guard does not call undefined die"
+
+drift_dup_repo="${tmp_dir}/drift_dup_repo"
+_setup_fake_repo "${drift_dup_repo}"
+printf 'P2P_SYNC_MODE=sse\n' >>"${drift_dup_repo}/examples/config.env.example"
+drift_dup_err="${tmp_dir}/drift_dup.err"
+rc=0
+GCM_ANDROID_STAGING_ROOT="${stage_root}" \
+    "${drift_dup_repo}/android/pack_module.sh" \
+    --output "${tmp_dir}/drift_dup.zip" --version v1.2.3 \
+    >/dev/null 2>"${drift_dup_err}" || rc=$?
+_assert_eq "1" "${rc}" "pack_module fails with exit 1 on duplicate required key"
+exp_dup_msg="ERROR: expected 1 'P2P_SYNC_MODE=poll' in Android "
+exp_dup_msg+="config.env.example, got 2"
+_assert_contains "$(<"${drift_dup_err}")" "${exp_dup_msg}" \
+    "pack_module reports duplicated required key drift"
+_assert_not_contains "$(<"${drift_dup_err}")" "command not found" \
+    "pack_module duplicate-key drift guard does not call undefined die"
+
+drift_stale_repo="${tmp_dir}/drift_stale_repo"
+_setup_fake_repo "${drift_stale_repo}"
+stale_sed_bin="${tmp_dir}/stale_sed_bin"
+real_sed="$(command -v sed)"
+create_directory "${stale_sed_bin}"
+cat >"${stale_sed_bin}/sed" <<EOF
+#!/bin/sh
+'${real_sed}' "\$@"
+case "\$*" in
+*config.env.example*)
+    printf '# stale /etc/gcm/config.env\n'
+    ;;
+esac
+EOF
+chmod 0755 "${stale_sed_bin}/sed"
+drift_stale_err="${tmp_dir}/drift_stale.err"
+rc=0
+PATH="${stale_sed_bin}:${PATH}" GCM_ANDROID_STAGING_ROOT="${stage_root}" \
+    "${drift_stale_repo}/android/pack_module.sh" \
+    --output "${tmp_dir}/drift_stale.zip" --version v1.2.3 \
+    >/dev/null 2>"${drift_stale_err}" || rc=$?
+_assert_eq "1" "${rc}" "pack_module fails with exit 1 on stale Linux default"
+_assert_contains "$(<"${drift_stale_err}")" \
+    "ERROR: stale Linux default remained in Android config.env.example" \
+    "pack_module reports stale Linux default drift"
+_assert_not_contains "$(<"${drift_stale_err}")" "command not found" \
+    "pack_module stale-default drift guard does not call undefined die"
+
 # Non-semver --version defaults versionCode to 1; explicit --version-code wins.
 hash_zip="${tmp_dir}/dist/hash.zip"
 GCM_ANDROID_STAGING_ROOT="${stage_root}" \
@@ -553,6 +619,9 @@ _assert_contains "$(<"${data_m3}/etc/config.env.bak")" \
 _assert_contains "$(<"${tmp_dir}/cust_m3.out")" \
     "Dropped obsolete config.env key: OLD_REMOVED_KEY" \
     "3-way merge reports dropped removed key"
+if compgen -G "${data_m3}/var/.config.env.*" >/dev/null; then
+    die "successful 3-way merge left temp files behind in var/"
+fi
 
 # Re-flashing same module is a no-op and preserves existing config.env.bak.
 bak_before="$(<"${data_m3}/etc/config.env.bak")"
@@ -592,11 +661,13 @@ cmp -s "${mod_m3b}/share/gcm/config.env.example" \
         "parse_env_allowlist reads merged ANDROID_FCM_BYPASS"
 )
 
-# Failing awk must abort cleanly without touching config.env, .bak, or .dist.
+# Failing awk must surface stderr via ui_print and abort cleanly without
+# touching config.env, .bak, or .dist.
 fail_bin="${tmp_dir}/fail_awk_bin"
 create_directory "${fail_bin}"
 cat >"${fail_bin}/awk" <<'EOF'
 #!/bin/sh
+printf 'config_merge.awk: failed to read /simulated/config.env\n' >&2
 exit 1
 EOF
 chmod 0755 "${fail_bin}/awk"
@@ -607,6 +678,12 @@ rc=0
 PATH="${fail_bin}:${PATH}" _run_customize "${mod_afail}" "arm64" "34" \
     "${data_m3}" "${tmp_dir}/cust_afail.out" || rc=$?
 _assert_eq "1" "${rc}" "customize aborts when awk merge fails"
+_assert_contains "$(<"${tmp_dir}/cust_afail.out")" \
+    "! config_merge.awk: failed to read /simulated/config.env" \
+    "customize surfaces config_merge.awk stderr via ui_print"
+_assert_contains "$(<"${tmp_dir}/cust_afail.out")" \
+    "Failed to merge config.env; existing config untouched." \
+    "customize emits abort message after surfacing awk stderr"
 _assert_eq "${m3_cfg}" "$(<"${data_m3}/etc/config.env")" \
     "failed awk merge leaves config.env untouched"
 _assert_eq "${bak_before}" "$(<"${data_m3}/etc/config.env.bak")" \
