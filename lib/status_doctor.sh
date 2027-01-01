@@ -386,13 +386,21 @@ _collect_status_json() {
     dns_j="$(_status_collect_dns_json)"
     meta_j="$(_status_collect_meta_json "${state_dir}")"
 
-    local rt_mode mod_loaded=0 mod_ver=""
+    local rt_mode mod_loaded=0 mod_ver="" sync_mode="${P2P_SYNC_MODE:-}"
+    if [[ -z "${sync_mode}" ]]; then
+        if gcm_is_android; then
+            sync_mode="poll"
+        else
+            sync_mode="sse"
+        fi
+    fi
     rt_mode="$(gcm_runtime_mode)"
     _status_collect_awg_mod_info mod_loaded mod_ver
     direct_j="$(_status_collect_direct_wan_json "${state_dir}" "${rt_mode}")"
 
     jq --null-input \
         --arg p2p_mode "${rt_mode}" \
+        --arg sync_mode "${sync_mode}" \
         --arg ws_proto "${WS_PROTOCOL:-wireguard}" \
         --arg mod_ver "${mod_ver}" \
         --argjson mod_loaded "${mod_loaded}" \
@@ -419,7 +427,7 @@ _collect_status_json() {
             module_version: (if $mod_ver == "" then null else $mod_ver end),
             active: ($meta.awg // null)
           },
-          sync: $sync,
+          sync: ($sync + {mode: $sync_mode}),
           firewall: $fw,
           dns: $dns
         }'
@@ -632,7 +640,8 @@ _doctor_check_sync_and_dns() {
                 log_warn "gcm supervisor is not running while enabled=1."
             fi
         fi
-        if [[ -r "${cfg_dir}/p2p.token" &&
+        local sync_mode="${_doc_st[sync_mode]:-${P2P_SYNC_MODE:-poll}}"
+        if [[ "${sync_mode}" == "sse" && -r "${cfg_dir}/p2p.token" &&
             "${_doc_st[sync_status]}" != "auth_error" ]]; then
             if ! gcm_pidfile_matches "${run_dir}/sync.pid" "p2p sync"; then
                 log_warn "gcm p2p sync daemon is not running."
@@ -708,6 +717,7 @@ gcm_cmd_doctor() {
         dns_stub_ok: .dns.resolv_conf_stub_127_0_0_53,
         dns_ws_inet: .dns.ws_inet_dns,
         sync_status: (.sync.status // ""),
+        sync_mode: (.sync.mode // ""),
         sync_http_code: (.sync.http_code // 0),
         direct_port: (.direct_wan.listen_port // 0),
         direct_endpoint: (.direct_wan.endpoint // ""),

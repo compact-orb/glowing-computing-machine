@@ -788,6 +788,123 @@ EOF
     if ! wg_has_stale_handshake 180 "ws-inet" "" "${peer_a}" "wireguard"; then
         die "ts=0 must still be stale when WS_KEEPALIVE_SEC=0"
     fi
+
+    # _wg_peer_tx_stalled fails closed on empty stats or missing target peer
+    : >"${tx_out}"
+    if ! _wg_peer_tx_stalled "ws-inet" "" "wireguard" "${peer_a}" \
+        "${stale_ts}"; then
+        die "_wg_peer_tx_stalled must fail closed on empty transfer stats"
+    fi
+    printf '%s\t1000\t500\n' \
+        "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=" >"${tx_out}"
+    if ! _wg_peer_tx_stalled "ws-inet" "" "wireguard" "${peer_a}" \
+        "${stale_ts}"; then
+        die "_wg_peer_tx_stalled must fail closed when target peer is missing"
+    fi
+
+    # _wg_peer_tx_stalled warns with sanitized error on write failure, rc=1
+    printf '%s\t3000\t2000\n' "${peer_a}" >"${tx_out}"
+    write_file_atomic() {
+        printf 'disk full\n\033[31mro fs\033[0m\n' >&2
+        return 1
+    }
+    w_err=""
+    w_rc=0
+    w_err="$(
+        _wg_peer_tx_stalled "ws-inet" "" "wireguard" "${peer_a}" \
+            "${stale_ts}" 2>&1
+    )" || w_rc=$?
+    _assert_eq "1" "${w_rc}" \
+        "_wg_peer_tx_stalled returns 1 when write_file_atomic fails"
+    _assert_contains "${w_err}" "Failed to write transfer state" \
+        "_wg_peer_tx_stalled logs warning on write failure"
+    _assert_contains "${w_err}" "wg_transfer_ws-inet_" \
+        "_wg_peer_tx_stalled warning includes state_file path"
+    _assert_contains "${w_err}" "disk full ro fs" \
+        "_wg_peer_tx_stalled warning includes sanitized error"
+)
+
+# apply_outer_wg_link with amneziawg and WS_KEEPALIVE_SEC=0 omits
+# PersistentKeepalive, and non-zero keepalive includes it.
+(
+    # shellcheck source=../lib/wg_link.sh
+    source "${REPO_ROOT}/lib/wg_link.sh"
+    awg_dir="${tmp_dir}/outer_awg_ka"
+    mkdir -p "${awg_dir}"
+    export GCM_RUN_DIR="${awg_dir}/run"
+    mkdir -p "${GCM_RUN_DIR}"
+    priv_f="${awg_dir}/priv.key"
+    psk_f="${awg_dir}/psk.key"
+    awg_j="${awg_dir}/preset.json"
+    captured="${awg_dir}/captured.conf"
+    printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n' >"${priv_f}"
+    printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBQ=\n' >"${psk_f}"
+    printf '{"jc":4,"jmin":40,"jmax":70,"s1":15,"s2":20}\n' >"${awg_j}"
+    run_wg_kind() {
+        cp "$4" "${captured}"
+        return 0
+    }
+    GCM_PLATFORM=android WS_KEEPALIVE_SEC=0 apply_outer_wg_link \
+        "ws-inet" "amneziawg" "0x05220000" "${priv_f}" "${psk_f}" \
+        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=" \
+        "203.0.113.10" "443" "0.0.0.0/0" "${awg_j}"
+    if grep -q '^PersistentKeepalive' "${captured}"; then
+        die "amneziawg with WS_KEEPALIVE_SEC=0 must omit PersistentKeepalive"
+    fi
+    GCM_PLATFORM=linux WS_KEEPALIVE_SEC=25 apply_outer_wg_link \
+        "ws-inet" "amneziawg" "0x51801" "${priv_f}" "${psk_f}" \
+        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=" \
+        "203.0.113.10" "443" "0.0.0.0/0" "${awg_j}"
+    grep -q '^PersistentKeepalive = 25$' "${captured}" ||
+        die "amneziawg with WS_KEEPALIVE_SEC=25 must emit PersistentKeepalive"
+)
+
+# wg_transfer_state_clear removes by peer, interface/netns, all, and handles
+# empty GCM_RUN_DIR safely without unexpanded globs.
+(
+    # shellcheck source=../lib/wg_link.sh
+    source "${REPO_ROOT}/lib/wg_link.sh"
+    clr_dir="${tmp_dir}/transfer_clear"
+    mkdir -p "${clr_dir}"
+    export GCM_RUN_DIR="${clr_dir}"
+    p1="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    p2="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+    f_inet_p1="$(_wg_transfer_state_path "ws-inet" "" "${p1}")"
+    f_inet_p2="$(_wg_transfer_state_path "ws-inet" "" "${p2}")"
+    f_p2p_ns="$(_wg_transfer_state_path "ws-p2p" "ns_p2p" "${p1}")"
+    f_other="${clr_dir}/unrelated.state"
+    printf '1\n' >"${f_inet_p1}"
+    printf '2\n' >"${f_inet_p2}"
+    printf '3\n' >"${f_p2p_ns}"
+    printf 'keep\n' >"${f_other}"
+
+    wg_transfer_state_clear "ws-inet" "" "${p1}"
+    [[ ! -e "${f_inet_p1}" ]] || die "peer-specific clear did not remove p1"
+    [[ -e "${f_inet_p2}" && -e "${f_p2p_ns}" ]] ||
+        die "peer-specific clear removed unrelated state files"
+
+    wg_transfer_state_clear "ws-p2p" "ns_p2p"
+    [[ ! -e "${f_p2p_ns}" ]] || die "iface+netns clear did not remove ws-p2p"
+    [[ -e "${f_inet_p2}" ]] || die "iface+netns clear removed ws-inet"
+
+    wg_transfer_state_clear
+    [[ ! -e "${f_inet_p2}" ]] || die "global clear did not remove remaining"
+    [[ -e "${f_other}" ]] || die "global clear removed unrelated file"
+
+    # Empty run dir must not pass an unexpanded glob to force_remove.
+    shopt -u nullglob
+    force_remove() {
+        local arg
+        for arg in "$@"; do
+            [[ "${arg}" != *"*"* ]] ||
+                die "unexpanded glob passed to force_remove: ${arg}"
+        done
+    }
+    wg_transfer_state_clear
+    wg_transfer_state_clear "ws-inet"
+    if shopt -q nullglob; then
+        die "wg_transfer_state_clear leaked nullglob shell option"
+    fi
 )
 
 printf 'All test_wg_link.sh tests passed.\n'

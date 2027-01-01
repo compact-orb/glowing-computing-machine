@@ -100,6 +100,50 @@ WS_LOCATION=US
 EOF
 config_load "${cfg_dir}"
 _assert_eq "US" "${WS_LOCATION}" "deprecated MARK_API warns and loads"
+
+# Battery, keepalive, sync mode, and HANDSHAKE_STALE_SEC=0 validation.
+for good_cfg in \
+    "ANDROID_FCM_BYPASS=0" \
+    "ANDROID_FCM_BYPASS=1" \
+    "WS_KEEPALIVE_SEC=0" \
+    "WS_KEEPALIVE_SEC=025" \
+    "WS_KEEPALIVE_SEC=65535" \
+    "P2P_KEEPALIVE_SEC=0" \
+    "P2P_KEEPALIVE_SEC=065535" \
+    "P2P_SYNC_MODE=sse" \
+    "P2P_SYNC_MODE=poll" \
+    "P2P_POLL_SEC=30" \
+    "P2P_POLL_SEC=0300" \
+    "P2P_POLL_SEC=86400" \
+    "P2P_SSE_IDLE_TIMEOUT_SEC=15" \
+    "P2P_SSE_IDLE_TIMEOUT_SEC=075" \
+    "P2P_SSE_IDLE_TIMEOUT_SEC=3600" \
+    "HANDSHAKE_STALE_SEC=0" \
+    "HANDSHAKE_STALE_SEC=010"; do
+    printf '%s\n' "${good_cfg}" >"${cfg_dir}/config.env"
+    config_load "${cfg_dir}"
+done
+for bad_cfg in \
+    "ANDROID_FCM_BYPASS=2" \
+    "ANDROID_FCM_BYPASS=yes" \
+    "WS_KEEPALIVE_SEC=65536" \
+    "WS_KEEPALIVE_SEC=-1" \
+    "WS_KEEPALIVE_SEC=abc" \
+    "P2P_KEEPALIVE_SEC=65536" \
+    "P2P_KEEPALIVE_SEC=abc" \
+    "P2P_SYNC_MODE=push" \
+    "P2P_POLL_SEC=29" \
+    "P2P_POLL_SEC=86401" \
+    "P2P_POLL_SEC=abc" \
+    "P2P_SSE_IDLE_TIMEOUT_SEC=14" \
+    "P2P_SSE_IDLE_TIMEOUT_SEC=3601" \
+    "P2P_SSE_IDLE_TIMEOUT_SEC=abc" \
+    "HANDSHAKE_STALE_SEC=9" \
+    "HANDSHAKE_STALE_SEC=abc"; do
+    printf '%s\n' "${bad_cfg}" >"${cfg_dir}/config.env"
+    _assert_fails "invalid ${bad_cfg}" config_load "${cfg_dir}"
+done
+: >"${cfg_dir}/config.env"
 cat >"${cfg_dir}/excludes.cidr" <<'EOF'
 0.0.0.0/0
 EOF
