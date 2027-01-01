@@ -244,18 +244,27 @@ EOF
 )
 printf 'PASS: _asup_sync_reconcile exit-78, backoff, and token removal.\n'
 
-# === 3b. _asup_sync_reconcile: Android poll mode (default) ===
+# === 3b. _asup_sync_reconcile: Android async poll mode and mode switching ===
 (
     poll_err="${tmp_dir}/poll_err.log"
     poll_args="${tmp_dir}/poll_args.log"
     poll_stub="${tmp_dir}/gcm_poll_stub"
     poll_rc_f="${mock_state}/poll_exit_rc"
+    poll_rev_f="${mock_state}/poll_next_rev"
+    poll_sync_st="${tmp_dir}/poll_sync_state"
+    mkdir -p "${poll_sync_st}"
+    export GCM_SYNC_STATE_DIR="${poll_sync_st}"
     : >"${poll_err}"
     : >"${poll_args}"
+    : >"${poll_rev_f}"
 
     cat >"${poll_stub}" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >>"${poll_args}"
+next_rev="\$(<"${poll_rev_f}")"
+if [[ -n "\${next_rev}" ]]; then
+    printf '%s\n' "\${next_rev}" >"${poll_sync_st}/last_event_id"
+fi
 rc="\$(<"${poll_rc_f}")"
 exit "\${rc}"
 EOF
@@ -266,44 +275,343 @@ EOF
 
     printf 'tok-poll\n' >"${cfg_dir}/p2p.token"
     printf '0\n' >"${poll_rc_f}"
+    printf '10\n' >"${poll_sync_st}/last_event_id"
+    printf '11\n' >"${poll_rev_f}"
     _ASUP_SYNC_PID=""
+    _ASUP_POLL_PID=""
+    _ASUP_POLL_PREV_REV=""
+    _ASUP_POLL_ROAM_PENDING=0
+    _ASUP_POLL_TRAP_ARMED=0
     _ASUP_SYNC_AUTH_ERR=0
     _ASUP_SYNC_TOK_SUM=""
     _ASUP_SYNC_FAILS=0
     _ASUP_SYNC_NEXT_TS=0
     _ASUP_SYNC_UPDATED=0
 
+    # Async launch sets _ASUP_POLL_PID without setting _ASUP_SYNC_PID.
     _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
     _assert_eq "" "${_ASUP_SYNC_PID}" \
         "poll mode does not leave a persistent sync child PID"
+    [[ -n "${_ASUP_POLL_PID}" ]] || die "poll mode did not launch poll child"
+    wait "${_ASUP_POLL_PID}" || true
+
+    # Reap finished poll child: sets _ASUP_SYNC_UPDATED=1 on rev change.
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    _assert_eq "" "${_ASUP_POLL_PID}" "reap clears _ASUP_POLL_PID"
     _assert_contains "$(<"${poll_args}")" "p2p sync --once" \
         "poll mode invokes gcm p2p sync --once"
+    _assert_eq "1" "${_ASUP_SYNC_UPDATED}" \
+        "poll rev change sets _ASUP_SYNC_UPDATED=1"
     ((_ASUP_SYNC_NEXT_TS >= SECONDS + 115)) ||
         die "poll mode should schedule next poll ~P2P_POLL_SEC ahead"
+    _ASUP_SYNC_UPDATED=0
 
-    # Calling again before deadline is a no-op
+    # Calling again before deadline is a no-op.
     : >"${poll_args}"
     _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    _assert_eq "" "${_ASUP_POLL_PID}" \
+        "poll mode skips launch before _ASUP_SYNC_NEXT_TS"
     _assert_eq "" "$(<"${poll_args}")" \
         "poll mode skips sync before _ASUP_SYNC_NEXT_TS"
 
-    # Non-78 error triggers backoff
+    # Non-78 errors trigger 2s then 4s exponential backoff.
     SECONDS=$((_ASUP_SYNC_NEXT_TS + 1))
     printf '1\n' >"${poll_rc_f}"
     _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
-    _assert_eq "1" "${_ASUP_SYNC_FAILS}" "poll non-78 increments fails"
+    wait "${_ASUP_POLL_PID}" || true
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    _assert_eq "1" "${_ASUP_SYNC_FAILS}" "poll non-78 increments fails to 1"
     _assert_contains "$(<"${poll_err}")" "retrying in 2s" \
-        "poll non-78 logs 2s backoff"
+        "poll first non-78 logs 2s backoff"
 
-    # Exit 78 halts further polls
+    SECONDS=$((_ASUP_SYNC_NEXT_TS + 1))
+    : >"${poll_err}"
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    wait "${_ASUP_POLL_PID}" || true
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    _assert_eq "2" "${_ASUP_SYNC_FAILS}" "poll non-78 increments fails to 2"
+    _assert_contains "$(<"${poll_err}")" "retrying in 4s" \
+        "poll second non-78 logs 4s backoff"
+
+    # Exit 78 halts further polls.
     SECONDS=$((_ASUP_SYNC_NEXT_TS + 1))
     printf '78\n' >"${poll_rc_f}"
     : >"${poll_err}"
     _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    wait "${_ASUP_POLL_PID}" || true
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
     _assert_eq "1" "${_ASUP_SYNC_AUTH_ERR}" "poll exit 78 sets auth_err=1"
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}" 2>"${poll_err}"
+    _assert_eq "" "${_ASUP_POLL_PID}" "auth_err halts further poll spawns"
+
+    # Roam restart stops stale in-flight poll and launches a fresh one.
+    slow_stub="${tmp_dir}/gcm_slow_poll_roam"
+    cat >"${slow_stub}" <<'EOF'
+#!/usr/bin/env bash
+sleep 30 &
+wait "$!" || true
+EOF
+    chmod 0755 "${slow_stub}"
+    export GCM_BIN="${slow_stub}"
+    printf 'tok-roam\n' >"${cfg_dir}/p2p.token"
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    first_poll_pid="${_ASUP_POLL_PID}"
+    [[ -n "${first_poll_pid}" ]] || die "roam test did not start poll child"
+    gcm_push_trap "gcm_terminate_pids ${first_poll_pid}"
+
+    _ASUP_POLL_ROAM_PENDING=1
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    second_poll_pid="${_ASUP_POLL_PID}"
+    [[ -n "${second_poll_pid}" &&
+        "${second_poll_pid}" != "${first_poll_pid}" ]] ||
+        die "roam restart did not replace in-flight poll child"
+    gcm_push_trap "gcm_terminate_pids ${second_poll_pid}"
+    if kill -0 "${first_poll_pid}" 2>/dev/null; then
+        die "roam restart left stale poll child alive"
+    fi
+
+    # Runtime mode switch: poll -> sse stops poll child and starts SSE child.
+    export P2P_SYNC_MODE="sse"
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    _assert_eq "" "${_ASUP_POLL_PID}" "mode switch to sse clears poll pid"
+    if kill -0 "${second_poll_pid}" 2>/dev/null; then
+        die "mode switch to sse left poll child alive"
+    fi
+    sse_pid="${_ASUP_SYNC_PID}"
+    [[ -n "${sse_pid}" ]] || die "mode switch to sse did not start sync child"
+    gcm_push_trap "gcm_terminate_pids ${sse_pid}"
+
+    # Runtime mode switch: sse -> poll stops SSE child and starts poll child.
+    export P2P_SYNC_MODE="poll"
+    _ASUP_SYNC_NEXT_TS=0
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    _assert_eq "" "${_ASUP_SYNC_PID}" "mode switch to poll clears sync pid"
+    if kill -0 "${sse_pid}" 2>/dev/null; then
+        die "mode switch to poll left sse child alive"
+    fi
+    [[ -n "${_ASUP_POLL_PID}" ]] ||
+        die "mode switch to poll did not start poll child"
+    gcm_push_trap "gcm_terminate_pids ${_ASUP_POLL_PID}"
     rm -f "${cfg_dir}/p2p.token"
+    _asup_sync_reconcile "${cfg_dir}" "${run_dir}"
+    _assert_eq "" "${_ASUP_POLL_PID}" "token removal clears _ASUP_POLL_PID"
 )
-printf 'PASS: _asup_sync_reconcile Android poll mode.\n'
+printf 'PASS: _asup_sync_reconcile Android async poll and mode switching.\n'
+
+# === 3c. _asup_read_sync_prefs: empty mode, clamping, and metadata cache ===
+(
+    prefs_cfg="${tmp_dir}/prefs_cfg"
+    mkdir -p "${prefs_cfg}"
+    prefs_err="${tmp_dir}/prefs_err.log"
+    _ASUP_PREFS_CACHE_KEY=""
+    _ASUP_PREFS_CACHE_MODE=""
+    _ASUP_PREFS_CACHE_POLL=""
+    unset P2P_SYNC_MODE P2P_POLL_SEC
+
+    # Omitted P2P_SYNC_MODE with custom P2P_POLL_SEC preserves poll_sec.
+    printf 'P2P_POLL_SEC=60\n' >"${prefs_cfg}/config.env"
+    pm="" pp=""
+    _asup_read_sync_prefs "${prefs_cfg}" pm pp
+    _assert_eq "poll" "${pm}" "omitted P2P_SYNC_MODE defaults to poll"
+    _assert_eq "60" "${pp}" "omitted P2P_SYNC_MODE preserves P2P_POLL_SEC=60"
+
+    # Env P2P_SYNC_MODE=sse with config.env P2P_POLL_SEC=60 preserves both.
+    P2P_SYNC_MODE="sse" _asup_read_sync_prefs "${prefs_cfg}" pm pp
+    _assert_eq "sse" "${pm}" "env P2P_SYNC_MODE=sse preserved when omitted"
+    _assert_eq "60" "${pp}" "config.env P2P_POLL_SEC=60 preserved with env sse"
+
+    # Blank P2P_SYNC_MODE= with P2P_POLL_SEC=90 preserves 90 and env override.
+    printf 'P2P_SYNC_MODE=\nP2P_POLL_SEC=90\n' >"${prefs_cfg}/config.env"
+    _asup_read_sync_prefs "${prefs_cfg}" pm pp
+    _assert_eq "poll" "${pm}" "blank P2P_SYNC_MODE= defaults to poll"
+    _assert_eq "90" "${pp}" "blank P2P_SYNC_MODE= preserves P2P_POLL_SEC=90"
+    P2P_SYNC_MODE="sse" _asup_read_sync_prefs "${prefs_cfg}" pm pp
+    _assert_eq "sse" "${pm}" "blank P2P_SYNC_MODE= preserves env sse"
+    _assert_eq "90" "${pp}" "blank P2P_SYNC_MODE= preserves 90 with env sse"
+
+    # Both keys set.
+    printf 'P2P_SYNC_MODE=sse\nP2P_POLL_SEC=45\n' >"${prefs_cfg}/config.env"
+    _asup_read_sync_prefs "${prefs_cfg}" pm pp
+    _assert_eq "sse" "${pm}" "both keys set reads mode=sse"
+    _assert_eq "45" "${pp}" "both keys set reads poll_sec=45"
+
+    # Out-of-range and invalid values clamp/fall back to defaults.
+    printf 'P2P_SYNC_MODE=bogus\nP2P_POLL_SEC=10\n' >"${prefs_cfg}/config.env"
+    _asup_read_sync_prefs "${prefs_cfg}" pm pp
+    _assert_eq "poll" "${pm}" "invalid P2P_SYNC_MODE falls back to poll"
+    _assert_eq "300" "${pp}" "too-small P2P_POLL_SEC=10 falls back to 300"
+    printf 'P2P_POLL_SEC=999999\n' >"${prefs_cfg}/config.env"
+    _asup_read_sync_prefs "${prefs_cfg}" pm pp
+    _assert_eq "300" "${pp}" "too-large P2P_POLL_SEC=999999 falls back to 300"
+
+    # Malformed config.env logs warning and falls back to defaults.
+    printf 'NOT_A_VALID_LINE\n' >"${prefs_cfg}/config.env"
+    : >"${prefs_err}"
+    _asup_read_sync_prefs "${prefs_cfg}" pm pp 2>"${prefs_err}"
+    _assert_eq "poll" "${pm}" "malformed config.env falls back to poll"
+    _assert_eq "300" "${pp}" "malformed config.env falls back to 300"
+    _assert_contains "$(<"${prefs_err}")" "Failed to parse" \
+        "malformed config.env logs warning"
+
+    # Metadata cache skips config_parse_file on unchanged config.env.
+    parse_log="${tmp_dir}/prefs_parse_calls.log"
+    : >"${parse_log}"
+    _real_cpf_def="$(declare -f config_parse_file)"
+    eval "_real_${_real_cpf_def}"
+    config_parse_file() {
+        printf '1\n' >>"${parse_log}"
+        _real_config_parse_file "$@"
+    }
+    printf 'P2P_SYNC_MODE=poll\nP2P_POLL_SEC=75\n' >"${prefs_cfg}/config.env"
+    _asup_read_sync_prefs "${prefs_cfg}" pm pp
+    _asup_read_sync_prefs "${prefs_cfg}" pm pp
+    _assert_eq "75" "${pp}" "cached prefs return 75"
+    _assert_eq "1" "$(wc -l <"${parse_log}")" \
+        "unchanged config.env hits prefs cache without re-parsing"
+
+    # Updating config.env invalidates cache.
+    printf 'P2P_SYNC_MODE=sse\nP2P_POLL_SEC=120\n' >"${prefs_cfg}/config.env"
+    _asup_read_sync_prefs "${prefs_cfg}" pm pp
+    _assert_eq "sse" "${pm}" "updated config.env invalidates mode cache"
+    _assert_eq "120" "${pp}" "updated config.env invalidates poll cache"
+    _assert_eq "2" "$(wc -l <"${parse_log}")" \
+        "updated config.env re-parses once"
+)
+printf 'PASS: _asup_read_sync_prefs empty mode, clamping, and cache.\n'
+
+# === 3d. _asup_delta_loop: non-blocking SIGUSR1 during slow poll & wakeup ===
+(
+    slow_ready="${tmp_dir}/slow_poll.ready"
+    slow_done="${tmp_dir}/slow_poll.done"
+    delta_ev="${tmp_dir}/slow_delta_ev.log"
+    rm -f "${slow_ready}" "${slow_done}" "${delta_ev}"
+    printf '1\n' >"${cfg_dir}/enabled"
+    printf 'tok-slow\n' >"${cfg_dir}/p2p.token"
+
+    slow_bin="${tmp_dir}/gcm_slow_poll_delta"
+    cat >"${slow_bin}" <<EOF
+#!/usr/bin/env bash
+: >"${slow_ready}"
+sleep 2
+: >"${slow_done}"
+exit 0
+EOF
+    chmod 0755 "${slow_bin}"
+    export GCM_BIN="${slow_bin}"
+    export P2P_SYNC_MODE="poll"
+    export P2P_POLL_SEC="120"
+    export GCM_SUPERVISOR_POLL_SEC="120"
+
+    (
+        _GCM_SIGUSR1_DIRTY=0
+        _ASUP_SYNC_PID=""
+        _ASUP_POLL_PID=""
+        _ASUP_POLL_PREV_REV=""
+        _ASUP_POLL_ROAM_PENDING=0
+        _ASUP_SYNC_AUTH_ERR=0
+        _ASUP_SYNC_TOK_SUM=""
+        _ASUP_SYNC_FAILS=0
+        _ASUP_SYNC_NEXT_TS=0
+        _ASUP_SYNC_UPDATED=0
+        trap '_GCM_SIGUSR1_DIRTY=1' USR1
+        _asup_run_reconcile_child() {
+            local done_exists=0
+            [[ -e "${slow_done}" ]] && done_exists=1
+            printf 'force=%s args=%s done=%d\n' "$2" "$3" \
+                "${done_exists}" >>"${delta_ev}"
+            rm -f "${cfg_dir}/enabled"
+            return 0
+        }
+        _asup_delta_loop "${cfg_dir}" "${run_dir}" 9
+        _asup_stop_poll_child
+    ) &
+    loop_pid="$!"
+    gcm_push_trap "rm -f ${cfg_dir}/enabled; gcm_terminate_pids ${loop_pid}"
+
+    _asup_wait_file_ready "${slow_ready}" "${loop_pid}" "slow poll stub"
+    kill -USR1 "${loop_pid}"
+    wait "${loop_pid}" || true
+    _assert_eq "force=1 args=--delta done=0" "$(<"${delta_ev}")" \
+        "SIGUSR1 ran reconcile --delta before slow poll stub exited"
+
+    # Fast poll updating last_event_id wakes _asup_delta_loop via SIGUSR2.
+    wake_st="${tmp_dir}/wake_sync_st"
+    mkdir -p "${wake_st}"
+    export GCM_SYNC_STATE_DIR="${wake_st}"
+    printf '1\n' >"${wake_st}/last_event_id"
+    printf '1\n' >"${cfg_dir}/enabled"
+    : >"${delta_ev}"
+    wake_bin="${tmp_dir}/gcm_wake_poll"
+    cat >"${wake_bin}" <<EOF
+#!/usr/bin/env bash
+sleep 0.1
+printf '2\n' >"${wake_st}/last_event_id"
+exit 0
+EOF
+    chmod 0755 "${wake_bin}"
+    export GCM_BIN="${wake_bin}"
+    (
+        _GCM_SIGUSR1_DIRTY=0
+        _ASUP_SYNC_PID=""
+        _ASUP_POLL_PID=""
+        _ASUP_POLL_PREV_REV=""
+        _ASUP_POLL_ROAM_PENDING=0
+        _ASUP_SYNC_AUTH_ERR=0
+        _ASUP_SYNC_TOK_SUM=""
+        _ASUP_SYNC_FAILS=0
+        _ASUP_SYNC_NEXT_TS=0
+        _ASUP_SYNC_UPDATED=0
+        _asup_run_reconcile_child() {
+            printf 'force=%s args=%s\n' "$2" "$3" >>"${delta_ev}"
+            rm -f "${cfg_dir}/enabled"
+            return 0
+        }
+        _asup_delta_loop "${cfg_dir}" "${run_dir}" 9
+        _asup_stop_poll_child
+    ) &
+    wake_pid="$!"
+    gcm_push_trap "rm -f ${cfg_dir}/enabled; gcm_terminate_pids ${wake_pid}"
+    wait "${wake_pid}" || true
+    _assert_eq "force=0 args=--delta" "$(<"${delta_ev}")" \
+        "poll rev change wakes delta loop with force=0 via SIGUSR2"
+    rm -f "${cfg_dir}/p2p.token"
+
+    # Active _ASUP_POLL_PID caps sleep to 5s; idle poll uses full sleep.
+    cap_sleeps="${tmp_dir}/cap_sleeps.log"
+    : >"${cap_sleeps}"
+    printf '1\n' >"${cfg_dir}/enabled"
+    export GCM_SUPERVISOR_POLL_SEC=60
+    (
+        _GCM_SIGUSR1_DIRTY=0
+        _ASUP_SYNC_PID=""
+        _ASUP_POLL_PID=""
+        _ASUP_SYNC_AUTH_ERR=0
+        _ASUP_SYNC_NEXT_TS=0
+        _ASUP_SYNC_UPDATED=0
+        cap_step=0
+        _asup_sync_reconcile() {
+            cap_step=$((cap_step + 1))
+            if ((cap_step == 1)); then
+                _ASUP_POLL_PID="99998"
+            else
+                _ASUP_POLL_PID=""
+            fi
+        }
+        gcm_interruptible_sleep() {
+            printf '%s\n' "$1" >>"${cap_sleeps}"
+            SECONDS=$((SECONDS + $1))
+            if ((cap_step >= 2)); then
+                rm -f "${cfg_dir}/enabled"
+            fi
+            return 0
+        }
+        _asup_run_reconcile_child() { return 0; }
+        _asup_delta_loop "${cfg_dir}" "${run_dir}" 9
+    )
+    _assert_eq $'5\n55' "$(<"${cap_sleeps}")" \
+        "delta_loop caps sleep to 5s while _ASUP_POLL_PID active, full idle"
+)
+printf 'PASS: _asup_delta_loop non-blocking SIGUSR1 and SIGUSR2 wakeup.\n'
 
 # === 4. Netmon pref-600 and GCM_UNBOUND_ADDR filtering ===
 (
@@ -633,9 +941,10 @@ printf 'PASS: concurrent connect/disconnect lock serialization.\n'
     _assert_eq "0" "${gcd_calls}" \
         "_asup_stop_pid_tree skips scan on invalid/empty PIDs"
 
-    # _asup_cleanup batches netmon + sync trees into a single scan.
+    # _asup_cleanup batches netmon + sync + poll trees into a single scan.
     nm_child_f="${tmp_dir}/asup_nm_child.pid"
     sy_child_f="${tmp_dir}/asup_sy_child.pid"
+    pl_child_f="${tmp_dir}/asup_pl_child.pid"
     (
         sleep 30 &
         printf '%s\n' "$!" >"${nm_child_f}"
@@ -648,21 +957,32 @@ printf 'PASS: concurrent connect/disconnect lock serialization.\n'
         wait
     ) &
     _ASUP_SYNC_PID="$!"
-    gcm_push_trap \
-        "gcm_terminate_pids ${_ASUP_NETMON_PID} ${_ASUP_SYNC_PID}"
+    (
+        sleep 30 &
+        printf '%s\n' "$!" >"${pl_child_f}"
+        wait
+    ) &
+    _ASUP_POLL_PID="$!"
+    _cln_pids="${_ASUP_NETMON_PID} ${_ASUP_SYNC_PID} ${_ASUP_POLL_PID}"
+    gcm_push_trap "gcm_terminate_pids ${_cln_pids}"
     for ((i = 0; i < 40; i++)); do
-        [[ -s "${nm_child_f}" && -s "${sy_child_f}" ]] && break
+        [[ -s "${nm_child_f}" && -s "${sy_child_f}" &&
+            -s "${pl_child_f}" ]] && break
         sleep 0.02
     done
     nm_child="$(<"${nm_child_f}")"
     sy_child="$(<"${sy_child_f}")"
+    pl_child="$(<"${pl_child_f}")"
     nm_root="${_ASUP_NETMON_PID}"
     sy_root="${_ASUP_SYNC_PID}"
+    pl_root="${_ASUP_POLL_PID}"
     gcd_calls=0
     GCM_TEST_FORCE_PROC_STAT=1 _asup_cleanup "${run_dir}" ""
     _assert_eq "1" "${gcd_calls}" \
-        "_asup_cleanup calls gcm_collect_descendants once for two children"
-    for p_chk in "${nm_root}" "${nm_child}" "${sy_root}" "${sy_child}"; do
+        "_asup_cleanup calls gcm_collect_descendants once for three children"
+    _assert_eq "" "${_ASUP_POLL_PID}" "_asup_cleanup clears _ASUP_POLL_PID"
+    for p_chk in "${nm_root}" "${nm_child}" "${sy_root}" "${sy_child}" \
+        "${pl_root}" "${pl_child}"; do
         for ((i = 0; i < 40; i++)); do
             kill -0 "${p_chk}" 2>/dev/null || break
             sleep 0.02

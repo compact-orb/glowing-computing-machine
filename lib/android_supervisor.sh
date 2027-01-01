@@ -35,6 +35,15 @@ _ASUP_SYNC_AUTH_ERR=0
 _ASUP_SYNC_TOK_SUM=""
 _ASUP_SYNC_FAILS=0
 _ASUP_SYNC_NEXT_TS=0
+_ASUP_SYNC_UPDATED=0
+_ASUP_POLL_PID=""
+_ASUP_POLL_PREV_REV=""
+_ASUP_POLL_ROAM_PENDING=0
+_ASUP_POLL_TRAP_ARMED=0
+_ASUP_POLL_NOTIFY=0
+_ASUP_PREFS_CACHE_KEY=""
+_ASUP_PREFS_CACHE_MODE=""
+_ASUP_PREFS_CACHE_POLL=""
 
 _asup_stop_stray_gcm_procs() {
     local IFS=' '
@@ -126,134 +135,246 @@ _asup_stop_pid_tree() {
     gcm_terminate_pids "${pids[@]}"
 }
 
+_asup_pid_is_alive() {
+    local pid="${1:-}"
+    [[ -n "${pid}" ]] || return 1
+    kill -0 "${pid}" 2>/dev/null || return 1
+    local stat_line=""
+    if [[ -r "/proc/${pid}/stat" ]] &&
+        { IFS= read -r stat_line <"/proc/${pid}/stat"; } 2>/dev/null; then
+        stat_line="${stat_line##*) }"
+        [[ "${stat_line%% *}" != "Z" ]] || return 1
+    fi
+    return 0
+}
+
+_asup_stop_poll_child() {
+    if [[ -n "${_ASUP_POLL_PID}" ]]; then
+        _asup_stop_pid_tree "${_ASUP_POLL_PID}"
+        _ASUP_POLL_PID=""
+    fi
+    _ASUP_POLL_PREV_REV=""
+}
+
 _asup_read_sync_prefs() {
     local _rsp_cfg_dir="${1:?missing cfg dir}"
     local _rsp_out_mode="${2:?missing mode outvar}"
     local _rsp_out_poll="${3:?missing poll outvar}"
-    local mode="${P2P_SYNC_MODE:-poll}"
-    local poll_sec="${P2P_POLL_SEC:-300}"
-    if [[ -r "${_rsp_cfg_dir}/config.env" ]]; then
+    local _rsp_cfg_f="${_rsp_cfg_dir}/config.env"
+    local _rsp_env_m="${P2P_SYNC_MODE:-}"
+    local _rsp_env_p="${P2P_POLL_SEC:-}"
+    local _rsp_meta="absent"
+    if [[ -r "${_rsp_cfg_f}" ]]; then
+        _rsp_meta="$(
+            stat -c '%d:%i:%s:%y:%z' -- "${_rsp_cfg_f}" 2>/dev/null || true
+        )"
+    fi
+    local _rsp_key=""
+    if [[ -n "${_rsp_meta}" ]]; then
+        _rsp_key="${_rsp_cfg_f}|${_rsp_meta}|${_rsp_env_m}|${_rsp_env_p}"
+        if [[ "${_rsp_key}" == "${_ASUP_PREFS_CACHE_KEY}" ]]; then
+            printf -v "${_rsp_out_mode}" '%s' "${_ASUP_PREFS_CACHE_MODE}"
+            printf -v "${_rsp_out_poll}" '%s' "${_ASUP_PREFS_CACHE_POLL}"
+            return 0
+        fi
+    fi
+
+    local _rsp_mode="${_rsp_env_m:-poll}"
+    local _rsp_poll_sec="${_rsp_env_p:-300}"
+    if [[ -r "${_rsp_cfg_f}" ]]; then
         local _rsp_vals="" _rsp_m="" _rsp_p=""
         if _rsp_vals="$(
             local -A _rsp_cfg=()
-            config_parse_file "${_rsp_cfg_dir}/config.env" _rsp_cfg 2>/dev/null
-            printf '%s\t%s\n' "${_rsp_cfg[P2P_SYNC_MODE]:-}" \
+            config_parse_file "${_rsp_cfg_f}" _rsp_cfg 2>/dev/null
+            printf '%s\n%s\n' "${_rsp_cfg[P2P_SYNC_MODE]:-}" \
                 "${_rsp_cfg[P2P_POLL_SEC]:-}"
         )"; then
-            IFS=$'\t' read -r _rsp_m _rsp_p <<<"${_rsp_vals}"
-            [[ -n "${_rsp_m}" ]] && mode="${_rsp_m}"
-            [[ -n "${_rsp_p}" ]] && poll_sec="${_rsp_p}"
+            {
+                IFS= read -r _rsp_m || true
+                IFS= read -r _rsp_p || true
+            } <<<"${_rsp_vals}"
+            [[ -n "${_rsp_m}" ]] && _rsp_mode="${_rsp_m}"
+            [[ -n "${_rsp_p}" ]] && _rsp_poll_sec="${_rsp_p}"
         else
-            log_warn "Failed to parse ${_rsp_cfg_dir}/config.env;" \
+            log_warn "Failed to parse ${_rsp_cfg_f};" \
                 "using default sync preferences."
         fi
     fi
-    [[ "${mode}" == "sse" || "${mode}" == "poll" ]] || mode="poll"
-    if [[ "${poll_sec}" =~ ^[0-9]+$ ]] &&
-        ((10#${poll_sec} >= 30 && 10#${poll_sec} <= 86400)); then
-        poll_sec="$((10#${poll_sec}))"
+    validate_p2p_sync_mode "${_rsp_mode}" || _rsp_mode="poll"
+    if validate_p2p_poll_sec "${_rsp_poll_sec}"; then
+        _rsp_poll_sec="$((10#${_rsp_poll_sec}))"
     else
-        poll_sec="300"
+        _rsp_poll_sec="300"
     fi
-    printf -v "${_rsp_out_mode}" '%s' "${mode}"
-    printf -v "${_rsp_out_poll}" '%s' "${poll_sec}"
+    if [[ -n "${_rsp_key}" ]]; then
+        _ASUP_PREFS_CACHE_KEY="${_rsp_key}"
+        _ASUP_PREFS_CACHE_MODE="${_rsp_mode}"
+        _ASUP_PREFS_CACHE_POLL="${_rsp_poll_sec}"
+    fi
+    printf -v "${_rsp_out_mode}" '%s' "${_rsp_mode}"
+    printf -v "${_rsp_out_poll}" '%s' "${_rsp_poll_sec}"
 }
 
-_asup_sync_reconcile() {
-    local cfg_dir="${1:?missing cfg dir}"
-    local run_dir="${2:?missing run dir}"
-    local lock_fd="${3:-}"
-    local tok_f="${cfg_dir}/p2p.token"
+_asup_sync_record_failure() {
+    local label="${1:?missing label}"
+    local sync_rc="${2:?missing rc}"
+    local max_cap="${3:-60}"
+    if ((sync_rc == 78)); then
+        log_error "gcm p2p sync rejected (exit 78 auth_error);" \
+            "run 'gcm p2p register' to recover."
+        _ASUP_SYNC_AUTH_ERR=1
+        _ASUP_SYNC_NEXT_TS=0
+        return 0
+    fi
+    _ASUP_SYNC_FAILS=$((_ASUP_SYNC_FAILS + 1))
+    local delay=$((2 ** (_ASUP_SYNC_FAILS > 5 ? 5 : _ASUP_SYNC_FAILS)))
+    ((delay > 60)) && delay=60
+    ((delay > max_cap)) && delay="${max_cap}"
+    _ASUP_SYNC_NEXT_TS=$((SECONDS + delay))
+    log_warn "${label} exited (${sync_rc}); retrying in ${delay}s."
+}
 
-    if [[ ! -f "${tok_f}" ]]; then
+_asup_sync_check_token() {
+    local _sct_cfg_dir="${1:?missing cfg dir}"
+    local _sct_run_dir="${2:?missing run dir}"
+    local _sct_out_changed="${3:?missing outvar}"
+    local _sct_tok_f="${_sct_cfg_dir}/p2p.token"
+
+    if [[ ! -f "${_sct_tok_f}" ]]; then
+        local -a _sct_stop_pids=()
         if [[ -n "${_ASUP_SYNC_PID}" ]]; then
-            _asup_stop_pid_tree "${_ASUP_SYNC_PID}"
+            _sct_stop_pids+=("${_ASUP_SYNC_PID}")
             _ASUP_SYNC_PID=""
         fi
-        force_remove "${run_dir}/sync.pid"
+        if [[ -n "${_ASUP_POLL_PID}" ]]; then
+            _sct_stop_pids+=("${_ASUP_POLL_PID}")
+            _ASUP_POLL_PID=""
+        fi
+        if ((${#_sct_stop_pids[@]} > 0)); then
+            _asup_stop_pid_tree "${_sct_stop_pids[@]}"
+        fi
+        force_remove "${_sct_run_dir}/sync.pid"
+        _ASUP_POLL_PREV_REV=""
+        _ASUP_POLL_ROAM_PENDING=0
+        _ASUP_POLL_NOTIFY=0
         _ASUP_SYNC_AUTH_ERR=0
         _ASUP_SYNC_TOK_SUM=""
         _ASUP_SYNC_FAILS=0
         _ASUP_SYNC_NEXT_TS=0
         _ASUP_SYNC_UPDATED=0
-        return 0
+        return 1
     fi
 
-    local cur_tok="" tok_changed=0
-    if [[ -r "${tok_f}" ]]; then
-        IFS= read -r -d '' cur_tok <"${tok_f}" || true
+    local _sct_cur_tok="" _sct_changed=0
+    if [[ -r "${_sct_tok_f}" ]]; then
+        IFS= read -r -d '' _sct_cur_tok <"${_sct_tok_f}" || true
     fi
-    if [[ -n "${cur_tok}" && "${cur_tok}" != "${_ASUP_SYNC_TOK_SUM}" ]]; then
-        _ASUP_SYNC_TOK_SUM="${cur_tok}"
+    if [[ -n "${_sct_cur_tok}" &&
+        "${_sct_cur_tok}" != "${_ASUP_SYNC_TOK_SUM}" ]]; then
+        _ASUP_SYNC_TOK_SUM="${_sct_cur_tok}"
         _ASUP_SYNC_AUTH_ERR=0
         _ASUP_SYNC_FAILS=0
         _ASUP_SYNC_NEXT_TS=0
-        tok_changed=1
+        _sct_changed=1
     fi
-    ((_ASUP_SYNC_AUTH_ERR == 0)) || return 0
+    ((_ASUP_SYNC_AUTH_ERR == 0)) || return 1
+    printf -v "${_sct_out_changed}" '%s' "${_sct_changed}"
+    return 0
+}
 
-    local sync_mode="poll" sync_poll_sec=300
-    _asup_read_sync_prefs "${cfg_dir}" sync_mode sync_poll_sec
-    if [[ "${sync_mode}" == "poll" ]]; then
-        if [[ -n "${_ASUP_SYNC_PID}" ]]; then
-            _asup_stop_pid_tree "${_ASUP_SYNC_PID}"
-            _ASUP_SYNC_PID=""
-            force_remove "${run_dir}/sync.pid"
-        fi
-        ((tok_changed == 1 || _ASUP_SYNC_NEXT_TS == 0 || \
-        SECONDS >= _ASUP_SYNC_NEXT_TS)) || return 0
-
-        local gcm_bin="" state_dir="${GCM_STATE_DIR:-$(gcm_default_state_dir)}"
-        local sync_rc=0 poll_pid="" poll_trap=""
-        local def_ss=""
-        def_ss="$(gcm_default_sync_state_dir)"
-        local sync_state_dir="${GCM_SYNC_STATE_DIR:-${def_ss}}"
-        local prev_rev="" cur_rev=""
-        if [[ -r "${sync_state_dir}/last_event_id" ]]; then
-            prev_rev="$(<"${sync_state_dir}/last_event_id")"
-        fi
-        gcm_bin="$(_asup_gcm_bin)"
-        (
-            gcm_init_traps
-            if [[ -n "${lock_fd}" ]]; then
-                { exec {lock_fd}>&-; } 2>/dev/null || true
-            fi
-            GCM_P2P_NO_NOTIFY=1 exec "${gcm_bin}" -c "${cfg_dir}" \
-                -s "${state_dir}" p2p sync --once \
-                >>"${run_dir}/gcm-sync.log" 2>&1
-        ) &
-        poll_pid="$!"
-        gcm_push_trap "gcm_terminate_pids ${poll_pid}" poll_trap
-        _asup_wait_child "${poll_pid}" || sync_rc=$?
-        gcm_disarm_trap "${poll_trap}"
-        if ((sync_rc == 0)); then
-            _ASUP_SYNC_FAILS=0
-            _ASUP_SYNC_NEXT_TS=$((SECONDS + sync_poll_sec))
-            if [[ -r "${sync_state_dir}/last_event_id" ]]; then
-                cur_rev="$(<"${sync_state_dir}/last_event_id")"
-            fi
-            if [[ -n "${cur_rev}" && "${cur_rev}" != "${prev_rev}" ]]; then
-                _ASUP_SYNC_UPDATED=1
-            fi
-        elif ((sync_rc == 78)); then
-            log_error "gcm p2p sync rejected (exit 78 auth_error);" \
-                "run 'gcm p2p register' to recover."
-            _ASUP_SYNC_AUTH_ERR=1
-            _ASUP_SYNC_NEXT_TS=0
-        else
-            _ASUP_SYNC_FAILS=$((_ASUP_SYNC_FAILS + 1))
-            local delay=$((2 ** (_ASUP_SYNC_FAILS > 5 ? 5 : _ASUP_SYNC_FAILS)))
-            ((delay > 60)) && delay=60
-            ((delay > sync_poll_sec)) && delay="${sync_poll_sec}"
-            _ASUP_SYNC_NEXT_TS=$((SECONDS + delay))
-            log_warn "gcm p2p sync --once exited (${sync_rc});" \
-                "retrying in ${delay}s."
-        fi
+_asup_poll_reap() {
+    local sync_poll_sec="${1:?missing sync poll sec}"
+    [[ -n "${_ASUP_POLL_PID}" ]] || return 0
+    if _asup_pid_is_alive "${_ASUP_POLL_PID}"; then
         return 0
     fi
+    local sync_rc=0 prev_rev="${_ASUP_POLL_PREV_REV}"
+    _asup_wait_child "${_ASUP_POLL_PID}" 2>/dev/null || sync_rc=$?
+    _ASUP_POLL_PID=""
+    _ASUP_POLL_PREV_REV=""
+    if ((sync_rc == 0)); then
+        _ASUP_SYNC_FAILS=0
+        _ASUP_SYNC_NEXT_TS=$((SECONDS + sync_poll_sec))
+        local def_ss="" sync_state_dir="" cur_rev=""
+        def_ss="$(gcm_default_sync_state_dir)"
+        sync_state_dir="${GCM_SYNC_STATE_DIR:-${def_ss}}"
+        if [[ -r "${sync_state_dir}/last_event_id" ]]; then
+            cur_rev="$(<"${sync_state_dir}/last_event_id")"
+        fi
+        if [[ -n "${cur_rev}" && "${cur_rev}" != "${prev_rev}" ]]; then
+            _ASUP_SYNC_UPDATED=1
+        fi
+    else
+        _asup_sync_record_failure "gcm p2p sync --once" "${sync_rc}" \
+            "${sync_poll_sec}"
+    fi
+}
+
+_asup_sync_reconcile_poll() {
+    local cfg_dir="${1:?missing cfg dir}"
+    local run_dir="${2:?missing run dir}"
+    local lock_fd="${3:-}"
+    local sync_poll_sec="${4:?missing sync poll sec}"
+    local tok_changed="${5:-0}"
+
+    if [[ -n "${_ASUP_SYNC_PID}" ]]; then
+        _asup_stop_pid_tree "${_ASUP_SYNC_PID}"
+        _ASUP_SYNC_PID=""
+        force_remove "${run_dir}/sync.pid"
+    fi
+
+    local force_poll=0
+    if ((tok_changed == 1 || _ASUP_POLL_ROAM_PENDING == 1)); then
+        _ASUP_POLL_ROAM_PENDING=0
+        _asup_stop_poll_child
+        force_poll=1
+    else
+        _asup_poll_reap "${sync_poll_sec}"
+    fi
+
+    [[ -z "${_ASUP_POLL_PID}" ]] || return 0
+    ((_ASUP_SYNC_AUTH_ERR == 0)) || return 0
+    ((force_poll == 1 || _ASUP_SYNC_NEXT_TS == 0 || \
+    SECONDS >= _ASUP_SYNC_NEXT_TS)) || return 0
+
+    local gcm_bin="" state_dir="${GCM_STATE_DIR:-$(gcm_default_state_dir)}"
+    local def_ss="" sync_state_dir="" prev_rev=""
+    def_ss="$(gcm_default_sync_state_dir)"
+    sync_state_dir="${GCM_SYNC_STATE_DIR:-${def_ss}}"
+    if [[ -r "${sync_state_dir}/last_event_id" ]]; then
+        prev_rev="$(<"${sync_state_dir}/last_event_id")"
+    fi
+    gcm_bin="$(_asup_gcm_bin)"
+    local sup_pid="${BASHPID}" notify_sup="${_ASUP_POLL_TRAP_ARMED}"
+    (
+        gcm_init_traps
+        if [[ -n "${lock_fd}" ]]; then
+            { exec {lock_fd}>&-; } 2>/dev/null || true
+        fi
+        local child_rc=0
+        GCM_P2P_NO_NOTIFY=1 "${gcm_bin}" -c "${cfg_dir}" \
+            -s "${state_dir}" p2p sync --once \
+            >>"${run_dir}/gcm-sync.log" 2>&1 || child_rc=$?
+        if ((notify_sup == 1)); then
+            kill -USR2 "${sup_pid}" 2>/dev/null || true
+        fi
+        exit "${child_rc}"
+    ) &
+    _ASUP_POLL_PID="$!"
+    _ASUP_POLL_PREV_REV="${prev_rev}"
+}
+
+_asup_sync_reconcile_sse() {
+    local cfg_dir="${1:?missing cfg dir}"
+    local run_dir="${2:?missing run dir}"
+    local lock_fd="${3:-}"
+    local tok_changed="${4:-0}"
+
+    _asup_stop_poll_child
+    _ASUP_POLL_ROAM_PENDING=0
 
     if [[ -n "${_ASUP_SYNC_PID}" ]] &&
-        kill -0 "${_ASUP_SYNC_PID}" 2>/dev/null; then
+        _asup_pid_is_alive "${_ASUP_SYNC_PID}"; then
         ((tok_changed == 0)) && return 0
         _asup_stop_pid_tree "${_ASUP_SYNC_PID}"
         _ASUP_SYNC_PID=""
@@ -264,17 +385,7 @@ _asup_sync_reconcile() {
         _ASUP_SYNC_PID=""
         force_remove "${run_dir}/sync.pid"
         if ((tok_changed == 0)); then
-            if ((sync_rc == 78)); then
-                log_error "gcm p2p sync rejected (exit 78 auth_error);" \
-                    "run 'gcm p2p register' to recover."
-                _ASUP_SYNC_AUTH_ERR=1
-                return 0
-            fi
-            _ASUP_SYNC_FAILS=$((_ASUP_SYNC_FAILS + 1))
-            local delay=$((2 ** (_ASUP_SYNC_FAILS > 5 ? 5 : _ASUP_SYNC_FAILS)))
-            ((delay > 60)) && delay=60
-            _ASUP_SYNC_NEXT_TS=$((SECONDS + delay))
-            log_warn "gcm p2p sync exited (${sync_rc}); retrying in ${delay}s."
+            _asup_sync_record_failure "gcm p2p sync" "${sync_rc}" 60
             return 0
         fi
     fi
@@ -294,6 +405,24 @@ _asup_sync_reconcile() {
     _ASUP_SYNC_NEXT_TS=0
     write_file_atomic "${run_dir}/sync.pid" "0600" \
         "${_ASUP_SYNC_PID}"$'\n' || true
+}
+
+_asup_sync_reconcile() {
+    local cfg_dir="${1:?missing cfg dir}"
+    local run_dir="${2:?missing run dir}"
+    local lock_fd="${3:-}"
+    local tok_changed=0
+    _asup_sync_check_token "${cfg_dir}" "${run_dir}" tok_changed || return 0
+
+    local sync_mode="poll" sync_poll_sec=300
+    _asup_read_sync_prefs "${cfg_dir}" sync_mode sync_poll_sec
+    if [[ "${sync_mode}" == "poll" ]]; then
+        _asup_sync_reconcile_poll "${cfg_dir}" "${run_dir}" "${lock_fd}" \
+            "${sync_poll_sec}" "${tok_changed}"
+    else
+        _asup_sync_reconcile_sse "${cfg_dir}" "${run_dir}" "${lock_fd}" \
+            "${tok_changed}"
+    fi
 }
 
 _asup_start_netmon() {
@@ -370,6 +499,11 @@ _asup_cleanup() {
         child_pids+=("${_ASUP_SYNC_PID}")
         _ASUP_SYNC_PID=""
     fi
+    if [[ -n "${_ASUP_POLL_PID}" ]]; then
+        child_pids+=("${_ASUP_POLL_PID}")
+        _ASUP_POLL_PID=""
+    fi
+    _ASUP_POLL_PREV_REV=""
     if ((${#child_pids[@]} > 0)); then
         _asup_stop_pid_tree "${child_pids[@]}"
     fi
@@ -485,21 +619,29 @@ _asup_delta_loop() {
     local poll_sec="${GCM_SUPERVISOR_POLL_SEC:-300}"
     [[ "${poll_sec}" =~ ^[1-9][0-9]*$ ]] || poll_sec=300
 
+    _ASUP_POLL_NOTIFY=0
+    _ASUP_POLL_TRAP_ARMED=1
+    trap '_ASUP_POLL_NOTIFY=1' USR2
+
     local next_delta_ts=$((SECONDS + poll_sec))
     while [[ -e "${cfg_dir}/enabled" ]]; do
+        _ASUP_POLL_NOTIFY=0
         _asup_sync_reconcile "${cfg_dir}" "${run_dir}" "${sup_lock_fd}"
         local sync_due=0
-        if [[ -z "${_ASUP_SYNC_PID}" ]] &&
+        if [[ -z "${_ASUP_SYNC_PID}" && -z "${_ASUP_POLL_PID}" ]] &&
             ((_ASUP_SYNC_AUTH_ERR == 0 && _ASUP_SYNC_NEXT_TS > 0)); then
             sync_due="${_ASUP_SYNC_NEXT_TS}"
         fi
         if ((_GCM_SIGUSR1_DIRTY == 0 && \
-            ${_ASUP_SYNC_UPDATED:-0} == 0)); then
+            _ASUP_SYNC_UPDATED == 0 && _ASUP_POLL_NOTIFY == 0)); then
             local sleep_sec=0
             sleep_sec="$(
                 _asup_next_sleep_sec "${SECONDS}" "${next_delta_ts}" \
                     "${sync_due}"
             )"
+            if [[ -n "${_ASUP_POLL_PID}" ]] && ((sleep_sec > 5)); then
+                sleep_sec=5
+            fi
             if ((sleep_sec > 0)); then
                 gcm_interruptible_sleep "${sleep_sec}" || true
             fi
@@ -511,7 +653,8 @@ _asup_delta_loop() {
             _GCM_SIGUSR1_DIRTY=0
             force_flag=1
             _ASUP_SYNC_NEXT_TS=0
-        elif ((${_ASUP_SYNC_UPDATED:-0} == 1)); then
+            _ASUP_POLL_ROAM_PENDING=1
+        elif ((_ASUP_SYNC_UPDATED == 1)); then
             _ASUP_SYNC_UPDATED=0
         elif ((SECONDS < next_delta_ts)); then
             continue
@@ -526,6 +669,8 @@ _asup_delta_loop() {
         fi
         next_delta_ts=$((SECONDS + poll_sec))
     done
+    _ASUP_POLL_TRAP_ARMED=0
+    trap - USR2
 }
 
 android_supervisor_run() {
@@ -593,6 +738,15 @@ android_supervisor_run() {
     _ASUP_SYNC_TOK_SUM=""
     _ASUP_SYNC_FAILS=0
     _ASUP_SYNC_NEXT_TS=0
+    _ASUP_SYNC_UPDATED=0
+    _ASUP_POLL_PID=""
+    _ASUP_POLL_PREV_REV=""
+    _ASUP_POLL_ROAM_PENDING=0
+    _ASUP_POLL_TRAP_ARMED=0
+    _ASUP_POLL_NOTIFY=0
+    _ASUP_PREFS_CACHE_KEY=""
+    _ASUP_PREFS_CACHE_MODE=""
+    _ASUP_PREFS_CACHE_POLL=""
 
     trap '_GCM_SIGUSR1_DIRTY=1' USR1
     local sup_pid="${BASHPID}"
