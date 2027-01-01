@@ -419,7 +419,7 @@ _extract_zip "${out_zip}" "${mod_arm64}"
 rm -f "${mod_arm64}/bin/arm64-v8a/tool_alias"
 find "${mod_arm64}" -type f -exec chmod a-x {} +
 create_directory "${data_arm64}/etc"
-printf 'CUSTOM_CFG=1\n' >"${data_arm64}/etc/config.env"
+printf 'WS_LOCATION=JP\nCUSTOM_CFG=1\n' >"${data_arm64}/etc/config.env"
 
 _run_customize "${mod_arm64}" "arm64" "30" "${data_arm64}" \
     "${cust_arm64_out}"
@@ -441,8 +441,25 @@ _assert_eq "stdbuf-arm64-v8a" \
     ! -e "${mod_arm64}/libexec/arm64-v8a" &&
     ! -e "${mod_arm64}/libexec/x86_64" ]] ||
     die "arm64 customize left ABI subdirs behind"
-_assert_eq "CUSTOM_CFG=1" "$(<"${data_arm64}/etc/config.env")" \
-    "customize does not clobber existing config.env"
+arm64_cfg="$(<"${data_arm64}/etc/config.env")"
+_assert_contains "${arm64_cfg}" "WS_LOCATION=JP" \
+    "2-way upgrade preserves existing user key"
+_assert_contains "${arm64_cfg}" "ANDROID_FCM_BYPASS=1" \
+    "2-way upgrade adds Android FCM bypass default"
+_assert_contains "${arm64_cfg}" "P2P_SYNC_MODE=poll" \
+    "2-way upgrade adds Android poll sync default"
+_assert_contains "${arm64_cfg}" "WS_KEEPALIVE_SEC=0" \
+    "2-way upgrade adds Android keepalive default"
+_assert_not_contains "${arm64_cfg}" "CUSTOM_CFG=1" \
+    "2-way upgrade drops obsolete key from active config.env"
+_assert_contains "$(<"${data_arm64}/etc/config.env.bak")" "CUSTOM_CFG=1" \
+    "2-way upgrade backs up pre-merge config.env"
+_assert_contains "$(<"${cust_arm64_out}")" \
+    "Dropped obsolete config.env key: CUSTOM_CFG" \
+    "2-way upgrade logs dropped obsolete key"
+cmp -s "${mod_arm64}/share/gcm/config.env.example" \
+    "${data_arm64}/var/config.env.dist" ||
+    die "2-way upgrade did not save var/config.env.dist baseline"
 [[ -s "${data_arm64}/etc/excludes.cidr" ]] ||
     die "customize did not install default excludes.cidr"
 [[ -x "${mod_arm64}/bin/gcm-android-helper" ]] ||
@@ -466,11 +483,175 @@ _assert_contains "$(<"${mod_x64}/bin/tool_x86_64")" "abi=x86_64" \
 [[ ! -e "${mod_x64}/bin/tool_arm64-v8a" &&
     ! -e "${mod_x64}/bin/x86_64" ]] ||
     die "x64 customize left wrong ABI files"
+
+# Fresh install writes Android defaults + baseline dist snapshot, no .bak.
 x64_cfg="$(<"${tmp_dir}/data_x64/etc/config.env")"
-_assert_contains "${x64_cfg}" "WS_KEEPALIVE_SEC=0" \
-    "fresh customize install sets Android WS_KEEPALIVE_SEC=0"
+_assert_contains "${x64_cfg}" "MARK_INET=0x05220000" \
+    "fresh Android config.env sets Android MARK_INET"
+_assert_contains "${x64_cfg}" "MARK_P2P=0x05420000" \
+    "fresh Android config.env sets Android MARK_P2P"
+_assert_contains "${x64_cfg}" "ANDROID_FCM_BYPASS=1" \
+    "fresh Android config.env enables ANDROID_FCM_BYPASS"
 _assert_contains "${x64_cfg}" "P2P_SYNC_MODE=poll" \
-    "fresh customize install sets Android P2P_SYNC_MODE=poll"
+    "fresh Android config.env sets P2P_SYNC_MODE=poll"
+_assert_contains "${x64_cfg}" "WS_KEEPALIVE_SEC=0" \
+    "fresh Android config.env sets WS_KEEPALIVE_SEC=0"
+cmp -s "${tmp_dir}/data_x64/etc/config.env" \
+    "${tmp_dir}/data_x64/var/config.env.dist" ||
+    die "fresh install did not seed matching var/config.env.dist"
+[[ ! -e "${tmp_dir}/data_x64/etc/config.env.bak" ]] ||
+    die "fresh install unexpectedly created config.env.bak"
+
+# Three-way upgrade: advances untouched defaults, preserves user edits &
+# special chars (=, &, \, empty), adds new keys/sections, drops removed keys,
+# and is idempotent on re-flash without clobbering config.env.bak.
+data_m3="${tmp_dir}/data_merge3"
+create_directory "${data_m3}/etc" "${data_m3}/var"
+cat >"${data_m3}/var/config.env.dist" <<'EOF'
+# Old baseline template
+ALLOW_LAN_BYPASS=1
+HANDSHAKE_WAIT_SEC=15
+P2P_SYNC_MODE=sse
+WS_KEEPALIVE_SEC=25
+WS_LOCATION=
+WS_AWG_I1=
+OLD_REMOVED_KEY=legacy
+EOF
+printf '%s\r\n' \
+    "# User edited config" \
+    "ALLOW_LAN_BYPASS=0" \
+    "HANDSHAKE_WAIT_SEC=15" \
+    'P2P_SYNC_MODE="sse"' \
+    "WS_KEEPALIVE_SEC=30" \
+    "WS_LOCATION=" \
+    'WS_AWG_I1=a=b&c\d' \
+    "OLD_REMOVED_KEY=custom_old" \
+    >"${data_m3}/etc/config.env"
+
+mod_m3="${tmp_dir}/mod_merge3"
+_extract_zip "${out_zip}" "${mod_m3}"
+_run_customize "${mod_m3}" "arm64" "34" "${data_m3}" "${tmp_dir}/cust_m3.out"
+
+m3_cfg="$(<"${data_m3}/etc/config.env")"
+_assert_contains "${m3_cfg}" "ALLOW_LAN_BYPASS=0" \
+    "3-way merge preserves modified ALLOW_LAN_BYPASS"
+_assert_contains "${m3_cfg}" "P2P_SYNC_MODE=poll" \
+    "3-way merge advances quoted untouched P2P_SYNC_MODE default to poll"
+_assert_contains "${m3_cfg}" "WS_KEEPALIVE_SEC=30" \
+    "3-way merge preserves user-modified WS_KEEPALIVE_SEC"
+_assert_contains "${m3_cfg}" $'WS_LOCATION=\n' \
+    "3-way merge preserves empty value"
+_assert_contains "${m3_cfg}" 'WS_AWG_I1=a=b&c\d' \
+    "3-way merge preserves =, &, and backslash verbatim"
+_assert_contains "${m3_cfg}" "ANDROID_FCM_BYPASS=1" \
+    "3-way merge adds newly introduced key"
+_assert_not_contains "${m3_cfg}" "OLD_REMOVED_KEY" \
+    "3-way merge drops removed key from active config.env"
+_assert_contains "$(<"${data_m3}/etc/config.env.bak")" \
+    "OLD_REMOVED_KEY=custom_old" \
+    "3-way merge preserves removed key in config.env.bak"
+_assert_contains "$(<"${tmp_dir}/cust_m3.out")" \
+    "Dropped obsolete config.env key: OLD_REMOVED_KEY" \
+    "3-way merge reports dropped removed key"
+
+# Re-flashing same module is a no-op and preserves existing config.env.bak.
+bak_before="$(<"${data_m3}/etc/config.env.bak")"
+mod_m3b="${tmp_dir}/mod_merge3_reflash"
+_extract_zip "${out_zip}" "${mod_m3b}"
+_run_customize "${mod_m3b}" "arm64" "34" "${data_m3}" "${tmp_dir}/cust_m3b.out"
+_assert_contains "$(<"${tmp_dir}/cust_m3b.out")" \
+    "config.env is already up to date." \
+    "re-flash detects already up-to-date config.env"
+_assert_eq "${m3_cfg}" "$(<"${data_m3}/etc/config.env")" \
+    "re-flash leaves config.env unchanged"
+_assert_eq "${bak_before}" "$(<"${data_m3}/etc/config.env.bak")" \
+    "re-flash does not clobber existing config.env.bak"
+cmp -s "${mod_m3b}/share/gcm/config.env.example" \
+    "${data_m3}/var/config.env.dist" ||
+    die "re-flash altered var/config.env.dist"
+
+# Merged config.env must parse cleanly with lib/config.sh allowlist parser.
+(
+    # shellcheck source=../lib/common.sh
+    source "${REPO_ROOT}/lib/common.sh"
+    # shellcheck source=../lib/config.sh
+    source "${REPO_ROOT}/lib/config.sh"
+    declare -A parsed_cfg=()
+    config_parse_file "${data_m3}/etc/config.env" parsed_cfg
+    _assert_eq "0" "${parsed_cfg[ALLOW_LAN_BYPASS]}" \
+        "parse_env_allowlist reads merged ALLOW_LAN_BYPASS"
+    _assert_eq "poll" "${parsed_cfg[P2P_SYNC_MODE]}" \
+        "parse_env_allowlist reads merged P2P_SYNC_MODE"
+    _assert_eq "30" "${parsed_cfg[WS_KEEPALIVE_SEC]}" \
+        "parse_env_allowlist reads merged WS_KEEPALIVE_SEC"
+    _assert_eq "" "${parsed_cfg[WS_LOCATION]}" \
+        "parse_env_allowlist reads merged empty WS_LOCATION"
+    _assert_eq 'a=b&c\d' "${parsed_cfg[WS_AWG_I1]}" \
+        "parse_env_allowlist reads merged WS_AWG_I1 with special chars"
+    _assert_eq "1" "${parsed_cfg[ANDROID_FCM_BYPASS]}" \
+        "parse_env_allowlist reads merged ANDROID_FCM_BYPASS"
+)
+
+# Failing awk must abort cleanly without touching config.env, .bak, or .dist.
+fail_bin="${tmp_dir}/fail_awk_bin"
+create_directory "${fail_bin}"
+cat >"${fail_bin}/awk" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 0755 "${fail_bin}/awk"
+mod_afail="${tmp_dir}/mod_awk_fail"
+_extract_zip "${out_zip}" "${mod_afail}"
+dist_before="$(<"${data_m3}/var/config.env.dist")"
+rc=0
+PATH="${fail_bin}:${PATH}" _run_customize "${mod_afail}" "arm64" "34" \
+    "${data_m3}" "${tmp_dir}/cust_afail.out" || rc=$?
+_assert_eq "1" "${rc}" "customize aborts when awk merge fails"
+_assert_eq "${m3_cfg}" "$(<"${data_m3}/etc/config.env")" \
+    "failed awk merge leaves config.env untouched"
+_assert_eq "${bak_before}" "$(<"${data_m3}/etc/config.env.bak")" \
+    "failed awk merge leaves config.env.bak untouched"
+_assert_eq "${dist_before}" "$(<"${data_m3}/var/config.env.dist")" \
+    "failed awk merge leaves var/config.env.dist untouched"
+if compgen -G "${data_m3}/etc/.config.env.*" >/dev/null ||
+    compgen -G "${data_m3}/var/.config.env.*" >/dev/null; then
+    die "failed awk merge left temp files behind"
+fi
+
+# Symlink at config.env must be rejected instead of followed or replaced.
+data_sym="${tmp_dir}/data_sym"
+create_directory "${data_sym}/etc"
+ln -s "${tmp_dir}/nonexistent_target" "${data_sym}/etc/config.env"
+mod_sym="${tmp_dir}/mod_sym"
+_extract_zip "${out_zip}" "${mod_sym}"
+rc=0
+_run_customize "${mod_sym}" "arm64" "34" "${data_sym}" \
+    "${tmp_dir}/cust_sym.out" || rc=$?
+_assert_eq "1" "${rc}" "customize rejects symlink at config.env"
+_assert_contains "$(<"${tmp_dir}/cust_sym.out")" \
+    "Refusing to overwrite symlink" \
+    "customize reports symlink refusal diagnostic"
+
+# Verify lib/config_merge.awk parity across available POSIX awk engines.
+for _awk_flavor in mawk gawk; do
+    command -v "${_awk_flavor}" >/dev/null 2>&1 || continue
+    _awk_out="${tmp_dir}/merge_${_awk_flavor}.out"
+    if [[ "${_awk_flavor}" == "gawk" ]]; then
+        GCM_MERGE_USER="${data_m3}/etc/config.env" \
+            GCM_MERGE_OLD_DIST="${data_m3}/var/config.env.dist" \
+            GCM_MERGE_NEW_DIST="${mod_m3}/share/gcm/config.env.example" \
+            gawk --posix -f "${REPO_ROOT}/lib/config_merge.awk" \
+            </dev/null >"${_awk_out}"
+    else
+        GCM_MERGE_USER="${data_m3}/etc/config.env" \
+            GCM_MERGE_OLD_DIST="${data_m3}/var/config.env.dist" \
+            GCM_MERGE_NEW_DIST="${mod_m3}/share/gcm/config.env.example" \
+            mawk -f "${REPO_ROOT}/lib/config_merge.awk" \
+            </dev/null >"${_awk_out}"
+    fi
+    cmp -s "${data_m3}/etc/config.env" "${_awk_out}" ||
+        die "config_merge.awk output differed under ${_awk_flavor}"
+done
 
 # === 3. android/module/system/bin/gcm wrapper ===
 sys_mod="${tmp_dir}/sys_mod"

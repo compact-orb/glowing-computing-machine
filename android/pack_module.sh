@@ -177,15 +177,34 @@ for f in "${REPO_ROOT}/lib/"*.sh "${REPO_ROOT}/lib/"*.awk; do
     install -m 0644 "${f}" "${MOD_DIR}/lib/gcm/${base}"
 done
 
-sed -e 's|/etc/gcm/config.env|/data/adb/gcm/etc/config.env|g' \
+_cfg_ex="${MOD_DIR}/share/gcm/config.env.example"
+sed -e 's|/etc/gcm/config\.env|/data/adb/gcm/etc/config.env|g' \
     -e 's|0x51800/0xfff00|0x05020000/0x0f020000|g' \
     -e 's|^MARK_INET=.*|MARK_INET=0x05220000|' \
     -e 's|^MARK_P2P=.*|MARK_P2P=0x05420000|' \
-    -e 's|^WS_KEEPALIVE_SEC=.*|WS_KEEPALIVE_SEC=0|' \
+    -e 's|^#[[:space:]]*ANDROID_FCM_BYPASS=.*|ANDROID_FCM_BYPASS=1|' \
+    -e 's|^ANDROID_FCM_BYPASS=.*|ANDROID_FCM_BYPASS=1|' \
     -e 's|^P2P_SYNC_MODE=.*|P2P_SYNC_MODE=poll|' \
-    "${REPO_ROOT}/examples/config.env.example" \
-    >"${MOD_DIR}/share/gcm/config.env.example"
-chmod 0644 "${MOD_DIR}/share/gcm/config.env.example"
+    -e 's|^WS_KEEPALIVE_SEC=.*|WS_KEEPALIVE_SEC=0|' \
+    "${REPO_ROOT}/examples/config.env.example" >"${_cfg_ex}"
+for _req_line in \
+    'MARK_INET=0x05220000' \
+    'MARK_P2P=0x05420000' \
+    'ANDROID_FCM_BYPASS=1' \
+    'P2P_SYNC_MODE=poll' \
+    'WS_KEEPALIVE_SEC=0'; do
+    _cnt="$(grep --count --fixed-strings --line-regexp -- \
+        "${_req_line}" "${_cfg_ex}" || true)"
+    if [[ "${_cnt}" != "1" ]]; then
+        die "expected 1 '${_req_line}' in Android config.env.example," \
+            "got ${_cnt}"
+    fi
+done
+if grep --extended-regexp --quiet \
+    '/etc/gcm/config\.env|0x51800/0xfff00' "${_cfg_ex}"; then
+    die "stale Linux default remained in Android config.env.example"
+fi
+chmod 0644 "${_cfg_ex}"
 install -m 0644 "${REPO_ROOT}/examples/excludes.cidr.example" \
     "${MOD_DIR}/share/gcm/excludes.cidr.example"
 
