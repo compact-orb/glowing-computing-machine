@@ -116,6 +116,7 @@ android_sup_sync_stop_poll() {
     _ASUP_POLL_PREV_REV=""
 }
 
+# shellcheck disable=SC2120
 android_sup_sync_stop_children() {
     local -a pids=("$@")
     if [[ -n "${_ASUP_SYNC_PID}" ]]; then
@@ -304,6 +305,7 @@ _asup_sync_check_token() {
     local _sct_tok_f="${_sct_cfg_dir}/p2p.token"
 
     if [[ ! -f "${_sct_tok_f}" ]]; then
+        # shellcheck disable=SC2119
         android_sup_sync_stop_children
         force_remove "${_sct_run_dir}/sync.pid"
         _ASUP_POLL_ROAM_PENDING=0
