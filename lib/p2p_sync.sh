@@ -135,12 +135,12 @@ _p2p_sync_bootstrap_cache() {
         fi
     fi
 
+    local _bc_run_p="${_bc_run_dir}/peers.json"
+    local _bc_st_p="${_bc_state_dir}/peers.json"
     if ((_bc_has_file_rev == 1)) &&
-        [[ -r "${_bc_run_dir}/peers.json" &&
-            -s "${_bc_run_dir}/peers.json" ]] &&
-        { [[ ! -r "${_bc_state_dir}/peers.json" ]] ||
-            [[ ! "${_bc_state_dir}/peers.json" -nt \
-                "${_bc_run_dir}/peers.json" ]]; }; then
+        [[ -r "${_bc_run_p}" && -s "${_bc_run_p}" ]] &&
+        { [[ ! -r "${_bc_st_p}" ]] ||
+            [[ ! "${_bc_st_p}" -nt "${_bc_run_p}" ]]; }; then
         printf -v "${_bc_out_rev}" '%s' "${_bc_file_rev}"
         return 0
     fi
