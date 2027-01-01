@@ -55,6 +55,7 @@ readonly -a _AFW_BOOT_DNS_TUPLES=(
     "tcp:53"
     "tcp:853"
 )
+readonly _AFW_FCM_PORTS="5228:5230"
 
 _afw_emit_dns_guard_drops() {
     local tup="" proto="" port=""
@@ -119,7 +120,7 @@ _afw_emit_mangle() {
     if [[ -n "${fcm_uid}" ]]; then
         # Mark GMS FCM push sockets in mangle/OUTPUT so the kernel reroutes
         # them past pref 600 (excluding loopback, P2P, link-local, and ULA);
-        # paired with matching mark + UID checks in gcm_output (v4 and v6).
+        # paired with matching mark + UID checks in gcm_fcm_out (v4 and v6).
         printf '%s\n' '-A gcm_mangle_out -o lo -j RETURN'
         if [[ "${fam}" == "v4" && -n "${P2P_SUBNET:-}" ]]; then
             printf -- '-A gcm_mangle_out -d %s -j RETURN\n' "${P2P_SUBNET}"
@@ -129,7 +130,7 @@ _afw_emit_mangle() {
                 '-A gcm_mangle_out -d fc00::/7 -j RETURN'
         fi
         printf -- '-A gcm_mangle_out -m owner --uid-owner %s ' "${fcm_uid}"
-        printf -- '-p tcp -m tcp --dport 5228:5230 '
+        printf -- '-p tcp -m tcp --dport %s ' "${_AFW_FCM_PORTS}"
         printf -- '-j MARK --set-xmark %s\n' "${GCM_ANDROID_FCM_SPEC}"
     fi
     printf 'COMMIT\n'
@@ -223,6 +224,21 @@ android_fw_emit_ims_chains() {
     _afw_emit_ims_chains "$@"
 }
 
+_afw_emit_fcm_out_chain() {
+    local fcm_uid="${1:-}"
+    printf ':gcm_fcm_out - [0:0]\n'
+    if [[ -n "${fcm_uid}" ]]; then
+        # Paired with gcm_mangle_out: require both FCM mark and GMS UID.
+        printf -- '-A gcm_fcm_out -m mark --mark %s ' "${GCM_ANDROID_FCM_SPEC}"
+        printf -- '-m owner --uid-owner %s ' "${fcm_uid}"
+        printf -- '-p tcp -m tcp --dport %s -j ACCEPT\n' "${_AFW_FCM_PORTS}"
+    fi
+}
+
+android_fw_emit_fcm_out_chain() {
+    _afw_emit_fcm_out_chain "$@"
+}
+
 _afw_emit_excludes_chains() {
     local -n _aec_cidrs="${1:?missing cidr array}"
     printf ':gcm_excludes_in - [0:0]\n'
@@ -312,7 +328,6 @@ _afw_emit_input_v4() {
 _afw_emit_output_v4() {
     local api_port="${1:?missing api port}"
     local need_p2p_api="${2:-0}"
-    local fcm_uid="${3:-}"
     printf ':gcm_output - [0:0]\n'
     printf '%s\n' \
         '-A gcm_output -j gcm_ims_out' \
@@ -338,12 +353,7 @@ _afw_emit_output_v4() {
     printf '%s\n' '-A gcm_output -p udp -m udp --sport 68 --dport 67 -j ACCEPT'
     printf -- '-A gcm_output -p udp -m mark --mark %s/%s -j ACCEPT\n' \
         "${GCM_ANDROID_FWMARK_DOMAIN}" "${GCM_ANDROID_FWMARK_MASK}"
-    if [[ -n "${fcm_uid}" ]]; then
-        # Paired with gcm_mangle_out: require both FCM mark and GMS UID.
-        printf -- '-A gcm_output -m mark --mark %s ' "${GCM_ANDROID_FCM_SPEC}"
-        printf -- '-m owner --uid-owner %s ' "${fcm_uid}"
-        printf -- '-p tcp -m tcp --dport 5228:5230 -j ACCEPT\n'
-    fi
+    printf '%s\n' '-A gcm_output -j gcm_fcm_out'
     printf -- '-A gcm_output -m owner --uid-owner 0 -p tcp -m tcp '
     printf -- '--dport %s -j gcm_api_ips\n' "${api_port}"
     if ((need_p2p_api == 1)); then
@@ -375,6 +385,7 @@ _afw_emit_filter_v4() {
     printf '*filter\n'
     _afw_emit_dns_guard_v4 "${dns_mode}" "${has_v6}" "${has_d6}" "${dns4[@]}"
     _afw_emit_ims_chains v4 "${ims_var}"
+    _afw_emit_fcm_out_chain "${fcm_uid}"
 
     printf ':gcm_api_ips - [0:0]\n'
     local aip=""
@@ -391,7 +402,7 @@ _afw_emit_filter_v4() {
 
     _afw_emit_excludes_chains GCM_EXCLUDES_V4
     _afw_emit_input_v4 "${need_p2p_api}"
-    _afw_emit_output_v4 "${api_port}" "${need_p2p_api}" "${fcm_uid}"
+    _afw_emit_output_v4 "${api_port}" "${need_p2p_api}"
     _afw_emit_forward_chain
     printf 'COMMIT\n'
 }
@@ -440,7 +451,6 @@ _afw_emit_input_v6() {
 
 _afw_emit_output_v6() {
     local has_v6="${1:-0}"
-    local fcm_uid="${2:-}"
     printf ':gcm_output - [0:0]\n'
     printf '%s\n' \
         '-A gcm_output -j gcm_ims_out' \
@@ -468,12 +478,7 @@ _afw_emit_output_v6() {
     done
     printf -- '-A gcm_output -p udp -m mark --mark %s/%s -j ACCEPT\n' \
         "${GCM_ANDROID_FWMARK_DOMAIN}" "${GCM_ANDROID_FWMARK_MASK}"
-    if [[ -n "${fcm_uid}" ]]; then
-        # Paired with gcm_mangle_out: require both FCM mark and GMS UID.
-        printf -- '-A gcm_output -m mark --mark %s ' "${GCM_ANDROID_FCM_SPEC}"
-        printf -- '-m owner --uid-owner %s ' "${fcm_uid}"
-        printf -- '-p tcp -m tcp --dport 5228:5230 -j ACCEPT\n'
-    fi
+    printf '%s\n' '-A gcm_output -j gcm_fcm_out'
     printf -- '-A gcm_output ! -o %s -j gcm_excludes_out\n' "${GCM_IF_INET}"
     if ((${ALLOW_LAN_BYPASS:-1} == 1)); then
         _afw_emit_lan_bypass gcm_output -o -d "ff02::fb/128" _AFW_LAN_V6
@@ -489,9 +494,10 @@ _afw_emit_filter_v6() {
     printf '*filter\n'
     _afw_emit_dns_guard_v6 "${dns_mode}" "${has_v6}" "${dns6[@]}"
     _afw_emit_ims_chains v6 "${ims_var}"
+    _afw_emit_fcm_out_chain "${fcm_uid}"
     _afw_emit_excludes_chains GCM_EXCLUDES_V6
     _afw_emit_input_v6 "${has_v6}"
-    _afw_emit_output_v6 "${has_v6}" "${fcm_uid}"
+    _afw_emit_output_v6 "${has_v6}"
     _afw_emit_forward_chain
     printf 'COMMIT\n'
 }

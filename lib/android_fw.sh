@@ -47,6 +47,7 @@ readonly -a _AFW_FILTER_CHAINS=(
     gcm_dns_guard
     gcm_ims_in
     gcm_ims_out
+    gcm_fcm_out
     gcm_api_ips
     gcm_api_ips_p2p
     gcm_excludes_in
@@ -321,15 +322,22 @@ android_fw_resolve_fcm_uid() {
     local pkg="com.google.android.gms"
     local plist="${GCM_ANDROID_PACKAGES_LIST:-/data/system/packages.list}"
     local uid="" name="" p_uid="" _rest=""
-    if [[ -r "${plist}" ]]; then
-        while IFS=' ' read -r name p_uid _rest; do
-            if [[ "${name}" == "${pkg}" && "${p_uid}" =~ ^[0-9]+$ ]]; then
-                uid="${p_uid}"
-                break
-            fi
-        done <"${plist}"
-    fi
-    if [[ -z "${uid}" ]] && command -v pm >/dev/null 2>&1; then
+    if [[ -r "${plist}" && -s "${plist}" ]]; then
+        if command -v awk >/dev/null 2>&1; then
+            uid="$(
+                awk -v p="${pkg}" \
+                    '$1 == p && $2 ~ /^[0-9]+$/ { print $2; exit }' \
+                    "${plist}" 2>/dev/null || true
+            )"
+        else
+            while IFS=' ' read -r name p_uid _rest; do
+                if [[ "${name}" == "${pkg}" && "${p_uid}" =~ ^[0-9]+$ ]]; then
+                    uid="${p_uid}"
+                    break
+                fi
+            done <"${plist}"
+        fi
+    elif command -v pm >/dev/null 2>&1; then
         local pm_out=""
         local pm_re='package:com\.google\.android\.gms[[:space:]]+uid:([0-9]+)'
         pm_out="$(pm list packages -U --user 0 "${pkg}" 2>/dev/null || true)"
@@ -455,6 +463,28 @@ _afw_restore_ims() {
     _afw_restore_filter_pair "${v4_body}" "${v6_body}"
 }
 
+_afw_restore_fcm_out() {
+    local fcm_uid="${1:-}"
+    local body=""
+    body="$(android_fw_emit_fcm_out_chain "${fcm_uid}")"
+    _afw_restore_filter_pair "${body}" "${body}"
+}
+
+_afw_apply_mangle_and_fcm() {
+    local ws_v4="${1:-}" ws_v6="${2:-}" wg_p2p_v4="${3:-}" fcm_uid="${4:-}"
+    if [[ -n "${fcm_uid}" ]]; then
+        # Update filter allow chain before marking in mangle to avoid drops.
+        _afw_restore_fcm_out "${fcm_uid}" || return 1
+        _afw_apply_mangle_with_fallback "${ws_v4}" "${ws_v6}" \
+            "${wg_p2p_v4}" "${fcm_uid}" || return 1
+    else
+        # Stop marking in mangle before flushing filter allow chain.
+        _afw_apply_mangle_with_fallback "${ws_v4}" "${ws_v6}" \
+            "${wg_p2p_v4}" "" || return 1
+        _afw_restore_fcm_out "" || return 1
+    fi
+}
+
 _afw_restore_dns_guard() {
     local dns_mode="$1" has_v6="$2" d4_count="$3" d6_count="$4"
     shift 4
@@ -576,7 +606,7 @@ android_fw_sync_wg_raw_pre() {
     fp="$(gcm_fp_hash "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}" \
         "${ANDROID_FCM_BYPASS:-1}" "${fcm_uid}")"
     _afw_sync_fingerprinted "wg_raw_pre" "mangle" "gcm_mangle_pre" \
-        "${skip_hooks}" "${fp}" _afw_apply_mangle_with_fallback \
+        "${skip_hooks}" "${fp}" _afw_apply_mangle_and_fcm \
         "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}" "${fcm_uid}"
 }
 

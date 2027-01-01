@@ -785,31 +785,119 @@ EOF
 # ANDROID_FCM_BYPASS: strict UID + TCP 5228:5230 bypass & fail-closed behavior.
 (
     fcm_dir="${tmp_dir}/fcm_bypass"
-    mkdir -p "${fcm_dir}"
+    pm_bin="${fcm_dir}/bin"
+    pm_log="${fcm_dir}/pm.log"
+    mkdir -p "${pm_bin}"
+
+    cat >"${pm_bin}/pm" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'pm %s\n' "\$*" >>"${pm_log}"
+if [[ -f "${fcm_dir}/pm_no_user0" && "\$*" == *"--user 0"* ]]; then
+    exit 0
+fi
+if [[ -f "${fcm_dir}/pm_uid" ]]; then
+    printf 'package:com.google.android.gms uid:%s\n' "\$(<"${fcm_dir}/pm_uid")"
+else
+    printf 'package:com.google.android.gms uid:10199\n'
+fi
+EOF
+    chmod +x "${pm_bin}/pm"
+
     plist="${fcm_dir}/packages.list"
     cat >"${plist}" <<'EOF'
 com.android.systemui 1000 0 /data/user/0/com.android.systemui default
 com.google.android.gms 10142 0 /data/user/0/com.google.android.gms default
 EOF
 
+    : >"${pm_log}"
     uid="$(ANDROID_FCM_BYPASS=1 GCM_ANDROID_PACKAGES_LIST="${plist}" \
-        android_fw_resolve_fcm_uid)"
+        PATH="${pm_bin}:${PATH}" android_fw_resolve_fcm_uid)"
     _assert_eq "10142" "${uid}" \
         "android_fw_resolve_fcm_uid resolves com.google.android.gms UID"
+    _assert_eq "0" "$(wc -l <"${pm_log}" | tr -d ' ')" \
+        "authoritative packages.list hit does not invoke pm"
 
     uid_off="$(ANDROID_FCM_BYPASS=0 GCM_ANDROID_PACKAGES_LIST="${plist}" \
-        android_fw_resolve_fcm_uid)"
+        PATH="${pm_bin}:${PATH}" android_fw_resolve_fcm_uid)"
     _assert_eq "" "${uid_off}" \
         "ANDROID_FCM_BYPASS=0 disables FCM UID resolution"
 
-    empty_plist="${fcm_dir}/empty_packages.list"
+    # Pure-bash fallback when awk is absent from PATH.
+    uid_bash="$(ANDROID_FCM_BYPASS=1 GCM_ANDROID_PACKAGES_LIST="${plist}" \
+        PATH="/nonexistent" android_fw_resolve_fcm_uid)"
+    _assert_eq "10142" "${uid_bash}" \
+        "pure-bash fallback resolves com.google.android.gms without awk"
+
+    # Authoritative non-empty packages.list omitting GMS skips pm fallback.
+    other_plist="${fcm_dir}/other_packages.list"
     printf 'com.example.app 10200 0 /data/user/0/com.example.app default\n' \
-        >"${empty_plist}"
+        >"${other_plist}"
+    : >"${pm_log}"
+    uid_omit="$(ANDROID_FCM_BYPASS=1 \
+        GCM_ANDROID_PACKAGES_LIST="${other_plist}" \
+        PATH="${pm_bin}:${PATH}" android_fw_resolve_fcm_uid)"
+    _assert_eq "" "${uid_omit}" \
+        "authoritative packages.list omitting GMS returns empty UID"
+    _assert_eq "0" "$(wc -l <"${pm_log}" | tr -d ' ')" \
+        "authoritative packages.list omitting GMS invokes pm 0 times"
+
     uid_missing="$(ANDROID_FCM_BYPASS=1 \
-        GCM_ANDROID_PACKAGES_LIST="${empty_plist}" \
+        GCM_ANDROID_PACKAGES_LIST="${other_plist}" \
         PATH="/nonexistent" android_fw_resolve_fcm_uid)"
     _assert_eq "" "${uid_missing}" \
-        "missing com.google.android.gms fails closed"
+        "missing com.google.android.gms fails closed without awk"
+
+    # Missing packages.list invokes pm fallback (--user 0, then plain -U).
+    : >"${pm_log}"
+    uid_pm_miss="$(ANDROID_FCM_BYPASS=1 \
+        GCM_ANDROID_PACKAGES_LIST="${fcm_dir}/nonexistent.list" \
+        PATH="${pm_bin}:${PATH}" android_fw_resolve_fcm_uid)"
+    _assert_eq "10199" "${uid_pm_miss}" \
+        "missing packages.list falls back to pm list packages -U --user 0"
+    _assert_eq "1" "$(wc -l <"${pm_log}" | tr -d ' ')" \
+        "missing packages.list stops after --user 0 pm match"
+
+    : >"${pm_log}"
+    : >"${fcm_dir}/pm_no_user0"
+    uid_pm_plain="$(ANDROID_FCM_BYPASS=1 \
+        GCM_ANDROID_PACKAGES_LIST="${fcm_dir}/nonexistent.list" \
+        PATH="${pm_bin}:${PATH}" android_fw_resolve_fcm_uid)"
+    _assert_eq "10199" "${uid_pm_plain}" \
+        "pm fallback retries plain pm list packages -U when --user 0 is empty"
+    _assert_eq "2" "$(wc -l <"${pm_log}" | tr -d ' ')" \
+        "pm fallback logs both --user 0 and plain -U calls"
+    rm -f "${fcm_dir}/pm_no_user0"
+
+    # 0-byte packages.list invokes pm fallback.
+    zero_plist="${fcm_dir}/zero_packages.list"
+    : >"${zero_plist}"
+    : >"${pm_log}"
+    uid_pm_zero="$(ANDROID_FCM_BYPASS=1 \
+        GCM_ANDROID_PACKAGES_LIST="${zero_plist}" \
+        PATH="${pm_bin}:${PATH}" android_fw_resolve_fcm_uid)"
+    _assert_eq "10199" "${uid_pm_zero}" \
+        "0-byte packages.list invokes pm fallback"
+    _assert_eq "1" "$(wc -l <"${pm_log}" | tr -d ' ')" \
+        "0-byte packages.list invokes pm once on --user 0 match"
+
+    # UID < 10000 (FIRST_APPLICATION_UID) must be rejected (fail closed).
+    low_plist="${fcm_dir}/low_uid_packages.list"
+    printf 'com.google.android.gms 1000 0 /data/user/0/gms default\n' \
+        >"${low_plist}"
+    uid_low="$(ANDROID_FCM_BYPASS=1 \
+        GCM_ANDROID_PACKAGES_LIST="${low_plist}" \
+        PATH="${pm_bin}:${PATH}" android_fw_resolve_fcm_uid)"
+    _assert_eq "" "${uid_low}" \
+        "android_fw_resolve_fcm_uid rejects UID < 10000 from packages.list"
+
+    printf '9999\n' >"${fcm_dir}/pm_uid"
+    uid_low_pm="$(ANDROID_FCM_BYPASS=1 \
+        GCM_ANDROID_PACKAGES_LIST="${fcm_dir}/nonexistent.list" \
+        PATH="${pm_bin}:${PATH}" android_fw_resolve_fcm_uid)"
+    _assert_eq "" "${uid_low_pm}" \
+        "android_fw_resolve_fcm_uid rejects UID < 10000 from pm"
+    rm -f "${fcm_dir}/pm_uid"
 
     m_v4="$(P2P_SUBNET="198.19.240.0/24" android_fw_emit_mangle v4 \
         "100.64.0.2/32" "" "198.19.240.2/32" 1 "10142")"
@@ -826,6 +914,18 @@ EOF
     _assert_contains "${m_v4}" "${exp_fcm_mark}" \
         "mangle v4 marks strictly GMS TCP 5228:5230 with FCM fwmark"
 
+    m_v6="$(android_fw_emit_mangle v6 "" "2001:db8::2/128" "" 1 "10142")"
+    _assert_contains "${m_v6}" ":gcm_mangle_out - [0:0]" \
+        "mangle v6 declares gcm_mangle_out"
+    _assert_contains "${m_v6}" "-A gcm_mangle_out -o lo -j RETURN" \
+        "mangle v6 skips loopback in gcm_mangle_out"
+    _assert_contains "${m_v6}" "-A gcm_mangle_out -d fe80::/10 -j RETURN" \
+        "mangle v6 excludes link-local fe80::/10 from FCM bypass"
+    _assert_contains "${m_v6}" "-A gcm_mangle_out -d fc00::/7 -j RETURN" \
+        "mangle v6 excludes ULA fc00::/7 from FCM bypass"
+    _assert_contains "${m_v6}" "${exp_fcm_mark}" \
+        "mangle v6 marks strictly GMS TCP 5228:5230 with FCM fwmark"
+
     m_v4_off="$(P2P_SUBNET="198.19.240.0/24" android_fw_emit_mangle v4 \
         "100.64.0.2/32" "" "198.19.240.2/32" 1 "")"
     _assert_not_contains "${m_v4_off}" "0x05820000" \
@@ -835,20 +935,130 @@ EOF
     ims_empty=()
     f_v4="$(P2P_SUBNET="198.19.240.0/24" android_fw_emit_filter_v4 \
         "robert" 0 0 443 ims_empty 0 0 "10142")"
-    exp_fcm_acc="-A gcm_output -m mark --mark 0x05820000/0x0fe20000"
+    exp_fcm_acc="-A gcm_fcm_out -m mark --mark 0x05820000/0x0fe20000"
     exp_fcm_acc+=" -m owner --uid-owner 10142"
     exp_fcm_acc+=" -p tcp -m tcp --dport 5228:5230 -j ACCEPT"
+    _assert_contains "${f_v4}" ":gcm_fcm_out - [0:0]" \
+        "filter v4 declares gcm_fcm_out chain"
+    _assert_contains "${f_v4}" "-A gcm_output -j gcm_fcm_out" \
+        "filter v4 jumps from gcm_output to gcm_fcm_out"
     _assert_contains "${f_v4}" "${exp_fcm_acc}" \
-        "filter v4 accepts strictly marked GMS TCP 5228:5230"
+        "filter v4 accepts strictly marked GMS TCP 5228:5230 in gcm_fcm_out"
 
     f_v6="$(android_fw_emit_filter_v6 "robert" 1 ims_empty "10142")"
+    _assert_contains "${f_v6}" ":gcm_fcm_out - [0:0]" \
+        "filter v6 declares gcm_fcm_out chain"
+    _assert_contains "${f_v6}" "-A gcm_output -j gcm_fcm_out" \
+        "filter v6 jumps from gcm_output to gcm_fcm_out"
     _assert_contains "${f_v6}" "${exp_fcm_acc}" \
-        "filter v6 accepts strictly marked GMS TCP 5228:5230"
+        "filter v6 accepts strictly marked GMS TCP 5228:5230 in gcm_fcm_out"
 
     f_v4_off="$(P2P_SUBNET="198.19.240.0/24" android_fw_emit_filter_v4 \
         "robert" 0 0 443 ims_empty 0 0 "")"
+    _assert_contains "${f_v4_off}" ":gcm_fcm_out - [0:0]" \
+        "filter v4 still declares empty gcm_fcm_out when disabled"
+    _assert_contains "${f_v4_off}" "-A gcm_output -j gcm_fcm_out" \
+        "filter v4 keeps gcm_output jump to gcm_fcm_out when disabled"
     _assert_not_contains "${f_v4_off}" "0x05820000" \
         "filter v4 omits FCM accept rule when disabled/missing"
+
+    # Delta sync transitions: off-to-on, UID rotation, on-to-off across
+    # both mangle and filter (gcm_fcm_out) restores with drop-free ordering.
+    export GCM_DRY_RUN=0
+    export P2P_SUBNET="198.19.240.0/24"
+    export GCM_ANDROID_PACKAGES_LIST="${plist}"
+    seq_log="${fcm_dir}/restore_seq.log"
+    rec_dir="${fcm_dir}/restore_bodies"
+    mkdir -p "${rec_dir}"
+    _afw_ipt_restore() {
+        local bin="${1:?missing restore bin}"
+        local body="" tbl="" fam=""
+        body="$(cat)"
+        tbl="$(head -n 1 <<<"${body}")"
+        tbl="${tbl#\*}"
+        fam="v4"
+        [[ "${bin}" == "ip6tables-restore" ]] && fam="v6"
+        printf '%s:%s\n' "${fam}" "${tbl}" >>"${seq_log}"
+        printf '%s\n' "${body}" >"${rec_dir}/${fam}_${tbl}"
+        "${bin}" -w --noflush <<<"${body}"
+    }
+
+    # Start with ANDROID_FCM_BYPASS=0 (off).
+    gcm_fp_clear wg_raw_pre
+    : >"${seq_log}"
+    ANDROID_FCM_BYPASS=0 android_fw_sync_wg_raw_pre \
+        "100.64.0.2/32" "2001:db8::2/128" "" 1
+    _assert_eq $'v4:mangle\nv6:mangle\nv4:filter\nv6:filter' \
+        "$(<"${seq_log}")" \
+        "delta sync off updates mangle before flushing gcm_fcm_out"
+    _assert_not_contains "$(<"${rec_dir}/v4_mangle")" "0x05820000" \
+        "delta sync off omits v4 mangle FCM mark"
+    _assert_not_contains "$(<"${rec_dir}/v4_filter")" "0x05820000" \
+        "delta sync off flushes v4 gcm_fcm_out"
+    _assert_contains "$(<"${rec_dir}/v6_filter")" ":gcm_fcm_out - [0:0]" \
+        "delta sync off flushes v6 gcm_fcm_out"
+
+    # Transition 1: off-to-on (UID 10142).
+    : >"${seq_log}"
+    ANDROID_FCM_BYPASS=1 android_fw_sync_wg_raw_pre \
+        "100.64.0.2/32" "2001:db8::2/128" "" 1
+    _assert_eq $'v4:filter\nv6:filter\nv4:mangle\nv6:mangle' \
+        "$(<"${seq_log}")" \
+        "delta sync off-to-on updates gcm_fcm_out before mangle"
+    _assert_contains "$(<"${rec_dir}/v4_filter")" "${exp_fcm_acc}" \
+        "delta sync off-to-on allows UID 10142 in v4 gcm_fcm_out"
+    _assert_contains "$(<"${rec_dir}/v6_filter")" "${exp_fcm_acc}" \
+        "delta sync off-to-on allows UID 10142 in v6 gcm_fcm_out"
+    _assert_contains "$(<"${rec_dir}/v4_mangle")" "${exp_fcm_mark}" \
+        "delta sync off-to-on marks UID 10142 in v4 mangle"
+    _assert_contains "$(<"${rec_dir}/v6_mangle")" "${exp_fcm_mark}" \
+        "delta sync off-to-on marks UID 10142 in v6 mangle"
+
+    # Transition 2: UID rotation (10142 -> 10250).
+    printf 'com.google.android.gms 10250 0 /data/user/0/gms default\n' \
+        >"${plist}"
+    : >"${seq_log}"
+    ANDROID_FCM_BYPASS=1 android_fw_sync_wg_raw_pre \
+        "100.64.0.2/32" "2001:db8::2/128" "" 1
+    _assert_eq $'v4:filter\nv6:filter\nv4:mangle\nv6:mangle' \
+        "$(<"${seq_log}")" \
+        "delta sync UID rotation updates gcm_fcm_out before mangle"
+    _assert_contains "$(<"${rec_dir}/v4_filter")" "--uid-owner 10250" \
+        "delta sync UID rotation updates v4 gcm_fcm_out to 10250"
+    _assert_contains "$(<"${rec_dir}/v6_filter")" "--uid-owner 10250" \
+        "delta sync UID rotation updates v6 gcm_fcm_out to 10250"
+    _assert_not_contains "$(<"${rec_dir}/v4_filter")" "--uid-owner 10142" \
+        "delta sync UID rotation removes old UID 10142 from v4 gcm_fcm_out"
+    _assert_contains "$(<"${rec_dir}/v4_mangle")" "--uid-owner 10250" \
+        "delta sync UID rotation updates v4 mangle to 10250"
+    _assert_contains "$(<"${rec_dir}/v6_mangle")" "--uid-owner 10250" \
+        "delta sync UID rotation updates v6 mangle to 10250"
+
+    # Transition 3: on-to-off.
+    : >"${seq_log}"
+    ANDROID_FCM_BYPASS=0 android_fw_sync_wg_raw_pre \
+        "100.64.0.2/32" "2001:db8::2/128" "" 1
+    _assert_eq $'v4:mangle\nv6:mangle\nv4:filter\nv6:filter' \
+        "$(<"${seq_log}")" \
+        "delta sync on-to-off updates mangle before flushing gcm_fcm_out"
+    _assert_not_contains "$(<"${rec_dir}/v4_mangle")" "0x05820000" \
+        "delta sync on-to-off removes v4 mangle FCM mark"
+    _assert_not_contains "$(<"${rec_dir}/v6_mangle")" "0x05820000" \
+        "delta sync on-to-off removes v6 mangle FCM mark"
+    _assert_not_contains "$(<"${rec_dir}/v4_filter")" "0x05820000" \
+        "delta sync on-to-off flushes v4 gcm_fcm_out"
+    _assert_not_contains "$(<"${rec_dir}/v6_filter")" "0x05820000" \
+        "delta sync on-to-off flushes v6 gcm_fcm_out"
+
+    # Teardown removes gcm_fcm_out cleanly.
+    _reset_log
+    rm -f "${mock_state}/ipt_save_v4" "${mock_state}/ipt_save_v6"
+    android_fw_teardown
+    calls="$(<"${call_log}")"
+    _assert_contains "${calls}" "iptables -w -t filter -F gcm_fcm_out" \
+        "teardown flushes gcm_fcm_out"
+    _assert_contains "${calls}" "iptables -w -t filter -X gcm_fcm_out" \
+        "teardown deletes gcm_fcm_out"
 )
 
 printf 'All test_android_fw.sh tests passed.\n'
