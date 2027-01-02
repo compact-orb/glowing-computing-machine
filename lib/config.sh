@@ -360,13 +360,6 @@ _config_validate_fwmarks() {
             die "MARK_INET and MARK_P2P cannot overlap Android P2P" \
                 "underlay mark ${GCM_ANDROID_WGP2P_UL_SPEC}."
         fi
-        local fcm_mark="${GCM_ANDROID_MARK_FCM}"
-        local fcm_mask="${GCM_ANDROID_FWMARK_FCM_MASK}"
-        if (((m_inet & fcm_mask) == fcm_mark)) ||
-            (((m_p2p & fcm_mask) == fcm_mark)); then
-            die "MARK_INET and MARK_P2P cannot overlap Android FCM" \
-                "bypass mark ${GCM_ANDROID_FCM_SPEC}."
-        fi
     else
         local app_min="${GCM_APP_FWMARK_MIN}" app_max="${GCM_APP_FWMARK_MAX}"
         if ((m_inet >= app_min && m_inet <= app_max)) ||

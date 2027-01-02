@@ -99,17 +99,13 @@ _gcm_ul_spec="${GCM_ANDROID_MARK_WGP2P_UL}/${GCM_ANDROID_FWMARK_WGP2P_UL_MASK}"
 # shellcheck disable=SC2034
 readonly GCM_ANDROID_WGP2P_UL_SPEC="${_gcm_ul_spec}"
 unset _gcm_ul_spec
-# FCM bypass mark (0x05820000/0x0fe20000): disjoint from tunnel marks
-# (0x0522/0x0542/0x0562) while preserving AOSP low-16-bit netId and
-# permission bits (bits 0..15, 18..19) and keeping protectedFromVpn set.
+# FCM bypass ports (GMS TCP 5228-5230): routed at pref 560 (ipproto tcp
+# dport 5228-5230 uidrange) so sockets bind the physical uplink source IP
+# directly without mangle/OUTPUT rerouting or NAT MASQUERADE.
 # shellcheck disable=SC2034
-readonly GCM_ANDROID_MARK_FCM="0x05820000"
+readonly GCM_ANDROID_FCM_PORTS_IP="5228-5230"
 # shellcheck disable=SC2034
-readonly GCM_ANDROID_FWMARK_FCM_MASK="0x0fe20000"
-_gcm_fcm_spec="${GCM_ANDROID_MARK_FCM}/${GCM_ANDROID_FWMARK_FCM_MASK}"
-# shellcheck disable=SC2034
-readonly GCM_ANDROID_FCM_SPEC="${_gcm_fcm_spec}"
-unset _gcm_fcm_spec
+readonly GCM_ANDROID_FCM_PORTS_IPT="5228:5230"
 # AOSP RouteController / Fwmark.h permission and explicit-netId bits:
 # 0xc0000 = PERMISSION_SYSTEM (bit 19) | PERMISSION_NETWORK (bit 18);
 # 0xd0000 = explicitlySelected (bit 16) | 0xc0000; 0xdffff masks those
@@ -129,10 +125,11 @@ readonly GCM_ANDROID_LOCAL_TABLE_OFFSET=1000000000
 readonly GCM_TABLE_WSP2P="51803"
 # Priorities 490 and 491 route wg-p2p underlay fwmark and ws-p2p output
 # traffic via GCM_TABLE_WSP2P (CONFIG_NET_NS=n fallback); 550 bypasses
-# verified restricted non-INTERNET IMS/EIMS carrier networks before 600.
+# verified restricted non-INTERNET IMS/EIMS carrier networks; 560 bypasses
+# GMS TCP 5228-5230 (ANDROID_FCM_BYPASS=1) before 600.
 # shellcheck disable=SC2034
 readonly -a GCM_ANDROID_RULE_PREFS=(
-    50 100 101 200 300 301 490 491 500 501 550 600
+    50 100 101 200 300 301 490 491 500 501 550 560 600
 )
 
 gcm_default_ws_keepalive() {

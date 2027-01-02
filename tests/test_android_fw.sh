@@ -900,58 +900,68 @@ EOF
     rm -f "${fcm_dir}/pm_uid"
 
     m_v4="$(P2P_SUBNET="198.19.240.0/24" android_fw_emit_mangle v4 \
-        "100.64.0.2/32" "" "198.19.240.2/32" 1 "10142")"
-    _assert_contains "${m_v4}" ":gcm_mangle_out - [0:0]" \
-        "mangle v4 declares gcm_mangle_out"
-    _assert_contains "${m_v4}" "-A gcm_mangle_out -o lo -j RETURN" \
-        "mangle v4 skips loopback in gcm_mangle_out"
-    _assert_contains "${m_v4}" \
-        "-A gcm_mangle_out -d 198.19.240.0/24 -j RETURN" \
-        "mangle v4 excludes P2P_SUBNET from FCM bypass"
-    exp_fcm_mark="-A gcm_mangle_out -m owner --uid-owner 10142"
-    exp_fcm_mark+=" -p tcp -m tcp --dport 5228:5230"
-    exp_fcm_mark+=" -j MARK --set-xmark 0x05820000/0x0fe20000"
-    _assert_contains "${m_v4}" "${exp_fcm_mark}" \
-        "mangle v4 marks strictly GMS TCP 5228:5230 with FCM fwmark"
+        "100.64.0.2/32" "" "198.19.240.2/32" 1)"
+    _assert_not_contains "${m_v4}" "gcm_mangle_out" \
+        "mangle v4 omits legacy gcm_mangle_out chain"
+    _assert_not_contains "${m_v4}" "5228:5230" \
+        "mangle v4 omits FCM mark rule"
 
-    m_v6="$(android_fw_emit_mangle v6 "" "2001:db8::2/128" "" 1 "10142")"
-    _assert_contains "${m_v6}" ":gcm_mangle_out - [0:0]" \
-        "mangle v6 declares gcm_mangle_out"
-    _assert_contains "${m_v6}" "-A gcm_mangle_out -o lo -j RETURN" \
-        "mangle v6 skips loopback in gcm_mangle_out"
-    _assert_contains "${m_v6}" "-A gcm_mangle_out -d fe80::/10 -j RETURN" \
-        "mangle v6 excludes link-local fe80::/10 from FCM bypass"
-    _assert_contains "${m_v6}" "-A gcm_mangle_out -d fc00::/7 -j RETURN" \
-        "mangle v6 excludes ULA fc00::/7 from FCM bypass"
-    _assert_contains "${m_v6}" "${exp_fcm_mark}" \
-        "mangle v6 marks strictly GMS TCP 5228:5230 with FCM fwmark"
-
-    m_v4_off="$(P2P_SUBNET="198.19.240.0/24" android_fw_emit_mangle v4 \
-        "100.64.0.2/32" "" "198.19.240.2/32" 1 "")"
-    _assert_not_contains "${m_v4_off}" "0x05820000" \
-        "mangle v4 omits FCM mark rule when disabled/missing"
+    m_v6="$(android_fw_emit_mangle v6 "" "2001:db8::2/128" "" 1)"
+    _assert_not_contains "${m_v6}" "gcm_mangle_out" \
+        "mangle v6 omits legacy gcm_mangle_out chain"
 
     # shellcheck disable=SC2034
     ims_empty=()
     f_v4="$(P2P_SUBNET="198.19.240.0/24" android_fw_emit_filter_v4 \
         "robert" 0 0 443 ims_empty 0 0 "10142")"
-    exp_fcm_acc="-A gcm_fcm_out -m mark --mark 0x05820000/0x0fe20000"
-    exp_fcm_acc+=" -m owner --uid-owner 10142"
+    exp_fcm_acc="-A gcm_fcm_out -m owner --uid-owner 10142"
     exp_fcm_acc+=" -p tcp -m tcp --dport 5228:5230 -j ACCEPT"
     _assert_contains "${f_v4}" ":gcm_fcm_out - [0:0]" \
         "filter v4 declares gcm_fcm_out chain"
     _assert_contains "${f_v4}" "-A gcm_output -j gcm_fcm_out" \
         "filter v4 jumps from gcm_output to gcm_fcm_out"
+    _assert_contains "${f_v4}" "-A gcm_fcm_out -o lo -j RETURN" \
+        "filter v4 gcm_fcm_out skips loopback"
+    _assert_contains "${f_v4}" "-A gcm_fcm_out -o ws-inet -j RETURN" \
+        "filter v4 gcm_fcm_out skips ws-inet"
+    _assert_contains "${f_v4}" "-A gcm_fcm_out -o wg-p2p -j RETURN" \
+        "filter v4 gcm_fcm_out skips wg-p2p"
+    _assert_contains "${f_v4}" "-A gcm_fcm_out -o ws-p2p -j RETURN" \
+        "filter v4 gcm_fcm_out skips ws-p2p"
+    _assert_contains "${f_v4}" "-A gcm_fcm_out -d 198.19.240.0/24 -j RETURN" \
+        "filter v4 gcm_fcm_out skips P2P_SUBNET"
+    _assert_contains "${f_v4}" "-A gcm_fcm_out -d 100.64.0.0/10 -j RETURN" \
+        "filter v4 gcm_fcm_out skips CGNAT 100.64.0.0/10"
+    _assert_contains "${f_v4}" "-A gcm_fcm_out -d 10.0.0.0/8 -j RETURN" \
+        "filter v4 gcm_fcm_out skips RFC1918"
+    _assert_contains "${f_v4}" "-A gcm_fcm_out -d 192.168.0.0/16 -j RETURN" \
+        "filter v4 gcm_fcm_out skips 192.168.0.0/16"
+    _assert_contains "${f_v4}" "-A gcm_fcm_out -d 224.0.0.0/4 -j RETURN" \
+        "filter v4 gcm_fcm_out skips multicast"
     _assert_contains "${f_v4}" "${exp_fcm_acc}" \
-        "filter v4 accepts strictly marked GMS TCP 5228:5230 in gcm_fcm_out"
+        "filter v4 accepts strictly GMS TCP 5228:5230 in gcm_fcm_out"
 
     f_v6="$(android_fw_emit_filter_v6 "robert" 1 ims_empty "10142")"
     _assert_contains "${f_v6}" ":gcm_fcm_out - [0:0]" \
         "filter v6 declares gcm_fcm_out chain"
     _assert_contains "${f_v6}" "-A gcm_output -j gcm_fcm_out" \
         "filter v6 jumps from gcm_output to gcm_fcm_out"
+    _assert_contains "${f_v6}" "-A gcm_fcm_out -o lo -j RETURN" \
+        "filter v6 gcm_fcm_out skips loopback"
+    _assert_contains "${f_v6}" "-A gcm_fcm_out -o ws-inet -j RETURN" \
+        "filter v6 gcm_fcm_out skips ws-inet"
+    _assert_contains "${f_v6}" "-A gcm_fcm_out -o wg-p2p -j RETURN" \
+        "filter v6 gcm_fcm_out skips wg-p2p"
+    _assert_contains "${f_v6}" "-A gcm_fcm_out -o ws-p2p -j RETURN" \
+        "filter v6 gcm_fcm_out skips ws-p2p"
+    _assert_contains "${f_v6}" "-A gcm_fcm_out -d fe80::/10 -j RETURN" \
+        "filter v6 gcm_fcm_out skips link-local fe80::/10"
+    _assert_contains "${f_v6}" "-A gcm_fcm_out -d fc00::/7 -j RETURN" \
+        "filter v6 gcm_fcm_out skips ULA fc00::/7"
+    _assert_contains "${f_v6}" "-A gcm_fcm_out -d ff00::/8 -j RETURN" \
+        "filter v6 gcm_fcm_out skips multicast ff00::/8"
     _assert_contains "${f_v6}" "${exp_fcm_acc}" \
-        "filter v6 accepts strictly marked GMS TCP 5228:5230 in gcm_fcm_out"
+        "filter v6 accepts strictly GMS TCP 5228:5230 in gcm_fcm_out"
 
     f_v4_off="$(P2P_SUBNET="198.19.240.0/24" android_fw_emit_filter_v4 \
         "robert" 0 0 443 ims_empty 0 0 "")"
@@ -959,11 +969,10 @@ EOF
         "filter v4 still declares empty gcm_fcm_out when disabled"
     _assert_contains "${f_v4_off}" "-A gcm_output -j gcm_fcm_out" \
         "filter v4 keeps gcm_output jump to gcm_fcm_out when disabled"
-    _assert_not_contains "${f_v4_off}" "0x05820000" \
+    _assert_not_contains "${f_v4_off}" "5228:5230" \
         "filter v4 omits FCM accept rule when disabled/missing"
 
-    # Delta sync transitions: off-to-on, UID rotation, on-to-off across
-    # both mangle and filter (gcm_fcm_out) restores with drop-free ordering.
+    # Delta sync transitions: off-to-on, UID rotation, on-to-off.
     export GCM_DRY_RUN=0
     export P2P_SUBNET="198.19.240.0/24"
     export GCM_ANDROID_PACKAGES_LIST="${plist}"
@@ -986,14 +995,21 @@ EOF
     # Start with ANDROID_FCM_BYPASS=0 (off).
     gcm_fp_clear wg_raw_pre
     : >"${seq_log}"
+    _reset_log
     ANDROID_FCM_BYPASS=0 android_fw_sync_wg_raw_pre \
         "100.64.0.2/32" "2001:db8::2/128" "" 1
+    _assert_contains "$(<"${call_log}")" \
+        "iptables -w -t mangle -D OUTPUT -j gcm_mangle_out" \
+        "delta sync cleans up legacy v4 gcm_mangle_out jump"
+    _assert_contains "$(<"${call_log}")" \
+        "ip6tables -w -t mangle -D OUTPUT -j gcm_mangle_out" \
+        "delta sync cleans up legacy v6 gcm_mangle_out jump"
     _assert_eq $'v4:mangle\nv6:mangle\nv4:filter\nv6:filter' \
         "$(<"${seq_log}")" \
-        "delta sync off updates mangle before flushing gcm_fcm_out"
-    _assert_not_contains "$(<"${rec_dir}/v4_mangle")" "0x05820000" \
-        "delta sync off omits v4 mangle FCM mark"
-    _assert_not_contains "$(<"${rec_dir}/v4_filter")" "0x05820000" \
+        "delta sync off updates mangle and flushes gcm_fcm_out"
+    _assert_not_contains "$(<"${rec_dir}/v4_mangle")" "gcm_mangle_out" \
+        "delta sync off omits legacy gcm_mangle_out"
+    _assert_not_contains "$(<"${rec_dir}/v4_filter")" "5228:5230" \
         "delta sync off flushes v4 gcm_fcm_out"
     _assert_contains "$(<"${rec_dir}/v6_filter")" ":gcm_fcm_out - [0:0]" \
         "delta sync off flushes v6 gcm_fcm_out"
@@ -1002,17 +1018,12 @@ EOF
     : >"${seq_log}"
     ANDROID_FCM_BYPASS=1 android_fw_sync_wg_raw_pre \
         "100.64.0.2/32" "2001:db8::2/128" "" 1
-    _assert_eq $'v4:filter\nv6:filter\nv4:mangle\nv6:mangle' \
-        "$(<"${seq_log}")" \
-        "delta sync off-to-on updates gcm_fcm_out before mangle"
     _assert_contains "$(<"${rec_dir}/v4_filter")" "${exp_fcm_acc}" \
         "delta sync off-to-on allows UID 10142 in v4 gcm_fcm_out"
     _assert_contains "$(<"${rec_dir}/v6_filter")" "${exp_fcm_acc}" \
         "delta sync off-to-on allows UID 10142 in v6 gcm_fcm_out"
-    _assert_contains "$(<"${rec_dir}/v4_mangle")" "${exp_fcm_mark}" \
-        "delta sync off-to-on marks UID 10142 in v4 mangle"
-    _assert_contains "$(<"${rec_dir}/v6_mangle")" "${exp_fcm_mark}" \
-        "delta sync off-to-on marks UID 10142 in v6 mangle"
+    _assert_not_contains "$(<"${rec_dir}/v4_mangle")" "gcm_mangle_out" \
+        "delta sync off-to-on does not emit gcm_mangle_out"
 
     # Transition 2: UID rotation (10142 -> 10250).
     printf 'com.google.android.gms 10250 0 /data/user/0/gms default\n' \
@@ -1020,37 +1031,23 @@ EOF
     : >"${seq_log}"
     ANDROID_FCM_BYPASS=1 android_fw_sync_wg_raw_pre \
         "100.64.0.2/32" "2001:db8::2/128" "" 1
-    _assert_eq $'v4:filter\nv6:filter\nv4:mangle\nv6:mangle' \
-        "$(<"${seq_log}")" \
-        "delta sync UID rotation updates gcm_fcm_out before mangle"
     _assert_contains "$(<"${rec_dir}/v4_filter")" "--uid-owner 10250" \
         "delta sync UID rotation updates v4 gcm_fcm_out to 10250"
     _assert_contains "$(<"${rec_dir}/v6_filter")" "--uid-owner 10250" \
         "delta sync UID rotation updates v6 gcm_fcm_out to 10250"
     _assert_not_contains "$(<"${rec_dir}/v4_filter")" "--uid-owner 10142" \
         "delta sync UID rotation removes old UID 10142 from v4 gcm_fcm_out"
-    _assert_contains "$(<"${rec_dir}/v4_mangle")" "--uid-owner 10250" \
-        "delta sync UID rotation updates v4 mangle to 10250"
-    _assert_contains "$(<"${rec_dir}/v6_mangle")" "--uid-owner 10250" \
-        "delta sync UID rotation updates v6 mangle to 10250"
 
     # Transition 3: on-to-off.
     : >"${seq_log}"
     ANDROID_FCM_BYPASS=0 android_fw_sync_wg_raw_pre \
         "100.64.0.2/32" "2001:db8::2/128" "" 1
-    _assert_eq $'v4:mangle\nv6:mangle\nv4:filter\nv6:filter' \
-        "$(<"${seq_log}")" \
-        "delta sync on-to-off updates mangle before flushing gcm_fcm_out"
-    _assert_not_contains "$(<"${rec_dir}/v4_mangle")" "0x05820000" \
-        "delta sync on-to-off removes v4 mangle FCM mark"
-    _assert_not_contains "$(<"${rec_dir}/v6_mangle")" "0x05820000" \
-        "delta sync on-to-off removes v6 mangle FCM mark"
-    _assert_not_contains "$(<"${rec_dir}/v4_filter")" "0x05820000" \
+    _assert_not_contains "$(<"${rec_dir}/v4_filter")" "5228:5230" \
         "delta sync on-to-off flushes v4 gcm_fcm_out"
-    _assert_not_contains "$(<"${rec_dir}/v6_filter")" "0x05820000" \
+    _assert_not_contains "$(<"${rec_dir}/v6_filter")" "5228:5230" \
         "delta sync on-to-off flushes v6 gcm_fcm_out"
 
-    # Teardown removes gcm_fcm_out cleanly.
+    # Teardown removes gcm_fcm_out and cleans up any legacy gcm_mangle_out.
     _reset_log
     rm -f "${mock_state}/ipt_save_v4" "${mock_state}/ipt_save_v6"
     android_fw_teardown
@@ -1059,6 +1056,13 @@ EOF
         "teardown flushes gcm_fcm_out"
     _assert_contains "${calls}" "iptables -w -t filter -X gcm_fcm_out" \
         "teardown deletes gcm_fcm_out"
+    _assert_contains "${calls}" \
+        "iptables -w -t mangle -D OUTPUT -j gcm_mangle_out" \
+        "teardown deletes legacy gcm_mangle_out jump"
+    _assert_contains "${calls}" "iptables -w -t mangle -F gcm_mangle_out" \
+        "teardown flushes legacy gcm_mangle_out"
+    _assert_contains "${calls}" "iptables -w -t mangle -X gcm_mangle_out" \
+        "teardown deletes legacy gcm_mangle_out"
 )
 
 printf 'All test_android_fw.sh tests passed.\n'

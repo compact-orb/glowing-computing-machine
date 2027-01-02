@@ -36,6 +36,8 @@ _ANET_SNAP_R6=""
 _ANET_SNAP_HAS_CONN=0
 _ANET_SNAP_CONN=""
 _ANET_SNAP_HAS_RT=0
+_ANET_SNAP_FCM_KEY=""
+_ANET_SNAP_FCM_UID=""
 declare -gA _ANET_SNAP_RT=()
 declare -gA _ANET_SNAP_REV=()
 
@@ -47,6 +49,8 @@ android_net_snapshot_clear() {
     _ANET_SNAP_HAS_CONN=0
     _ANET_SNAP_CONN=""
     _ANET_SNAP_HAS_RT=0
+    _ANET_SNAP_FCM_KEY=""
+    _ANET_SNAP_FCM_UID=""
     _ANET_SNAP_RT=()
     _ANET_SNAP_REV=()
 }
@@ -621,6 +625,75 @@ android_net_phys_tables() {
     else
         _anpt_out=("${_anpt_def[@]}")
     fi
+}
+
+android_net_resolve_fcm_uid() {
+    local _fcm_out="${1:-}"
+    if [[ "${ANDROID_FCM_BYPASS:-1}" != "1" ]]; then
+        [[ -n "${_fcm_out}" ]] && printf -v "${_fcm_out}" '%s' ""
+        return 0
+    fi
+    local snap_key="${ANDROID_FCM_BYPASS:-1}|${GCM_ANDROID_PACKAGES_LIST:-}"
+    if ((_ANET_SNAP_ACTIVE == 1)) &&
+        [[ "${_ANET_SNAP_FCM_KEY}" == "${snap_key}" ]]; then
+        if [[ -n "${_fcm_out}" ]]; then
+            printf -v "${_fcm_out}" '%s' "${_ANET_SNAP_FCM_UID}"
+        elif [[ -n "${_ANET_SNAP_FCM_UID}" ]]; then
+            printf '%s\n' "${_ANET_SNAP_FCM_UID}"
+        fi
+        return 0
+    fi
+    local pkg="com.google.android.gms"
+    local plist="${GCM_ANDROID_PACKAGES_LIST:-/data/system/packages.list}"
+    local uid="" name="" p_uid="" _rest=""
+    if [[ -r "${plist}" && -s "${plist}" ]]; then
+        if command -v awk >/dev/null 2>&1; then
+            uid="$(
+                awk -v p="${pkg}" \
+                    '$1 == p && $2 ~ /^[0-9]+$/ { print $2; exit }' \
+                    "${plist}" 2>/dev/null || true
+            )"
+        else
+            while IFS=' ' read -r name p_uid _rest; do
+                if [[ "${name}" == "${pkg}" && "${p_uid}" =~ ^[0-9]+$ ]]; then
+                    uid="${p_uid}"
+                    break
+                fi
+            done <"${plist}"
+        fi
+    elif command -v pm >/dev/null 2>&1; then
+        # Guarded by elif so non-empty packages.list without GMS (e.g.
+        # de-Googled ROMs) skips slow Binder pm fallback calls.
+        local pm_out=""
+        local pm_re='package:com\.google\.android\.gms[[:space:]]+uid:([0-9]+)'
+        pm_out="$(pm list packages -U --user 0 "${pkg}" 2>/dev/null || true)"
+        [[ -n "${pm_out}" ]] ||
+            pm_out="$(pm list packages -U "${pkg}" 2>/dev/null || true)"
+        if [[ "${pm_out}" =~ ${pm_re} ]]; then
+            uid="${BASH_REMATCH[1]}"
+        fi
+    fi
+    # Enforce Android FIRST_APPLICATION_UID (10000) so root and system UIDs
+    # can never inherit the FCM TCP 5228:5230 kill-switch bypass.
+    if [[ "${uid}" =~ ^[0-9]+$ ]] && ((10#${uid} >= 10000)); then
+        if ((_ANET_SNAP_ACTIVE == 1)); then
+            _ANET_SNAP_FCM_KEY="${snap_key}"
+            _ANET_SNAP_FCM_UID="${uid}"
+        fi
+        if [[ -n "${_fcm_out}" ]]; then
+            printf -v "${_fcm_out}" '%s' "${uid}"
+        else
+            printf '%s\n' "${uid}"
+        fi
+        return 0
+    fi
+    if ((_ANET_SNAP_ACTIVE == 1)); then
+        _ANET_SNAP_FCM_KEY="${snap_key}"
+        _ANET_SNAP_FCM_UID=""
+    fi
+    [[ -n "${_fcm_out}" ]] && printf -v "${_fcm_out}" '%s' ""
+    log_debug "ANDROID_FCM_BYPASS=1 but ${pkg} UID not found; failing closed."
+    return 0
 }
 
 android_net_phys_has_v6() {

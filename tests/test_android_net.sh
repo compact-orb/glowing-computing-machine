@@ -948,6 +948,187 @@ EOF
     _assert_eq "" "$(android_net_default_phys_netid)" \
         "default_phys_netid returns empty on empty dumpsys connectivity"
     rm -f "${mock_state}/dumpsys_conn"
+
+    # 5d) FCM bypass pref 560 policy routing, fingerprint, and <4.17 fallback
+    fcm_plist="${tmp_dir}/fcm_packages.list"
+    printf 'com.google.android.gms 10174 0 /data/user/0/gms default\n' \
+        >"${fcm_plist}"
+    export GCM_ANDROID_PACKAGES_LIST="${fcm_plist}"
+    export ANDROID_FCM_BYPASS=1
+    fcm_rec4="${tmp_dir}/fcm_rec_v4"
+    fcm_rec6="${tmp_dir}/fcm_rec_v6"
+    fcm_del4="${tmp_dir}/fcm_del_v4"
+    fcm_reject_560=0
+    fcm_reject_err="RTNETLINK answers: Invalid argument"
+    run_ip() {
+        local fam="${1:-}" op="${2:-}"
+        if [[ "${op}" == "-batch" && "${3:-}" == "-" ]]; then
+            local body=""
+            body="$(cat)"
+            printf 'ip %s -batch -\n' "${fam}" >>"${call_log}"
+            if [[ "${fam}" == "-4" ]]; then
+                printf '%s\n---\n' "${body}" >>"${fcm_rec4}"
+            else
+                printf '%s\n---\n' "${body}" >>"${fcm_rec6}"
+            fi
+            if ((fcm_reject_560 == 1)) && [[ "${body}" == *"pref 560"* ]]; then
+                printf '%s\n' "${fcm_reject_err}" >&2
+                return 2
+            fi
+            return 0
+        fi
+        if [[ "${fam}" == "-4" && "${op}" == "rule" &&
+            "${3:-}" == "del" && "${4:-}" == "pref" &&
+            "${5:-}" == "560" ]]; then
+            local dc=0
+            [[ -f "${fcm_del4}" ]] && dc="$(<"${fcm_del4}")"
+            if ((dc < 1)); then
+                printf '%d\n' "$((dc + 1))" >"${fcm_del4}"
+                return 0
+            fi
+            return 2
+        fi
+        if [[ "${fam}" == "-4" && "${op}" == "rule" &&
+            "${3:-}" == "show" ]]; then
+            [[ -f "${mock_state}/ip_rules_4" ]] &&
+                cat "${mock_state}/ip_rules_4"
+            return 0
+        fi
+        if [[ "${fam}" == "-6" && "${op}" == "rule" &&
+            "${3:-}" == "show" ]]; then
+            [[ -f "${mock_state}/ip_rules_6" ]] &&
+                cat "${mock_state}/ip_rules_6"
+            return 0
+        fi
+        return 0
+    }
+    gcm_fp_clear android_rules
+    : >"${fcm_rec4}"
+    : >"${fcm_rec6}"
+    _reset_log
+    android_rules_install 0 0
+    b4="$(<"${fcm_rec4}")"
+    b6="$(<"${fcm_rec6}")"
+    exp_fcm_v4="rule add iif lo ipproto tcp dport 5228-5230"
+    exp_fcm_v4+=" uidrange 10174-10174 lookup 1018 pref 560"
+    exp_fcm_v6="rule add iif lo ipproto tcp dport 5228-5230"
+    exp_fcm_v6+=" uidrange 10174-10174 lookup 1018 pref 560"
+    _assert_eq "2" "$(grep -c '^---$' "${fcm_rec4}")" \
+        "v4 installs core rules and pref 560 in two separate batches"
+    _assert_eq "2" "$(grep -c '^---$' "${fcm_rec6}")" \
+        "v6 installs core rules and pref 560 in two separate batches"
+    core_v4="$(awk '/^---$/{exit} {print}' "${fcm_rec4}")"
+    fcm_only_v4="$(awk 'f{print} /^---$/{f=1}' "${fcm_rec4}")"
+    _assert_not_contains "${core_v4}" "pref 560" \
+        "v4 core batch excludes pref 560"
+    _assert_contains "${core_v4}" "pref 600" \
+        "v4 core batch includes pref 600"
+    _assert_contains "${fcm_only_v4}" "${exp_fcm_v4}" \
+        "v4 separate batch installs pref 560 FCM bypass rule"
+    _assert_contains "${b6}" "${exp_fcm_v6}" \
+        "v6 separate batch installs pref 560 FCM bypass rule"
+
+    # Toggle off invalidates fingerprint and omits pref 560 batch
+    export ANDROID_FCM_BYPASS=0
+    : >"${fcm_rec4}"
+    : >"${fcm_rec6}"
+    _reset_log
+    android_rules_sync 0 0
+    _assert_contains "$(<"${call_log}")" "ip -4 -batch -" \
+        "ANDROID_FCM_BYPASS toggle updates android_rules fingerprint"
+    _assert_not_contains "$(<"${fcm_rec4}")" "pref 560" \
+        "ANDROID_FCM_BYPASS=0 omits v4 pref 560"
+    _assert_not_contains "$(<"${fcm_rec6}")" "pref 560" \
+        "ANDROID_FCM_BYPASS=0 omits v6 pref 560"
+
+    # UID rotation invalidates fingerprint and updates pref 560
+    export ANDROID_FCM_BYPASS=1
+    android_rules_sync 0 0
+    printf 'com.google.android.gms 10250 0 /data/user/0/gms default\n' \
+        >"${fcm_plist}"
+    : >"${fcm_rec4}"
+    : >"${fcm_rec6}"
+    _reset_log
+    android_rules_sync 0 0
+    _assert_contains "$(<"${fcm_rec4}")" \
+        "uidrange 10250-10250 lookup 1018 pref 560" \
+        "GMS UID rotation updates v4 pref 560"
+    _assert_contains "$(<"${fcm_rec6}")" \
+        "uidrange 10250-10250 lookup 1018 pref 560" \
+        "GMS UID rotation updates v6 pref 560"
+
+    # Separate batch + transient vs unsupported error handling:
+    # transient netlink errors do NOT poison negative cache.
+    fcm_reject_560=1
+    fcm_reject_err="RTNETLINK answers: No such device"
+    : >"${fcm_rec4}"
+    : >"${fcm_rec6}"
+    : >"${fcm_del4}"
+    gcm_fp_clear android_rules
+    android_rules_install 0 0
+    _assert_eq "0" "${_ANET_FCM_UNSUPPORTED_V4}" \
+        "transient pref 560 error does not poison v4 negative cache"
+    _assert_eq "0" "${_ANET_FCM_UNSUPPORTED_V6}" \
+        "transient pref 560 error does not poison v6 negative cache"
+
+    # Unsupported kernel/ip error cleans up partial pref 560 and sets
+    # negative cache until android_rules_install resets it.
+    fcm_reject_err="RTNETLINK answers: Invalid argument"
+    : >"${fcm_rec4}"
+    : >"${fcm_rec6}"
+    : >"${fcm_del4}"
+    gcm_fp_clear android_rules
+    android_rules_sync 0 0
+    core_fb="$(awk '/^---$/{exit} {print}' "${fcm_rec4}")"
+    _assert_contains "${core_fb}" "pref 600" \
+        "core batch commits pref 600 even when pref 560 is rejected"
+    _assert_not_contains "${core_fb}" "pref 560" \
+        "core batch never mixes pref 560"
+    _assert_eq "1" "$(<"${fcm_del4}")" \
+        "partial pref 560 cleanup deletes stray rule on failure"
+    _assert_eq "1" "${_ANET_FCM_UNSUPPORTED_V4}" \
+        "rejected v4 pref 560 sets negative cache"
+    _assert_eq "1" "${_ANET_FCM_UNSUPPORTED_V6}" \
+        "rejected v6 pref 560 sets negative cache"
+
+    # Next android_rules_sync skips retrying rejected pref 560
+    : >"${fcm_rec4}"
+    gcm_fp_clear android_rules
+    android_rules_sync 0 0
+    _assert_eq "1" "$(grep -c '^---$' "${fcm_rec4}")" \
+        "negative cache prevents retrying v4 pref 560 on sync"
+    _assert_not_contains "$(<"${fcm_rec4}")" "pref 560" \
+        "cached unsupported pref 560 is skipped on sync"
+
+    # Snapshot cache actually persists via outvar parameter
+    android_net_snapshot_begin
+    snap_uid=""
+    android_net_resolve_fcm_uid snap_uid
+    _assert_eq "10250" "${snap_uid}" "outvar resolves GMS UID"
+    _assert_eq "10250" "${_ANET_SNAP_FCM_UID}" \
+        "outvar populates snapshot cache in parent shell"
+    printf 'com.google.android.gms 10999 0 /data/user/0/gms default\n' \
+        >"${fcm_plist}"
+    snap_uid=""
+    android_net_resolve_fcm_uid snap_uid
+    _assert_eq "10250" "${snap_uid}" \
+        "snapshot cache avoids re-reading packages.list"
+    android_net_snapshot_end
+    android_net_resolve_fcm_uid snap_uid
+    _assert_eq "10999" "${snap_uid}" \
+        "snapshot end invalidates cached GMS UID"
+
+    # Fresh android_rules_install resets negative cache and re-probes
+    fcm_reject_560=0
+    : >"${fcm_rec4}"
+    gcm_fp_clear android_rules
+    android_rules_install 0 0
+    _assert_eq "0" "${_ANET_FCM_UNSUPPORTED_V4}" \
+        "android_rules_install resets v4 negative cache"
+    _assert_contains "$(<"${fcm_rec4}")" "pref 560" \
+        "android_rules_install re-probes pref 560"
+    unset -f run_ip
+    unset GCM_ANDROID_PACKAGES_LIST ANDROID_FCM_BYPASS
 )
 
 printf 'All test_android_net.sh tests passed.\n'

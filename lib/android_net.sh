@@ -35,6 +35,8 @@ fi
 _GCM_ANDROID_SDK_CACHE=""
 _GCM_ANDROID_LAST_NDC_CODE=""
 _GCM_ANDROID_LAST_NDC_OUT=""
+_ANET_FCM_UNSUPPORTED_V4=0
+_ANET_FCM_UNSUPPORTED_V6=0
 
 _anet_netid_file() {
     local run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
@@ -547,6 +549,68 @@ _anet_emit_ims_pref550_rules() {
     done
 }
 
+# Route GMS TCP 5228-5230 on the physical uplink before pref 600 so the
+# initial connect() route lookup binds the physical source IP directly.
+_anet_emit_fcm_pref560_rules() {
+    local _aefp_uid="${1:-}"
+    local -n _aefp_defs="${2:?missing def tables array}"
+    local -n _aefp_batch="${3:?missing batch var}"
+    [[ -n "${_aefp_uid}" ]] || return 0
+    local _aefp_tbl=""
+    for _aefp_tbl in "${_aefp_defs[@]}"; do
+        _aefp_batch+="rule add iif lo ipproto tcp"
+        _aefp_batch+=" dport ${GCM_ANDROID_FCM_PORTS_IP}"
+        _aefp_batch+=" uidrange ${_aefp_uid}-${_aefp_uid}"
+        _aefp_batch+=" lookup ${_aefp_tbl} pref 560"$'\n'
+    done
+}
+
+# Install pref 560 in a separate batch after pref 50..600 so an unsupported
+# kernel/ip cannot partially commit pref 50..550 and drop pref 600 on -EEXIST.
+_anet_apply_fcm_rules() {
+    local fam="${1:?missing family (-4|-6)}"
+    local fcm_batch="${2:-}"
+    [[ -n "${fcm_batch}" ]] || return 0
+    if [[ "${fam}" == "-4" ]]; then
+        ((_ANET_FCM_UNSUPPORTED_V4 == 0)) || return 0
+    else
+        ((_ANET_FCM_UNSUPPORTED_V6 == 0)) || return 0
+    fi
+    local err="" err_lc=""
+    if err="$(run_ip "${fam}" -batch - <<<"${fcm_batch}" 2>&1 >/dev/null)"; then
+        return 0
+    fi
+    err="${err//$'\r'/ }"
+    err="${err//$'\n'/ }"
+    trim_ws "${err}" err
+    err_lc="${err,,}"
+    local tries=0
+    while ((tries < 64)) &&
+        run_ip "${fam}" rule del pref 560 >/dev/null 2>&1; do
+        tries=$((tries + 1))
+    done
+    # Only cache permanently on syntax/kernel-support errors so transient
+    # roaming/netlink failures self-heal on the next android_rules_sync.
+    if [[ "${err_lc}" == *"invalid argument"* ||
+        "${err_lc}" == *"not supported"* ||
+        "${err_lc}" == *"unknown"* ||
+        "${err_lc}" == *"error: argument"* ||
+        "${err_lc}" == *"syntax"* ]]; then
+        log_warn "Kernel/ip rejected pref 560 ipproto/dport rule" \
+            "(${fam}${err:+: ${err}}); ANDROID_FCM_BYPASS falling back to" \
+            "${GCM_IF_INET}."
+        if [[ "${fam}" == "-4" ]]; then
+            _ANET_FCM_UNSUPPORTED_V4=1
+        else
+            _ANET_FCM_UNSUPPORTED_V6=1
+        fi
+    else
+        log_warn "Transient pref 560 ip rule error" \
+            "(${fam}${err:+: ${err}}); will retry on next sync."
+    fi
+    return 0
+}
+
 _anet_apply_full_rules() {
     local has_wg_p2p="${1:-0}"
     local has_v6="${2:-0}"
@@ -579,6 +643,8 @@ _anet_apply_full_rules() {
     android_net_analyze_rules "${rules6}" rt_name ex_set \
         phys6_def phys6_all has_netd_v6 rt_rev
     android_net_ims_networks ims_nets "${rules4}" "${rules6}" rt_name ex_set
+    local fcm_uid=""
+    android_net_resolve_fcm_uid fcm_uid
 
     local fp=""
     fp="$(
@@ -586,7 +652,8 @@ _anet_apply_full_rules() {
             "${P2P_SUBNET}" "${GCM_EXCLUDES_V4[*]}" "${GCM_EXCLUDES_V6[*]}" \
             "${phys4_def[*]}" "${phys6_def[*]}" \
             "${phys4_all[*]}" "${phys6_all[*]}" \
-            "${has_netd_v4}" "${has_netd_v6}" "${ims_nets[*]}"
+            "${has_netd_v4}" "${has_netd_v6}" "${ims_nets[*]}" \
+            "${ANDROID_FCM_BYPASS:-1}" "${fcm_uid}"
     )"
     if ((sync_mode == 1)) && gcm_fp_matches "android_rules" "${fp}"; then
         log_debug "android_rules fingerprint unchanged; skipping rule refresh."
@@ -597,7 +664,7 @@ _anet_apply_full_rules() {
     _anet_sync_inet_routes "${has_v6}" || return 1
     _anet_sync_p2p_routes "${has_wg_p2p}" "${use_wsp2p_ul}" || return 1
 
-    local batch_v4="" batch_v6=""
+    local batch_v4="" batch_v6="" fcm_v4="" fcm_v6=""
     android_rules_clear
     batch_v4+="rule add to ${GCM_ROBERT_DNS_SUBNET}"
     batch_v4+=" lookup ${TABLE_INET} pref 50"$'\n'
@@ -628,16 +695,18 @@ _anet_apply_full_rules() {
     batch_v6+="rule add not fwmark ${GCM_ANDROID_FWMARK_SPEC}"
     batch_v6+=" lookup ${TABLE_INET} pref 600"$'\n'
 
-    if [[ -n "${batch_v4}" ]]; then
-        run_ip -4 -batch - <<<"${batch_v4}" || return 1
-    fi
-    if [[ -n "${batch_v6}" ]]; then
-        run_ip -6 -batch - <<<"${batch_v6}" || return 1
-    fi
+    run_ip -4 -batch - <<<"${batch_v4}" || return 1
+    run_ip -6 -batch - <<<"${batch_v6}" || return 1
+    _anet_emit_fcm_pref560_rules "${fcm_uid}" phys4_def fcm_v4
+    _anet_emit_fcm_pref560_rules "${fcm_uid}" phys6_def fcm_v6
+    _anet_apply_fcm_rules -4 "${fcm_v4}"
+    _anet_apply_fcm_rules -6 "${fcm_v6}"
     gcm_fp_write "android_rules" "${fp}"
 }
 
 android_rules_install() {
+    _ANET_FCM_UNSUPPORTED_V4=0
+    _ANET_FCM_UNSUPPORTED_V6=0
     _anet_apply_full_rules "${1:-0}" "${2:-0}" 0 || return 1
     android_net_captive_portal_apply
 }

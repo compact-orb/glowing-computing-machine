@@ -56,12 +56,10 @@ readonly -a _AFW_FILTER_CHAINS=(
 readonly -a _AFW_MANGLE_CHAINS=(
     gcm_mangle_pre
     gcm_mangle_fwd
-    gcm_mangle_out
 )
 readonly -a _AFW_HOOK_SPECS=(
     "mangle:PREROUTING:gcm_mangle_pre"
     "mangle:FORWARD:gcm_mangle_fwd"
-    "mangle:OUTPUT:gcm_mangle_out"
     "filter:INPUT:gcm_input"
     "filter:OUTPUT:gcm_output"
     "filter:FORWARD:gcm_forward"
@@ -318,49 +316,22 @@ android_fw_ensure_hooks() {
 }
 
 android_fw_resolve_fcm_uid() {
-    [[ "${ANDROID_FCM_BYPASS:-1}" == "1" ]] || return 0
-    local pkg="com.google.android.gms"
-    local plist="${GCM_ANDROID_PACKAGES_LIST:-/data/system/packages.list}"
-    local uid="" name="" p_uid="" _rest=""
-    if [[ -r "${plist}" && -s "${plist}" ]]; then
-        if command -v awk >/dev/null 2>&1; then
-            uid="$(
-                awk -v p="${pkg}" \
-                    '$1 == p && $2 ~ /^[0-9]+$/ { print $2; exit }' \
-                    "${plist}" 2>/dev/null || true
-            )"
-        else
-            while IFS=' ' read -r name p_uid _rest; do
-                if [[ "${name}" == "${pkg}" && "${p_uid}" =~ ^[0-9]+$ ]]; then
-                    uid="${p_uid}"
-                    break
-                fi
-            done <"${plist}"
-        fi
-    elif command -v pm >/dev/null 2>&1; then
-        # Guarded by elif so non-empty packages.list without GMS (e.g.
-        # de-Googled ROMs) skips slow Binder pm fallback calls.
-        local pm_out=""
-        local pm_re='package:com\.google\.android\.gms[[:space:]]+uid:([0-9]+)'
-        pm_out="$(pm list packages -U --user 0 "${pkg}" 2>/dev/null || true)"
-        [[ -n "${pm_out}" ]] ||
-            pm_out="$(pm list packages -U "${pkg}" 2>/dev/null || true)"
-        if [[ "${pm_out}" =~ ${pm_re} ]]; then
-            uid="${BASH_REMATCH[1]}"
-        fi
-    fi
-    # Enforce Android FIRST_APPLICATION_UID (10000) so root and system UIDs
-    # can never inherit the FCM TCP 5228:5230 kill-switch bypass.
-    if [[ "${uid}" =~ ^[0-9]+$ ]] && ((10#${uid} >= 10000)); then
-        printf '%s\n' "${uid}"
-        return 0
-    fi
-    log_debug "ANDROID_FCM_BYPASS=1 but ${pkg} UID not found; failing closed."
-    return 0
+    android_net_resolve_fcm_uid "${1:-}"
+}
+
+_afw_cleanup_legacy_mangle_out() {
+    local ipt=""
+    for ipt in iptables ip6tables; do
+        _afw_delete_hook_jumps "${ipt}" mangle OUTPUT gcm_mangle_out
+        _afw_ipt "${ipt}" -t mangle -L gcm_mangle_out -n \
+            >/dev/null 2>&1 || continue
+        _afw_ipt "${ipt}" -t mangle -F gcm_mangle_out >/dev/null 2>&1 || true
+        _afw_ipt "${ipt}" -t mangle -X gcm_mangle_out >/dev/null 2>&1 || true
+    done
 }
 
 _afw_apply_mangle_with_fallback() {
-    local ws_v4="${1:-}" ws_v6="${2:-}" wg_p2p_v4="${3:-}" fcm_uid="${4:-}"
+    local ws_v4="${1:-}" ws_v6="${2:-}" wg_p2p_v4="${3:-}"
     local fam="" rest_bin="" body="" err="" err_lc=""
     for fam in v4 v6; do
         if [[ "${fam}" == "v4" ]]; then
@@ -369,7 +340,7 @@ _afw_apply_mangle_with_fallback() {
             rest_bin="ip6tables-restore"
         fi
         body="$(android_fw_emit_mangle "${fam}" "${ws_v4}" "${ws_v6}" \
-            "${wg_p2p_v4}" 1 "${fcm_uid}")"
+            "${wg_p2p_v4}" 1)"
         if ! err="$(
             _afw_ipt_restore "${rest_bin}" <<<"${body}" 2>&1 >/dev/null
         )"; then
@@ -390,7 +361,7 @@ _afw_apply_mangle_with_fallback() {
             log_warn "${rest_bin} mangle restore with TCPMSS failed" \
                 "(${fam}${err:+: ${err}}); retrying without TCPMSS."
             body="$(android_fw_emit_mangle "${fam}" "${ws_v4}" "${ws_v6}" \
-                "${wg_p2p_v4}" 0 "${fcm_uid}")"
+                "${wg_p2p_v4}" 0)"
             _afw_ipt_restore "${rest_bin}" <<<"${body}" || return 1
         fi
     done
@@ -467,24 +438,18 @@ _afw_restore_ims() {
 
 _afw_restore_fcm_out() {
     local fcm_uid="${1:-}"
-    local body=""
-    body="$(android_fw_emit_fcm_out_chain "${fcm_uid}")"
-    _afw_restore_filter_pair "${body}" "${body}"
+    local v4_body="" v6_body=""
+    v4_body="$(android_fw_emit_fcm_out_chain v4 "${fcm_uid}")"
+    v6_body="$(android_fw_emit_fcm_out_chain v6 "${fcm_uid}")"
+    _afw_restore_filter_pair "${v4_body}" "${v6_body}"
 }
 
 _afw_apply_mangle_and_fcm() {
     local ws_v4="${1:-}" ws_v6="${2:-}" wg_p2p_v4="${3:-}" fcm_uid="${4:-}"
-    if [[ -n "${fcm_uid}" ]]; then
-        # Update filter allow chain before marking in mangle to avoid drops.
-        _afw_restore_fcm_out "${fcm_uid}" || return 1
-        _afw_apply_mangle_with_fallback "${ws_v4}" "${ws_v6}" \
-            "${wg_p2p_v4}" "${fcm_uid}" || return 1
-    else
-        # Stop marking in mangle before flushing filter allow chain.
-        _afw_apply_mangle_with_fallback "${ws_v4}" "${ws_v6}" \
-            "${wg_p2p_v4}" "" || return 1
-        _afw_restore_fcm_out "" || return 1
-    fi
+    _afw_cleanup_legacy_mangle_out
+    _afw_apply_mangle_with_fallback "${ws_v4}" "${ws_v6}" \
+        "${wg_p2p_v4}" || return 1
+    _afw_restore_fcm_out "${fcm_uid}" || return 1
 }
 
 _afw_restore_dns_guard() {
@@ -540,11 +505,12 @@ android_fw_apply_ruleset() {
     local has_v6=0
     [[ -n "${ws_inet_v6}" ]] && has_v6=1
     local fcm_uid=""
-    fcm_uid="$(android_fw_resolve_fcm_uid)"
+    android_fw_resolve_fcm_uid fcm_uid
 
     gcm_fp_clear dns_guard wg_raw_pre ims_fw
+    _afw_cleanup_legacy_mangle_out
     _afw_apply_mangle_with_fallback "${ws_inet_v4}" "${ws_inet_v6}" \
-        "${wg_p2p_v4}" "${fcm_uid}" || return 1
+        "${wg_p2p_v4}" || return 1
 
     android_fw_emit_filter_v4 "${dns_mode}" "${has_v6}" "${#dns6[@]}" \
         "${api_port}" ims_nets "${#dns4[@]}" "${#api_ips[@]}" "${fcm_uid}" \
@@ -604,7 +570,7 @@ android_fw_sync_wg_raw_pre() {
         die "Invalid wg_p2p_v4 '${wg_p2p_v4}'."
 
     local fcm_uid="" fp=""
-    fcm_uid="$(android_fw_resolve_fcm_uid)"
+    android_fw_resolve_fcm_uid fcm_uid
     fp="$(gcm_fp_hash "${ws_inet_v4}" "${ws_inet_v6}" "${wg_p2p_v4}" \
         "${ANDROID_FCM_BYPASS:-1}" "${fcm_uid}")"
     _afw_sync_fingerprinted "wg_raw_pre" "mangle" "gcm_mangle_pre" \
@@ -761,5 +727,6 @@ android_fw_teardown() {
             _afw_teardown_chains_fallback "${ipt}"
         fi
     done
+    _afw_cleanup_legacy_mangle_out
     gcm_fp_clear dns_guard wg_raw_pre ims_fw
 }
