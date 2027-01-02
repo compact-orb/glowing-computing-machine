@@ -35,8 +35,6 @@ fi
 _GCM_ANDROID_SDK_CACHE=""
 _GCM_ANDROID_LAST_NDC_CODE=""
 _GCM_ANDROID_LAST_NDC_OUT=""
-_ANET_FCM_UNSUPPORTED_V4=0
-_ANET_FCM_UNSUPPORTED_V6=0
 
 _anet_netid_file() {
     local run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
@@ -51,6 +49,21 @@ _anet_captive_state_file() {
 _anet_captive_run_mark() {
     local run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
     printf '%s/captive_portal_applied\n' "${run_dir}"
+}
+
+_anet_fcm_unsupported_file() {
+    local fam="${1:?missing family (-4|-6)}"
+    local run_dir="${GCM_RUN_DIR:-$(gcm_default_run_dir)}"
+    local suffix="v6"
+    [[ "${fam}" == "-4" ]] && suffix="v4"
+    printf '%s/android_fcm_unsupported_%s\n' "${run_dir}" "${suffix}"
+}
+
+_anet_fcm_unsupported_clear() {
+    ((${GCM_DRY_RUN:-0} == 1)) && return 0
+    force_remove \
+        "$(_anet_fcm_unsupported_file -4)" \
+        "$(_anet_fcm_unsupported_file -6)"
 }
 
 android_net_captive_portal_apply() {
@@ -566,16 +579,15 @@ _anet_emit_fcm_pref560_rules() {
 }
 
 # Install pref 560 in a separate batch after pref 50..600 so an unsupported
-# kernel/ip cannot partially commit pref 50..550 and drop pref 600 on -EEXIST.
+# kernel/ip aborting ip -batch - (-EINVAL, -EOPNOTSUPP, or syntax error) cannot
+# partially commit pref 50..550 while dropping pref 600.
 _anet_apply_fcm_rules() {
     local fam="${1:?missing family (-4|-6)}"
     local fcm_batch="${2:-}"
     [[ -n "${fcm_batch}" ]] || return 0
-    if [[ "${fam}" == "-4" ]]; then
-        ((_ANET_FCM_UNSUPPORTED_V4 == 0)) || return 0
-    else
-        ((_ANET_FCM_UNSUPPORTED_V6 == 0)) || return 0
-    fi
+    local mark=""
+    mark="$(_anet_fcm_unsupported_file "${fam}")"
+    [[ -f "${mark}" ]] && return 0
     local err="" err_lc=""
     if err="$(run_ip "${fam}" -batch - <<<"${fcm_batch}" 2>&1 >/dev/null)"; then
         return 0
@@ -599,16 +611,14 @@ _anet_apply_fcm_rules() {
         log_warn "Kernel/ip rejected pref 560 ipproto/dport rule" \
             "(${fam}${err:+: ${err}}); ANDROID_FCM_BYPASS falling back to" \
             "${GCM_IF_INET}."
-        if [[ "${fam}" == "-4" ]]; then
-            _ANET_FCM_UNSUPPORTED_V4=1
-        else
-            _ANET_FCM_UNSUPPORTED_V6=1
+        if ((${GCM_DRY_RUN:-0} == 0)); then
+            write_file_atomic "${mark}" "0600" $'1\n' || true
         fi
-    else
-        log_warn "Transient pref 560 ip rule error" \
-            "(${fam}${err:+: ${err}}); will retry on next sync."
+        return 0
     fi
-    return 0
+    log_warn "Transient pref 560 ip rule error" \
+        "(${fam}${err:+: ${err}}); will retry on next sync."
+    return 1
 }
 
 _anet_apply_full_rules() {
@@ -699,14 +709,17 @@ _anet_apply_full_rules() {
     run_ip -6 -batch - <<<"${batch_v6}" || return 1
     _anet_emit_fcm_pref560_rules "${fcm_uid}" phys4_def fcm_v4
     _anet_emit_fcm_pref560_rules "${fcm_uid}" phys6_def fcm_v6
-    _anet_apply_fcm_rules -4 "${fcm_v4}"
-    _anet_apply_fcm_rules -6 "${fcm_v6}"
-    gcm_fp_write "android_rules" "${fp}"
+    local fcm_transient=0
+    _anet_apply_fcm_rules -4 "${fcm_v4}" || fcm_transient=1
+    _anet_apply_fcm_rules -6 "${fcm_v6}" || fcm_transient=1
+    if ((fcm_transient == 0)); then
+        gcm_fp_write "android_rules" "${fp}"
+    fi
+    return 0
 }
 
 android_rules_install() {
-    _ANET_FCM_UNSUPPORTED_V4=0
-    _ANET_FCM_UNSUPPORTED_V6=0
+    _anet_fcm_unsupported_clear
     _anet_apply_full_rules "${1:-0}" "${2:-0}" 0 || return 1
     android_net_captive_portal_apply
 }
@@ -784,6 +797,7 @@ android_rules_teardown() {
     ((GCM_DRY_RUN == 1)) && return 0
     ((skip_vpn == 1)) || android_net_destroy_vpn
     android_rules_clear
+    _anet_fcm_unsupported_clear
     # Invalidate cached rules after clearing GCM policy rules.
     android_net_snapshot_clear
     run_ip -4 route flush table "${TABLE_INET}" 2>/dev/null || true

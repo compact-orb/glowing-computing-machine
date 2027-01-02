@@ -959,7 +959,11 @@ EOF
     fcm_rec6="${tmp_dir}/fcm_rec_v6"
     fcm_del4="${tmp_dir}/fcm_del_v4"
     fcm_reject_560=0
+    fcm_reject_fam="all"
     fcm_reject_err="RTNETLINK answers: Invalid argument"
+    fcm_mark4="${GCM_RUN_DIR}/android_fcm_unsupported_v4"
+    fcm_mark6="${GCM_RUN_DIR}/android_fcm_unsupported_v6"
+    fcm_fp_file="$(gcm_fp_path android_rules)"
     run_ip() {
         local fam="${1:-}" op="${2:-}"
         if [[ "${op}" == "-batch" && "${3:-}" == "-" ]]; then
@@ -972,8 +976,11 @@ EOF
                 printf '%s\n---\n' "${body}" >>"${fcm_rec6}"
             fi
             if ((fcm_reject_560 == 1)) && [[ "${body}" == *"pref 560"* ]]; then
-                printf '%s\n' "${fcm_reject_err}" >&2
-                return 2
+                if [[ "${fcm_reject_fam}" == "all" ||
+                    "${fcm_reject_fam}" == "${fam}" ]]; then
+                    printf '%s\n' "${fcm_reject_err}" >&2
+                    return 2
+                fi
             fi
             return 0
         fi
@@ -1058,21 +1065,77 @@ EOF
         "GMS UID rotation updates v6 pref 560"
 
     # Separate batch + transient vs unsupported error handling:
-    # transient netlink errors do NOT poison negative cache.
+    # transient netlink errors do NOT poison negative cache and skip writing
+    # the android_rules fingerprint so the next sync retries automatically.
     fcm_reject_560=1
+    fcm_reject_fam="all"
     fcm_reject_err="RTNETLINK answers: No such device"
     : >"${fcm_rec4}"
     : >"${fcm_rec6}"
     : >"${fcm_del4}"
     gcm_fp_clear android_rules
-    android_rules_install 0 0
-    _assert_eq "0" "${_ANET_FCM_UNSUPPORTED_V4}" \
-        "transient pref 560 error does not poison v4 negative cache"
-    _assert_eq "0" "${_ANET_FCM_UNSUPPORTED_V6}" \
-        "transient pref 560 error does not poison v6 negative cache"
+    rc=0
+    android_rules_install 0 0 || rc=$?
+    _assert_eq "0" "${rc}" \
+        "android_rules_install returns 0 on transient pref 560 error"
+    _assert_eq "0" "$([[ -f "${fcm_mark4}" ]] && echo 1 || echo 0)" \
+        "transient pref 560 error does not create v4 unsupported marker"
+    _assert_eq "0" "$([[ -f "${fcm_mark6}" ]] && echo 1 || echo 0)" \
+        "transient pref 560 error does not create v6 unsupported marker"
+    _assert_eq "0" "$([[ -f "${fcm_fp_file}" ]] && echo 1 || echo 0)" \
+        "transient pref 560 error skips writing android_rules fingerprint"
 
-    # Unsupported kernel/ip error cleans up partial pref 560 and sets
-    # negative cache until android_rules_install resets it.
+    # Once transient error clears, android_rules_sync retries automatically
+    # without calling gcm_fp_clear android_rules, installs both families, and
+    # caches the fingerprint so a subsequent sync skips refresh.
+    fcm_reject_560=0
+    : >"${fcm_rec4}"
+    : >"${fcm_rec6}"
+    android_rules_sync 0 0
+    _assert_contains "$(<"${fcm_rec4}")" "pref 560" \
+        "sync retries v4 pref 560 after transient error without fp clear"
+    _assert_contains "$(<"${fcm_rec6}")" "pref 560" \
+        "sync retries v6 pref 560 after transient error without fp clear"
+    _assert_eq "1" "$([[ -f "${fcm_fp_file}" ]] && echo 1 || echo 0)" \
+        "sync writes android_rules fingerprint after transient recovery"
+    : >"${fcm_rec4}"
+    : >"${fcm_rec6}"
+    android_rules_sync 0 0
+    _assert_eq "" "$(<"${fcm_rec4}")" \
+        "subsequent sync skips v4 refresh once fingerprint is cached"
+    _assert_eq "" "$(<"${fcm_rec6}")" \
+        "subsequent sync skips v6 refresh once fingerprint is cached"
+
+    # Single-family transient error still attempts the other family, keeps
+    # android_rules_install returning 0, and leaves fingerprint unwritten.
+    fcm_reject_560=1
+    fcm_reject_fam="-4"
+    fcm_reject_err="RTNETLINK answers: No such device"
+    : >"${fcm_rec4}"
+    : >"${fcm_rec6}"
+    : >"${fcm_del4}"
+    rc=0
+    android_rules_install 0 0 || rc=$?
+    _assert_eq "0" "${rc}" \
+        "single-family transient error keeps android_rules_install rc=0"
+    _assert_contains "$(<"${fcm_rec6}")" "pref 560" \
+        "v4 transient error still attempts v6 pref 560"
+    _assert_eq "0" "$([[ -f "${fcm_fp_file}" ]] && echo 1 || echo 0)" \
+        "single-family transient error skips android_rules fingerprint"
+    fcm_reject_560=0
+    fcm_reject_fam="all"
+    : >"${fcm_rec4}"
+    : >"${fcm_rec6}"
+    android_rules_sync 0 0
+    _assert_contains "$(<"${fcm_rec4}")" "pref 560" \
+        "sync retries v4 pref 560 after single-family transient error"
+    _assert_eq "1" "$([[ -f "${fcm_fp_file}" ]] && echo 1 || echo 0)" \
+        "sync caches fingerprint once single-family transient error clears"
+
+    # Unsupported kernel/ip error cleans up partial pref 560, writes 0600
+    # per-family markers under GCM_RUN_DIR, and caches the fingerprint.
+    fcm_reject_560=1
+    fcm_reject_fam="all"
     fcm_reject_err="RTNETLINK answers: Invalid argument"
     : >"${fcm_rec4}"
     : >"${fcm_rec6}"
@@ -1086,19 +1149,55 @@ EOF
         "core batch never mixes pref 560"
     _assert_eq "1" "$(<"${fcm_del4}")" \
         "partial pref 560 cleanup deletes stray rule on failure"
-    _assert_eq "1" "${_ANET_FCM_UNSUPPORTED_V4}" \
-        "rejected v4 pref 560 sets negative cache"
-    _assert_eq "1" "${_ANET_FCM_UNSUPPORTED_V6}" \
-        "rejected v6 pref 560 sets negative cache"
+    _assert_eq "1" "$([[ -f "${fcm_mark4}" ]] && echo 1 || echo 0)" \
+        "rejected v4 pref 560 writes unsupported marker"
+    _assert_eq "1" "$([[ -f "${fcm_mark6}" ]] && echo 1 || echo 0)" \
+        "rejected v6 pref 560 writes unsupported marker"
+    _assert_eq "600" "$(_mode_of "${fcm_mark4}")" \
+        "v4 unsupported marker has mode 0600"
+    _assert_eq "600" "$(_mode_of "${fcm_mark6}")" \
+        "v6 unsupported marker has mode 0600"
+    _assert_eq "1" "$([[ -f "${fcm_fp_file}" ]] && echo 1 || echo 0)" \
+        "permanent unsupported pref 560 still writes android_rules fp"
 
-    # Next android_rules_sync skips retrying rejected pref 560
+    # Unsupported markers persist across forked reconcile subshells.
     : >"${fcm_rec4}"
+    : >"${fcm_rec6}"
     gcm_fp_clear android_rules
-    android_rules_sync 0 0
+    (android_rules_sync 0 0)
     _assert_eq "1" "$(grep -c '^---$' "${fcm_rec4}")" \
-        "negative cache prevents retrying v4 pref 560 on sync"
+        "persisted marker prevents v4 pref 560 retry in forked subshell"
+    _assert_eq "1" "$(grep -c '^---$' "${fcm_rec6}")" \
+        "persisted marker prevents v6 pref 560 retry in forked subshell"
     _assert_not_contains "$(<"${fcm_rec4}")" "pref 560" \
-        "cached unsupported pref 560 is skipped on sync"
+        "cached unsupported v4 pref 560 is skipped in forked subshell"
+    _assert_not_contains "$(<"${fcm_rec6}")" "pref 560" \
+        "cached unsupported v6 pref 560 is skipped in forked subshell"
+
+    # GCM_DRY_RUN=1 does not remove existing markers during install/teardown.
+    GCM_DRY_RUN=1 android_rules_install 0 0
+    _assert_eq "1" "$([[ -f "${fcm_mark4}" ]] && echo 1 || echo 0)" \
+        "dry-run android_rules_install preserves v4 unsupported marker"
+    _assert_eq "1" "$([[ -f "${fcm_mark6}" ]] && echo 1 || echo 0)" \
+        "dry-run android_rules_install preserves v6 unsupported marker"
+    GCM_DRY_RUN=1 android_rules_teardown 1
+    _assert_eq "1" "$([[ -f "${fcm_mark4}" ]] && echo 1 || echo 0)" \
+        "dry-run android_rules_teardown preserves v4 unsupported marker"
+    _assert_eq "1" "$([[ -f "${fcm_mark6}" ]] && echo 1 || echo 0)" \
+        "dry-run android_rules_teardown preserves v6 unsupported marker"
+
+    # android_rules_teardown clears both unsupported markers.
+    android_rules_teardown 1
+    _assert_eq "0" "$([[ -f "${fcm_mark4}" ]] && echo 1 || echo 0)" \
+        "android_rules_teardown removes v4 unsupported marker"
+    _assert_eq "0" "$([[ -f "${fcm_mark6}" ]] && echo 1 || echo 0)" \
+        "android_rules_teardown removes v6 unsupported marker"
+
+    # GCM_DRY_RUN=1 does not create markers on unsupported pref 560 error.
+    GCM_DRY_RUN=1 _anet_apply_fcm_rules -4 \
+        "rule add iif lo ipproto tcp dport 5228-5230 lookup 1018 pref 560"$'\n'
+    _assert_eq "0" "$([[ -f "${fcm_mark4}" ]] && echo 1 || echo 0)" \
+        "dry-run _anet_apply_fcm_rules does not create v4 marker"
 
     # Snapshot cache actually persists via outvar parameter
     android_net_snapshot_begin
@@ -1118,15 +1217,22 @@ EOF
     _assert_eq "10999" "${snap_uid}" \
         "snapshot end invalidates cached GMS UID"
 
-    # Fresh android_rules_install resets negative cache and re-probes
+    # Re-create markers, then verify android_rules_install clears & re-probes.
+    write_file_atomic "${fcm_mark4}" "0600" $'1\n'
+    write_file_atomic "${fcm_mark6}" "0600" $'1\n'
     fcm_reject_560=0
     : >"${fcm_rec4}"
+    : >"${fcm_rec6}"
     gcm_fp_clear android_rules
     android_rules_install 0 0
-    _assert_eq "0" "${_ANET_FCM_UNSUPPORTED_V4}" \
-        "android_rules_install resets v4 negative cache"
+    _assert_eq "0" "$([[ -f "${fcm_mark4}" ]] && echo 1 || echo 0)" \
+        "android_rules_install clears v4 unsupported marker"
+    _assert_eq "0" "$([[ -f "${fcm_mark6}" ]] && echo 1 || echo 0)" \
+        "android_rules_install clears v6 unsupported marker"
     _assert_contains "$(<"${fcm_rec4}")" "pref 560" \
-        "android_rules_install re-probes pref 560"
+        "android_rules_install re-probes v4 pref 560"
+    _assert_contains "$(<"${fcm_rec6}")" "pref 560" \
+        "android_rules_install re-probes v6 pref 560"
     unset -f run_ip
     unset GCM_ANDROID_PACKAGES_LIST ANDROID_FCM_BYPASS
 )
